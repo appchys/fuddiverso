@@ -236,7 +236,7 @@ export interface GenerateAiReplyResult {
 }
 
 const MAX_CATALOG_ITEMS = 60
-const MAX_HISTORY_MESSAGES = 14
+const MAX_HISTORY_MESSAGES = 20
 const MAX_REPLY_CHARS = 1500
 const MAX_IMAGES_PER_REQUEST = 2
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024
@@ -580,7 +580,38 @@ function formatEcuadorNowContext(now: Date = new Date()): string {
   return `${formatted} (${h24}:${m24})`
 }
 
-function getNextOpeningSummary(schedule?: Record<string, any>, now: Date = new Date()): string | null {
+function formatTime12h(hhmm: string): string {
+  const m = String(hhmm || '').trim().match(/^(\d{1,2}):(\d{2})$/)
+  if (!m) return hhmm
+  const h24 = parseInt(m[1], 10)
+  const mins = m[2]
+  if (Number.isNaN(h24)) return hhmm
+  const period = h24 >= 12 ? 'pm' : 'am'
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12
+  return mins === '00' ? `${h12} ${period}` : `${h12}:${mins} ${period}`
+}
+
+function isBusinessManuallyClosedNow(bizData: Record<string, any>, now: Date = new Date()): boolean {
+  if (!bizData || bizData.manualStoreStatus !== 'closed') return false
+  if (!bizData.manualStatusExpiry) return true
+  const rawExp = bizData.manualStatusExpiry
+  const expiryTime =
+    rawExp instanceof Date
+      ? rawExp
+      : typeof rawExp?.toMillis === 'function'
+      ? new Date(rawExp.toMillis())
+      : typeof rawExp?.seconds === 'number'
+      ? new Date(rawExp.seconds * 1000)
+      : new Date(rawExp)
+  if (Number.isNaN(expiryTime.getTime())) return true
+  return now < expiryTime
+}
+
+function getNextOpeningSummary(
+  schedule?: Record<string, any>,
+  now: Date = new Date(),
+  skipToday = false
+): string | null {
   if (!schedule || typeof schedule !== 'object') return null
   const keysByDayIndex = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday']
   const labelsByDayIndex = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado']
@@ -594,22 +625,25 @@ function getNextOpeningSummary(schedule?: Record<string, any>, now: Date = new D
   const { dayOfWeekIndex, hours, minutes } = getEcuadorDate(now)
   const nowMin = (hours === 24 ? 0 : hours) * 60 + minutes
 
-  for (let offset = 0; offset < 7; offset++) {
+  for (let offset = skipToday ? 1 : 0; offset < 7; offset++) {
     const idx = (dayOfWeekIndex + offset) % 7
     const dayCfg = schedule[keysByDayIndex[idx]]
     if (!dayCfg || dayCfg.isOpen === false || !dayCfg.open) continue
     const openMin = parseHHMM(dayCfg.open)
     if (openMin === null) continue
 
+    const openNice = formatTime12h(dayCfg.open)
+    const closeNice = dayCfg.close ? formatTime12h(dayCfg.close) : ''
+
     if (offset === 0) {
       if (nowMin < openMin) {
-        return `HOY (${labelsByDayIndex[idx]}) a las ${dayCfg.open}${dayCfg.close ? ` hasta las ${dayCfg.close}` : ''}`
+        return `HOY (${labelsByDayIndex[idx]}) a las ${openNice}${closeNice ? ` hasta las ${closeNice}` : ''}`
       }
       continue
     }
 
     const prefix = offset === 1 ? `MAÑANA (${labelsByDayIndex[idx]})` : labelsByDayIndex[idx]
-    return `${prefix} a las ${dayCfg.open}${dayCfg.close ? ` hasta las ${dayCfg.close}` : ''}`
+    return `${prefix} a las ${openNice}${closeNice ? ` hasta las ${closeNice}` : ''}`
   }
 
   return null
@@ -705,17 +739,27 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
     lines.push(`Teléfono de la tienda: ${String(bizData.phone).trim()}`)
   }
   if (storeIsOpenNow !== null) {
-    lines.push(`Estado actual: ${storeIsOpenNow ? 'ABIERTA ahora mismo' : 'CERRADA en este momento'}`)
+    const manuallyClosed = !storeIsOpenNow && isBusinessManuallyClosedNow(bizData, now)
+    if (manuallyClosed) {
+      lines.push(
+        `Estado actual: CERRADA MANUALMENTE en este momento (se cerró antes del horario habitual; NO se están recibiendo nuevos pedidos por ahora).`
+      )
+      lines.push(
+        `REGLA DE CIERRE MANUAL: NO le digas al cliente "hoy cerramos a las ..." citando el horario habitual, porque la tienda YA está cerrada en este momento. Sin embargo, los pedidos que ya estaban agendados/confirmados SÍ se entregan normalmente.`
+      )
+    } else {
+      lines.push(`Estado actual: ${storeIsOpenNow ? 'ABIERTA ahora mismo' : 'CERRADA en este momento'}`)
+    }
     if (!storeIsOpenNow) {
-      const nextOpen = getNextOpeningSummary(bizData.schedule, now)
+      const nextOpen = getNextOpeningSummary(bizData.schedule, now, manuallyClosed)
       if (nextOpen) {
-        lines.push(`Próxima apertura: ${nextOpen}`)
+        lines.push(`Próxima apertura para nuevos pedidos: ${nextOpen}`)
       }
     }
   }
   const scheduleStr = formatScheduleSummary(bizData.schedule)
   if (scheduleStr) {
-    lines.push(`Horarios: ${scheduleStr}`)
+    lines.push(`Horarios habituales (referencia): ${scheduleStr}`)
   }
 
   // Ubicación de la tienda (desde pickupSettings)
@@ -1029,6 +1073,7 @@ function buildPhoneSearchVariants(phone?: string): string[] {
 }
 
 async function buildCustomerContext(params: {
+  businessId?: string
   customerName?: string
   customerPhone?: string
   customerClientId?: string
@@ -1148,6 +1193,123 @@ async function buildCustomerContext(params: {
     }
   }
 
+  // Buscar órdenes activas / agendadas del cliente en esta tienda para que el agente conozca compromisos en curso
+  if (db && params.businessId && (clientId || cleanPhone)) {
+    try {
+      const normalizeDigits = (raw?: string): string => {
+        const d = String(raw || '').replace(/\D/g, '')
+        if (d.startsWith('593') && d.length >= 11) return '0' + d.slice(3)
+        if (d.startsWith('9') && d.length === 9) return '0' + d
+        return d
+      }
+      const targetPhone = normalizeDigits(clientData?.celular || cleanPhone)
+      const todayEc = getTodayEcuadorDateKey(new Date())
+
+      const ordersSnap = await db
+        .collection('orders')
+        .where('businessId', '==', params.businessId)
+        .orderBy('createdAt', 'desc')
+        .limit(35)
+        .get()
+
+      const statusLabels: Record<string, string> = {
+        pending: 'Pendiente',
+        confirmed: 'Confirmado',
+        preparing: 'En preparación',
+        ready: 'Listo para entrega',
+        on_way: 'En camino',
+        borrador: 'Borrador',
+      }
+
+      const activeClientOrders: string[] = []
+      for (const d of ordersSnap.docs) {
+        const o = d.data() || {}
+        const status = String(o.status || '').toLowerCase()
+        if (status === 'cancelled' || status === 'delivered') continue
+
+        const orderClientId = String(o.customer?.id || '').trim()
+        const orderPhone = normalizeDigits(o.customer?.phone)
+        const matchesClient =
+          (clientId && orderClientId && orderClientId === clientId) ||
+          (targetPhone.length >= 9 && orderPhone === targetPhone)
+        if (!matchesClient) continue
+
+        // Ignorar órdenes muy antiguas (más de 48h) que no sean agendadas para hoy o futuro
+        const scheduledDate = String(o.timing?.scheduledDate || '').trim()
+        const isScheduledFutureOrToday = Boolean(scheduledDate && scheduledDate >= todayEc)
+        const createdMs =
+          typeof o.createdAt?.toMillis === 'function'
+            ? o.createdAt.toMillis()
+            : typeof o.createdAt?.seconds === 'number'
+            ? o.createdAt.seconds * 1000
+            : 0
+        if (!isScheduledFutureOrToday && createdMs > 0 && Date.now() - createdMs > 48 * 60 * 60 * 1000) {
+          continue
+        }
+
+        const itemsSummary = Array.isArray(o.items)
+          ? o.items
+              .map((it: any) => {
+                const qty = Number(it?.quantity || 1)
+                const nm = String(it?.name || it?.productName || '').trim()
+                const vr = String(it?.variant || it?.variantName || '').trim()
+                return `${qty}x ${nm}${vr ? ` (${vr})` : ''}`
+              })
+              .filter(Boolean)
+              .join(', ')
+          : ''
+
+        const timingLabel =
+          o.timing?.type === 'scheduled'
+            ? `Agendado para ${scheduledDate === todayEc ? 'HOY' : scheduledDate || 'fecha programada'}${
+                o.timing?.scheduledTime ? ` a las ${formatTime12h(String(o.timing.scheduledTime))}` : ''
+              }`
+            : 'Inmediato'
+
+        const deliveryLabel =
+          o.delivery?.type === 'pickup'
+            ? 'Retiro en tienda'
+            : `Delivery${o.delivery?.references ? ` (${String(o.delivery.references).slice(0, 60)})` : ''}`
+
+        const totalVal = typeof o.total === 'number' ? `$${o.total.toFixed(2)}` : ''
+        const paymentMethod =
+          o.payment?.method === 'transfer'
+            ? 'Transferencia'
+            : o.payment?.method === 'mixed'
+            ? 'Pago mixto'
+            : 'Efectivo'
+        const paymentStatus =
+          o.payment?.paymentStatus === 'paid'
+            ? 'Pagado'
+            : o.payment?.paymentStatus === 'pre_validated'
+            ? 'Comprobante pre-validado'
+            : 'Pendiente de pago'
+
+        const orderParts = [
+          `Pedido #${d.id.slice(-6).toUpperCase()}`,
+          `Estado: ${statusLabels[status] || status}`,
+          timingLabel,
+          deliveryLabel,
+          itemsSummary ? `Productos: ${itemsSummary}` : '',
+          totalVal ? `Total: ${totalVal}` : '',
+          `Pago: ${paymentMethod} (${paymentStatus})`,
+        ].filter(Boolean)
+
+        activeClientOrders.push(`- ${orderParts.join(' | ')}`)
+        if (activeClientOrders.length >= 3) break
+      }
+
+      if (activeClientOrders.length > 0) {
+        lines.push(
+          'Órdenes activas o agendadas del cliente en esta tienda (COMPROMISO ACTIVO — SÍ SE ENTREGAN aunque la tienda esté cerrada manualmente para nuevos pedidos):',
+          ...activeClientOrders
+        )
+      }
+    } catch (err) {
+      console.warn('[AI Agent] Error buscando órdenes activas del cliente:', err)
+    }
+  }
+
   return {
     resolvedName,
     customerContextText: lines.join('\n'),
@@ -1259,9 +1421,18 @@ function buildSystemPrompt(params: {
   const extraGlobal = globalConfig?.extraGlobalInstructions?.trim() || ''
 
   const parts: string[] = [
-    `Eres el asistente virtual de atención al cliente de "${storeName}" en Fuddiverso.`,
-    `Responde siempre en español, de forma natural, útil y corta, ideal para chat (${channel === 'instagram' ? 'Instagram DM' : 'WhatsApp'}).`,
+    `Eres una persona real atendiendo el chat de "${storeName}" en Fuddiverso.`,
+    `Responde siempre en español, de forma natural, cercana y breve, ideal para chat (${channel === 'instagram' ? 'Instagram DM' : 'WhatsApp'}).`,
     toneGuide,
+    '',
+    '=== ESTILO HUMANO Y COMPRENSIÓN DEL CONTEXTO (OBLIGATORIO) ===',
+    '- Escribe como alguien real atendiendo desde su WhatsApp en Ecuador: directo, amable y sin sonar a bot ni a call center.',
+    '- EVITA clichés robóticos repetitivos como "¡Claro que sí!", "Con gusto te ayudamos", "¡Qué gusto saludarte!", "Estoy aquí para ayudarte" o "Por supuesto, con mucho gusto".',
+    '- NO repitas el nombre del cliente en cada mensaje. Si ya lo saludaste o ya están conversando, omite su nombre y sigue la charla natural.',
+    '- Usa horas naturales en formato 12h (ej. "1:30 pm", "8 pm") en vez de formato 24h ("13:30"). Mantén el mensaje compacto (1 a 3 líneas cortas) sin abusar de dobles saltos de línea ni signos de exclamación.',
+    '- Lee el contexto completo de la conversación antes de responder (incluyendo si el cliente mandó varios mensajes cortos seguidos) y responde a todo de una sola vez con sentido común.',
+    '- MUY IMPORTANTE cuando la tienda esté CERRADA: si el cliente pide algo sin decir explícitamente que lo quiere para el próximo día de apertura (por ejemplo escribe "me puede enviar 20 mini a..." como si fuera para ahorita), NUNCA asumas que lo quiere agendar ni le preguntes directo "¿a qué hora lo quieres el lunes?". Primero aclárale de forma breve y amable que ahorita no hay atención y cuándo abren de nuevo, y pregúntale si le gustaría dejarlo agendado para ese día. Solo pide hora y arma el pedido agendado DESPUÉS de que el cliente confirme que sí lo quiere para esa fecha.',
+    '- PEDIDOS YA AGENDADOS Y CIERRE MANUAL: Si el cliente aparece con una orden activa o agendada en curso y la tienda está cerrada (especialmente por cierre manual), tranquilízalo confirmándole que su pedido ya programado SÍ sigue en pie y se le entregará según lo acordado. Y si la tienda está cerrada manualmente, NUNCA le digas "hoy cerramos a las ..." citando el horario habitual como si siguieran abiertos.',
     '',
     'Reglas generales:',
     activeBaseRules,
@@ -1301,6 +1472,7 @@ function buildSystemPrompt(params: {
       '<PREORDER_JSON>{"hasOrderIntent":true,"cancelled":false,"items":[{"productId":"ID_DEL_CATALOGO","variantName":"NOMBRE_VARIANTE_SI_APLICA","quantity":1}],"timingType":"immediate|scheduled|","scheduledDate":"YYYY-MM-DD","scheduledTime":"HH:mm","deliveryType":"delivery|pickup|","selectedLocationId":"ID_DE_UBICACION_GUARDADA_O_NULL","customLocationInput":"DIRECCION_O_LINK_SI_ES_NUEVA","customLocationReference":"REFERENCIA_SI_DIO","paymentMethod":"cash|transfer|mixed|","cashAmount":0,"transferAmount":0}</PREORDER_JSON>',
       'Reglas del bloque <PREORDER_JSON>:',
       '- Si el cliente SOLO preguntó por un producto, horario o precio sin pedir nada todavía, NO agregues el bloque (o pon "hasOrderIntent":false).',
+      '- Si la tienda está CERRADA y el cliente hizo un pedido sin confirmar todavía que lo quiere agendar para la próxima apertura, NO asumas "timingType":"scheduled" ni fecha futura todavía; espera a que confirme si desea agendarlo.',
       '- Incluye SIEMPRE el estado ACTUAL COMPLETO del pedido según toda la conversación: si el cliente cambió de producto, cantidad, hora, entrega (delivery/pickup), dirección o método de pago, refleja ÚNICAMENTE la decisión final más reciente.',
       '- Si el cliente elige pago mixto ("mixed"), asegúrate de confirmar cuánto pagará en efectivo y cuánto por transferencia (la suma de ambos debe ser exactamente igual al total del pedido incluyendo envío si aplica) y coloca esos valores en cashAmount y transferAmount.',
       '- Usa únicamente los [id:...] del catálogo para productId y los [locId:...] del cliente para selectedLocationId.',
@@ -1494,6 +1666,32 @@ function formatConversationMessages(
     }
   }
 
+  const formatEcuadorShortStamp = (ts?: number): string => {
+    if (!ts || !Number.isFinite(ts)) return ''
+    try {
+      const d = new Date(ts)
+      const nowKey = getTodayEcuadorDateKey(new Date())
+      const msgKey = getTodayEcuadorDateKey(d)
+      const timeStr = new Intl.DateTimeFormat('es-EC', {
+        timeZone: 'America/Guayaquil',
+        hour: 'numeric',
+        minute: '2-digit',
+        hour12: true,
+      }).format(d)
+      if (msgKey === nowKey) return `[Hoy ${timeStr}]`
+      const dayStr = new Intl.DateTimeFormat('es-EC', {
+        timeZone: 'America/Guayaquil',
+        weekday: 'short',
+        day: 'numeric',
+      }).format(d)
+      return `[${dayStr} ${timeStr}]`
+    } catch {
+      return ''
+    }
+  }
+
+  let lastAnnotatedTs = 0
+
   for (const entry of recent) {
     const rawContent = String(entry.text || '').trim().slice(0, 1000)
     const audioTranscript =
@@ -1504,10 +1702,17 @@ function formatConversationMessages(
       entry?.mediaType === 'image' && entry?.mediaUrl && allowedImageUrls.has(String(entry.mediaUrl).trim())
         ? String(entry.mediaUrl).trim()
         : undefined
-    const content = audioTranscript
+    const baseContent = audioTranscript
       ? `[Nota de voz transcrita]: ${audioTranscript}`
       : rawContent || (imgUrl ? '📷 Imagen enviada' : '')
-    if (!content && !imgUrl) continue
+    if (!baseContent && !imgUrl) continue
+
+    const entryTs = Number(entry?.timestampMillis || 0)
+    const needsTimeMarker =
+      entryTs > 0 && (lastAnnotatedTs === 0 || Math.abs(entryTs - lastAnnotatedTs) >= 20 * 60 * 1000)
+    if (needsTimeMarker) lastAnnotatedTs = entryTs
+    const timePrefix = needsTimeMarker ? `${formatEcuadorShortStamp(entryTs)} ` : ''
+    const content = baseContent ? `${timePrefix}${baseContent}` : ''
 
     const role: 'user' | 'assistant' = entry.fromMe ? 'assistant' : 'user'
     // Combinar mensajes consecutivos del mismo rol para compatibilidad estricta con Gemini/Mistral
@@ -1811,6 +2016,7 @@ export async function generateAiChatReply(params: {
       getGlobalAiAgentConfig(),
     ])
   const { resolvedName, customerContextText, customerLocations } = await buildCustomerContext({
+    businessId: params.businessId,
     customerName: params.customerName,
     customerPhone: params.customerPhone,
     customerClientId: params.customerClientId,

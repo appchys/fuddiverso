@@ -65,6 +65,8 @@ interface ManagedSession {
   reconnectAttempts: number
   outgoingSendTimestamps: number[]
   autoReplyCooldowns: Map<string, number>
+  aiDebounceTimers: Map<string, ReturnType<typeof setTimeout>>
+  aiPendingReceiptNotes: Map<string, string>
   isConnecting: boolean
   manualDisconnect: boolean
   stateWaiters: Array<() => void>
@@ -74,6 +76,7 @@ const MAX_RECENT_MESSAGES = 8
 const MAX_CHAT_HISTORY = 24
 const MAX_OUTGOING_PER_MINUTE = 25
 const MAX_OUTGOING_TEXT_LENGTH = 4000
+const AI_REPLY_DEBOUNCE_MS = 8_000
 
 export function isWhatsAppLidDigits(raw?: string | null): boolean {
   const digits = String(raw || '').replace(/\D/g, '')
@@ -1196,6 +1199,8 @@ class WhatsAppBaileysManager {
         reconnectAttempts: 0,
         outgoingSendTimestamps: [],
         autoReplyCooldowns: new Map(),
+        aiDebounceTimers: new Map(),
+        aiPendingReceiptNotes: new Map(),
         isConnecting: false,
         manualDisconnect: false,
         stateWaiters: [],
@@ -2311,31 +2316,137 @@ class WhatsAppBaileysManager {
       }
 
       if (sentStaticAutoReply) {
+        this.cancelPendingAiDebounce(session, docId)
         return
       }
 
-      try {
-        const freshSnap = await docRef.get().catch(() => null)
-        const freshData = freshSnap?.exists ? freshSnap.data() || {} : existing || {}
-        const freshHistory = Array.isArray(freshData.chatHistory) ? freshData.chatHistory : nextHistory
-
-        await this.processAiAutoReplyForIncomingMessage(
-          session,
-          docRef,
-          docId,
-          normPhone,
-          remoteJid,
-          freshData,
-          freshHistory,
-          effectiveIncomingText,
-          fuddiClientName || effectiveName,
-          fuddiClientId,
-          receiptValidationNote
-        )
-      } catch (err) {
-        console.warn('[Baileys] Error evaluando agente de IA:', err)
-      }
+      // Esperar unos segundos (debounce) para agrupar varios mensajes cortos consecutivos del cliente
+      // antes de leer el historial completo y responder una sola vez con todo el contexto.
+      this.scheduleAiAutoReplyWithDebounce({
+        session,
+        docRef,
+        docId,
+        normPhone,
+        remoteJid,
+        fallbackExisting: existing || {},
+        fallbackHistory: nextHistory,
+        fallbackIncomingText: effectiveIncomingText,
+        customerName: fuddiClientName || effectiveName,
+        customerClientId: fuddiClientId,
+        receiptValidationNote,
+      })
     })()
+  }
+
+  private cancelPendingAiDebounce(session: ManagedSession, docId: string) {
+    const existingTimer = session.aiDebounceTimers.get(docId)
+    if (existingTimer) {
+      clearTimeout(existingTimer)
+      session.aiDebounceTimers.delete(docId)
+    }
+    session.aiPendingReceiptNotes.delete(docId)
+  }
+
+  private scheduleAiAutoReplyWithDebounce(params: {
+    session: ManagedSession
+    docRef: FirebaseFirestore.DocumentReference
+    docId: string
+    normPhone: string
+    remoteJid: string
+    fallbackExisting: Record<string, any>
+    fallbackHistory: any[]
+    fallbackIncomingText: string
+    customerName: string
+    customerClientId?: string
+    receiptValidationNote?: string
+  }) {
+    const {
+      session,
+      docRef,
+      docId,
+      normPhone,
+      remoteJid,
+      fallbackExisting,
+      fallbackHistory,
+      fallbackIncomingText,
+      customerName,
+      customerClientId,
+      receiptValidationNote,
+    } = params
+
+    if (receiptValidationNote) {
+      const prevNote = session.aiPendingReceiptNotes.get(docId)
+      session.aiPendingReceiptNotes.set(
+        docId,
+        prevNote ? `${prevNote}\n${receiptValidationNote}` : receiptValidationNote
+      )
+    }
+
+    const prevTimer = session.aiDebounceTimers.get(docId)
+    if (prevTimer) {
+      clearTimeout(prevTimer)
+    }
+
+    const timer = setTimeout(() => {
+      session.aiDebounceTimers.delete(docId)
+      const pendingReceiptNote = session.aiPendingReceiptNotes.get(docId)
+      session.aiPendingReceiptNotes.delete(docId)
+
+      void (async () => {
+        try {
+          const freshSnap = await docRef.get().catch(() => null)
+          const freshData = freshSnap?.exists ? freshSnap.data() || {} : fallbackExisting
+          const freshHistory = Array.isArray(freshData.chatHistory)
+            ? freshData.chatHistory
+            : fallbackHistory
+
+          if (freshData?.aiPaused === true) {
+            return
+          }
+
+          // Si un humano respondió durante la ventana de espera, no responder con IA
+          const lastEntry = freshHistory.length > 0 ? freshHistory[freshHistory.length - 1] : null
+          if (lastEntry?.fromMe) {
+            return
+          }
+
+          // Reunir todos los mensajes consecutivos recientes del cliente en una sola entrada de contexto
+          const trailingClientTexts: string[] = []
+          for (let i = freshHistory.length - 1; i >= 0; i--) {
+            const h = freshHistory[i]
+            if (!h) continue
+            if (h.fromMe) break
+            const t =
+              h.mediaType === 'audio' && h.audioTranscription?.text
+                ? `[Nota de voz transcrita]: ${String(h.audioTranscription.text).trim()}`
+                : String(h.text || '').trim()
+            if (t) trailingClientTexts.unshift(t)
+          }
+          const combinedIncomingText =
+            trailingClientTexts.length > 0
+              ? trailingClientTexts.join('\n')
+              : fallbackIncomingText
+
+          await this.processAiAutoReplyForIncomingMessage(
+            session,
+            docRef,
+            docId,
+            normPhone,
+            remoteJid,
+            freshData,
+            freshHistory,
+            combinedIncomingText,
+            customerName,
+            customerClientId,
+            pendingReceiptNote
+          )
+        } catch (err) {
+          console.warn('[Baileys] Error evaluando agente de IA (debounce):', err)
+        }
+      })()
+    }, AI_REPLY_DEBOUNCE_MS)
+
+    session.aiDebounceTimers.set(docId, timer)
   }
 
   private isWithinAutoReplySchedule(
@@ -2749,6 +2860,11 @@ class WhatsAppBaileysManager {
     }
 
     const session = this.getOrCreateSession(businessId)
+
+    // Si un humano envía un mensaje manual mientras hay una respuesta de IA en espera, cancelar el debounce
+    if (!replyId.startsWith('ai_')) {
+      this.cancelPendingAiDebounce(session, docId)
+    }
 
     // Rate limit anti-ban: máximo 25 mensajes salientes por minuto por negocio
     const nowRate = Date.now()
