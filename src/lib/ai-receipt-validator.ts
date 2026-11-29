@@ -1,3 +1,4 @@
+import { FieldValue } from 'firebase-admin/firestore'
 import { ensureAdminDb } from '@/lib/firebase-admin'
 import type { ChatImageCategory, ChatImageClassification, PaymentAiValidation } from '@/types'
 
@@ -702,6 +703,75 @@ export async function processChatImageReceiptForBusiness(params: {
           }
         : undefined
 
+    // Si la imagen fue clasificada como referencia de ubicación, adjuntarla a preorderState, a la ubicación guardada y/o a la orden activa
+    let locationPreorderUpdate: Record<string, any> | undefined
+    if (classification.category === 'location_reference' && params.imageUrl) {
+      const existingPre =
+        latestConvData.preorderState && typeof latestConvData.preorderState === 'object'
+          ? latestConvData.preorderState
+          : {}
+      const prevLocPhotos: string[] = Array.isArray(existingPre.locationPhotoUrls)
+        ? existingPre.locationPhotoUrls.filter((u: any) => typeof u === 'string' && u.trim())
+        : existingPre.locationPhotoUrl
+        ? [String(existingPre.locationPhotoUrl)]
+        : []
+      const mergedLocPhotos = Array.from(new Set([...prevLocPhotos, params.imageUrl]))
+
+      locationPreorderUpdate = {
+        ...existingPre,
+        locationPhotoUrl: mergedLocPhotos[0],
+        locationPhotoUrls: mergedLocPhotos,
+        updatedAtMillis: Date.now(),
+      }
+
+      const targetLocationId =
+        String(existingPre.selectedLocationId || matchedOrderData?.delivery?.locationId || '').trim()
+      if (targetLocationId) {
+        try {
+          const locRef = db.collection('ubicaciones').doc(targetLocationId)
+          const locSnap = await locRef.get()
+          if (locSnap.exists) {
+            const locData = locSnap.data() || {}
+            const prevStored: string[] = Array.isArray(locData.photos)
+              ? locData.photos.filter((u: any) => typeof u === 'string' && u.trim())
+              : locData.photo || locData.fotoUrl
+              ? [String(locData.photo || locData.fotoUrl)]
+              : []
+            const finalPhotos = Array.from(new Set([...prevStored, params.imageUrl]))
+            await locRef.set(
+              {
+                photo: finalPhotos[0],
+                fotoUrl: finalPhotos[0],
+                photos: finalPhotos,
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+              { merge: true }
+            )
+          }
+        } catch (locErr) {
+          console.warn('[AI ReceiptValidator] Error actualizando foto en ubicación guardada:', locErr)
+        }
+      }
+
+      if (matchedOrderDoc && matchedOrderData?.delivery?.type !== 'pickup') {
+        try {
+          const prevOrderPhotos: string[] = Array.isArray(matchedOrderData?.delivery?.photos)
+            ? matchedOrderData.delivery.photos.filter((u: any) => typeof u === 'string' && u.trim())
+            : matchedOrderData?.delivery?.fotoUrl
+            ? [String(matchedOrderData.delivery.fotoUrl)]
+            : []
+          const finalOrderPhotos = Array.from(new Set([...prevOrderPhotos, params.imageUrl]))
+          await matchedOrderDoc.ref.update({
+            'delivery.fotoUrl': finalOrderPhotos[0],
+            'delivery.photos': finalOrderPhotos,
+            updatedAt: FieldValue.serverTimestamp(),
+          })
+        } catch (ordErr) {
+          console.warn('[AI ReceiptValidator] Error actualizando foto de entrega en orden:', ordErr)
+        }
+      }
+    }
+
     await convRef
       .set(
         {
@@ -718,7 +788,11 @@ export async function processChatImageReceiptForBusiness(params: {
                 },
               }
             : {}),
-          ...(updatedPreorder ? { preorderState: updatedPreorder } : {}),
+          ...(updatedPreorder
+            ? { preorderState: updatedPreorder }
+            : locationPreorderUpdate
+            ? { preorderState: locationPreorderUpdate }
+            : {}),
         },
         { merge: true }
       )

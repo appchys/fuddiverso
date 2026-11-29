@@ -5,7 +5,7 @@ import { collection, doc, getDoc, updateDoc, addDoc, deleteDoc, onSnapshot, quer
 import { auth, db } from '@/lib/firebase'
 import type { Business, Product } from '@/types'
 import type { PendingWhatsAppConversation } from '@/components/WhatsAppPendingModal'
-import { searchClientByPhone, getClientLocations, createClient, createClientLocation, createOrder, generateProductSlug, getDeliveryDetailsForLocation, type ClientLocation } from '@/lib/database'
+import { searchClientByPhone, getClientLocations, createClient, createClientLocation, createOrder, updateOrder, generateProductSlug, getDeliveryDetailsForLocation, type ClientLocation } from '@/lib/database'
 import { ClientLocationsModal } from '@/components/ClientLocationsModal'
 import { GOOGLE_MAPS_API_KEY } from '@/components/GoogleMap'
 import { getDistanceMeters, parseLatLong } from '@/lib/location-utils'
@@ -527,6 +527,60 @@ export function WhatsAppChatPreorderView({
   const [savingCustomLocation, setSavingCustomLocation] = useState(false)
   const [paymentMethod, setPaymentMethod] = useState<'' | 'cash' | 'transfer' | 'mixed'>('')
   const [paymentStatus, setPaymentStatus] = useState<'' | 'pending' | 'validating' | 'pre_validated' | 'paid' | 'rejected'>('')
+  const [receiptStatusOverrides, setReceiptStatusOverrides] = useState<Record<string, 'paid' | 'rejected'>>({})
+  const [savingReceiptStatusUrl, setSavingReceiptStatusUrl] = useState<string | null>(null)
+
+  const handleReceiptPaymentDecision = async (
+    mediaUrl: string,
+    decision: 'paid' | 'rejected',
+    matchedOrder?: any
+  ) => {
+    if (!mediaUrl || savingReceiptStatusUrl) return
+    setSavingReceiptStatusUrl(mediaUrl)
+    setReceiptStatusOverrides((prev) => ({ ...prev, [mediaUrl]: decision }))
+    setPaymentStatus(decision)
+
+    try {
+      // 1. Si el comprobante ya está vinculado a una orden en Firestore, actualizar con notación de puntos (igual que ManualOrderSidebar)
+      if (matchedOrder?.id) {
+        const orderUpdate: Record<string, any> = {
+          'payment.paymentStatus': decision,
+          updatedAt: new Date(),
+        }
+        if (Array.isArray(matchedOrder?.payment?.receipts) && matchedOrder.payment.receipts.length > 0) {
+          orderUpdate['payment.receipts'] = matchedOrder.payment.receipts.map((r: any) =>
+            r?.imageUrl === mediaUrl ? { ...r, status: decision } : r
+          )
+        }
+        await updateOrder(String(matchedOrder.id), orderUpdate)
+      }
+
+      // 2. Sincronizar estado en la conversación (whatsappPending) para mantener congruencia con preorderState y receiptAttachment
+      if (businessId && conversation.docId) {
+        const convRef = doc(db, 'businesses', businessId, 'whatsappPending', conversation.docId)
+        const convUpdate: Record<string, any> = {
+          'preorderState.paymentStatus': decision,
+          'preorderState.updatedAtMillis': Date.now(),
+        }
+        const att = conversation.receiptAttachment
+        if (att) {
+          if (att.imageUrl === mediaUrl || (att.receipts || []).some((r) => r.imageUrl === mediaUrl)) {
+            convUpdate['receiptAttachment.validation.status'] = decision
+          }
+          if (Array.isArray(att.receipts) && att.receipts.length > 0) {
+            convUpdate['receiptAttachment.receipts'] = att.receipts.map((r) =>
+              r.imageUrl === mediaUrl ? { ...r, status: decision } : r
+            )
+          }
+        }
+        await updateDoc(convRef, convUpdate).catch(() => {})
+      }
+    } catch (err) {
+      console.error('[WhatsAppChat] Error actualizando estado del comprobante:', err)
+    } finally {
+      setSavingReceiptStatusUrl(null)
+    }
+  }
   const [cashAmountInput, setCashAmountInput] = useState<string>('')
   const [transferAmountInput, setTransferAmountInput] = useState<string>('')
   const [newClientName, setNewClientName] = useState<string>('')
@@ -3138,7 +3192,8 @@ export function WhatsAppChatPreorderView({
                   )
                 }
 
-                const rawStatus =
+                const rawStatus: string =
+                  receiptStatusOverrides[msg.mediaUrl] ||
                   matchedOrder?.payment?.paymentStatus ||
                   validation?.status ||
                   'validating'
@@ -3194,6 +3249,36 @@ export function WhatsAppChatPreorderView({
                         {metaParts.join(' · ')}
                       </p>
                     )}
+                    <div className="pt-1 flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        style={{ minHeight: 0 }}
+                        disabled={savingReceiptStatusUrl === msg.mediaUrl}
+                        onClick={() => void handleReceiptPaymentDecision(msg.mediaUrl, 'paid', matchedOrder)}
+                        className={`flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 rounded-md border text-[10px] font-bold transition-colors cursor-pointer disabled:opacity-50 ${
+                          effectiveStatus === 'paid'
+                            ? 'bg-emerald-600 text-white border-emerald-600'
+                            : 'bg-white text-emerald-700 border-emerald-200 hover:bg-emerald-50'
+                        }`}
+                      >
+                        <i className="bi bi-check-lg text-[11px]"></i>
+                        Confirmar
+                      </button>
+                      <button
+                        type="button"
+                        style={{ minHeight: 0 }}
+                        disabled={savingReceiptStatusUrl === msg.mediaUrl}
+                        onClick={() => void handleReceiptPaymentDecision(msg.mediaUrl, 'rejected', matchedOrder)}
+                        className={`flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 rounded-md border text-[10px] font-bold transition-colors cursor-pointer disabled:opacity-50 ${
+                          effectiveStatus === 'rejected'
+                            ? 'bg-rose-600 text-white border-rose-600'
+                            : 'bg-white text-rose-700 border-rose-200 hover:bg-rose-50'
+                        }`}
+                      >
+                        <i className="bi bi-x-lg text-[10px]"></i>
+                        Rechazar
+                      </button>
+                    </div>
                   </div>
                 )
               })()

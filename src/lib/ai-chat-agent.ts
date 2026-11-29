@@ -208,6 +208,8 @@ export interface AiPreorderState {
   selectedLocationId: string | null
   customLocationInput: string
   customLocationReference?: string
+  locationPhotoUrl?: string
+  locationPhotoUrls?: string[]
   paymentMethod: '' | 'cash' | 'transfer' | 'mixed'
   cashAmountInput: string
   transferAmountInput: string
@@ -1085,6 +1087,7 @@ async function buildCustomerContext(params: {
   coverageZones?: Array<Record<string, any>>
 }): Promise<{
   resolvedName?: string
+  resolvedClientId?: string
   isRegisteredClient: boolean
   customerContextText: string
   customerLocations: CustomerLocationSummary[]
@@ -1315,6 +1318,7 @@ async function buildCustomerContext(params: {
 
   return {
     resolvedName,
+    resolvedClientId: clientData ? clientId || undefined : undefined,
     isRegisteredClient: Boolean(clientData),
     customerContextText: lines.join('\n'),
     customerLocations,
@@ -2039,7 +2043,7 @@ export async function generateAiChatReply(params: {
       buildStoreContext(params.businessId, config.includeCatalog),
       getGlobalAiAgentConfig(),
     ])
-  const { resolvedName, isRegisteredClient, customerContextText, customerLocations } = await buildCustomerContext({
+  const { resolvedName, resolvedClientId, isRegisteredClient, customerContextText, customerLocations } = await buildCustomerContext({
     businessId: params.businessId,
     customerName: params.customerName,
     customerPhone: params.customerPhone,
@@ -2191,6 +2195,141 @@ export async function generateAiChatReply(params: {
           }
         } catch (clientErr) {
           console.warn('[AI Agent] Error creando cliente automáticamente en Firestore:', clientErr)
+        }
+      }
+
+      // Guardar nueva ubicación (con coordenadas, referencias y fotos) o actualizar foto en ubicación existente
+      if (parsedOut.preorderState) {
+        const locationPhotoUrls = Array.from(
+          new Set(
+            (Array.isArray(params.chatHistory) ? params.chatHistory : [])
+              .filter(
+                (m: any) =>
+                  !m?.fromMe &&
+                  m?.mediaType === 'image' &&
+                  typeof m?.mediaUrl === 'string' &&
+                  m.mediaUrl.trim().length > 0 &&
+                  m?.imageClassification?.category === 'location_reference'
+              )
+              .map((m: any) => String(m.mediaUrl).trim())
+          )
+        )
+
+        if (locationPhotoUrls.length > 0) {
+          parsedOut.preorderState.locationPhotoUrl = locationPhotoUrls[0]
+          parsedOut.preorderState.locationPhotoUrls = locationPhotoUrls
+        }
+
+        const effectiveClientId = resolvedClientId || createdClient?.id || ''
+        const db = ensureAdminDb()
+
+        if (db && parsedOut.preorderState.selectedLocationId && locationPhotoUrls.length > 0) {
+          // Ubicación ya guardada: actualizar foto(s)
+          try {
+            const locRef = db.collection('ubicaciones').doc(parsedOut.preorderState.selectedLocationId)
+            const locSnap = await locRef.get()
+            if (locSnap.exists) {
+              const locData = locSnap.data() || {}
+              const prevStored: string[] = Array.isArray(locData.photos)
+                ? locData.photos.filter((u: any) => typeof u === 'string' && u.trim())
+                : locData.photo || locData.fotoUrl
+                ? [String(locData.photo || locData.fotoUrl)]
+                : []
+              const finalPhotos = Array.from(new Set([...prevStored, ...locationPhotoUrls]))
+              await locRef.set(
+                {
+                  photo: finalPhotos[0],
+                  fotoUrl: finalPhotos[0],
+                  photos: finalPhotos,
+                  updatedAt: FieldValue.serverTimestamp(),
+                },
+                { merge: true }
+              )
+            }
+          } catch (locErr) {
+            console.warn('[AI Agent] Error actualizando foto en ubicación existente:', locErr)
+          }
+        } else if (
+          db &&
+          !parsedOut.preorderState.selectedLocationId &&
+          parsedOut.preorderState.customLocationInput &&
+          effectiveClientId
+        ) {
+          // Ubicación nueva: extraer coordenadas y guardar en colección ubicaciones con referencias y fotos
+          const coordMatch = parsedOut.preorderState.customLocationInput.match(
+            /(-?\d{1,2}\.\d{3,})\s*,\s*(-?\d{1,3}\.\d{3,})/
+          )
+          const extractedLatLong = coordMatch ? `${coordMatch[1]},${coordMatch[2]}` : ''
+          const cleanRefText = String(parsedOut.preorderState.customLocationReference || '').trim()
+
+          if (extractedLatLong && cleanRefText) {
+            try {
+              const deliveryInfo = resolveDeliveryFeeForLocation(
+                extractedLatLong,
+                bizData || {},
+                coverageZones || []
+              )
+              const sector = deliveryInfo?.zoneName || 'Sin especificar'
+              const tarifa =
+                typeof deliveryInfo?.fee === 'number' ? deliveryInfo.fee.toFixed(2) : '0'
+
+              // Evitar duplicar si el cliente ya tiene exactamente esas coordenadas guardadas
+              const existingLocSnap = await db
+                .collection('ubicaciones')
+                .where('id_cliente', '==', effectiveClientId)
+                .where('latlong', '==', extractedLatLong)
+                .limit(1)
+                .get()
+
+              if (!existingLocSnap.empty) {
+                const existingDoc = existingLocSnap.docs[0]
+                const existingData = existingDoc.data() || {}
+                const prevStored: string[] = Array.isArray(existingData.photos)
+                  ? existingData.photos.filter((u: any) => typeof u === 'string' && u.trim())
+                  : existingData.photo || existingData.fotoUrl
+                  ? [String(existingData.photo || existingData.fotoUrl)]
+                  : []
+                const finalPhotos = Array.from(new Set([...prevStored, ...locationPhotoUrls]))
+                if (finalPhotos.length > 0) {
+                  await existingDoc.ref.set(
+                    {
+                      photo: finalPhotos[0],
+                      fotoUrl: finalPhotos[0],
+                      photos: finalPhotos,
+                      updatedAt: FieldValue.serverTimestamp(),
+                    },
+                    { merge: true }
+                  )
+                }
+                parsedOut.preorderState.selectedLocationId = existingDoc.id
+              } else {
+                const newLocRef = db.collection('ubicaciones').doc()
+                await newLocRef.set({
+                  id_cliente: effectiveClientId,
+                  latlong: extractedLatLong,
+                  referencia: cleanRefText,
+                  tarifa,
+                  sector,
+                  createdBy: 'admin',
+                  ...(locationPhotoUrls.length > 0
+                    ? {
+                        photo: locationPhotoUrls[0],
+                        fotoUrl: locationPhotoUrls[0],
+                        photos: locationPhotoUrls,
+                      }
+                    : {}),
+                  createdAt: FieldValue.serverTimestamp(),
+                  updatedAt: FieldValue.serverTimestamp(),
+                })
+                parsedOut.preorderState.selectedLocationId = newLocRef.id
+                console.log(
+                  `[AI Agent] Ubicación nueva guardada en Firestore: id=${newLocRef.id} cliente=${effectiveClientId} latlong=${extractedLatLong} fotos=${locationPhotoUrls.length}`
+                )
+              }
+            } catch (newLocErr) {
+              console.warn('[AI Agent] Error guardando nueva ubicación en Firestore:', newLocErr)
+            }
+          }
         }
       }
 
