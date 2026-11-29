@@ -496,6 +496,72 @@ function mergeWithBaileysRichHistory(
     .slice(-MAX_CHAT_HISTORY)
 }
 
+function extractQuotedContextFromMessage(msg: proto.IWebMessageInfo): {
+  quotedText?: string
+  isStoryReply?: boolean
+} {
+  const m = msg.message
+  if (!m) return {}
+
+  const inner =
+    m.ephemeralMessage?.message ||
+    m.viewOnceMessage?.message ||
+    m.viewOnceMessageV2?.message ||
+    m.viewOnceMessageV2Extension?.message ||
+    m.documentWithCaptionMessage?.message ||
+    m
+
+  const ctx =
+    inner.extendedTextMessage?.contextInfo ||
+    inner.imageMessage?.contextInfo ||
+    inner.videoMessage?.contextInfo ||
+    inner.audioMessage?.contextInfo ||
+    inner.stickerMessage?.contextInfo ||
+    inner.documentMessage?.contextInfo ||
+    inner.locationMessage?.contextInfo ||
+    null
+
+  if (!ctx) return {}
+
+  const isStoryReply = String(ctx.remoteJid || '') === 'status@broadcast'
+  const q = ctx.quotedMessage as any
+  let quotedText = ''
+
+  if (q) {
+    const qInner =
+      q.ephemeralMessage?.message ||
+      q.viewOnceMessage?.message ||
+      q.viewOnceMessageV2?.message ||
+      q.documentWithCaptionMessage?.message ||
+      q
+
+    quotedText = String(
+      qInner.conversation ||
+        qInner.extendedTextMessage?.text ||
+        qInner.imageMessage?.caption ||
+        qInner.videoMessage?.caption ||
+        qInner.documentMessage?.caption ||
+        qInner.buttonsResponseMessage?.selectedDisplayText ||
+        qInner.listResponseMessage?.title ||
+        ''
+    ).trim()
+
+    if (!quotedText) {
+      if (qInner.imageMessage) quotedText = '📷 Imagen'
+      else if (qInner.videoMessage) quotedText = '🎬 Video'
+      else if (qInner.audioMessage) quotedText = '🎵 Audio'
+      else if (qInner.stickerMessage) quotedText = '💟 Sticker'
+      else if (qInner.locationMessage) quotedText = '📍 Ubicación'
+      else if (qInner.orderMessage) quotedText = '🛒 Pedido del catálogo'
+    }
+  }
+
+  return {
+    ...(quotedText ? { quotedText: quotedText.slice(0, 300) } : {}),
+    ...(isStoryReply ? { isStoryReply: true } : {}),
+  }
+}
+
 async function extractRichMessageContent(
   session: ManagedSession,
   msg: proto.IWebMessageInfo,
@@ -2016,6 +2082,7 @@ class WhatsAppBaileysManager {
     const { text, locationLink, mediaUrl, mediaType, fileName } =
       await extractRichMessageContent(session, msg, this.logger)
     if (!text) return
+    const { quotedText, isStoryReply } = extractQuotedContextFromMessage(msg)
 
     const msgId = msg.key?.id || `msg_${Date.now()}`
     if (session.sentByBridgeMsgIds.has(msgId)) return
@@ -2219,6 +2286,8 @@ class WhatsAppBaileysManager {
       ...(mediaUrl ? { mediaUrl } : {}),
       ...(mediaType ? { mediaType } : {}),
       ...(fileName ? { fileName } : {}),
+      ...(quotedText ? { quotedText } : {}),
+      ...(isStoryReply ? { isStoryReply: true } : {}),
     }
     recordBaileysHistoryEntry(session, docId, newBaileysEntry)
     const nextHistory = mergeWithBaileysRichHistory(session, docId, [

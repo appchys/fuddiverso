@@ -171,6 +171,8 @@ export interface ChatHistoryEntry {
   source?: string
   mediaType?: string
   mediaUrl?: string
+  quotedText?: string
+  isStoryReply?: boolean
   audioTranscription?: {
     text?: string
     language?: string
@@ -1437,6 +1439,8 @@ function buildSystemPrompt(params: {
     '- PEDIDOS YA AGENDADOS Y CIERRE MANUAL: Si el cliente aparece con una orden activa o agendada en curso y la tienda está cerrada (especialmente por cierre manual), tranquilízalo confirmándole que su pedido ya programado SÍ sigue en pie y se le entregará según lo acordado. Y si la tienda está cerrada manualmente, NUNCA le digas "hoy cerramos a las ..." citando el horario habitual como si siguieran abiertos.',
     '- TOTAL A PAGAR Y ENVÍO (OBLIGATORIO): NUNCA le des el total a cancelar ni le envíes los datos de cuentas bancarias para transferencia ANTES de conocer la dirección/zona de entrega y calcular el valor del envío (salvo que el pedido sea para retirar en tienda/pickup). Primero define el producto, la dirección/zona y calcula el envío según las zonas de cobertura; SOLO cuando ya tengas el total final completo (productos + envío) indícale el monto total a cancelar y, si paga por transferencia, envíale las cuentas bancarias para que realice un solo pago. Si todavía no tienes el costo de envío de una ubicación nueva, NO le pidas transferir solo el valor de los productos; dile que en un momentito le confirmas el envío para darle el total exacto.',
     '- CLIENTES NUEVOS Y NOMBRE (OBLIGATORIO): Si el cliente aparece como NUEVO (no registrado en Fuddi), NUNCA asumas ni uses su apodo o nombre de perfil de WhatsApp/Instagram. Atiéndelo de forma natural sin llamarlo por nombre, y pregúntale su nombre recién cuando ya esté finalizando/confirmando su orden.',
+    '- MENSAJES CITADOS: Si un mensaje del cliente incluye `[Citando mensaje anterior: "..."]`, significa que está señalando/respondiendo directamente a ese mensaje anterior (aunque solo haya escrito un punto ".", un emoji o una palabra corta). Interpreta su respuesta en función de ese mensaje citado.',
+    '- RESPUESTAS A HISTORIAS / ESTADOS: Si un mensaje del cliente incluye `[Respondiendo a una historia/estado...]`, ten en cuenta que reaccionó o comentó una historia/estado (por ejemplo con un emoji como 😍, 🔥, ❤️ o un comentario breve) y NO necesariamente está queriendo hacer un pedido. Responde de forma cálida, natural y breve agradeciendo la reacción o comentando la historia, sin forzar ni asumir un pedido a menos que el cliente pida algo explícitamente.',
     '',
     'Reglas generales:',
     activeBaseRules,
@@ -1715,9 +1719,16 @@ function formatConversationMessages(
       entry?.mediaType === 'image' && entry?.mediaUrl && allowedImageUrls.has(String(entry.mediaUrl).trim())
         ? String(entry.mediaUrl).trim()
         : undefined
-    const baseContent = audioTranscript
+    const rawBaseContent = audioTranscript
       ? `[Nota de voz transcrita]: ${audioTranscript}`
       : rawContent || (imgUrl ? '📷 Imagen enviada' : '')
+    const quotedClean = typeof entry?.quotedText === 'string' ? entry.quotedText.trim().slice(0, 300) : ''
+    const replyContextPrefix = entry?.isStoryReply
+      ? `[Respondiendo a una historia/estado${quotedClean ? `: "${quotedClean}"` : ''}] `
+      : quotedClean
+      ? `[Citando mensaje anterior: "${quotedClean}"] `
+      : ''
+    const baseContent = rawBaseContent ? `${replyContextPrefix}${rawBaseContent}` : ''
     if (!baseContent && !imgUrl) continue
 
     const entryTs = Number(entry?.timestampMillis || 0)

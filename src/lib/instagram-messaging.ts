@@ -411,6 +411,15 @@ export async function processIncomingInstagramWebhook(body: any): Promise<{ proc
         continue // Evitar duplicados por reintentos del webhook de Meta
       }
 
+      const isStoryReply = Boolean(msg.reply_to?.story) || firstAttachment?.type === 'story_mention'
+      const replyMid = String(msg.reply_to?.mid || '').trim()
+      const quotedFromHistory = replyMid
+        ? prevHistory.find((h) => h?.id === replyMid)
+        : null
+      const quotedText = quotedFromHistory?.text
+        ? String(quotedFromHistory.text).trim().slice(0, 300)
+        : undefined
+
       const newEntry = {
         id: msgId,
         text,
@@ -419,6 +428,8 @@ export async function processIncomingInstagramWebhook(body: any): Promise<{ proc
         source: 'instagram',
         ...(mediaUrl ? { mediaUrl } : {}),
         ...(mediaType ? { mediaType } : {}),
+        ...(quotedText ? { quotedText } : {}),
+        ...(isStoryReply ? { isStoryReply: true } : {}),
       }
 
       const nextHistory = [...prevHistory, newEntry].slice(-MAX_CHAT_HISTORY)
