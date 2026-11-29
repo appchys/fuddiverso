@@ -233,6 +233,7 @@ export interface GenerateAiReplyResult {
   provider?: Exclude<AiProviderId, 'auto'>
   model?: string
   preorderState?: AiPreorderState | null
+  createdClient?: { id: string; nombres: string; celular: string }
   error?: string
 }
 
@@ -1082,6 +1083,7 @@ async function buildCustomerContext(params: {
   coverageZones?: Array<Record<string, any>>
 }): Promise<{
   resolvedName?: string
+  isRegisteredClient: boolean
   customerContextText: string
   customerLocations: CustomerLocationSummary[]
 }> {
@@ -1311,6 +1313,7 @@ async function buildCustomerContext(params: {
 
   return {
     resolvedName,
+    isRegisteredClient: Boolean(clientData),
     customerContextText: lines.join('\n'),
     customerLocations,
   }
@@ -1470,8 +1473,9 @@ function buildSystemPrompt(params: {
       '',
       '=== EXTRACCIÓN INTERNA DE PREORDEN (OCULTA AL CLIENTE) ===',
       'Si el cliente está armando, modificando o cancelando un pedido en la conversación, agrega AL FINAL de tu respuesta (después del mensaje para el cliente) un bloque exacto con este formato:',
-      '<PREORDER_JSON>{"hasOrderIntent":true,"cancelled":false,"items":[{"productId":"ID_DEL_CATALOGO","variantName":"NOMBRE_VARIANTE_SI_APLICA","quantity":1}],"timingType":"immediate|scheduled|","scheduledDate":"YYYY-MM-DD","scheduledTime":"HH:mm","deliveryType":"delivery|pickup|","selectedLocationId":"ID_DE_UBICACION_GUARDADA_O_NULL","customLocationInput":"DIRECCION_O_LINK_SI_ES_NUEVA","customLocationReference":"REFERENCIA_SI_DIO","paymentMethod":"cash|transfer|mixed|","cashAmount":0,"transferAmount":0}</PREORDER_JSON>',
+      '<PREORDER_JSON>{"hasOrderIntent":true,"cancelled":false,"customerName":"NOMBRE_DEL_CLIENTE_SI_ES_NUEVO_Y_LO_DIO","items":[{"productId":"ID_DEL_CATALOGO","variantName":"NOMBRE_VARIANTE_SI_APLICA","quantity":1}],"timingType":"immediate|scheduled|","scheduledDate":"YYYY-MM-DD","scheduledTime":"HH:mm","deliveryType":"delivery|pickup|","selectedLocationId":"ID_DE_UBICACION_GUARDADA_O_NULL","customLocationInput":"DIRECCION_O_LINK_SI_ES_NUEVA","customLocationReference":"REFERENCIA_SI_DIO","paymentMethod":"cash|transfer|mixed|","cashAmount":0,"transferAmount":0}</PREORDER_JSON>',
       'Reglas del bloque <PREORDER_JSON>:',
+      '- Si el cliente es NUEVO (no registrado en Fuddi) y ya indicó su nombre real en la conversación, coloca ese nombre en "customerName" para guardarlo automáticamente en la base de clientes (si aún no lo dio o ya está registrado, déjalo vacío "").',
       '- Si el cliente SOLO preguntó por un producto, horario o precio sin pedir nada todavía, NO agregues el bloque (o pon "hasOrderIntent":false).',
       '- Si la tienda está CERRADA y el cliente hizo un pedido sin confirmar todavía que lo quiere agendar para la próxima apertura, NO asumas "timingType":"scheduled" ni fecha futura todavía; espera a que confirme si desea agendarlo.',
       '- Incluye SIEMPRE el estado ACTUAL COMPLETO del pedido según toda la conversación: si el cliente cambió de producto, cantidad, hora, entrega (delivery/pickup), dirección o método de pago, refleja ÚNICAMENTE la decisión final más reciente.',
@@ -1500,7 +1504,7 @@ function parseAndResolvePreorderFromReply(
   catalogProducts: CatalogProductSummary[],
   customerLocations: CustomerLocationSummary[],
   now: Date = new Date()
-): { cleanReply: string; preorderState?: AiPreorderState | null } {
+): { cleanReply: string; preorderState?: AiPreorderState | null; extractedCustomerName?: string } {
   const tagStart = rawText.indexOf('<PREORDER_JSON>')
   if (tagStart === -1) {
     return { cleanReply: rawText.trim() }
@@ -1612,6 +1616,13 @@ function parseAndResolvePreorderFromReply(
         ? rawTransferAmt.toFixed(2)
         : ''
 
+    const rawExtractedName = typeof parsed.customerName === 'string' ? parsed.customerName.trim() : ''
+    const extractedCustomerName =
+      rawExtractedName.length >= 2 &&
+      !rawExtractedName.toUpperCase().includes('NOMBRE_DEL_CLIENTE')
+        ? rawExtractedName.slice(0, 80)
+        : undefined
+
     const hasAnyField =
       items.length > 0 ||
       Boolean(timingType) ||
@@ -1621,11 +1632,12 @@ function parseAndResolvePreorderFromReply(
       Boolean(customLocationInput)
 
     if (!hasAnyField) {
-      return { cleanReply }
+      return { cleanReply, ...(extractedCustomerName ? { extractedCustomerName } : {}) }
     }
 
     return {
       cleanReply,
+      ...(extractedCustomerName ? { extractedCustomerName } : {}),
       preorderState: {
         items,
         timingType,
@@ -2016,7 +2028,7 @@ export async function generateAiChatReply(params: {
       buildStoreContext(params.businessId, config.includeCatalog),
       getGlobalAiAgentConfig(),
     ])
-  const { resolvedName, customerContextText, customerLocations } = await buildCustomerContext({
+  const { resolvedName, isRegisteredClient, customerContextText, customerLocations } = await buildCustomerContext({
     businessId: params.businessId,
     customerName: params.customerName,
     customerPhone: params.customerPhone,
@@ -2100,7 +2112,11 @@ export async function generateAiChatReply(params: {
         })
       }
 
-      const parsedOut = shouldExtractPreorder
+      const parsedOut: {
+        cleanReply: string
+        preorderState?: AiPreorderState | null
+        extractedCustomerName?: string
+      } = shouldExtractPreorder
         ? parseAndResolvePreorderFromReply(result.text, catalogProducts, customerLocations)
         : { cleanReply: result.text }
       const cleanedReply = parsedOut.cleanReply
@@ -2108,6 +2124,64 @@ export async function generateAiChatReply(params: {
         .trim()
         .slice(0, MAX_REPLY_CHARS)
       if (!cleanedReply) continue
+
+      let createdClient: { id: string; nombres: string; celular: string } | undefined
+      if (!isRegisteredClient && parsedOut.extractedCustomerName && params.customerPhone) {
+        try {
+          const db = ensureAdminDb()
+          const rawDigits = String(params.customerPhone).replace(/\D/g, '')
+          const normalizedPhone =
+            rawDigits.startsWith('593') && rawDigits.length >= 11
+              ? '0' + rawDigits.slice(3)
+              : rawDigits.startsWith('9') && rawDigits.length === 9
+              ? '0' + rawDigits
+              : rawDigits
+
+          if (db && normalizedPhone.length >= 9) {
+            const variants = buildPhoneSearchVariants(normalizedPhone)
+            let existingDoc: FirebaseFirestore.QueryDocumentSnapshot | null = null
+            if (variants.length > 0) {
+              const existingSnap = await db
+                .collection('clients')
+                .where('celular', 'in', variants)
+                .limit(1)
+                .get()
+              if (!existingSnap.empty) {
+                existingDoc = existingSnap.docs[0]
+              }
+            }
+
+            if (existingDoc) {
+              const data = existingDoc.data() || {}
+              createdClient = {
+                id: existingDoc.id,
+                nombres: String(data.nombres || parsedOut.extractedCustomerName).trim(),
+                celular: String(data.celular || normalizedPhone).trim(),
+              }
+            } else {
+              const [yyyy, mm, dd] = getTodayEcuadorDateKey(new Date()).split('-')
+              const clientRef = db.collection('clients').doc()
+              const payload = {
+                id: clientRef.id,
+                nombres: parsedOut.extractedCustomerName,
+                celular: normalizedPhone,
+                fecha_de_registro: `${dd}/${mm}/${yyyy}`,
+              }
+              await clientRef.set(payload)
+              createdClient = {
+                id: clientRef.id,
+                nombres: payload.nombres,
+                celular: payload.celular,
+              }
+              console.log(
+                `[AI Agent] Cliente nuevo creado en Firestore: id=${clientRef.id} nombres="${payload.nombres}" celular=${payload.celular}`
+              )
+            }
+          }
+        } catch (clientErr) {
+          console.warn('[AI Agent] Error creando cliente automáticamente en Firestore:', clientErr)
+        }
+      }
 
       void recordAiProviderUsage({ provider, model: result.model })
 
@@ -2117,6 +2191,7 @@ export async function generateAiChatReply(params: {
         provider,
         model: result.model,
         ...(parsedOut.preorderState !== undefined ? { preorderState: parsedOut.preorderState } : {}),
+        ...(createdClient ? { createdClient } : {}),
       }
     } catch (err: any) {
       const msg = err?.message || String(err)

@@ -147,8 +147,8 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(result, { status: 422 })
     }
 
-    // Si el agente detectó o actualizó datos de la preorden, persistirlos en la conversación para que el chat web se actualice en tiempo real
-    if (docId && result.preorderState !== undefined) {
+    // Si el agente detectó o actualizó datos de la preorden o creó el cliente, persistirlos en la conversación para que el chat web se actualice en tiempo real
+    if (docId && (result.preorderState !== undefined || result.createdClient)) {
       const adminDb = ensureAdminDb()
       if (adminDb) {
         await adminDb
@@ -156,7 +156,20 @@ export async function POST(req: NextRequest) {
           .doc(businessId)
           .collection('whatsappPending')
           .doc(docId)
-          .set({ preorderState: result.preorderState }, { merge: true })
+          .set(
+            {
+              ...(result.preorderState !== undefined ? { preorderState: result.preorderState } : {}),
+              ...(result.createdClient
+                ? {
+                    fuddiClientId: result.createdClient.id,
+                    fuddiClientName: result.createdClient.nombres,
+                    effectiveName: result.createdClient.nombres,
+                    isUnregistered: false,
+                  }
+                : {}),
+            },
+            { merge: true }
+          )
           .catch(() => {})
       }
     }

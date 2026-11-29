@@ -4504,6 +4504,28 @@ export function WhatsAppChatPreorderView({
         <div className="max-w-3xl mx-auto px-3 sm:px-6 py-2.5 space-y-2.5">
           {/* Barra compacta de pasos de preorden (arriba de la barra de mensajes) */}
           <div className="flex items-center justify-end gap-1.5">
+            <button
+              type="button"
+              style={{ minHeight: 0, minWidth: 0 }}
+              onClick={() => {
+                if (isUnregisteredClient) {
+                  setIsEditingClientName(true)
+                  setTimeout(() => clientNameInputRef.current?.focus(), 30)
+                }
+              }}
+              title={
+                !isUnregisteredClient
+                  ? `Cliente registrado: ${displayName}`
+                  : 'Cliente no registrado · Clic para agregar nombre'
+              }
+              className={`w-7 h-7 min-h-0 min-w-0 p-0 shrink-0 rounded-full inline-flex items-center justify-center text-xs leading-none transition-all ${
+                !isUnregisteredClient
+                  ? 'bg-emerald-100 text-emerald-600 cursor-default'
+                  : 'bg-gray-100 text-gray-400 hover:bg-gray-200/80 hover:ring-2 hover:ring-gray-300 cursor-pointer'
+              }`}
+            >
+              <i className="bi bi-person-fill"></i>
+            </button>
             {stepIndicators.map(step => {
               const isActive = activeTab === step.key
               return (
@@ -4523,11 +4545,11 @@ export function WhatsAppChatPreorderView({
                 </button>
               )
             })}
-            <button
-              type="button"
-              style={{ minHeight: 0, minWidth: 0 }}
-              onClick={() => {
-                if (headerActiveOrders.length > 0) {
+            {headerActiveOrders.length > 0 && (
+              <button
+                type="button"
+                style={{ minHeight: 0, minWidth: 0 }}
+                onClick={() => {
                   if (activeTab) setActiveTab(null)
                   const latestActiveOrder = headerActiveOrders[headerActiveOrders.length - 1]
                   if (!latestActiveOrder?.id) return
@@ -4540,19 +4562,13 @@ export function WhatsAppChatPreorderView({
                     const el = document.getElementById(`wa-order-card-${targetOrderId}`)
                     el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
                   }, 30)
-                } else {
-                  onCreateOrder(conversation, buildDraft())
-                }
-              }}
-              title={headerActiveOrders.length > 0 ? 'Ver pedido activo' : 'Crear pedido manual'}
-              className={`w-7 h-7 min-h-0 min-w-0 p-0 shrink-0 rounded-full inline-flex items-center justify-center text-xs leading-none transition-all cursor-pointer ${
-                headerActiveOrders.length > 0
-                  ? 'bg-blue-50 border border-blue-200 text-blue-600 hover:bg-blue-100 hover:ring-2 hover:ring-blue-300'
-                  : 'bg-gray-100 border border-gray-200 text-gray-500 hover:bg-gray-200 hover:ring-2 hover:ring-gray-300'
-              }`}
-            >
-              <i className="bi bi-receipt"></i>
-            </button>
+                }}
+                title="Ver pedido activo"
+                className="w-7 h-7 min-h-0 min-w-0 p-0 shrink-0 rounded-full inline-flex items-center justify-center text-xs leading-none transition-all cursor-pointer bg-blue-50 border border-blue-200 text-blue-600 hover:bg-blue-100 hover:ring-2 hover:ring-blue-300"
+              >
+                <i className="bi bi-receipt"></i>
+              </button>
+            )}
           </div>
 
           {/* Vista previa de enlace en vivo al escribir una URL (igual que WhatsApp) */}

@@ -2344,10 +2344,20 @@ function CheckoutSessionCard({
         session.paymentData?.method === 'mixed' ||
         (session.paymentData?.method === 'transfer' && Boolean(session.paymentData?.receiptImageUrl));
 
+    const isCustomerComplete = Boolean(session.customerData?.name || linkedWhatsApp?.fuddiClientId);
     const isProductsComplete = Boolean(session.cartItems && session.cartItems.length > 0);
     const isImmediateTiming = session.timingData?.type === 'immediate';
 
     const stepIndicators = [
+        {
+            key: 'customer',
+            completed: isCustomerComplete,
+            completedClass: 'bg-emerald-100 text-emerald-600',
+            icon: <i className="bi bi-person-fill"></i>,
+            title: isCustomerComplete
+                ? `Cliente: ${session.customerData?.name || linkedWhatsApp?.fuddiClientName || 'Registrado'}`
+                : 'Falta registrar cliente',
+        },
         {
             key: 'products',
             completed: isProductsComplete,

@@ -532,6 +532,14 @@ export async function processIncomingInstagramWebhook(body: any): Promise<{ proc
                   ...(aiResult.preorderState !== undefined
                     ? { preorderState: aiResult.preorderState }
                     : {}),
+                  ...(aiResult.createdClient
+                    ? {
+                        fuddiClientId: aiResult.createdClient.id,
+                        fuddiClientName: aiResult.createdClient.nombres,
+                        effectiveName: aiResult.createdClient.nombres,
+                        isUnregistered: false,
+                      }
+                    : {}),
                 },
                 { merge: true }
               )
