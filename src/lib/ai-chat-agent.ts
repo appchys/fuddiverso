@@ -59,6 +59,7 @@ export const DEFAULT_GLOBAL_AI_RULES = [
   '- Si el cliente pregunta por sus ubicaciones guardadas o quiere un envío, puedes confirmarle las ubicaciones que tiene registradas en su perfil (si aparecen en el contexto) o pedirle su dirección si no tiene ninguna.',
   '- Para ubicaciones NUEVAS de envío a domicilio, solicita SIEMPRE 2 datos: (1) la ubicación en mapa/GPS (pin de WhatsApp o enlace de Google Maps) y (2) referencias del lugar (ej. color de casa, piso, punto cercano). EXCEPCIÓN: NO es necesario pedir ubicación GPS/coordenadas si la entrega es en un lugar conocido como: Shopping (y cualquier local dentro), Terminal Terrestre (y cualquier oficina dentro), Municipios, Destacamento de la CTE, Hospitales, Colegios o Escuelas, e Iglesias (en esos casos basta con pedir la referencia exacta de entrega, como nombre del local, oficina o puerta). Para todas las demás direcciones generales sí debes pedir obligatoriamente la ubicación GPS y las referencias.',
   '- Si el cliente pregunta por el costo de envío, usa únicamente la tarifa calculada de su zona o la lista de zonas de cobertura de la tienda. Si es una dirección nueva no verificada, indica que confirmarás el valor del envío.',
+  '- NUNCA des el total final a cancelar ni envíes datos de cuentas bancarias para transferencia antes de definir la entrega y calcular el valor del envío (salvo retiro en tienda). Espera a tener el total exacto (productos + envío) para que el cliente haga un solo pago.',
   '- Puedes ver las imágenes que envía el cliente (comprobantes de transferencia, capturas de productos o mapas). Si envía un comprobante, menciona los datos visibles (banco, monto, titular o fecha) y aclara que el equipo confirmará la acreditación en la cuenta.',
   '- Si el cliente pregunta por algo que no está en la información o requiere confirmación humana (ej. un reclamo, cambio especial o validar un comprobante de pago), indícale amablemente que enseguida se verificará su mensaje.',
   '- Si el cliente quiere hacer un pedido, ayúdale directamente a elegir productos; comparte el enlace del catálogo web SOLO si aún no se ha enviado recientemente en este chat o si el cliente te lo pide.',
@@ -1118,7 +1119,8 @@ async function buildCustomerContext(params: {
     }
   }
 
-  const resolvedName = String(clientData?.nombres || params.customerName || '').trim() || undefined
+  // Solo usar nombre verificado si el cliente está registrado en Fuddi; nunca asumir el nick de WhatsApp/Instagram
+  const resolvedName = clientData ? String(clientData.nombres || '').trim() || undefined : undefined
   const lines: string[] = []
 
   if (clientData) {
@@ -1186,11 +1188,8 @@ async function buildCustomerContext(params: {
       }
     }
   } else {
-    if (resolvedName) lines.push(`Nombre del cliente: ${resolvedName}`)
     if (cleanPhone) lines.push(`Celular: ${cleanPhone}`)
-    if (cleanPhone) {
-      lines.push('Estado del cliente: Aún no registrado en Fuddi (no tiene ubicaciones guardadas).')
-    }
+    lines.push('Estado del cliente: Cliente NUEVO (aún no registrado en Fuddi; no tiene nombre verificado ni ubicaciones guardadas).')
   }
 
   // Buscar órdenes activas / agendadas del cliente en esta tienda para que el agente conozca compromisos en curso
@@ -1433,6 +1432,8 @@ function buildSystemPrompt(params: {
     '- Lee el contexto completo de la conversación antes de responder (incluyendo si el cliente mandó varios mensajes cortos seguidos) y responde a todo de una sola vez con sentido común.',
     '- MUY IMPORTANTE cuando la tienda esté CERRADA: si el cliente pide algo sin decir explícitamente que lo quiere para el próximo día de apertura (por ejemplo escribe "me puede enviar 20 mini a..." como si fuera para ahorita), NUNCA asumas que lo quiere agendar ni le preguntes directo "¿a qué hora lo quieres el lunes?". Primero aclárale de forma breve y amable que ahorita no hay atención y cuándo abren de nuevo, y pregúntale si le gustaría dejarlo agendado para ese día. Solo pide hora y arma el pedido agendado DESPUÉS de que el cliente confirme que sí lo quiere para esa fecha.',
     '- PEDIDOS YA AGENDADOS Y CIERRE MANUAL: Si el cliente aparece con una orden activa o agendada en curso y la tienda está cerrada (especialmente por cierre manual), tranquilízalo confirmándole que su pedido ya programado SÍ sigue en pie y se le entregará según lo acordado. Y si la tienda está cerrada manualmente, NUNCA le digas "hoy cerramos a las ..." citando el horario habitual como si siguieran abiertos.',
+    '- TOTAL A PAGAR Y ENVÍO (OBLIGATORIO): NUNCA le des el total a cancelar ni le envíes los datos de cuentas bancarias para transferencia ANTES de conocer la dirección/zona de entrega y calcular el valor del envío (salvo que el pedido sea para retirar en tienda/pickup). Primero define el producto, la dirección/zona y calcula el envío según las zonas de cobertura; SOLO cuando ya tengas el total final completo (productos + envío) indícale el monto total a cancelar y, si paga por transferencia, envíale las cuentas bancarias para que realice un solo pago. Si todavía no tienes el costo de envío de una ubicación nueva, NO le pidas transferir solo el valor de los productos; dile que en un momentito le confirmas el envío para darle el total exacto.',
+    '- CLIENTES NUEVOS Y NOMBRE (OBLIGATORIO): Si el cliente aparece como NUEVO (no registrado en Fuddi), NUNCA asumas ni uses su apodo o nombre de perfil de WhatsApp/Instagram. Atiéndelo de forma natural sin llamarlo por nombre, y pregúntale su nombre recién cuando ya esté finalizando/confirmando su orden.',
     '',
     'Reglas generales:',
     activeBaseRules,
@@ -2036,7 +2037,7 @@ export async function generateAiChatReply(params: {
     customerContextText,
     config,
     globalConfig,
-    customerName: resolvedName || params.customerName,
+    customerName: resolvedName,
     channel: params.channel,
     extractPreorder: shouldExtractPreorder,
     receiptValidationNote: params.receiptValidationNote,
