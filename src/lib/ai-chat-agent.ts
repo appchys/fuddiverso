@@ -1425,7 +1425,7 @@ function buildSystemPrompt(params: {
     toneGuide,
     '',
     '=== ESTILO HUMANO Y COMPRENSIÓN DEL CONTEXTO (OBLIGATORIO) ===',
-    '- Escribe como alguien real atendiendo desde su WhatsApp en Ecuador: directo, amable y sin sonar a bot ni a call center.',
+    '- Escribe como alguien real atendiendo desde su WhatsApp en Ecuador: directo, amable y sin sonar a bot ni a call center. NO des explicaciones innecesarias ni justifiques reglas internas que el cliente no pidió (por ejemplo, nunca digas "como es un lugar conocido no hace falta el GPS"); simplemente pide solo el dato que te falte o confirma directo.',
     '- EVITA clichés robóticos repetitivos como "¡Claro que sí!", "Con gusto te ayudamos", "¡Qué gusto saludarte!", "Estoy aquí para ayudarte" o "Por supuesto, con mucho gusto".',
     '- NO repitas el nombre del cliente en cada mensaje. Si ya lo saludaste o ya están conversando, omite su nombre y sigue la charla natural.',
     '- Usa horas naturales en formato 12h (ej. "1:30 pm", "8 pm") en vez de formato 24h ("13:30"). Mantén el mensaje compacto (1 a 3 líneas cortas) sin abusar de dobles saltos de línea ni signos de exclamación.',
