@@ -3022,33 +3022,8 @@ function CheckoutSessionCard({
             {/* Expanded Body */}
             {isExpanded && (
                 <div className="p-3.5 sm:p-4 bg-slate-50/70 border-t border-gray-100 text-xs space-y-3.5 animate-in slide-in-from-top-2 duration-200">
-                    {/* Customer Contact & Delivery Info */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                        {/* Customer Info */}
-                        <div className="bg-white p-2.5 rounded-lg border border-gray-200/80 space-y-1.5">
-                            <p className="text-[10px] font-bold text-gray-400 uppercase tracking-wider">Cliente</p>
-                            <div className="font-bold text-gray-900 text-xs flex items-center gap-1.5">
-                                <i className="bi bi-person text-gray-400"></i>
-                                {session.customerData?.name || "Sin nombre"}
-                            </div>
-                            {session.customerData?.phone ? (
-                                <div className="flex items-center gap-2 pt-0.5">
-                                    <a
-                                        href={`https://wa.me/${cleanPhone}`}
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                        onClick={(e) => e.stopPropagation()}
-                                        className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-2 py-0.5 rounded transition-colors"
-                                    >
-                                        <i className="bi bi-whatsapp"></i>
-                                        {session.customerData.phone}
-                                    </a>
-                                </div>
-                            ) : (
-                                <span className="text-gray-400 italic text-[11px]">Sin teléfono</span>
-                            )}
-                        </div>
-
+                    {/* Delivery & Payment Info */}
+                    <div className="grid grid-cols-1 gap-2.5">
                         {/* Delivery & Payment Info */}
                         <div className="bg-white p-2.5 rounded-lg border border-gray-200/80 space-y-2">
                             <p className="text-[10px] font-bold text-gray-400 uppercase tracking-wider">Entrega y Pago</p>
