@@ -117,6 +117,8 @@ interface LiveCheckoutsPanelProps {
     onCountChange?: (count: number) => void;
     onOpenManualOrder?: (session: CheckoutSession) => void;
     onInspectOrder?: (order: any) => void;
+    onAssignDelivery?: (order: any) => void;
+    onPrintOrder?: (order: any) => void;
     whatsappPendingCount?: number;
     whatsappConversations?: PendingWhatsAppConversation[];
     onOpenWhatsApp?: () => void;
@@ -128,6 +130,7 @@ interface LiveCheckoutsPanelProps {
     ) => void;
     onSelectWhatsAppConversation?: (conv: PendingWhatsAppConversation, draft?: WhatsAppPreorderDraft) => void;
     onCloseWhatsAppConversation?: (docId: string) => void;
+    onExcludeWhatsAppConversation?: (conv: PendingWhatsAppConversation) => void;
     renderOrderCard?: (order: any) => React.ReactNode;
     isVisible?: boolean | null;
     fullScreen?: boolean;
@@ -143,12 +146,15 @@ export function LiveCheckoutsPanel({
     onCountChange,
     onOpenManualOrder,
     onInspectOrder,
+    onAssignDelivery,
+    onPrintOrder,
     whatsappPendingCount = 0,
     whatsappConversations = [],
     onOpenWhatsApp,
     onOpenWhatsAppChat,
     onSelectWhatsAppConversation,
     onCloseWhatsAppConversation,
+    onExcludeWhatsAppConversation,
     renderOrderCard,
     isVisible = null,
     fullScreen = false,
@@ -173,6 +179,19 @@ export function LiveCheckoutsPanel({
             doc(db, 'businesses', businessId, 'instagramConnection', 'status'),
             (snap) => {
                 setInstagramConnected(snap.exists() && snap.data()?.status === 'connected');
+            },
+            () => {}
+        );
+        return () => unsub();
+    }, [businessId]);
+
+    useEffect(() => {
+        if (!businessId) return;
+        const unsub = onSnapshot(
+            doc(db, 'businesses', businessId, 'aiAgentConfig', 'settings'),
+            (snap) => {
+                const data = snap.exists() ? snap.data() : null;
+                setAiAgentEnabled(Boolean(data?.enabled));
             },
             () => {}
         );
@@ -328,6 +347,7 @@ export function LiveCheckoutsPanel({
     }, [rawCheckouts, rawCheckoutsFromServer, whatsappConversations, lastStoreCloseMillis, onCloseWhatsAppConversation]);
 
     const activeOrdersIndex = useMemo(() => {
+        const byOrderId = new Map<string, any>();
         const byPhone = new Map<string, any>();
         const byClientId = new Map<string, any>();
         const pool = activeOrders.length > 0 ? activeOrders : orders;
@@ -335,6 +355,10 @@ export function LiveCheckoutsPanel({
             if (!o) continue;
             const st = String(o.status || '').toLowerCase();
             if (st === 'delivered' || st === 'cancelled') continue;
+            const oid = String(o.id || '').trim();
+            if (oid && !byOrderId.has(oid)) {
+                byOrderId.set(oid, o);
+            }
             const phoneKey = normalizePhoneKey(o.customer?.phone);
             if (phoneKey && !byPhone.has(phoneKey)) {
                 byPhone.set(phoneKey, o);
@@ -344,10 +368,14 @@ export function LiveCheckoutsPanel({
                 byClientId.set(clientId, o);
             }
         }
-        return { byPhone, byClientId };
+        return { byOrderId, byPhone, byClientId };
     }, [activeOrders, orders]);
 
-    const findActiveOrderForClient = (phone?: string, clientId?: string) => {
+    const findActiveOrderForClient = (phone?: string, clientId?: string, confirmedOrderId?: string) => {
+        const oid = (confirmedOrderId || '').trim();
+        if (oid && activeOrdersIndex.byOrderId.has(oid)) {
+            return activeOrdersIndex.byOrderId.get(oid);
+        }
         const cid = (clientId || '').trim();
         if (cid && activeOrdersIndex.byClientId.has(cid)) {
             return activeOrdersIndex.byClientId.get(cid);
@@ -560,14 +588,19 @@ export function LiveCheckoutsPanel({
                         entry.conversation.phone ||
                         entry.conversation.rawPhone,
                     resolvedClientsByConvKey[entry.conversation.docId || entry.conversation.id]?.clientId ||
-                        entry.conversation.fuddiClientId
+                        entry.conversation.fuddiClientId,
+                    entry.conversation.confirmedOrderId
                 )}
                 onInspectOrder={onInspectOrder}
+                onAssignDelivery={onAssignDelivery}
+                onPrintOrder={onPrintOrder}
                 renderOrderCard={renderOrderCard}
                 onOpenChatView={onOpenWhatsAppChat}
                 products={products}
                 onSelect={onSelectWhatsAppConversation}
                 onClose={onCloseWhatsAppConversation}
+                onExclude={onExcludeWhatsAppConversation}
+                aiAgentEnabled={aiAgentEnabled}
                 onClientRegistered={(profile) => {
                     const convKey = entry.conversation.docId || entry.conversation.id;
                     if (!convKey) return;
@@ -635,7 +668,19 @@ export function LiveCheckoutsPanel({
                             )}
                         </div>
 
-                        <div className="relative flex items-center shrink-0">
+                        <div className="relative flex items-center gap-1 shrink-0">
+                            {onOpenWhatsApp && (
+                                <button
+                                    type="button"
+                                    style={{ minHeight: 0, minWidth: 0 }}
+                                    onClick={onOpenWhatsApp}
+                                    className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer"
+                                    title="Historial de mensajes"
+                                    aria-label="Historial de mensajes"
+                                >
+                                    <i className="bi bi-clock-history text-sm"></i>
+                                </button>
+                            )}
                             <button
                                 type="button"
                                 style={{ minHeight: 0, minWidth: 0 }}
@@ -724,23 +769,6 @@ export function LiveCheckoutsPanel({
                                                 {instagramConnected ? 'Instagram conectado' : 'Vincular Instagram'}
                                             </span>
                                         </button>
-                                        {onOpenWhatsApp && (
-                                            <>
-                                                <div className="my-1 border-t border-slate-100" />
-                                                <button
-                                                    type="button"
-                                                    style={{ minHeight: 0 }}
-                                                    onClick={() => {
-                                                        setShowSettingsMenu(false);
-                                                        onOpenWhatsApp();
-                                                    }}
-                                                    className="w-full px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer transition-colors"
-                                                >
-                                                    <i className="bi bi-clock-history text-slate-500 text-sm"></i>
-                                                    <span>Historial de mensajes</span>
-                                                </button>
-                                            </>
-                                        )}
                                     </div>
                                 </>
                             )}
@@ -816,6 +844,18 @@ export function LiveCheckoutsPanel({
                     )}
                 </button>
                 <div className="relative flex items-center gap-1 shrink-0 ml-2">
+                    {onOpenWhatsApp && (
+                        <button
+                            type="button"
+                            style={{ minHeight: 0, minWidth: 0 }}
+                            onClick={onOpenWhatsApp}
+                            className="w-7 h-7 rounded-lg inline-flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-white/70 transition-colors cursor-pointer"
+                            title="Historial de mensajes"
+                            aria-label="Historial de mensajes"
+                        >
+                            <i className="bi bi-clock-history text-xs"></i>
+                        </button>
+                    )}
                     <button
                         type="button"
                         style={{ minHeight: 0, minWidth: 0 }}
@@ -904,23 +944,6 @@ export function LiveCheckoutsPanel({
                                         {instagramConnected ? 'Instagram conectado' : 'Vincular Instagram'}
                                     </span>
                                 </button>
-                                {onOpenWhatsApp && (
-                                    <>
-                                        <div className="my-1 border-t border-slate-100" />
-                                        <button
-                                            type="button"
-                                            style={{ minHeight: 0 }}
-                                            onClick={() => {
-                                                setShowSettingsMenu(false);
-                                                onOpenWhatsApp();
-                                            }}
-                                            className="w-full px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer transition-colors"
-                                        >
-                                            <i className="bi bi-clock-history text-slate-500 text-sm"></i>
-                                            <span>Historial de mensajes</span>
-                                        </button>
-                                    </>
-                                )}
                             </div>
                         </>
                     )}
@@ -1264,16 +1287,32 @@ function getTodayDateString(): string {
     return `${yyyy}-${mm}-${dd}`;
 }
 
+const PRESET_CHAT_LABELS = ['Delivery', 'Proveedor', 'Personal', 'VIP', 'Pendiente'] as const;
+
+function getChatLabelBadgeClass(label: string): string {
+    const key = label.trim().toLowerCase();
+    if (key === 'delivery') return 'bg-sky-50 text-sky-700 border-sky-200';
+    if (key === 'proveedor') return 'bg-violet-50 text-violet-700 border-violet-200';
+    if (key === 'personal') return 'bg-slate-100 text-slate-700 border-slate-200';
+    if (key === 'vip') return 'bg-amber-50 text-amber-800 border-amber-200';
+    if (key === 'pendiente') return 'bg-rose-50 text-rose-700 border-rose-200';
+    return 'bg-indigo-50 text-indigo-700 border-indigo-200';
+}
+
 function WhatsAppConversationCard({
     businessId,
     conversation,
     resolvedProfile,
     activeOrder,
     onInspectOrder,
+    onAssignDelivery,
+    onPrintOrder,
     onOpenChatView,
     products = [],
     onSelect,
     onClose,
+    onExclude,
+    aiAgentEnabled = false,
     onClientRegistered,
     renderOrderCard,
 }: {
@@ -1282,6 +1321,8 @@ function WhatsAppConversationCard({
     resolvedProfile?: ResolvedWhatsAppClientProfile;
     activeOrder?: any;
     onInspectOrder?: (order: any) => void;
+    onAssignDelivery?: (order: any) => void;
+    onPrintOrder?: (order: any) => void;
     onOpenChatView?: (
         conv: PendingWhatsAppConversation,
         initialTab?: PreorderTabKey,
@@ -1291,10 +1332,80 @@ function WhatsAppConversationCard({
     products?: Product[];
     onSelect?: (conv: PendingWhatsAppConversation, draft?: WhatsAppPreorderDraft) => void;
     onClose?: (docId: string) => void;
+    onExclude?: (conv: PendingWhatsAppConversation) => void;
+    aiAgentEnabled?: boolean;
     onClientRegistered?: (profile: ResolvedWhatsAppClientProfile) => void;
     renderOrderCard?: (order: any) => React.ReactNode;
 }) {
     const [isExpanded, setIsExpanded] = useState(false);
+    const [showCardMenu, setShowCardMenu] = useState(false);
+    const [showLabelPicker, setShowLabelPicker] = useState(false);
+    const [customLabelInput, setCustomLabelInput] = useState('');
+    const [localLabels, setLocalLabels] = useState<string[]>(
+        Array.isArray(conversation.labels) ? conversation.labels : []
+    );
+    const [localAiPaused, setLocalAiPaused] = useState<boolean>(Boolean(conversation.aiPaused));
+    const [togglingAiPause, setTogglingAiPause] = useState(false);
+    const cardMenuRef = useRef<HTMLDivElement | null>(null);
+
+    useEffect(() => {
+        setLocalLabels(Array.isArray(conversation.labels) ? conversation.labels : []);
+    }, [conversation.labels]);
+
+    useEffect(() => {
+        setLocalAiPaused(Boolean(conversation.aiPaused));
+    }, [conversation.aiPaused]);
+
+    const handleToggleCardAiPause = async (e: React.MouseEvent) => {
+        e.stopPropagation();
+        if (!businessId || !conversation.docId || togglingAiPause) return;
+        const nextPaused = !localAiPaused;
+        setLocalAiPaused(nextPaused);
+        setTogglingAiPause(true);
+        try {
+            await updateDoc(
+                doc(db, 'businesses', businessId, 'whatsappPending', conversation.docId),
+                { aiPaused: nextPaused }
+            );
+        } catch (err) {
+            console.error('[LiveCheckoutsPanel] Error alternando pausa de IA:', err);
+            setLocalAiPaused(!nextPaused);
+        } finally {
+            setTogglingAiPause(false);
+        }
+    };
+
+    useEffect(() => {
+        if (!showCardMenu) return;
+        const handleOutside = (e: MouseEvent) => {
+            if (cardMenuRef.current && !cardMenuRef.current.contains(e.target as Node)) {
+                setShowCardMenu(false);
+                setShowLabelPicker(false);
+            }
+        };
+        document.addEventListener('mousedown', handleOutside);
+        return () => document.removeEventListener('mousedown', handleOutside);
+    }, [showCardMenu]);
+
+    const handleToggleLabel = async (rawLabel: string) => {
+        const clean = rawLabel.trim().slice(0, 40);
+        if (!clean) return;
+        const exists = localLabels.some((l) => l.toLowerCase() === clean.toLowerCase());
+        const nextLabels = exists
+            ? localLabels.filter((l) => l.toLowerCase() !== clean.toLowerCase())
+            : [...localLabels, clean];
+        setLocalLabels(nextLabels);
+        if (businessId && conversation.docId) {
+            try {
+                await updateDoc(
+                    doc(db, 'businesses', businessId, 'whatsappPending', conversation.docId),
+                    { labels: nextLabels }
+                );
+            } catch (err) {
+                console.error('[LiveCheckoutsPanel] Error guardando etiquetas del chat:', err);
+            }
+        }
+    };
     const [isOrderExpanded, setIsOrderExpanded] = useState(false);
     const [activeTab, setActiveTab] = useState<PreorderTabKey>('delivery');
     const [showLocationsModal, setShowLocationsModal] = useState(false);
@@ -1627,6 +1738,413 @@ function WhatsAppConversationCard({
     const ringStrokeDashoffset = ringCircumference * (1 - progressRatio);
     const completedStepsTooltip = `Crear pedido (${completedStepsCount}/4 pasos completados)`;
 
+    const allLabelChoices = Array.from(new Set([...PRESET_CHAT_LABELS, ...localLabels]));
+
+    const labelBadgesNode =
+        localLabels.length > 0 ? (
+            <>
+                {localLabels.map((lbl) => (
+                    <span
+                        key={lbl}
+                        className={`shrink-0 inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded-full border leading-none ${getChatLabelBadgeClass(lbl)}`}
+                    >
+                        <i className="bi bi-tag-fill text-[8px]"></i>
+                        <span>{lbl}</span>
+                    </span>
+                ))}
+            </>
+        ) : null;
+
+    const aiRobotBadgeNode = aiAgentEnabled ? (
+        <button
+            type="button"
+            style={{ minHeight: 0, minWidth: 0 }}
+            disabled={togglingAiPause}
+            onClick={(e) => void handleToggleCardAiPause(e)}
+            title={
+                !localAiPaused
+                    ? 'Agente de IA activo en este chat · Clic para pausar'
+                    : 'Agente de IA pausado en este chat · Clic para reactivar'
+            }
+            aria-label={!localAiPaused ? 'Agente de IA activo' : 'Agente de IA pausado'}
+            className={`relative w-6 h-6 min-h-0 min-w-0 p-0 shrink-0 rounded-full border inline-flex items-center justify-center transition-colors cursor-pointer disabled:opacity-50 ${
+                !localAiPaused
+                    ? 'bg-violet-50 hover:bg-violet-100 text-violet-700 border-violet-300'
+                    : 'bg-slate-100 hover:bg-slate-200 text-slate-400 border-slate-200'
+            }`}
+        >
+            <i className="bi bi-robot text-[11px]"></i>
+            {!localAiPaused ? (
+                <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-emerald-500 ring-1 ring-white animate-pulse" />
+            ) : (
+                <span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-amber-400 text-white ring-1 ring-white inline-flex items-center justify-center">
+                    <i className="bi bi-pause-fill text-[7px] leading-none"></i>
+                </span>
+            )}
+        </button>
+    ) : null;
+
+    const renderThreeDotsMenu = (isYellowCard = false) => (
+        <div
+            ref={showCardMenu ? cardMenuRef : undefined}
+            className="relative shrink-0"
+            onClick={(e) => e.stopPropagation()}
+        >
+            <button
+                type="button"
+                style={{ minHeight: 0, minWidth: 0 }}
+                onClick={(e) => {
+                    e.stopPropagation();
+                    setShowCardMenu((prev) => {
+                        const next = !prev;
+                        if (!next) setShowLabelPicker(false);
+                        return next;
+                    });
+                }}
+                title="Opciones del chat"
+                aria-label="Opciones del chat"
+                className={`w-6 h-6 min-h-0 min-w-0 p-0 inline-flex items-center justify-center rounded-full bg-transparent transition-colors cursor-pointer ${
+                    isYellowCard
+                        ? 'text-amber-900/70 hover:text-amber-950 hover:bg-amber-200/60'
+                        : 'text-gray-400 hover:text-gray-700 hover:bg-gray-100'
+                }`}
+            >
+                <i className="bi bi-three-dots-vertical text-xs"></i>
+            </button>
+
+            {showCardMenu && (
+                <div className="absolute right-0 top-7 z-30 w-52 rounded-xl bg-white border border-slate-200 shadow-lg p-1.5 text-left">
+                    <button
+                        type="button"
+                        style={{ minHeight: 0 }}
+                        onClick={() => setShowLabelPicker((prev) => !prev)}
+                        className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    >
+                        <span className="inline-flex items-center gap-2">
+                            <i className="bi bi-tag text-slate-500"></i>
+                            <span>Añadir etiqueta</span>
+                        </span>
+                        <i className={`bi bi-chevron-${showLabelPicker ? 'up' : 'down'} text-[10px] text-slate-400`}></i>
+                    </button>
+
+                    {showLabelPicker && (
+                        <div className="mt-1 pt-1.5 border-t border-slate-100 space-y-1.5 px-1">
+                            <div className="flex flex-wrap gap-1">
+                                {allLabelChoices.map((lbl) => {
+                                    const active = localLabels.some(
+                                        (x) => x.toLowerCase() === lbl.toLowerCase()
+                                    );
+                                    return (
+                                        <button
+                                            key={lbl}
+                                            type="button"
+                                            style={{ minHeight: 0 }}
+                                            onClick={() => void handleToggleLabel(lbl)}
+                                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold transition-all cursor-pointer ${
+                                                active
+                                                    ? `${getChatLabelBadgeClass(lbl)} ring-1 ring-offset-0 ring-current/30`
+                                                    : 'bg-white text-slate-500 border-slate-200 hover:bg-slate-50'
+                                            }`}
+                                        >
+                                            {active && <i className="bi bi-check2 text-[10px]"></i>}
+                                            <span>{lbl}</span>
+                                        </button>
+                                    );
+                                })}
+                            </div>
+                            <div className="flex items-center gap-1">
+                                <input
+                                    type="text"
+                                    value={customLabelInput}
+                                    onChange={(e) => setCustomLabelInput(e.target.value)}
+                                    onKeyDown={(e) => {
+                                        if (e.key === 'Enter' && customLabelInput.trim()) {
+                                            e.preventDefault();
+                                            void handleToggleLabel(customLabelInput);
+                                            setCustomLabelInput('');
+                                        }
+                                    }}
+                                    placeholder="Nueva etiqueta..."
+                                    className="flex-1 min-w-0 h-7 px-2 text-[11px] text-slate-800 bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:ring-1 focus:ring-blue-400"
+                                />
+                                <button
+                                    type="button"
+                                    style={{ minHeight: 0, minWidth: 0 }}
+                                    disabled={!customLabelInput.trim()}
+                                    onClick={() => {
+                                        if (!customLabelInput.trim()) return;
+                                        void handleToggleLabel(customLabelInput);
+                                        setCustomLabelInput('');
+                                    }}
+                                    className="w-7 h-7 shrink-0 rounded-md bg-slate-800 hover:bg-slate-900 disabled:opacity-40 text-white inline-flex items-center justify-center cursor-pointer"
+                                    title="Agregar etiqueta"
+                                >
+                                    <i className="bi bi-plus text-sm"></i>
+                                </button>
+                            </div>
+                        </div>
+                    )}
+
+                    {activeOrder && onInspectOrder && (
+                        <button
+                            type="button"
+                            style={{ minHeight: 0 }}
+                            onClick={() => {
+                                setShowCardMenu(false);
+                                setShowLabelPicker(false);
+                                onInspectOrder(activeOrder);
+                            }}
+                            className="w-full mt-0.5 px-2.5 py-1.5 rounded-lg text-left hover:bg-slate-50 flex items-center gap-2 text-xs font-semibold text-slate-700 transition-colors cursor-pointer"
+                        >
+                            <i className="bi bi-pencil-square text-slate-500 text-xs"></i>
+                            <span>Editar pedido</span>
+                        </button>
+                    )}
+
+                    {onClose && (
+                        <button
+                            type="button"
+                            style={{ minHeight: 0 }}
+                            onClick={() => {
+                                setShowCardMenu(false);
+                                setShowLabelPicker(false);
+                                onClose(conversation.docId);
+                            }}
+                            className="w-full mt-0.5 px-2.5 py-1.5 rounded-lg text-left hover:bg-slate-50 flex items-center gap-2 text-xs font-semibold text-slate-700 transition-colors cursor-pointer"
+                        >
+                            <i className="bi bi-archive text-slate-500 text-xs"></i>
+                            <span>Archivar conversación</span>
+                        </button>
+                    )}
+                </div>
+            )}
+        </div>
+    );
+
+    const effectiveCreatedOrder =
+        activeOrder ||
+        (isConfirmedConversation
+            ? {
+                  id: conversation.confirmedOrderId || conversation.docId,
+                  status: 'confirmed',
+                  total: conversation.confirmedOrderTotal,
+                  _fallbackSummary:
+                      conversation.confirmedOrderSummary || 'Pedido creado desde esta conversación',
+                  customer: { name: displayName },
+                  createdAt: conversation.confirmedAtMillis || conversation.timestampMillis,
+              }
+            : null);
+
+    if (effectiveCreatedOrder) {
+        const orderItems: any[] = Array.isArray(effectiveCreatedOrder.items) ? effectiveCreatedOrder.items : [];
+        const isPickupOrder = effectiveCreatedOrder.delivery?.type === 'pickup';
+        const hasDeliveryAssigned = Boolean(effectiveCreatedOrder.delivery?.assignedDelivery);
+        const orderStatusLabel = (() => {
+            switch (String(effectiveCreatedOrder.status || '').toLowerCase()) {
+                case 'borrador': return 'Borrador';
+                case 'pending': return 'Pendiente';
+                case 'confirmed': return 'Confirmado';
+                case 'preparing': return 'Preparando';
+                case 'ready': return 'Listo';
+                case 'on_way': return 'En camino';
+                case 'delivered': return 'Entregado';
+                default: return 'Pedido';
+            }
+        })();
+        const timingBadgeText = (() => {
+            if (effectiveCreatedOrder.timing?.type === 'scheduled') {
+                const rawDate = effectiveCreatedOrder.timing?.scheduledDate;
+                let dateObj: Date | null = null;
+                if (rawDate instanceof Date) dateObj = rawDate;
+                else if (typeof rawDate?.toDate === 'function') dateObj = rawDate.toDate();
+                else if (typeof rawDate?.seconds === 'number') dateObj = new Date(rawDate.seconds * 1000);
+                else if (typeof rawDate === 'string' && rawDate.trim()) {
+                    const m = rawDate.trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+                    dateObj = m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date(rawDate);
+                }
+                let dateSuffix = '';
+                if (dateObj && !Number.isNaN(dateObj.getTime())) {
+                    const now = new Date();
+                    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+                    const targetStart = new Date(dateObj.getFullYear(), dateObj.getMonth(), dateObj.getDate()).getTime();
+                    const diffDays = Math.round((targetStart - todayStart) / (24 * 60 * 60 * 1000));
+                    if (diffDays === 1) dateSuffix = 'mañana';
+                    else if (diffDays > 1 || diffDays < 0) {
+                        dateSuffix = new Intl.DateTimeFormat('es-EC', { day: 'numeric', month: 'short' }).format(dateObj);
+                    }
+                }
+                const timeStr = effectiveCreatedOrder.timing?.scheduledTime
+                    ? String(effectiveCreatedOrder.timing.scheduledTime).trim()
+                    : '';
+                return [dateSuffix, timeStr].filter(Boolean).join(' ') || 'Programado';
+            }
+            if (effectiveCreatedOrder._fallbackSummary && !effectiveCreatedOrder.timing?.type) {
+                return '';
+            }
+            return 'Inmediato';
+        })();
+        const itemsSummaryText =
+            orderItems.length > 0
+                ? orderItems
+                      .map((it: any) => {
+                          const qty = it.quantity || 1;
+                          const name = it.productName || it.name || 'Producto';
+                          const variant = it.variant || it.variantName;
+                          return `${qty}x ${name}${variant ? ` (${variant})` : ''}`;
+                      })
+                      .join(' · ')
+                : effectiveCreatedOrder._fallbackSummary || '';
+        const deliveryLine = effectiveCreatedOrder.delivery
+            ? isPickupOrder
+                ? 'Recoger en tienda'
+                : effectiveCreatedOrder.delivery.references || effectiveCreatedOrder.delivery.address || 'Delivery'
+            : '';
+        const storeTotalValue =
+            orderItems.length > 0
+                ? orderItems.reduce((acc: number, item: any) => {
+                      const unitStorePrice =
+                          item.storeReceives ||
+                          (item.price && item.commission
+                              ? item.price - item.commission
+                              : item.product?.basePrice || item.product?.price || item.price || 0);
+                      return acc + unitStorePrice * (item.quantity || 1);
+                  }, 0)
+                : typeof effectiveCreatedOrder.total === 'number'
+                ? effectiveCreatedOrder.total
+                : null;
+        const publicTotalValue =
+            typeof effectiveCreatedOrder.total === 'number' ? effectiveCreatedOrder.total : null;
+
+        return (
+            <div
+                onClick={() => {
+                    if (onOpenChatView) {
+                        onOpenChatView(enrichedConversation, undefined, resolvedProfile, activeOrder);
+                    } else if (activeOrder && onInspectOrder) {
+                        onInspectOrder(activeOrder);
+                    }
+                }}
+                className="bg-[#FFF4D2] rounded-xl shadow-xs border border-[#EFE0B0] transition-all hover:bg-[#FDECC0]/80 hover:border-[#E2CA82] hover:shadow-sm cursor-pointer p-3 sm:p-3.5 space-y-1.5"
+            >
+                {/* Fila superior: Cliente + estado/horario a la izquierda | íconos sutiles + hora a la derecha */}
+                <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0 flex-1 flex-wrap">
+                        {conversation.channel === 'instagram' ||
+                        conversation.sourcePackage === 'instagram' ||
+                        conversation.docId?.startsWith('ig:') ? (
+                            <i className="bi bi-instagram text-pink-600 shrink-0 text-sm" title="Instagram DM"></i>
+                        ) : (
+                            <i className="bi bi-whatsapp text-green-600 shrink-0 text-sm" title="WhatsApp"></i>
+                        )}
+                        <span className="text-sm font-black text-amber-950 tracking-tight truncate">
+                            {displayName}
+                        </span>
+                        {timingBadgeText && (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-900/90">
+                                <i
+                                    className={`bi ${
+                                        effectiveCreatedOrder.timing?.type === 'scheduled'
+                                            ? 'bi-clock text-amber-700'
+                                            : 'bi-lightning-fill text-amber-600'
+                                    } text-[10px]`}
+                                ></i>
+                                <span>{timingBadgeText}</span>
+                            </span>
+                        )}
+                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-white/80 text-amber-900 border border-[#E8D59C] leading-none">
+                            {orderStatusLabel}
+                        </span>
+                        {labelBadgesNode}
+                    </div>
+                    <div className="shrink-0 flex items-center gap-1">
+                        {activeOrder && !isPickupOrder && onAssignDelivery && (
+                            <button
+                                type="button"
+                                style={{ minHeight: 0, minWidth: 0 }}
+                                onClick={(e) => {
+                                    e.stopPropagation();
+                                    onAssignDelivery(activeOrder);
+                                }}
+                                title={
+                                    hasDeliveryAssigned
+                                        ? String(activeOrder.delivery?.assignedDeliveryData?.nombres || 'Delivery asignado')
+                                        : 'Asignar delivery'
+                                }
+                                aria-label="Asignar delivery"
+                                className={`w-7 h-7 min-h-0 min-w-0 p-0 inline-flex items-center justify-center rounded-full bg-transparent hover:bg-amber-200/60 active:scale-95 transition-all cursor-pointer ${
+                                    hasDeliveryAssigned
+                                        ? 'text-emerald-700'
+                                        : 'text-amber-900/70 hover:text-amber-950'
+                                }`}
+                            >
+                                <i className="bi bi-scooter text-sm"></i>
+                            </button>
+                        )}
+                        {activeOrder && onPrintOrder && (
+                            <button
+                                type="button"
+                                style={{ minHeight: 0, minWidth: 0 }}
+                                onClick={(e) => {
+                                    e.stopPropagation();
+                                    onPrintOrder(activeOrder);
+                                }}
+                                title="Imprimir pedido"
+                                aria-label="Imprimir pedido"
+                                className="w-7 h-7 min-h-0 min-w-0 p-0 inline-flex items-center justify-center rounded-full bg-transparent hover:bg-amber-200/60 active:scale-95 text-amber-900/70 hover:text-amber-950 transition-all cursor-pointer"
+                            >
+                                <i className="bi bi-printer text-xs"></i>
+                            </button>
+                        )}
+                        {(conversation.unreadCount || 0) > 0 && (
+                            <span className="min-w-[18px] h-[18px] px-1 inline-flex items-center justify-center rounded-full bg-emerald-600 text-white text-[10px] font-bold leading-none">
+                                {conversation.unreadCount}
+                            </span>
+                        )}
+                        {conversation.timestampMillis > 0 && (
+                            <span className="text-[11px] font-medium text-amber-900/70 pl-0.5">
+                                {formatWhatsAppTime(conversation.timestampMillis)}
+                            </span>
+                        )}
+                        {renderThreeDotsMenu(true)}
+                    </div>
+                </div>
+
+                {/* Resumen compacto del pedido (2 líneas máx, misma altura que las tarjetas de mensajes) */}
+                <div className="space-y-0.5 text-xs text-amber-950">
+                    <div className="flex items-baseline justify-between gap-2">
+                        <p className="text-[11px] text-amber-950/90 truncate flex-1">
+                            {itemsSummaryText || 'Pedido creado'}
+                        </p>
+                        {(storeTotalValue !== null || publicTotalValue !== null) && (
+                            <div className="flex flex-col items-end leading-none shrink-0">
+                                <span className="font-black text-emerald-700 text-xs">
+                                    ${(storeTotalValue ?? publicTotalValue ?? 0).toFixed(2)}
+                                </span>
+                                {publicTotalValue !== null &&
+                                    storeTotalValue !== null &&
+                                    publicTotalValue > storeTotalValue && (
+                                        <span className="text-[9px] text-amber-900/70 font-bold uppercase tracking-tighter mt-0.5">
+                                            Público: ${publicTotalValue.toFixed(2)}
+                                        </span>
+                                    )}
+                            </div>
+                        )}
+                    </div>
+                    {deliveryLine && (
+                        <p className="text-[11px] text-amber-900/80 flex items-center gap-1 truncate">
+                            <i
+                                className={`bi ${
+                                    isPickupOrder ? 'bi-shop' : 'bi-geo-alt-fill'
+                                } shrink-0 text-amber-700 text-[10px]`}
+                            ></i>
+                            <span className="truncate">{deliveryLine}</span>
+                        </p>
+                    )}
+                </div>
+            </div>
+        );
+    }
+
     return (
         <div className="bg-white rounded-xl shadow-xs border border-gray-200/90 transition-all hover:border-green-300 hover:shadow-sm">
             {/* Header: Click to open dedicated chat view (or fallback accordion) */}
@@ -1732,28 +2250,34 @@ function WhatsAppConversationCard({
                                         {typeof conversation.confirmedOrderTotal === 'number' && ` · $${conversation.confirmedOrderTotal.toFixed(2)}`}
                                     </span>
                                 )}
+                                {labelBadgesNode}
                             </>
                         )}
                     </div>
-                    {timeLabel && !isEditingClientName && (
-                        <span className="shrink-0 inline-flex items-center gap-1.5 text-[11px] font-medium text-gray-400 whitespace-nowrap">
-                            {isConfirmedConversation &&
-                                (conversation.timestampMillis || 0) > (conversation.confirmedAtMillis || 0) + 1000 && (
-                                    <span
-                                        className="w-2 h-2 rounded-full bg-green-500"
-                                        title="El cliente escribió después de crear el pedido"
-                                    ></span>
-                                )}
-                            <span>{timeLabel}</span>
-                            {(conversation.unreadCount || 0) > 0 && (
-                                <span
-                                    className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1.5 rounded-full bg-emerald-600 text-white text-[10px] font-bold leading-none shadow-2xs"
-                                    title={`${conversation.unreadCount} mensaje(s) sin leer`}
-                                >
-                                    {(conversation.unreadCount || 0) > 99 ? '99+' : conversation.unreadCount}
+                    {!isEditingClientName && (
+                        <div className="shrink-0 inline-flex items-center gap-1 whitespace-nowrap">
+                            {timeLabel && (
+                                <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-gray-400">
+                                    {isConfirmedConversation &&
+                                        (conversation.timestampMillis || 0) > (conversation.confirmedAtMillis || 0) + 1000 && (
+                                            <span
+                                                className="w-2 h-2 rounded-full bg-green-500"
+                                                title="El cliente escribió después de crear el pedido"
+                                            ></span>
+                                        )}
+                                    <span>{timeLabel}</span>
+                                    {(conversation.unreadCount || 0) > 0 && (
+                                        <span
+                                            className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1.5 rounded-full bg-emerald-600 text-white text-[10px] font-bold leading-none shadow-2xs"
+                                            title={`${conversation.unreadCount} mensaje(s) sin leer`}
+                                        >
+                                            {(conversation.unreadCount || 0) > 99 ? '99+' : conversation.unreadCount}
+                                        </span>
+                                    )}
                                 </span>
                             )}
-                        </span>
+                            {renderThreeDotsMenu(false)}
+                        </div>
                     )}
                 </div>
 
@@ -1774,22 +2298,7 @@ function WhatsAppConversationCard({
                             </p>
                         ))}
                     </div>
-                    <div className="shrink-0 flex items-center gap-2">
-                        {!isExpanded && onClose && (
-                            <button
-                                type="button"
-                                style={{ minHeight: 0, minWidth: 0 }}
-                                onClick={(e) => {
-                                    e.stopPropagation();
-                                    onClose(conversation.docId);
-                                }}
-                                className="w-8 h-8 min-h-0 min-w-0 p-0 inline-flex items-center justify-center bg-gray-50 hover:bg-gray-100 active:scale-95 text-gray-500 hover:text-gray-700 border border-gray-200/90 rounded-full transition-all shrink-0 cursor-pointer"
-                                title="Archivar conversación"
-                                aria-label="Archivar conversación"
-                            >
-                                <i className="bi bi-archive text-xs"></i>
-                            </button>
-                        )}
+                    <div className="shrink-0 flex items-center gap-1.5 self-end">
                         {activeOrder ? (
                             <button
                                 type="button"
@@ -1828,20 +2337,20 @@ function WhatsAppConversationCard({
                                 aria-label={completedStepsTooltip}
                                 className="relative w-11 h-11 min-h-0 min-w-0 p-0 inline-flex items-center justify-center rounded-full shrink-0 cursor-pointer group active:scale-95 transition-transform"
                             >
-                                <svg
-                                    viewBox="0 0 44 44"
-                                    className="w-11 h-11 -rotate-90 pointer-events-none"
-                                    aria-hidden="true"
-                                >
-                                    <circle
-                                        cx="22"
-                                        cy="22"
-                                        r={ringRadius}
-                                        fill="none"
-                                        stroke="#e5e7eb"
-                                        strokeWidth="3.2"
-                                    />
-                                    {completedStepsCount > 0 && (
+                                {completedStepsCount > 0 && (
+                                    <svg
+                                        viewBox="0 0 44 44"
+                                        className="w-11 h-11 -rotate-90 pointer-events-none"
+                                        aria-hidden="true"
+                                    >
+                                        <circle
+                                            cx="22"
+                                            cy="22"
+                                            r={ringRadius}
+                                            fill="none"
+                                            stroke="#e5e7eb"
+                                            strokeWidth="3.2"
+                                        />
                                         <circle
                                             cx="22"
                                             cy="22"
@@ -1854,19 +2363,20 @@ function WhatsAppConversationCard({
                                             strokeDashoffset={ringStrokeDashoffset}
                                             className="transition-all duration-300"
                                         />
-                                    )}
-                                </svg>
+                                    </svg>
+                                )}
                                 <span
-                                    className={`absolute inset-[5px] rounded-full inline-flex items-center justify-center text-white shadow-xs transition-colors ${
+                                    className={`absolute inset-[5px] rounded-full inline-flex items-center justify-center transition-colors ${
                                         completedStepsCount === 4
-                                            ? 'bg-emerald-600 group-hover:bg-emerald-700'
-                                            : 'bg-rose-600 group-hover:bg-rose-700'
+                                            ? 'bg-emerald-600 group-hover:bg-emerald-700 text-white shadow-xs'
+                                            : 'bg-transparent text-gray-500 group-hover:text-gray-700'
                                     }`}
                                 >
                                     <i className="bi bi-cart-plus-fill text-sm"></i>
                                 </span>
                             </button>
                         )}
+                        {aiRobotBadgeNode}
                     </div>
                 </div>
             </div>

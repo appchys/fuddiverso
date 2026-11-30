@@ -103,10 +103,39 @@ export function WhatsAppOrderNoticeCard({
             <>
               <i className="bi bi-clock text-amber-700"></i>
               <span>
-                {order.timing?.scheduledTime
-                  ? `Programado para ${order.timing.scheduledTime}`
-                  : 'Programado'}
+                {(() => {
+                  const rawDate = order.timing?.scheduledDate
+                  let dateObj: Date | null = null
+                  if (rawDate instanceof Date) dateObj = rawDate
+                  else if (typeof rawDate?.toDate === 'function') dateObj = rawDate.toDate()
+                  else if (typeof rawDate?.seconds === 'number') dateObj = new Date(rawDate.seconds * 1000)
+                  else if (typeof rawDate === 'string' && rawDate.trim()) {
+                    const m = rawDate.trim().match(/^(\d{4})-(\d{2})-(\d{2})/)
+                    dateObj = m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date(rawDate)
+                  }
+                  let dateSuffix = ''
+                  if (dateObj && !Number.isNaN(dateObj.getTime())) {
+                    const now = new Date()
+                    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+                    const targetStart = new Date(dateObj.getFullYear(), dateObj.getMonth(), dateObj.getDate()).getTime()
+                    const diffDays = Math.round((targetStart - todayStart) / (24 * 60 * 60 * 1000))
+                    if (diffDays === 1) dateSuffix = 'mañana'
+                    else if (diffDays > 1 || diffDays < 0) {
+                      dateSuffix = new Intl.DateTimeFormat('es-EC', { day: 'numeric', month: 'short' }).format(dateObj)
+                    }
+                  }
+                  const timeStr = order.timing?.scheduledTime ? String(order.timing.scheduledTime).trim() : ''
+                  if (dateSuffix && timeStr) return `Programado · ${dateSuffix} ${timeStr}`
+                  if (dateSuffix) return `Programado · ${dateSuffix}`
+                  if (timeStr) return `Programado para ${timeStr}`
+                  return 'Programado'
+                })()}
               </span>
+            </>
+          ) : order._fallbackSummary && !order.timing?.type ? (
+            <>
+              <i className="bi bi-bag-check-fill text-amber-700"></i>
+              <span>Pedido creado</span>
             </>
           ) : (
             <>
@@ -116,6 +145,14 @@ export function WhatsAppOrderNoticeCard({
           )}
         </span>
         <div className="inline-flex items-center gap-1.5">
+          {order.createdByAgent && (
+            <span
+              title="Pedido creado automáticamente por el agente de IA"
+              className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-violet-100 text-violet-800 border border-violet-200"
+            >
+              <i className="bi bi-stars mr-1"></i>IA
+            </span>
+          )}
           <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/80 text-amber-900 border border-[#E8D59C]">
             {getOrderStatusLabel(order.status)}
           </span>

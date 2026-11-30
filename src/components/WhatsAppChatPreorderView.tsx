@@ -3027,27 +3027,71 @@ export function WhatsAppChatPreorderView({
       >
         <div className="max-w-3xl mx-auto flex flex-col items-start gap-1.5">
           {timelineEntries.length > 0 ? (
-            timelineEntries.map((entry) => {
+            timelineEntries.map((entry, idx) => {
+              const entryTs =
+                entry.kind === 'order'
+                  ? Number(entry.createdMs || 0)
+                  : Number(entry.msg?.timestampMillis || 0)
+              const prevEntry = idx > 0 ? timelineEntries[idx - 1] : null
+              const prevTs = prevEntry
+                ? prevEntry.kind === 'order'
+                  ? Number(prevEntry.createdMs || 0)
+                  : Number(prevEntry.msg?.timestampMillis || 0)
+                : 0
+              const getDayKey = (ts: number) => {
+                if (!ts || !Number.isFinite(ts)) return ''
+                const d = new Date(ts)
+                return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+              }
+              const formatDaySeparator = (ts: number) => {
+                const target = new Date(ts)
+                const now = new Date()
+                const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+                const targetStart = new Date(target.getFullYear(), target.getMonth(), target.getDate()).getTime()
+                const diffDays = Math.round((todayStart - targetStart) / (24 * 60 * 60 * 1000))
+                if (diffDays === 0) return 'Hoy'
+                if (diffDays === 1) return 'Ayer'
+                if (diffDays > 1 && diffDays < 7) {
+                  const weekday = new Intl.DateTimeFormat('es-EC', { weekday: 'long' }).format(target)
+                  return weekday.charAt(0).toUpperCase() + weekday.slice(1)
+                }
+                return new Intl.DateTimeFormat('es-EC', {
+                  day: 'numeric',
+                  month: 'long',
+                  ...(target.getFullYear() !== now.getFullYear() ? { year: 'numeric' } : {}),
+                }).format(target)
+              }
+              const currentDayKey = getDayKey(entryTs)
+              const prevDayKey = getDayKey(prevTs)
+              const daySeparatorNode =
+                currentDayKey && currentDayKey !== prevDayKey ? (
+                  <div className="self-center my-2 px-3 py-1 rounded-full bg-white/95 border border-slate-200/80 shadow-xs text-[11px] font-bold text-slate-500 select-none">
+                    {formatDaySeparator(entryTs)}
+                  </div>
+                ) : null
+
               if (entry.kind === 'order') {
                 const { order, createdMs } = entry
                 const orderTime = formatWhatsAppTime(createdMs || Date.now())
                 return (
-                  <div
-                    key={entry.key}
-                    id={`wa-order-card-${order.id}`}
-                    className="self-center my-1 w-full max-w-[88%] sm:max-w-[75%]"
-                  >
-                    <WhatsAppOrderNoticeCard
-                      order={order}
-                      timeLabel={orderTime}
-                      defaultExpanded={false}
-                      expandTrigger={expandOrderCardTrigger?.orderId === String(order.id) ? expandOrderCardTrigger.count : 0}
-                      collapsible={true}
-                      onAssignDelivery={onAssignDelivery}
-                      onPrintOrder={onPrintOrder}
-                      onEditOrder={onInspectOrder}
-                    />
-                  </div>
+                  <React.Fragment key={entry.key}>
+                    {daySeparatorNode}
+                    <div
+                      id={`wa-order-card-${order.id}`}
+                      className="self-center my-1 w-full max-w-[88%] sm:max-w-[75%]"
+                    >
+                      <WhatsAppOrderNoticeCard
+                        order={order}
+                        timeLabel={orderTime}
+                        defaultExpanded={false}
+                        expandTrigger={expandOrderCardTrigger?.orderId === String(order.id) ? expandOrderCardTrigger.count : 0}
+                        collapsible={true}
+                        onAssignDelivery={onAssignDelivery}
+                        onPrintOrder={onPrintOrder}
+                        onEditOrder={onInspectOrder}
+                      />
+                    </div>
+                  </React.Fragment>
                 )
               }
 
@@ -3707,13 +3751,14 @@ export function WhatsAppChatPreorderView({
               )
 
               return (
-                <div
-                  key={entry.key}
-                  onClick={(e) => e.stopPropagation()}
-                  className={`group/msg relative flex flex-col max-w-[92%] sm:max-w-[80%] ${
-                    msg.fromMe ? 'self-end items-end' : 'self-start items-start'
-                  }`}
-                >
+                <React.Fragment key={entry.key}>
+                  {daySeparatorNode}
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className={`group/msg relative flex flex-col max-w-[92%] sm:max-w-[80%] ${
+                      msg.fromMe ? 'self-end items-end' : 'self-start items-start'
+                    }`}
+                  >
                   <div
                     className={`relative flex items-center gap-1.5 ${
                       msg.fromMe ? 'flex-row-reverse' : 'flex-row'
@@ -3858,6 +3903,7 @@ export function WhatsAppChatPreorderView({
                     </div>
                   )}
                 </div>
+                </React.Fragment>
               )
             })
           ) : (

@@ -20,6 +20,7 @@ export interface AiAgentConfig {
   customInstructions: string
   pauseOnHumanReplyMinutes: number
   cooldownSeconds: number
+  ignoredLabels: string[]
   channels: {
     whatsapp: boolean
     instagram: boolean
@@ -40,6 +41,7 @@ export const DEFAULT_AI_AGENT_CONFIG: AiAgentConfig = {
   customInstructions: '',
   pauseOnHumanReplyMinutes: 30,
   cooldownSeconds: 6,
+  ignoredLabels: [],
   channels: {
     whatsapp: true,
     instagram: true,
@@ -239,6 +241,117 @@ export interface GenerateAiReplyResult {
   preorderState?: AiPreorderState | null
   createdClient?: { id: string; nombres: string; celular: string }
   error?: string
+}
+
+/**
+ * Materializa una preorden completa del agente. Esta operación vive en servidor:
+ * así no depende de que el dashboard esté abierto ni de una pulsación humana.
+ */
+export async function createOrderFromAiPreorder(params: {
+  businessId: string
+  conversationId: string
+  channel: 'whatsapp' | 'instagram'
+  preorderState?: AiPreorderState | null
+  customerName?: string
+  customerPhone?: string
+  customerClientId?: string
+}): Promise<string | null> {
+  const state = params.preorderState
+  const db = ensureAdminDb()
+  if (!db || !state || !params.businessId || !params.conversationId) return null
+
+  const hasValidTiming = state.timingType === 'immediate' ||
+    (state.timingType === 'scheduled' && Boolean(state.scheduledDate && state.scheduledTime))
+  const hasValidPayment = state.paymentMethod === 'cash' || state.paymentMethod === 'transfer' ||
+    (state.paymentMethod === 'mixed' && Number(state.cashAmountInput) > 0 && Number(state.transferAmountInput) > 0)
+  const hasValidDelivery = state.deliveryType === 'pickup' ||
+    (state.deliveryType === 'delivery' && Boolean(state.selectedLocationId || state.customLocationInput.trim()))
+  if (!state.items.length || !hasValidTiming || !hasValidPayment || !hasValidDelivery) return null
+
+  const conversationRef = db.collection('businesses').doc(params.businessId)
+    .collection('whatsappPending').doc(params.conversationId)
+  const existing = await conversationRef.get()
+  if (!existing.exists || existing.get('confirmedOrderId')) return null
+
+  const businessSnap = await db.collection('businesses').doc(params.businessId).get()
+  const business = businessSnap.data() || {}
+  const conversation = existing.data() || {}
+  const customerId = String(params.customerClientId || conversation.fuddiClientId || '').trim()
+  const customerName = String(params.customerName || conversation.fuddiClientName || conversation.effectiveName || 'Cliente').trim()
+  const customerPhone = String(params.customerPhone || conversation.phone || conversation.rawPhone || '').trim()
+  if (customerPhone.replace(/\D/g, '').length < 9) return null
+
+  let selectedLocation: Record<string, any> | null = null
+  if (state.deliveryType === 'delivery' && state.selectedLocationId) {
+    const locationSnap = await db.collection('ubicaciones').doc(state.selectedLocationId).get()
+    if (locationSnap.exists) selectedLocation = { id: locationSnap.id, ...(locationSnap.data() || {}) }
+  }
+  const latlong = String(selectedLocation?.latlong || state.customLocationInput || '').trim()
+  let coverageZones: Array<Record<string, any>> = []
+  if (state.deliveryType === 'delivery') {
+    const zonesSnap = await db.collection('coverageZones').where('isActive', '==', true).get().catch(() => null)
+    if (zonesSnap) {
+      coverageZones = zonesSnap.docs
+        .map((zone): Record<string, any> => ({ id: zone.id, ...(zone.data() || {}) }))
+        .filter((zone) => zone.businessId === params.businessId || (!zone.businessId && (!zone.groupId || zone.groupId === business.groupId)))
+    }
+  }
+  const deliveryInfo = state.deliveryType === 'delivery'
+    ? resolveDeliveryFeeForLocation(latlong, business, coverageZones)
+    : null
+  // No confirmar automáticamente un delivery cuya zona no se haya podido validar.
+  if (state.deliveryType === 'delivery' && (!latlong || deliveryInfo?.outOfCoverage || (!deliveryInfo && !selectedLocation))) return null
+  const deliveryCost = state.deliveryType === 'pickup' ? 0 : Number(deliveryInfo?.fee || selectedLocation?.tarifa || 0)
+  const subtotal = state.items.reduce((sum, item) => sum + Number(item.price || 0) * Number(item.quantity || 1), 0)
+  const orderRef = db.collection('orders').doc()
+  const now = FieldValue.serverTimestamp()
+  const scheduledDate = state.timingType === 'scheduled'
+    ? new Date(`${state.scheduledDate}T${state.scheduledTime}:00`)
+    : new Date()
+
+  const order = {
+    businessId: params.businessId,
+    businessIds: [params.businessId],
+    businessSnapshot: {
+      id: params.businessId,
+      name: String(business.name || ''), phone: String(business.phone || ''),
+      logo: String(business.image || ''), username: String(business.username || ''),
+    },
+    items: state.items.map((item) => ({ ...item, basePrice: Number(item.price || 0), commission: 0, commissionType: 'no_commission', storeReceives: Number(item.price || 0), ingredients: [] })),
+    customer: { name: customerName, phone: customerPhone, ...(customerId ? { id: customerId } : {}) },
+    delivery: {
+      type: state.deliveryType,
+      references: String(selectedLocation?.referencia || state.customLocationReference || ''),
+      sector: String(selectedLocation?.sector || deliveryInfo?.zoneName || ''),
+      tarifa: String(deliveryCost), latlong, deliveryCost,
+      ...(selectedLocation ? { selectedLocation } : {}),
+    },
+    timing: { type: state.timingType, scheduledDate, scheduledTime: state.scheduledTime || '' },
+    payment: {
+      method: state.paymentMethod, paymentStatus: 'pending',
+      ...(state.paymentMethod === 'mixed' ? { cashAmount: Number(state.cashAmountInput), transferAmount: Number(state.transferAmountInput) } : {}),
+    },
+    subtotal, total: subtotal + deliveryCost, creditUsed: 0, status: 'confirmed',
+    createdByAdmin: true, createdByAgent: true, orderSource: 'ai_agent', paymentCollector: 'store',
+    source: params.channel === 'instagram' ? 'instagram_ai_agent' : 'whatsapp_ai_agent',
+    aiAgent: { created: true, channel: params.channel, conversationId: params.conversationId, createdAt: now },
+    statusHistory: { pendingAt: now, confirmedAt: now }, createdAt: now, updatedAt: now,
+  }
+
+  const created = await db.runTransaction(async (tx) => {
+    const freshConversation = await tx.get(conversationRef)
+    if (!freshConversation.exists || freshConversation.get('confirmedOrderId')) return null
+    tx.set(orderRef, order)
+    tx.set(conversationRef, {
+      status: 'confirmed', confirmedOrderId: orderRef.id, confirmedOrderSource: 'ai_agent',
+      confirmedOrderTotal: order.total, confirmedOrderSummary: state.items.map((i) => `${i.quantity}x ${i.name}`).join(', '),
+      confirmedAtMillis: Date.now(), resolvedAtMillis: Date.now(), unreadCount: 0,
+      preorderState: null, aiOrderCreated: true,
+    }, { merge: true })
+    return orderRef.id
+  })
+  if (created) console.log(`[AI Agent] Orden creada automáticamente: ${created} conversación=${params.conversationId}`)
+  return created
 }
 
 const MAX_CATALOG_ITEMS = 60
@@ -466,6 +579,15 @@ export function sanitizeAiAgentConfig(raw?: Record<string, any> | null): AiAgent
     0,
     Math.min(300, Number.isFinite(Number(data.cooldownSeconds)) ? Number(data.cooldownSeconds) : 6)
   )
+  const ignoredLabels = Array.isArray(data.ignoredLabels)
+    ? Array.from(
+        new Set(
+          data.ignoredLabels
+            .map((l: any) => String(l || '').trim().slice(0, 40))
+            .filter(Boolean)
+        )
+      ).slice(0, 30)
+    : []
 
   return {
     enabled: Boolean(data.enabled),
@@ -480,6 +602,7 @@ export function sanitizeAiAgentConfig(raw?: Record<string, any> | null): AiAgent
     customInstructions: String(data.customInstructions || '').slice(0, 2000),
     pauseOnHumanReplyMinutes,
     cooldownSeconds,
+    ignoredLabels,
     channels: {
       whatsapp: data.channels?.whatsapp !== false,
       instagram: data.channels?.instagram !== false,
@@ -2392,6 +2515,21 @@ export async function evaluateAndGenerateAutoAiReply(params: {
   if (!config.enabled || config.mode !== 'auto_reply') return null
   if (channel === 'whatsapp' && !config.channels.whatsapp) return null
   if (channel === 'instagram' && !config.channels.instagram) return null
+
+  // Omitir si el chat tiene alguna etiqueta configurada para ser ignorada por la IA
+  const ignoredLabels = Array.isArray(config.ignoredLabels)
+    ? config.ignoredLabels.map((l) => String(l || '').trim().toLowerCase()).filter(Boolean)
+    : []
+  if (ignoredLabels.length > 0 && Array.isArray(existingDocData?.labels)) {
+    const convLabels = existingDocData.labels.map((l: any) => String(l || '').trim().toLowerCase())
+    const matchedIgnored = convLabels.find((l: string) => ignoredLabels.includes(l))
+    if (matchedIgnored) {
+      console.log(
+        `[AI Agent] Omitido (${channel}) phone=${customerPhone || '-'} motivo=ignored_label (${matchedIgnored})`
+      )
+      return null
+    }
+  }
 
   const now = new Date()
   const nowMs = now.getTime()

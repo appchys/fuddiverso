@@ -31,11 +31,14 @@ const DEFAULT_CONFIG: AiAgentConfig = {
   customInstructions: '',
   pauseOnHumanReplyMinutes: 30,
   cooldownSeconds: 6,
+  ignoredLabels: [],
   channels: {
     whatsapp: true,
     instagram: true,
   },
 }
+
+const PRESET_IGNORED_LABELS = ['Delivery', 'Proveedor', 'Personal', 'VIP', 'Pendiente'] as const
 
 const DAY_OPTIONS = [
   { value: 1, short: 'L', label: 'Lun' },
@@ -98,6 +101,7 @@ export function AiAgentConfigModal({
 
   // Simulador de prueba
   const [testInput, setTestInput] = useState('')
+  const [customIgnoredLabel, setCustomIgnoredLabel] = useState('')
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState<{ reply: string; provider?: string } | null>(null)
   const [testError, setTestError] = useState<string | null>(null)
@@ -528,6 +532,97 @@ export function AiAgentConfigModal({
                           </option>
                         ))}
                       </select>
+                    </div>
+                  </div>
+
+                  {/* Omitir chats con etiquetas */}
+                  <div className="pt-2 border-t border-slate-200/70 space-y-2">
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700">
+                        Omitir chats con etiquetas
+                      </label>
+                      <p className="text-[11px] text-slate-500">
+                        La IA no responderá automáticamente en chats que tengan alguna de estas etiquetas.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {Array.from(
+                        new Set([...PRESET_IGNORED_LABELS, ...(config.ignoredLabels || [])])
+                      ).map((lbl) => {
+                        const active = (config.ignoredLabels || []).some(
+                          (x) => x.toLowerCase() === lbl.toLowerCase()
+                        )
+                        return (
+                          <button
+                            key={lbl}
+                            type="button"
+                            onClick={() =>
+                              setConfig((prev) => {
+                                const current = prev.ignoredLabels || []
+                                const exists = current.some(
+                                  (x) => x.toLowerCase() === lbl.toLowerCase()
+                                )
+                                return {
+                                  ...prev,
+                                  ignoredLabels: exists
+                                    ? current.filter((x) => x.toLowerCase() !== lbl.toLowerCase())
+                                    : [...current, lbl],
+                                }
+                              })
+                            }
+                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-bold transition-all cursor-pointer ${
+                              active
+                                ? 'bg-violet-100 text-violet-800 border-violet-300'
+                                : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                            }`}
+                          >
+                            <i className={`bi ${active ? 'bi-check2' : 'bi-tag'} text-[10px]`}></i>
+                            <span>{lbl}</span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                    <div className="flex items-center gap-1.5 max-w-xs">
+                      <input
+                        type="text"
+                        value={customIgnoredLabel}
+                        onChange={(e) => setCustomIgnoredLabel(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && customIgnoredLabel.trim()) {
+                            e.preventDefault()
+                            const clean = customIgnoredLabel.trim().slice(0, 40)
+                            setConfig((prev) => {
+                              const current = prev.ignoredLabels || []
+                              if (current.some((x) => x.toLowerCase() === clean.toLowerCase())) {
+                                return prev
+                              }
+                              return { ...prev, ignoredLabels: [...current, clean] }
+                            })
+                            setCustomIgnoredLabel('')
+                          }
+                        }}
+                        placeholder="Agregar otra etiqueta..."
+                        className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-violet-500/30 focus:border-violet-400"
+                      />
+                      <button
+                        type="button"
+                        disabled={!customIgnoredLabel.trim()}
+                        onClick={() => {
+                          const clean = customIgnoredLabel.trim().slice(0, 40)
+                          if (!clean) return
+                          setConfig((prev) => {
+                            const current = prev.ignoredLabels || []
+                            if (current.some((x) => x.toLowerCase() === clean.toLowerCase())) {
+                              return prev
+                            }
+                            return { ...prev, ignoredLabels: [...current, clean] }
+                          })
+                          setCustomIgnoredLabel('')
+                        }}
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-900 disabled:opacity-40 text-white text-xs font-bold cursor-pointer"
+                      >
+                        Agregar
+                      </button>
                     </div>
                   </div>
                 </div>

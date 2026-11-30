@@ -1,7 +1,7 @@
 'use client'
 
 import React, { useEffect, useMemo, useState } from 'react'
-import { collection, limit, onSnapshot, orderBy, query, where } from 'firebase/firestore'
+import { collection, doc, limit, onSnapshot, orderBy, query, updateDoc, where } from 'firebase/firestore'
 import { db } from '@/lib/firebase'
 import { formatWhatsAppMessageText } from '@/lib/whatsapp-format'
 import type { CheckoutSession } from '@/components/LiveCheckoutsPanel'
@@ -107,6 +107,7 @@ export interface PendingWhatsAppConversation {
   reopenedAtMillis?: number | null
   /** Preorden en curso (íconos completados) persistida hasta confirmar o archivar */
   preorderState?: Partial<import('@/hooks/usePersistedPreorderState').PersistedPreorderState> | null
+  labels?: string[]
 }
 
 interface WhatsAppPendingModalProps {
@@ -133,6 +134,18 @@ interface WhatsAppPendingModalProps {
   onRemoveConversation: (docId: string) => void
   onClearAll: () => void
   onInspectOrder?: (orderId: string, orderObj?: any) => void
+}
+
+const PRESET_HISTORY_LABELS = ['Delivery', 'Proveedor', 'Personal', 'VIP', 'Pendiente'] as const
+
+function getHistoryLabelBadgeClass(label: string): string {
+  const key = label.trim().toLowerCase()
+  if (key === 'delivery') return 'bg-sky-50 text-sky-700 border-sky-200'
+  if (key === 'proveedor') return 'bg-violet-50 text-violet-700 border-violet-200'
+  if (key === 'personal') return 'bg-slate-100 text-slate-700 border-slate-200'
+  if (key === 'vip') return 'bg-amber-50 text-amber-800 border-amber-200'
+  if (key === 'pendiente') return 'bg-rose-50 text-rose-700 border-rose-200'
+  return 'bg-indigo-50 text-indigo-700 border-indigo-200'
 }
 
 function formatEcuadorPhoneDisplay(raw: string): string {
@@ -217,29 +230,6 @@ function getPreviewMessages(conv: PendingWhatsAppConversation): Array<{ text: st
   return []
 }
 
-function getOrderStatusBadge(status?: string): { label: string; className: string } {
-  switch (status) {
-    case 'borrador':
-      return { label: 'Borrador', className: 'bg-orange-50 text-orange-700 border-orange-200' }
-    case 'pending':
-      return { label: 'Pendiente', className: 'bg-amber-50 text-amber-700 border-amber-200' }
-    case 'confirmed':
-      return { label: 'Confirmado', className: 'bg-blue-50 text-blue-700 border-blue-200' }
-    case 'preparing':
-      return { label: 'Preparando', className: 'bg-purple-50 text-purple-700 border-purple-200' }
-    case 'ready':
-      return { label: 'Listo', className: 'bg-emerald-50 text-emerald-700 border-emerald-200' }
-    case 'on_way':
-      return { label: 'En camino', className: 'bg-indigo-50 text-indigo-700 border-indigo-200' }
-    case 'delivered':
-      return { label: 'Entregado', className: 'bg-slate-100 text-slate-700 border-slate-200' }
-    case 'cancelled':
-      return { label: 'Cancelado', className: 'bg-red-50 text-red-700 border-red-200' }
-    default:
-      return { label: 'Confirmado', className: 'bg-emerald-50 text-emerald-700 border-emerald-200' }
-  }
-}
-
 export default function WhatsAppPendingModal({
   isOpen,
   businessId,
@@ -260,6 +250,30 @@ export default function WhatsAppPendingModal({
   const [activeSection, setActiveSection] = useState<'archived' | 'excluded'>('archived')
   const [searchQuery, setSearchQuery] = useState('')
   const [openMenuDocId, setOpenMenuDocId] = useState<string | null>(null)
+  const [labelPickerDocId, setLabelPickerDocId] = useState<string | null>(null)
+  const [customLabelByDocId, setCustomLabelByDocId] = useState<Record<string, string>>({})
+  const [localLabelsByDocId, setLocalLabelsByDocId] = useState<Record<string, string[]>>({})
+
+  const handleToggleHistoryLabel = async (conv: PendingWhatsAppConversation, rawLabel: string) => {
+    const clean = rawLabel.trim().slice(0, 40)
+    if (!clean) return
+    const docKey = conv.docId || conv.id
+    const current = localLabelsByDocId[docKey] ?? (Array.isArray(conv.labels) ? conv.labels : [])
+    const exists = current.some((l) => l.toLowerCase() === clean.toLowerCase())
+    const nextLabels = exists
+      ? current.filter((l) => l.toLowerCase() !== clean.toLowerCase())
+      : [...current, clean]
+    setLocalLabelsByDocId((prev) => ({ ...prev, [docKey]: nextLabels }))
+    if (businessId && conv.docId) {
+      try {
+        await updateDoc(doc(db, 'businesses', businessId, 'whatsappPending', conv.docId), {
+          labels: nextLabels,
+        })
+      } catch (err) {
+        console.error('[WhatsAppPendingModal] Error guardando etiquetas:', err)
+      }
+    }
+  }
   const [expandedOrderDocIds, setExpandedOrderDocIds] = useState<Record<string, boolean>>({})
   const [historyCheckouts, setHistoryCheckouts] = useState<CheckoutSession[]>([])
 
@@ -464,23 +478,6 @@ export default function WhatsAppPendingModal({
             >
               Archivados
             </button>
-            <button
-              type="button"
-              style={{ minHeight: 0 }}
-              onClick={() => setActiveSection('excluded')}
-              className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-colors inline-flex items-center gap-1.5 cursor-pointer ${
-                activeSection === 'excluded'
-                  ? 'bg-white text-slate-900 shadow-2xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <span>Excluidos</span>
-              {excludedContacts.length > 0 && (
-                <span className="bg-red-100 text-red-700 text-[10px] font-black px-1.5 py-0.2 rounded-full">
-                  {excludedContacts.length}
-                </span>
-              )}
-            </button>
           </div>
         </div>
       </div>
@@ -682,35 +679,145 @@ export default function WhatsAppPendingModal({
                         }
                       }}
                     >
-                      {/* Top row: Name + status badge + time */}
+                      {/* Top row: Name + labels + time + 3-dots menu */}
                       <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 min-w-0 flex-1 flex-wrap">
                           <i className="bi bi-whatsapp text-green-600 text-sm shrink-0"></i>
                           <span className="font-bold text-sm text-gray-900 truncate">
                             {displayName}
                           </span>
-                          {activeOrder ? (() => {
-                            const badge = getOrderStatusBadge(activeOrder.status)
-                            return (
-                              <span className={`shrink-0 inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded-full border ${badge.className}`}>
-                                {badge.label}
-                              </span>
-                            )
-                          })() : conv.status === 'confirmed' || conv.confirmedOrderId ? (
-                            <span className="shrink-0 inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
-                              Confirmado
+                          {(localLabelsByDocId[docKey] ?? (Array.isArray(conv.labels) ? conv.labels : [])).map((lbl) => (
+                            <span
+                              key={lbl}
+                              className={`shrink-0 inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded-full border leading-none ${getHistoryLabelBadgeClass(lbl)}`}
+                            >
+                              <i className="bi bi-tag-fill text-[8px]"></i>
+                              <span>{lbl}</span>
                             </span>
-                          ) : (
-                            <span className="shrink-0 inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200">
-                              Archivado
+                          ))}
+                        </div>
+                        <div className="shrink-0 flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                          {timeLabel && (
+                            <span className="text-[11px] font-medium text-gray-400 shrink-0">
+                              {timeLabel}
                             </span>
                           )}
+                          <div className="relative">
+                            <button
+                              type="button"
+                              style={{ minHeight: 0, minWidth: 0 }}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setOpenMenuDocId(isMenuOpen ? null : docKey)
+                                if (isMenuOpen) setLabelPickerDocId(null)
+                              }}
+                              className="w-6 h-6 min-h-0 min-w-0 p-0 inline-flex items-center justify-center rounded-full text-gray-400 hover:text-gray-700 hover:bg-gray-100 transition-colors cursor-pointer"
+                              title="Más opciones"
+                              aria-label="Más opciones"
+                            >
+                              <i className="bi bi-three-dots-vertical text-xs"></i>
+                            </button>
+
+                            {isMenuOpen && (() => {
+                              const convLabels =
+                                localLabelsByDocId[docKey] ?? (Array.isArray(conv.labels) ? conv.labels : [])
+                              const allChoices = Array.from(new Set([...PRESET_HISTORY_LABELS, ...convLabels]))
+                              const isPickerOpen = labelPickerDocId === docKey
+                              const customInputVal = customLabelByDocId[docKey] || ''
+                              return (
+                                <div
+                                  className="absolute right-0 mt-1 w-52 bg-white rounded-xl shadow-xl border border-slate-200 p-1.5 z-30 text-left"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <button
+                                    type="button"
+                                    style={{ minHeight: 0 }}
+                                    onClick={() => setLabelPickerDocId(isPickerOpen ? null : docKey)}
+                                    className="w-full px-2.5 py-1.5 rounded-lg text-left hover:bg-slate-50 flex items-center justify-between gap-2 text-xs font-semibold text-slate-700 transition-colors cursor-pointer"
+                                  >
+                                    <span className="inline-flex items-center gap-2">
+                                      <i className="bi bi-tag text-slate-500 text-xs"></i>
+                                      <span>Añadir etiqueta</span>
+                                    </span>
+                                    <i className={`bi bi-chevron-${isPickerOpen ? 'up' : 'down'} text-[10px] text-slate-400`}></i>
+                                  </button>
+
+                                  {isPickerOpen && (
+                                    <div className="my-1 py-1.5 border-y border-slate-100 space-y-1.5 px-1">
+                                      <div className="flex flex-wrap gap-1">
+                                        {allChoices.map((lbl) => {
+                                          const active = convLabels.some((x) => x.toLowerCase() === lbl.toLowerCase())
+                                          return (
+                                            <button
+                                              key={lbl}
+                                              type="button"
+                                              style={{ minHeight: 0 }}
+                                              onClick={() => void handleToggleHistoryLabel(conv, lbl)}
+                                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold transition-all cursor-pointer ${
+                                                active
+                                                  ? `${getHistoryLabelBadgeClass(lbl)} ring-1 ring-current/30`
+                                                  : 'bg-white text-slate-500 border-slate-200 hover:bg-slate-50'
+                                              }`}
+                                            >
+                                              {active && <i className="bi bi-check2 text-[10px]"></i>}
+                                              <span>{lbl}</span>
+                                            </button>
+                                          )
+                                        })}
+                                      </div>
+                                      <div className="flex items-center gap-1">
+                                        <input
+                                          type="text"
+                                          value={customInputVal}
+                                          onChange={(e) =>
+                                            setCustomLabelByDocId((prev) => ({ ...prev, [docKey]: e.target.value }))
+                                          }
+                                          onKeyDown={(e) => {
+                                            if (e.key === 'Enter' && customInputVal.trim()) {
+                                              e.preventDefault()
+                                              void handleToggleHistoryLabel(conv, customInputVal)
+                                              setCustomLabelByDocId((prev) => ({ ...prev, [docKey]: '' }))
+                                            }
+                                          }}
+                                          placeholder="Nueva etiqueta..."
+                                          className="flex-1 min-w-0 h-7 px-2 text-[11px] text-slate-800 bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:ring-1 focus:ring-blue-400"
+                                        />
+                                        <button
+                                          type="button"
+                                          style={{ minHeight: 0, minWidth: 0 }}
+                                          disabled={!customInputVal.trim()}
+                                          onClick={() => {
+                                            if (!customInputVal.trim()) return
+                                            void handleToggleHistoryLabel(conv, customInputVal)
+                                            setCustomLabelByDocId((prev) => ({ ...prev, [docKey]: '' }))
+                                          }}
+                                          className="w-7 h-7 shrink-0 rounded-md bg-slate-800 hover:bg-slate-900 disabled:opacity-40 text-white inline-flex items-center justify-center cursor-pointer"
+                                          title="Agregar etiqueta"
+                                        >
+                                          <i className="bi bi-plus text-sm"></i>
+                                        </button>
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  <button
+                                    type="button"
+                                    style={{ minHeight: 0 }}
+                                    onClick={() => {
+                                      setOpenMenuDocId(null)
+                                      setLabelPickerDocId(null)
+                                      onRemoveConversation(conv.docId)
+                                    }}
+                                    className="w-full px-2.5 py-1.5 rounded-lg text-left hover:bg-slate-50 flex items-center gap-2 text-xs font-semibold text-slate-700 transition-colors cursor-pointer"
+                                  >
+                                    <i className="bi bi-trash3 text-slate-500 text-xs"></i>
+                                    <span>Eliminar del historial</span>
+                                  </button>
+                                </div>
+                              )
+                            })()}
+                          </div>
                         </div>
-                        {timeLabel && (
-                          <span className="text-[11px] font-medium text-gray-400 shrink-0">
-                            {timeLabel}
-                          </span>
-                        )}
                       </div>
 
                       {/* Second row: Last messages + action buttons */}
@@ -782,56 +889,6 @@ export default function WhatsAppPendingModal({
                               </span>
                             </button>
                           )}
-
-                          <div className="relative">
-                            <button
-                              type="button"
-                              style={{ minHeight: 0, minWidth: 0 }}
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                setOpenMenuDocId(isMenuOpen ? null : docKey)
-                              }}
-                              className="w-8 h-8 min-h-0 min-w-0 p-0 inline-flex items-center justify-center rounded-full text-gray-400 hover:text-gray-700 hover:bg-gray-100 transition-colors cursor-pointer"
-                              title="Más opciones"
-                              aria-label="Más opciones"
-                            >
-                              <i className="bi bi-three-dots-vertical text-xs"></i>
-                            </button>
-
-                            {isMenuOpen && (
-                              <div
-                                className="absolute right-0 mt-1 w-48 bg-white rounded-xl shadow-xl border border-slate-200 py-1 z-30"
-                                onClick={(e) => e.stopPropagation()}
-                              >
-                                {onExcludeConversation && (
-                                  <button
-                                    type="button"
-                                    style={{ minHeight: 0 }}
-                                    onClick={() => {
-                                      setOpenMenuDocId(null)
-                                      onExcludeConversation(conv)
-                                    }}
-                                    className="w-full px-3 py-2 text-left hover:bg-red-50 flex items-center gap-2 text-xs font-bold text-red-600 transition-colors"
-                                  >
-                                    <i className="bi bi-slash-circle text-xs"></i>
-                                    <span>Excluir número</span>
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  style={{ minHeight: 0 }}
-                                  onClick={() => {
-                                    setOpenMenuDocId(null)
-                                    onRemoveConversation(conv.docId)
-                                  }}
-                                  className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2 text-xs font-semibold text-slate-700 transition-colors"
-                                >
-                                  <i className="bi bi-trash3 text-slate-500 text-xs"></i>
-                                  <span>Eliminar del historial</span>
-                                </button>
-                              </div>
-                            )}
-                          </div>
                         </div>
                       </div>
                     </div>

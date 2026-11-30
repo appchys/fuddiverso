@@ -2173,7 +2173,11 @@ export default function TodayOrdersPage() {
                     closedAtMillis: status === 'closed' ? closedAtMillis : null,
                     resolvedAtMillis: typeof data.resolvedAtMillis === 'number' ? data.resolvedAtMillis : null,
                     reopenedAtMillis,
-                    preorderState: data.preorderState && typeof data.preorderState === 'object' ? data.preorderState : null
+                    preorderState: data.preorderState && typeof data.preorderState === 'object' ? data.preorderState : null,
+                    labels: Array.isArray(data.labels)
+                        ? data.labels.filter((l: any) => typeof l === 'string' && l.trim()).map((l: string) => l.trim())
+                        : [],
+                    aiPaused: Boolean(data.aiPaused)
                 }
             })
 
@@ -3441,7 +3445,7 @@ export default function TodayOrdersPage() {
                             businessId={business?.id}
                             conversations={whatsappPendingConversations}
                             excludedContacts={whatsappExcludedContacts}
-                            orders={[...todayOrders, ...orders, ...historicalOrders]}
+                            orders={[...todayOrders, ...orders, ...allUpcomingOrders, ...historicalOrders]}
                             onClose={() => setWhatsappModalOpen(false)}
                             onOpenChatView={(conv, initialTab, resolvedProfile, activeOrder) => {
                                 setActiveWhatsAppChatView({
@@ -3499,11 +3503,13 @@ export default function TodayOrdersPage() {
                             businessId={businessId}
                             business={business}
                             orders={todayOrders}
-                            activeOrders={[...orders, ...historicalOrders]}
+                            activeOrders={[...orders, ...allUpcomingOrders, ...historicalOrders]}
                             products={products}
                             onCountChange={setCheckoutCount}
                             onOpenManualOrder={handleOpenManualOrderFromCheckout}
                             onInspectOrder={handleEditOrder}
+                            onAssignDelivery={handleDeliveryStatusClick}
+                            onPrintOrder={handlePrint}
                             renderOrderCard={(order) => (
                                 <WhatsAppOrderNoticeCard
                                     key={order.id}
@@ -3535,6 +3541,7 @@ export default function TodayOrdersPage() {
                                 setManualOrderSidebarOpen(true)
                             }}
                             onCloseWhatsAppConversation={handleCloseWhatsAppConversation}
+                            onExcludeWhatsAppConversation={handleExcludeWhatsAppConversation}
                         />
                     ) : activeTab === 'admins' || (activeTab === 'profile' && profileSubTab === 'admins') ? (
                         <div className="p-4 sm:p-6">
@@ -3871,11 +3878,13 @@ export default function TodayOrdersPage() {
                                                             businessId={businessId}
                                                             business={business}
                                                             orders={todayOrders}
-                                                            activeOrders={[...orders, ...historicalOrders]}
+                                                            activeOrders={[...orders, ...allUpcomingOrders, ...historicalOrders]}
                                                             products={products}
                                                             onCountChange={setCheckoutCount}
                                                             onOpenManualOrder={handleOpenManualOrderFromCheckout}
                                                             onInspectOrder={handleEditOrder}
+                            onAssignDelivery={handleDeliveryStatusClick}
+                            onPrintOrder={handlePrint}
                                                             renderOrderCard={(order) => (
                                                                 <WhatsAppOrderNoticeCard
                                                                     key={order.id}
@@ -3907,6 +3916,7 @@ export default function TodayOrdersPage() {
                                                                 setManualOrderSidebarOpen(true)
                                                             }}
                                                             onCloseWhatsAppConversation={handleCloseWhatsAppConversation}
+                            onExcludeWhatsAppConversation={handleExcludeWhatsAppConversation}
                                                         />
                                                         )}
                                                     </div>
