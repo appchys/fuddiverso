@@ -146,6 +146,36 @@ interface CachedBusinessPhoneIndex {
 let cachedBusinessPhoneIndex: CachedBusinessPhoneIndex | null = null
 const BUSINESS_PHONE_INDEX_TTL_MS = 2 * 60 * 1000
 
+let cachedDeliveryNames: { fetchedAt: number; byId: Map<string, string> } | null = null
+const DELIVERY_NAMES_TTL_MS = 5 * 60 * 1000
+
+async function getDeliveryNamesMap(): Promise<Map<string, string>> {
+  if (
+    cachedDeliveryNames &&
+    Date.now() - cachedDeliveryNames.fetchedAt < DELIVERY_NAMES_TTL_MS
+  ) {
+    return cachedDeliveryNames.byId
+  }
+
+  const db = ensureAdminDb()
+  if (!db) return new Map()
+
+  try {
+    const snap = await db.collection('deliveries').get()
+    const byId = new Map<string, string>()
+    for (const docSnap of snap.docs) {
+      const data = docSnap.data() || {}
+      const name = String(data.nombres || data.name || '').trim()
+      if (name) byId.set(docSnap.id, name)
+    }
+    cachedDeliveryNames = { fetchedAt: Date.now(), byId }
+    return byId
+  } catch (err) {
+    console.warn('[Store Assistant] Error leyendo repartidores:', err)
+    return new Map()
+  }
+}
+
 async function findBusinessesByAuthorizedPhone(senderPhone: string): Promise<MatchedBusiness[]> {
   const targetKey = phoneMatchKey(senderPhone)
   if (!targetKey || targetKey.length < 9) return []
@@ -331,6 +361,130 @@ function formatMoney(n: number): string {
   return `$${(Number.isFinite(n) ? n : 0).toFixed(2)}`
 }
 
+/** Mismo formato de CierreSidebarView: entero si es exacto (20), 2 decimales si tiene fracción (3.75) */
+function formatClosureMoney(val: number): string {
+  const absVal = Math.abs(Number.isFinite(val) ? val : 0)
+  if (Number.isInteger(absVal) || Math.abs(absVal - Math.round(absVal)) < 0.0001) {
+    return Math.round(absVal).toString()
+  }
+  return absVal.toFixed(2)
+}
+
+/** Misma lógica que getEffectiveOrderTotal en CierreSidebarView.tsx */
+function getEffectiveOrderTotal(data: Record<string, any>): number {
+  const subtotal = Number(data?.subtotal ?? 0)
+  const deliveryFee = Number(data?.delivery?.deliveryCost ?? 0)
+  const creditUsed = Number(data?.creditUsed ?? 0)
+  const total = Number(data?.total ?? 0)
+  const grossTotal = subtotal + deliveryFee
+
+  if (creditUsed > 0 && Math.abs(total - grossTotal) < 0.02) {
+    return Math.max(0, total - creditUsed)
+  }
+  return Number.isFinite(total) ? total : 0
+}
+
+interface DeliveryClosureOrder {
+  id: string
+  dateKey: string
+  driverId: string
+  driverName: string
+  customerName: string
+  paymentMethod: string
+  effectiveTotal: number
+  rawTotal: number
+  cashAmount: number
+  transferAmount: number
+  deliveryCost: number
+  isSettled: boolean
+}
+
+function formatDeliveryClosureBlock(
+  ordersForDay: DeliveryClosureOrder[],
+  onlyPendingIfAvailable = true
+): string[] {
+  if (ordersForDay.length === 0) return ['- Sin entregas por delivery en este período.']
+
+  const byDriver = new Map<string, { driverName: string; orders: DeliveryClosureOrder[] }>()
+  for (const o of ordersForDay) {
+    const existing = byDriver.get(o.driverId)
+    if (existing) {
+      existing.orders.push(o)
+    } else {
+      byDriver.set(o.driverId, { driverName: o.driverName, orders: [o] })
+    }
+  }
+
+  const drivers = Array.from(byDriver.values()).sort((a, b) => {
+    const aPend = a.orders.some((x) => !x.isSettled) ? 0 : 1
+    const bPend = b.orders.some((x) => !x.isSettled) ? 0 : 1
+    if (aPend !== bPend) return aPend - bPend
+    if (b.orders.length !== a.orders.length) return b.orders.length - a.orders.length
+    return a.driverName.localeCompare(b.driverName)
+  })
+
+  const out: string[] = []
+  for (const drv of drivers) {
+    const pendingList = drv.orders.filter((o) => !o.isSettled)
+    const isFullySettled = pendingList.length === 0
+    const activeList =
+      onlyPendingIfAvailable && !isFullySettled ? pendingList : drv.orders
+
+    let cashCollected = 0
+    let feeEarned = 0
+    for (const o of activeList) {
+      feeEarned += o.deliveryCost
+      if (o.paymentMethod === 'cash') {
+        cashCollected += o.effectiveTotal
+      } else if (o.paymentMethod === 'mixed') {
+        cashCollected += o.cashAmount
+      }
+    }
+
+    const difference = cashCollected - feeEarned
+    const count = activeList.length
+    const entregasLabel = count === 1 ? '1 entrega' : `${count} entregas`
+    const diffLabel =
+      cashCollected >= feeEarned ? '*Diferencia a entregar:*' : '*Diferencia a recibir:*'
+    const statusBadge = isFullySettled
+      ? 'Liquidado'
+      : `Pendiente (${pendingList.length}/${drv.orders.length})`
+
+    out.push(`*🛵 Repartidor: ${drv.driverName}* (${statusBadge})`)
+    out.push(`Valor cobrado en efectivo: $${formatClosureMoney(cashCollected)}`)
+    out.push(`Delivery (${entregasLabel}): $${formatClosureMoney(feeEarned)}`)
+    out.push(`${diffLabel} $${formatClosureMoney(difference)}`)
+
+    const cashOrders = activeList.filter(
+      (o) => o.paymentMethod === 'cash' || (o.paymentMethod === 'mixed' && o.cashAmount > 0)
+    )
+    if (cashOrders.length > 0) {
+      out.push('Efectivo')
+      for (const o of cashOrders) {
+        const amt = o.paymentMethod === 'mixed' ? o.cashAmount : o.rawTotal
+        out.push(`° ${o.customerName} $${formatClosureMoney(amt)}`)
+      }
+    }
+
+    const transferOrders = activeList.filter(
+      (o) =>
+        o.paymentMethod === 'transfer' ||
+        (o.paymentMethod === 'mixed' && o.transferAmount > 0)
+    )
+    if (transferOrders.length > 0) {
+      out.push('Transferencias')
+      for (const o of transferOrders) {
+        const amt = o.paymentMethod === 'mixed' ? o.transferAmount : o.rawTotal
+        out.push(`° ${o.customerName} $${formatClosureMoney(amt)}`)
+      }
+    }
+
+    out.push('')
+  }
+
+  return out
+}
+
 function summarizeOrderLine(order: {
   id: string
   dateKey: string
@@ -371,7 +525,10 @@ async function buildBusinessMetricsContext(
   const lastWeekEndKey = shiftDateKey(new Date(`${thisWeekStartKey}T12:00:00-05:00`), -1)
   const thisMonthPrefix = todayKey.slice(0, 7) // YYYY-MM
 
-  const snap = await db.collection('orders').where('businessId', '==', biz.id).get()
+  const [snap, deliveryNamesMap] = await Promise.all([
+    db.collection('orders').where('businessId', '==', biz.id).get(),
+    getDeliveryNamesMap(),
+  ])
 
   const todayBucket = createEmptyBucket()
   const yesterdayBucket = createEmptyBucket()
@@ -382,6 +539,8 @@ async function buildBusinessMetricsContext(
 
   const weekDailyTotals = new Map<string, { count: number; sales: number }>()
   const weekProductCounts = new Map<string, { qty: number; revenue: number }>()
+  const deliveryClosureByDate = new Map<string, DeliveryClosureOrder[]>()
+  const last14DaysKey = shiftDateKey(now, -14)
 
   type CompactOrder = {
     id: string
@@ -495,6 +654,44 @@ async function buildBusinessMetricsContext(
     if (isScheduled && status !== 'cancelled' && dateKey > tomorrowKey && dateKey <= next7DaysKey) {
       upcomingScheduledOrders.push(compact)
     }
+
+    // Recolectar órdenes de tipo delivery (no canceladas, hoy y días pasados recientes) para el Cierre por Delivery
+    if (
+      status !== 'cancelled' &&
+      deliveryType === 'delivery' &&
+      dateKey <= todayKey &&
+      dateKey >= last14DaysKey
+    ) {
+      const driverId = String(data.delivery?.assignedDelivery || 'unassigned').trim() || 'unassigned'
+      const driverName =
+        driverId === 'unassigned'
+          ? 'Sin Repartidor / Pendiente'
+          : String(
+              data.delivery?.assignedDeliveryData?.nombres ||
+                deliveryNamesMap.get(driverId) ||
+                `Repartidor ${driverId.slice(0, 6)}`
+            ).trim()
+      const deliveryCostNum = Number(data.delivery?.deliveryCost ?? 0)
+      const cashAmtNum = Number(data.payment?.cashAmount ?? 0)
+      const transferAmtNum = Number(data.payment?.transferAmount ?? 0)
+      const closureOrder: DeliveryClosureOrder = {
+        id: docSnap.id,
+        dateKey,
+        driverId,
+        driverName,
+        customerName,
+        paymentMethod,
+        effectiveTotal: getEffectiveOrderTotal(data),
+        rawTotal: total,
+        cashAmount: Number.isFinite(cashAmtNum) ? cashAmtNum : 0,
+        transferAmount: Number.isFinite(transferAmtNum) ? transferAmtNum : 0,
+        deliveryCost: Number.isFinite(deliveryCostNum) ? deliveryCostNum : 0,
+        isSettled: data.deliverySettlementStatus === 'settled',
+      }
+      const list = deliveryClosureByDate.get(dateKey) || []
+      list.push(closureOrder)
+      deliveryClosureByDate.set(dateKey, list)
+    }
   }
 
   todayOrders.sort((a, b) => a.sortKey.localeCompare(b.sortKey))
@@ -583,6 +780,33 @@ async function buildBusinessMetricsContext(
     lines.push(`[PRÓXIMOS AGENDADOS (próximos 7 días): ${upcomingScheduledOrders.length}]`)
     for (const o of upcomingScheduledOrders.slice(0, 10)) {
       lines.push(`- [${o.dateKey}] ${summarizeOrderLine(o).slice(2)}`)
+    }
+  }
+
+  // Secciones de Cierre por Delivery (misma lógica y formato que /pedidos > Cierre)
+  const todayDeliveryOrders = deliveryClosureByDate.get(todayKey) || []
+  lines.push('')
+  lines.push(`[CIERRE POR DELIVERY - HOY ${todayKey}]`)
+  lines.push(...formatDeliveryClosureBlock(todayDeliveryOrders, true))
+
+  const yesterdayDeliveryOrders = deliveryClosureByDate.get(yesterdayKey) || []
+  if (yesterdayDeliveryOrders.length > 0) {
+    lines.push(`[CIERRE POR DELIVERY - AYER ${yesterdayKey}]`)
+    lines.push(...formatDeliveryClosureBlock(yesterdayDeliveryOrders, true))
+  }
+
+  const pendingPastDates = Array.from(deliveryClosureByDate.entries())
+    .filter(([dKey, list]) => dKey < yesterdayKey && list.some((o) => !o.isSettled))
+    .sort(([a], [b]) => b.localeCompare(a))
+    .slice(0, 5)
+
+  if (pendingPastDates.length > 0) {
+    lines.push('[CIERRES POR DELIVERY PENDIENTES DE DÍAS ANTERIORES]')
+    for (const [dKey, list] of pendingPastDates) {
+      const d = new Date(`${dKey}T12:00:00-05:00`)
+      const dayLabel = DAY_NAMES_ES[toEcuadorDateParts(d).dayOfWeek]
+      lines.push(`📅 ${dayLabel} ${dKey}:`)
+      lines.push(...formatDeliveryClosureBlock(list, true))
     }
   }
 
@@ -683,6 +907,7 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     '- Usa EXCLUSIVAMENTE los datos reales de pedidos y ventas proporcionados abajo. NUNCA inventes números, pedidos, clientes ni montos.',
     '- Los pedidos en estado "Cancelado" NO se suman a las ventas totales; menciónalos aparte solo si es relevante o si el usuario pregunta.',
     '- Formatea tus respuestas para WhatsApp de forma clara y fácil de leer (usa *negritas*, viñetas cortas y emojis sobrios como 📦, 💰, 📅).',
+    '- Cuando la tienda te pida el *cierre*, *cierre de caja*, *cierre por delivery* o *reporte de repartidores* (de hoy, ayer, pendientes o de un repartidor específico), usa EXACTAMENTE el formato de Cierre por Delivery de los datos de abajo (conservando las líneas "Valor cobrado en efectivo: $X", "Delivery (N entregas): $X", "*Diferencia a entregar:*" o "*Diferencia a recibir:*", y las listas "Efectivo" y "Transferencias" con "° Cliente $X"). Si hay varios repartidores, sepáralos claramente con su nombre y estado (Pendiente / Liquidado).',
     '- No saludes repetidamente si ya hay mensajes recientes en la conversación.',
     '- Si el número está asociado a más de una tienda y la pregunta no especifica cuál, muestra el resumen separado por cada tienda.',
     '- Si te preguntan por datos fuera del rango disponible (por ejemplo ventas del año pasado, gastos o inventario detallado que no está en el contexto), indícalo amablemente y sugiérele revisar el panel en https://fuddi.shop/business/dashboard.',

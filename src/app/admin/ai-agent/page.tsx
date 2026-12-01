@@ -98,7 +98,7 @@ const DYNAMIC_CONTEXT_ITEMS = [
 const STORE_ASSISTANT_CAPABILITIES = [
   { icon: 'bi-bag-check', title: 'Pedidos de hoy y mañana', desc: 'Cantidad de pedidos válidos, cancelados, pendientes, en curso y agendados para mañana.' },
   { icon: 'bi-graph-up-arrow', title: 'Resumen de ventas', desc: 'Totales de hoy, ayer, esta semana (con desglose diario), semana pasada y este mes.' },
-  { icon: 'bi-cash-stack', title: 'Métodos de pago y top', desc: 'Desglose por efectivo, transferencia y mixto, ticket promedio y productos más pedidos.' },
+  { icon: 'bi-calculator', title: 'Cierre por Delivery', desc: 'Reporte por repartidor idéntico a /pedidos > Cierre: efectivo cobrado, tarifas, diferencia a entregar/recibir y desglose por cliente.' },
   { icon: 'bi-shield-check', title: 'Identificación automática', desc: 'Solo responde a teléfonos registrados en la tienda (whatsappNotificationPhones, whatsapp o phone).' },
 ]
 

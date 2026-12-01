@@ -324,6 +324,25 @@ export async function createOrderFromAiPreorder(params: {
 
   const businessSnap = await db.collection('businesses').doc(params.businessId).get()
   const business = businessSnap.data() || {}
+
+  // Validar que la modalidad de entrega y el método de pago estén habilitados en esta tienda
+  const pickupEnabled = Boolean(business.pickupSettings?.enabled)
+  const acceptsCash = business.paymentMethods?.cash !== false
+  const acceptsTransfer = business.paymentMethods?.transfer !== false
+  if (state.deliveryType === 'pickup' && !pickupEnabled) {
+    console.log(`[AI Agent] No se creó orden (tienda no acepta pickup) conv=${params.conversationId}`)
+    return null
+  }
+  if (
+    (state.paymentMethod === 'cash' && !acceptsCash) ||
+    (state.paymentMethod === 'transfer' && !acceptsTransfer) ||
+    (state.paymentMethod === 'mixed' && (!acceptsCash || !acceptsTransfer))
+  ) {
+    console.log(
+      `[AI Agent] No se creó orden (método de pago "${state.paymentMethod}" no aceptado por la tienda) conv=${params.conversationId}`
+    )
+    return null
+  }
   const customerId = String(params.customerClientId || conversation.fuddiClientId || '').trim()
   let customerName = String(
     params.customerName || conversation.fuddiClientName || conversation.effectiveName || 'Cliente'
@@ -1062,18 +1081,34 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
 
   // Retiro en local (pickup)
   if (bizData.pickupSettings?.enabled) {
-    lines.push('Retiro en local (pickup): Disponible (sin costo de envío)')
+    lines.push('Modalidades de entrega: Envío a domicilio (delivery) y Retiro en local / pickup (sin costo de envío)')
+  } else {
+    lines.push(
+      'Modalidades de entrega: SOLO envío a domicilio (delivery). Retiro en local (pickup): NO DISPONIBLE (esta tienda NO ofrece retiro en local; NO lo sugieras ni lo aceptes).'
+    )
   }
 
   // Métodos de pago y cuentas bancarias para transferencia
   const acceptsCash = bizData.paymentMethods?.cash !== false
   const acceptsTransfer = bizData.paymentMethods?.transfer !== false
   const methods: string[] = []
+  const disallowedMethods: string[] = []
   if (acceptsCash) methods.push('Efectivo')
+  else disallowedMethods.push('Efectivo')
   if (acceptsTransfer) methods.push('Transferencia bancaria')
-  if (acceptsCash && acceptsTransfer) methods.push('Pago mixto (parte en efectivo y parte por transferencia)')
+  else disallowedMethods.push('Transferencia bancaria')
+  if (acceptsCash && acceptsTransfer) {
+    methods.push('Pago mixto (parte en efectivo y parte por transferencia)')
+  } else {
+    disallowedMethods.push('Pago mixto')
+  }
   if (methods.length > 0) {
     lines.push(`Métodos de pago aceptados: ${methods.join(', ')}`)
+  }
+  if (disallowedMethods.length > 0) {
+    lines.push(
+      `Métodos de pago NO aceptados en esta tienda (PROHIBIDO ofrecer o aceptar): ${disallowedMethods.join(', ')}`
+    )
   }
 
   if (acceptsTransfer) {
@@ -1088,27 +1123,69 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
       accountsToShow = FUDDI_DEFAULT_BANK_ACCOUNTS
     }
 
-    if (accountsToShow.length > 0) {
+    const validAccounts = accountsToShow
+      .map((acc) => ({
+        bank: String(acc.bankName || 'Banco').trim(),
+        type: String(acc.accountType || 'Ahorros').trim(),
+        num: String(acc.accountNumber || '').trim(),
+        holder: String(acc.accountHolder || '').trim(),
+        idNum: String(acc.idNumber || '').trim(),
+        email: String(acc.email || '').trim(),
+        notes: String(acc.notes || '').trim(),
+      }))
+      .filter((a) => Boolean(a.num))
+
+    if (validAccounts.length > 0) {
       lines.push('')
-      lines.push('Cuentas bancarias para transferencia:')
-      for (const acc of accountsToShow) {
-        const bank = String(acc.bankName || 'Banco').trim()
-        const type = String(acc.accountType || 'Ahorros').trim()
-        const num = String(acc.accountNumber || '').trim()
-        const holder = String(acc.accountHolder || '').trim()
-        const idNum = String(acc.idNumber || '').trim()
-        const email = String(acc.email || '').trim()
-        const notes = String(acc.notes || '').trim()
-        if (!num) continue
-        const details = [
-          `${bank} (${type})`,
-          `Nro: ${num}`,
-          holder ? `Titular: ${holder}` : '',
-          idNum ? `C.I./RUC: ${idNum}` : '',
-          email ? `Correo: ${email}` : '',
-          notes ? `Nota: ${notes}` : '',
-        ].filter(Boolean)
-        lines.push(`- ${details.join(' | ')}`)
+      lines.push('Cuentas bancarias para transferencia (ya agrupadas en formato listo para WhatsApp; respeta este formato sin repetir titular/cédula/tipo):')
+
+      // Agrupar cuentas que comparten titular, cédula/RUC, correo y tipo de cuenta
+      const groups = new Map<
+        string,
+        {
+          type: string
+          holder: string
+          idNum: string
+          email: string
+          items: Array<{ bank: string; num: string; notes: string }>
+        }
+      >()
+
+      for (const acc of validAccounts) {
+        const key = `${acc.type.toLowerCase()}|${acc.holder.toLowerCase()}|${acc.idNum.toLowerCase()}|${acc.email.toLowerCase()}`
+        const group = groups.get(key) || {
+          type: acc.type,
+          holder: acc.holder,
+          idNum: acc.idNum,
+          email: acc.email,
+          items: [],
+        }
+        group.items.push({ bank: acc.bank, num: acc.num, notes: acc.notes })
+        groups.set(key, group)
+      }
+
+      for (const group of groups.values()) {
+        if (group.items.length > 1) {
+          const typeTitle = group.type.toLowerCase().includes('ahorro')
+            ? '*Cuentas de Ahorros*'
+            : group.type.toLowerCase().includes('corriente')
+            ? '*Cuentas Corrientes*'
+            : `*Cuentas (${group.type})*`
+          lines.push(typeTitle)
+          if (group.holder) lines.push(`Titular: ${group.holder}`)
+          if (group.idNum) lines.push(`C.I./RUC: ${group.idNum}`)
+          if (group.email) lines.push(`Correo: ${group.email}`)
+          for (const item of group.items) {
+            lines.push(`• *${item.bank}:* ${item.num}${item.notes ? ` (${item.notes})` : ''}`)
+          }
+        } else {
+          const item = group.items[0]
+          lines.push(`• *${item.bank}* (${group.type}): ${item.num}`)
+          if (group.holder) lines.push(`  Titular: ${group.holder}`)
+          if (group.idNum) lines.push(`  C.I./RUC: ${group.idNum}`)
+          if (group.email) lines.push(`  Correo: ${group.email}`)
+          if (item.notes) lines.push(`  Nota: ${item.notes}`)
+        }
       }
     }
   }
@@ -1840,10 +1917,12 @@ function buildSystemPrompt(params: {
     '- EVITA clichés robóticos repetitivos como "¡Claro que sí!", "Con gusto te ayudamos", "¡Qué gusto saludarte!", "Estoy aquí para ayudarte" o "Por supuesto, con mucho gusto".',
     '- NO repitas el nombre del cliente en cada mensaje. Si ya lo saludaste o ya están conversando, omite su nombre y sigue la charla natural.',
     '- Usa horas naturales en formato 12h (ej. "1:30 pm", "8 pm") en vez de formato 24h ("13:30"). Mantén el mensaje compacto (1 a 3 líneas cortas) sin abusar de dobles saltos de línea ni signos de exclamación.',
+    '- FORMATO WHATSAPP Y CUENTAS BANCARIAS (OBLIGATORIO): Para negritas usa SIEMPRE un solo asterisco (*texto*), NUNCA doble asterisco (**texto**) ni títulos con "#". Cuando envíes cuentas bancarias, agrupa los datos repetitivos (tipo de cuenta, titular y cédula/RUC una sola vez) y lista debajo cada banco con su número en formato compacto, sin repetir titular ni cédula en cada cuenta.',
     '- Lee el contexto completo de la conversación antes de responder (incluyendo si el cliente mandó varios mensajes cortos seguidos) y responde a todo de una sola vez con sentido común.',
     '- MUY IMPORTANTE cuando la tienda esté CERRADA: si el cliente pide algo sin decir explícitamente que lo quiere para el próximo día de apertura (por ejemplo escribe "me puede enviar 20 mini a..." como si fuera para ahorita), NUNCA asumas que lo quiere agendar ni le preguntes directo "¿a qué hora lo quieres el lunes?". Primero aclárale de forma breve y amable que ahorita no hay atención y cuándo abren de nuevo, y pregúntale si le gustaría dejarlo agendado para ese día. Solo pide hora y arma el pedido agendado DESPUÉS de que el cliente confirme que sí lo quiere para esa fecha.',
     '- PEDIDOS YA AGENDADOS Y CIERRE MANUAL: Si el cliente aparece con una orden activa o agendada en curso y la tienda está cerrada (especialmente por cierre manual), tranquilízalo confirmándole que su pedido ya programado SÍ sigue en pie y se le entregará según lo acordado. Y si la tienda está cerrada manualmente, NUNCA le digas "hoy cerramos a las ..." citando el horario habitual como si siguieran abiertos.',
-    '- TOTAL A PAGAR Y ENVÍO (OBLIGATORIO): NUNCA le des el total a cancelar ni le envíes los datos de cuentas bancarias para transferencia ANTES de conocer la dirección/zona de entrega y calcular el valor del envío (salvo que el pedido sea para retirar en tienda/pickup). Primero define el producto, la dirección/zona y calcula el envío según las zonas de cobertura; SOLO cuando ya tengas el total final completo (productos + envío) indícale el monto total a cancelar y, si paga por transferencia, envíale las cuentas bancarias para que realice un solo pago. Si todavía no tienes el costo de envío de una ubicación nueva, NO le pidas transferir solo el valor de los productos; dile que en un momentito le confirmas el envío para darle el total exacto.',
+    '- TOTAL A PAGAR Y ENVÍO (OBLIGATORIO): NUNCA le des el total a cancelar ni le envíes los datos de cuentas bancarias para transferencia ANTES de conocer la dirección/zona de entrega y calcular el valor del envío (salvo que el pedido sea para retirar en tienda/pickup y la tienda tenga pickup habilitado). Primero define el producto, la dirección/zona y calcula el envío según las zonas de cobertura; SOLO cuando ya tengas el total final completo (productos + envío) indícale el monto total a cancelar y, si paga por transferencia, envíale las cuentas bancarias para que realice un solo pago. Si todavía no tienes el costo de envío de una ubicación nueva, NO le pidas transferir solo el valor de los productos; dile que en un momentito le confirmas el envío para darle el total exacto.',
+    '- ENTREGA Y MÉTODOS DE PAGO DE LA TIENDA (OBLIGATORIO): Respeta estrictamente las modalidades de entrega y métodos de pago configurados para esta tienda en el contexto. Si el retiro en local (pickup) figura como NO DISPONIBLE, NUNCA lo ofrezcas ni preguntes si desea retirar; trabaja únicamente con envío a domicilio (y si el cliente pregunta por retirar, indícale amablemente que por ahora solo realizan envíos a domicilio). Asimismo, ofrece y acepta ÚNICAMENTE los métodos de pago habilitados; NUNCA ofrezcas ni aceptes efectivo, transferencia ni pago mixto si figuran como NO aceptados.',
     '- STOCK Y DISPONIBILIDAD (OBLIGATORIO): Ofrece y recomienda ÚNICAMENTE productos, variantes y opciones de combos que figuren en el "Catálogo disponible". NUNCA ofrezcas, menciones como disponibles ni incluyas en un pedido productos u opciones que aparezcan en la lista de AGOTADOS / SIN STOCK (aunque el cliente o un mensaje anterior del chat los haya mencionado, o figuren en instrucciones generales). En productos tipo COMBO (como "Arma tu Mix"), lista y ofrece SOLO las opciones que aparecen con stock en el catálogo disponible. Si el cliente pregunta específicamente por un producto u opción agotada, avísale con naturalidad que por el momento está agotado y sugiérele alternativas que sí estén disponibles.',
     '- CLIENTES NUEVOS Y NOMBRE (OBLIGATORIO): Si el cliente aparece como NUEVO (no registrado en Fuddi), NUNCA asumas ni uses su apodo o nombre de perfil de WhatsApp/Instagram. Atiéndelo de forma natural sin llamarlo por nombre, y pregúntale su nombre recién cuando ya esté finalizando/confirmando su orden.',
     '- MENSAJES CITADOS: Si un mensaje del cliente incluye `[Citando mensaje anterior: "..."]`, significa que está señalando/respondiendo directamente a ese mensaje anterior (aunque solo haya escrito un punto ".", un emoji o una palabra corta). Interpreta su respuesta en función de ese mensaje citado.',
@@ -2638,6 +2717,9 @@ export async function generateAiChatReply(params: {
         : { cleanReply: result.text }
       const cleanedReply = parsedOut.cleanReply
         .replace(/^["']|["']$/g, '')
+        // Convertir negritas Markdown (**texto**) a formato nativo de WhatsApp (*texto*)
+        .replace(/\*\*([^*\n]+?)\*\*/g, '*$1*')
+        .replace(/^#{1,6}\s+/gm, '')
         .trim()
         .slice(0, MAX_REPLY_CHARS)
       if (!cleanedReply) continue
