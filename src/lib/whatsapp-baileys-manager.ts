@@ -629,7 +629,7 @@ async function extractRichMessageContent(
   }
 
   if (inner.contactsArrayMessage?.contacts?.length) {
-    const lines = inner.contactsArrayMessage.contacts.map((c) =>
+    const lines = inner.contactsArrayMessage.contacts.map((c: any) =>
       parseVcardSummary(c.displayName, c.vcard)
     )
     return { text: lines.join('\n'), locationLink: null, mediaType: 'contact' }
