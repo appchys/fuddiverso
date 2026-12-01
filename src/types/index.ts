@@ -332,6 +332,14 @@ export interface Customer {
   telegramChatId?: string
 }
 
+export type OrderRecipientType = 'receiver' | 'gift'
+
+export interface OrderRecipient {
+  type: OrderRecipientType // 'receiver' = "Recibe:", 'gift' = "Regalo para:"
+  name: string
+  phone?: string
+}
+
 export interface DeliveryInfo {
   type: 'delivery' | 'pickup'
   references?: string
@@ -456,6 +464,7 @@ export interface Order {
   businessSnapshot?: BusinessSnapshot | null // Snapshot de la tienda para evitar consultas a businesses
   rating?: OrderRatingSnapshot // Snapshot de la calificación del pedido
   customer: Customer
+  recipient?: OrderRecipient | null // Segundo contacto: quien recibe o destinatario de regalo
   items: CartItem[]
   delivery: DeliveryInfo
   timing: OrderTiming
@@ -469,6 +478,10 @@ export interface Order {
   deliveredAt?: Date | Timestamp // Fecha y hora cuando se marcó como entregado
   preparationTime?: number // Tiempo de preparación estimado en minutos para este pedido
   createdByAdmin?: boolean
+  // Identifica órdenes materializadas automáticamente por el agente conversacional.
+  // Se conserva createdByAdmin porque la orden se administra y cobra en la tienda.
+  createdByAgent?: boolean
+  orderSource?: 'manual' | 'checkout' | 'ai_agent'
   referralCode?: string // Código de referido si la orden vino de un link de recomendación
   notas?: string // Notas adicionales del pedido
   notaImageUrl?: string // Imagen adjunta a la nota del pedido

@@ -2017,7 +2017,11 @@ export async function createOrder(orderData: Omit<Order, 'id' | 'createdAt'>) {
           customerPhone: standardizedOrder.customer?.phone,
           customerId: (standardizedOrder.customer as any)?.id || (standardizedOrder as any).clientId,
           customerName: standardizedOrder.customer?.name,
-          orderSource: standardizedOrder.createdByAdmin ? 'manual' : 'checkout',
+          orderSource: standardizedOrder.createdByAgent
+            ? 'ai_agent'
+            : standardizedOrder.createdByAdmin
+              ? 'manual'
+              : 'checkout',
           orderTotal: typeof standardizedOrder.total === 'number' ? standardizedOrder.total : null,
           items: Array.isArray(standardizedOrder.items) ? standardizedOrder.items : []
         })
@@ -2055,7 +2059,7 @@ export async function confirmWhatsAppConversationsForOrder(params: {
   customerPhone?: string | null
   customerId?: string | null
   customerName?: string | null
-  orderSource?: 'manual' | 'checkout'
+  orderSource?: 'manual' | 'checkout' | 'ai_agent'
   orderTotal?: number | null
   items?: any[]
   explicitDocId?: string | null

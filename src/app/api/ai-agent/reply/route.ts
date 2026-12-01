@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { ensureAdminAuth, ensureAdminDb } from '@/lib/firebase-admin'
-import { generateAiChatReply, type ChatHistoryEntry } from '@/lib/ai-chat-agent'
+import { createOrderFromAiPreorder, generateAiChatReply, type ChatHistoryEntry } from '@/lib/ai-chat-agent'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -171,6 +171,20 @@ export async function POST(req: NextRequest) {
             { merge: true }
           )
           .catch(() => {})
+
+        // Cuando la IA ya reunió todos los datos, crear la orden sin requerir el check manual.
+        // La función valida integridad y evita duplicados por conversación.
+        if (result.preorderState) {
+          await createOrderFromAiPreorder({
+            businessId,
+            conversationId: docId,
+            channel,
+            preorderState: result.preorderState,
+            customerName: result.createdClient?.nombres || customerName,
+            customerPhone: result.createdClient?.celular || customerPhone,
+            customerClientId: result.createdClient?.id || customerClientId,
+          }).catch((err) => console.warn('[AI Agent] No se pudo crear orden automática:', err))
+        }
       }
     }
 

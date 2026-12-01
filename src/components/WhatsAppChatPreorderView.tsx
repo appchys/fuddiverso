@@ -3,7 +3,7 @@
 import React, { useState, useMemo, useRef, useEffect, useLayoutEffect, useCallback } from 'react'
 import { collection, doc, getDoc, updateDoc, addDoc, deleteDoc, onSnapshot, query, orderBy, Timestamp } from 'firebase/firestore'
 import { auth, db } from '@/lib/firebase'
-import type { Business, Product } from '@/types'
+import type { Business, OrderRecipient, Product } from '@/types'
 import type { PendingWhatsAppConversation } from '@/components/WhatsAppPendingModal'
 import { searchClientByPhone, getClientLocations, createClient, createClientLocation, createOrder, updateOrder, generateProductSlug, getDeliveryDetailsForLocation, type ClientLocation } from '@/lib/database'
 import { ClientLocationsModal } from '@/components/ClientLocationsModal'
@@ -185,6 +185,38 @@ function scoreProductSmartMatch(product: Product, rawQuery: string): number {
     totalScore += matchedWordTokens * 10
   }
   return totalScore
+}
+
+function parseSharedContactFromMessage(
+  text?: string,
+  mediaType?: string
+): { name: string; phone: string } | null {
+  const raw = String(text || '').trim()
+  if (!raw) return null
+  const isContactMsg = mediaType === 'contact' || raw.startsWith('👤')
+  if (!isContactMsg) return null
+
+  const firstLine = raw.split('\n')[0].replace(/^👤\s*/, '').trim()
+  const phoneMatch = raw.match(/(?:\+?593[\s\-]?\d{1,2}[\s\-]?\d{3}[\s\-]?\d{4}|09\d[\s\-]?\d{3}[\s\-]?\d{4}|\+?\d[\d\s\-().]{7,}\d)/)
+  const rawPhone = phoneMatch ? phoneMatch[0].replace(/[^\d+]/g, '') : ''
+  let normPhone = rawPhone.replace(/\D/g, '')
+  if (normPhone.startsWith('593') && normPhone.length >= 11) {
+    normPhone = '0' + normPhone.slice(3)
+  } else if (normPhone.length === 9 && normPhone.startsWith('9')) {
+    normPhone = '0' + normPhone
+  }
+
+  let name = firstLine
+    .replace(/(?:—|-|:)\s*📞.*$/i, '')
+    .replace(/📞.*$/i, '')
+    .replace(/^(?:contacto\s*:?\s*)/i, '')
+    .trim()
+  if (rawPhone) {
+    name = name.replace(phoneMatch![0], '').replace(/[—\-:,]+$/, '').trim()
+  }
+
+  if (!name && !normPhone) return null
+  return { name: name || 'Destinatario', phone: normPhone }
 }
 
 function formatEcuadorPhoneDisplay(raw: string): string {
@@ -493,7 +525,7 @@ interface WhatsAppChatPreorderViewProps {
 
 export function WhatsAppChatPreorderView({
   businessId,
-  conversation,
+  conversation: conversationProp,
   initialTab,
   initialProfile,
   activeOrder,
@@ -508,6 +540,24 @@ export function WhatsAppChatPreorderView({
   onPrintOrder,
   embedded = false,
 }: WhatsAppChatPreorderViewProps) {
+  // Mantener copia viva desde el snapshot directo del documento de la conversación,
+  // así los mensajes enviados/recibidos se reflejan en tiempo real incluso si el chat
+  // salió del top 100 de la lista padre o se abrió desde una referencia congelada.
+  const [liveConversationPatch, setLiveConversationPatch] = useState<{
+    docId: string
+    data: Partial<PendingWhatsAppConversation>
+  } | null>(null)
+
+  const conversation = useMemo<PendingWhatsAppConversation>(() => {
+    if (!liveConversationPatch || liveConversationPatch.docId !== conversationProp.docId) {
+      return conversationProp
+    }
+    return {
+      ...conversationProp,
+      ...liveConversationPatch.data,
+    }
+  }, [conversationProp, liveConversationPatch])
+
   const [activeTab, setActiveTab] = useState<PreorderTabKey | null>(initialTab ?? null)
   const [resolvedProfile, setResolvedProfile] = useState<ResolvedWhatsAppClientProfile | undefined>(initialProfile)
   const [showLocationsModal, setShowLocationsModal] = useState(false)
@@ -524,6 +574,9 @@ export function WhatsAppChatPreorderView({
   const [selectedLocationId, setSelectedLocationId] = useState<string | null>(null)
   const [customLocationInput, setCustomLocationInput] = useState<string>('')
   const [customLocationReference, setCustomLocationReference] = useState<string>('')
+  const [recipientType, setRecipientType] = useState<'' | 'receiver' | 'gift'>('')
+  const [recipientName, setRecipientName] = useState<string>('')
+  const [recipientPhone, setRecipientPhone] = useState<string>('')
   const [savingCustomLocation, setSavingCustomLocation] = useState(false)
   const [paymentMethod, setPaymentMethod] = useState<'' | 'cash' | 'transfer' | 'mixed'>('')
   const [paymentStatus, setPaymentStatus] = useState<'' | 'pending' | 'validating' | 'pre_validated' | 'paid' | 'rejected'>('')
@@ -632,7 +685,65 @@ export function WhatsAppChatPreorderView({
           doc(db, 'businesses', businessId, 'whatsappPending', conversation.docId),
           (snap) => {
             if (!snap.exists()) return
-            setAiPausedInChat(snap.data()?.aiPaused === true)
+            const data = snap.data() || {}
+            setAiPausedInChat(data.aiPaused === true)
+
+            const rawFuddiClientId = data.fuddiClientId
+            const normalizedFuddiClientId =
+              typeof rawFuddiClientId === 'string'
+                ? rawFuddiClientId.trim()
+                : rawFuddiClientId && typeof rawFuddiClientId === 'object' && typeof rawFuddiClientId.id === 'string'
+                ? rawFuddiClientId.id.trim()
+                : undefined
+
+            setLiveConversationPatch({
+              docId: snap.id,
+              data: {
+                ...(Array.isArray(data.chatHistory) ? { chatHistory: data.chatHistory } : {}),
+                ...(Array.isArray(data.recentMessages) ? { recentMessages: data.recentMessages } : {}),
+                ...(Array.isArray(data.sentReplies) ? { sentReplies: data.sentReplies } : {}),
+                ...(typeof data.lastMessage === 'string' ? { lastMessage: data.lastMessage } : {}),
+                ...(typeof data.timestampMillis === 'number' ? { timestampMillis: data.timestampMillis } : {}),
+                ...(typeof data.unreadCount === 'number' ? { unreadCount: data.unreadCount } : {}),
+                ...(data.pendingReply !== undefined
+                  ? { pendingReply: data.pendingReply && typeof data.pendingReply === 'object' ? data.pendingReply : null }
+                  : {}),
+                ...(data.detectedLocationLink !== undefined
+                  ? { detectedLocationLink: data.detectedLocationLink || null }
+                  : {}),
+                ...(data.preorderState !== undefined
+                  ? { preorderState: data.preorderState && typeof data.preorderState === 'object' ? data.preorderState : null }
+                  : {}),
+                ...(Array.isArray(data.labels)
+                  ? {
+                      labels: data.labels
+                        .filter((l: any) => typeof l === 'string' && l.trim())
+                        .map((l: string) => l.trim()),
+                    }
+                  : {}),
+                ...(data.status === 'pending' || data.status === 'confirmed' || data.status === 'closed'
+                  ? { status: data.status }
+                  : {}),
+                ...(typeof data.confirmedOrderId === 'string' ? { confirmedOrderId: data.confirmedOrderId } : {}),
+                ...(typeof data.confirmedOrderSource === 'string' ? { confirmedOrderSource: data.confirmedOrderSource } : {}),
+                ...(typeof data.confirmedOrderTotal === 'number' ? { confirmedOrderTotal: data.confirmedOrderTotal } : {}),
+                ...(typeof data.confirmedOrderSummary === 'string' ? { confirmedOrderSummary: data.confirmedOrderSummary } : {}),
+                ...(typeof data.confirmedAtMillis === 'number' ? { confirmedAtMillis: data.confirmedAtMillis } : {}),
+                ...(data.closedAtMillis !== undefined
+                  ? { closedAtMillis: typeof data.closedAtMillis === 'number' ? data.closedAtMillis : null }
+                  : {}),
+                ...(data.resolvedAtMillis !== undefined
+                  ? { resolvedAtMillis: typeof data.resolvedAtMillis === 'number' ? data.resolvedAtMillis : null }
+                  : {}),
+                ...(data.reopenedAtMillis !== undefined
+                  ? { reopenedAtMillis: typeof data.reopenedAtMillis === 'number' ? data.reopenedAtMillis : null }
+                  : {}),
+                ...(normalizedFuddiClientId !== undefined ? { fuddiClientId: normalizedFuddiClientId } : {}),
+                ...(typeof data.fuddiClientName === 'string' ? { fuddiClientName: data.fuddiClientName } : {}),
+                ...(typeof data.isRegisteredClient === 'boolean' ? { isRegisteredClient: data.isRegisteredClient } : {}),
+                aiPaused: data.aiPaused === true,
+              },
+            })
           },
           () => {}
         )
@@ -646,18 +757,50 @@ export function WhatsAppChatPreorderView({
 
   const isAiActiveInChat = aiStoreAutoReplyActive && !aiPausedInChat
   const lockComposerForAi = isAiActiveInChat && !isAiGeneratedDraft
-  const [optimisticReply, setOptimisticReply] = useState<{
-    id: string
-    text: string
-    linkPreview?: {
-      url: string
-      matchedText?: string
-      title?: string
-      description?: string
-      image?: string | null
-      siteName?: string
-    } | null
-  } | null>(null)
+  const [optimisticReplies, setOptimisticReplies] = useState<
+    Array<{
+      id: string
+      text: string
+      createdAt: number
+      mediaUrl?: string
+      linkPreview?: {
+        url: string
+        matchedText?: string
+        title?: string
+        description?: string
+        image?: string | null
+        siteName?: string
+      } | null
+    }>
+  >([])
+
+  // Limpiar mensajes optimistas al cambiar de chat
+  useEffect(() => {
+    setOptimisticReplies([])
+  }, [conversation.docId])
+
+  // Eliminar automáticamente cada mensaje optimista cuando ya aparezca confirmado en Firestore
+  useEffect(() => {
+    if (optimisticReplies.length === 0) return
+    const hist = Array.isArray(conversation.chatHistory) ? conversation.chatHistory : []
+    const sent = Array.isArray(conversation.sentReplies) ? conversation.sentReplies : []
+    setOptimisticReplies((prev) => {
+      const next = prev.filter((opt) => {
+        const matchedInHistory = hist.some(
+          (m) =>
+            m?.id === opt.id ||
+            (m?.fromMe === true &&
+              String(m?.text || '').trim() === opt.text.trim() &&
+              Number(m?.timestampMillis || 0) >= opt.createdAt - 10_000)
+        )
+        if (matchedInHistory) return false
+        const matchedInSent = sent.some((r) => r?.id === opt.id)
+        if (matchedInSent) return false
+        return true
+      })
+      return next.length === prev.length ? prev : next
+    })
+  }, [conversation.chatHistory, conversation.sentReplies, optimisticReplies.length])
   const [draftLinkPreview, setDraftLinkPreview] = useState<{
     url: string
     matchedText: string
@@ -1138,7 +1281,7 @@ export function WhatsAppChatPreorderView({
     scrollMessagesToBottom(false)
     const raf = requestAnimationFrame(() => scrollMessagesToBottom(false))
     return () => cancelAnimationFrame(raf)
-  }, [chatMessageCount, lastChatTimestamp, optimisticReply?.id, clientOrders.length, activeOrder?.id, scrollMessagesToBottom])
+  }, [chatMessageCount, lastChatTimestamp, optimisticReplies.length, clientOrders.length, activeOrder?.id, scrollMessagesToBottom])
 
   useEffect(() => {
     const match = replyText.match(/https?:\/\/[^\s<>()]+/i)
@@ -1483,10 +1626,26 @@ export function WhatsAppChatPreorderView({
     setLoadingLinkPreview(false)
     setDismissedPreviewUrl(null)
     setSendingReply(true)
-    const replyId = activateAiAfterSend ? `ai_${Date.now()}` : `web_${Date.now()}`
-    setOptimisticReply({ id: replyId, text: cleanText, linkPreview: previewToSend || null })
+    const nowSent = Date.now()
+    const replyId = activateAiAfterSend ? `ai_${nowSent}` : `web_${nowSent}`
+    setOptimisticReplies((prev) => [
+      ...prev,
+      {
+        id: replyId,
+        text: cleanText,
+        createdAt: nowSent,
+        ...(attachmentToSend ? { mediaUrl: attachmentToSend.url } : {}),
+        linkPreview: previewToSend || null,
+      },
+    ])
+    // Timeout de seguridad para no dejar un mensaje optimista colgado si fallara la sincronización
+    setTimeout(() => {
+      setOptimisticReplies((prev) => prev.filter((item) => item.id !== replyId))
+    }, 20_000)
+
     const targetPhone =
       resolvedProfile?.clientPhone || conversation.phone || conversation.rawPhone || ''
+    let sendFailed = false
     try {
       const isInstagramConversation =
         conversation.channel === 'instagram' ||
@@ -1509,6 +1668,7 @@ export function WhatsAppChatPreorderView({
         })
         const data = await res.json().catch(() => ({}))
         if (!res.ok || !data?.ok) {
+          sendFailed = true
           console.error('[Instagram] Error enviando DM:', data?.error)
         } else if (activateAiAfterSend) {
           await updateDoc(doc(db, 'businesses', businessId, 'whatsappPending', conversation.docId), {
@@ -1566,9 +1726,12 @@ export function WhatsAppChatPreorderView({
         }).catch(() => {})
       }
     } catch (err) {
+      sendFailed = true
       console.error('[WhatsAppChatView] Error requesting direct reply:', err)
     } finally {
-      setOptimisticReply(null)
+      if (sendFailed) {
+        setOptimisticReplies((prev) => prev.filter((item) => item.id !== replyId))
+      }
       setSendingReply(false)
     }
   }
@@ -1589,6 +1752,9 @@ export function WhatsAppChatPreorderView({
       selectedLocationId,
       customLocationInput,
       customLocationReference,
+      recipientType,
+      recipientName,
+      recipientPhone,
       paymentMethod,
       paymentStatus,
       cashAmountInput,
@@ -1603,6 +1769,9 @@ export function WhatsAppChatPreorderView({
       setSelectedLocationId(s.selectedLocationId)
       setCustomLocationInput(s.customLocationInput)
       setCustomLocationReference(s.customLocationReference || '')
+      setRecipientType(s.recipientType === 'receiver' || s.recipientType === 'gift' ? s.recipientType : '')
+      setRecipientName(s.recipientName || '')
+      setRecipientPhone(s.recipientPhone || '')
       setPaymentMethod(s.paymentMethod)
       setPaymentStatus(s.paymentStatus || '')
       setCashAmountInput(s.cashAmountInput)
@@ -2273,6 +2442,15 @@ export function WhatsAppChatPreorderView({
           : undefined),
     cashAmount: paymentMethod === 'mixed' ? parsedCashAmount : undefined,
     transferAmount: paymentMethod === 'mixed' ? parsedTransferAmount : undefined,
+    ...(recipientType && (recipientName.trim() || recipientPhone.trim())
+      ? {
+          recipient: {
+            type: recipientType,
+            name: recipientName.trim() || 'Destinatario',
+            ...(recipientPhone.trim() ? { phone: recipientPhone.trim() } : {}),
+          } as OrderRecipient,
+        }
+      : {}),
     ...(conversation.receiptAttachment?.imageUrl
       ? {
           receiptImageUrl: conversation.receiptAttachment.imageUrl,
@@ -2691,6 +2869,7 @@ export function WhatsAppChatPreorderView({
           ...(customerId ? { id: customerId } : {}),
           ...(customerTelegramChatId ? { telegramChatId: customerTelegramChatId } : {}),
         },
+        ...(draft.recipient ? { recipient: draft.recipient } : {}),
         delivery: deliveryPayload,
         timing: timingPayload,
         payment: paymentPayload,
@@ -2715,6 +2894,9 @@ export function WhatsAppChatPreorderView({
       setSelectedLocationId(null)
       setCustomLocationInput('')
       setCustomLocationReference('')
+      setRecipientType('')
+      setRecipientName('')
+      setRecipientPhone('')
       setPaymentMethod('')
       setPaymentStatus('')
       setCashAmountInput('')
@@ -2918,10 +3100,10 @@ export function WhatsAppChatPreorderView({
                   }}
                   title={
                     isAiActiveInChat
-                      ? 'Agente de IA activo en este chat · Clic para pausar'
-                      : 'Agente de IA pausado en este chat · Clic para reactivar'
+                      ? 'Iris activa en este chat · Clic para pausar'
+                      : 'Iris pausada en este chat · Clic para reactivar'
                   }
-                  aria-label={isAiActiveInChat ? 'Agente de IA activo' : 'Agente de IA pausado'}
+                  aria-label={isAiActiveInChat ? 'Iris activa' : 'Iris pausada'}
                   className={`relative w-7 h-7 min-h-0 min-w-0 p-0 shrink-0 rounded-full border inline-flex items-center justify-center transition-colors cursor-pointer disabled:opacity-50 ${
                     isAiActiveInChat
                       ? 'bg-violet-50 hover:bg-violet-100 text-violet-700 border-violet-300'
@@ -3096,6 +3278,7 @@ export function WhatsAppChatPreorderView({
               }
 
               const msg = entry.msg
+              const sharedContact = !msg.fromMe ? parseSharedContactFromMessage(msg.text, msg.mediaType) : null
               const locationPreview = !msg.fromMe ? extractLocationPreviewFromMessage(msg.text) : null
               const locationCoordKey = locationPreview ? `${locationPreview.lat},${locationPreview.lng}` : ''
               const resolvedLoc = locationCoordKey ? resolvedLocationsByCoord[locationCoordKey] : undefined
@@ -3766,8 +3949,32 @@ export function WhatsAppChatPreorderView({
                   >
                     {bubbleNode}
 
-                    {(locationPreview || matchedCatalogItems.length > 0 || canReactToMsg) && (
+                    {(locationPreview || matchedCatalogItems.length > 0 || sharedContact || canReactToMsg) && (
                       <div className="flex flex-col items-center gap-1.5 shrink-0">
+                        {sharedContact && (
+                          <button
+                            type="button"
+                            style={{ minHeight: 0, minWidth: 0 }}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              setRecipientType((prev) => prev || 'receiver')
+                              setRecipientName(sharedContact.name)
+                              setRecipientPhone(sharedContact.phone)
+                              setActiveTab('delivery')
+                            }}
+                            title={`Usar a ${sharedContact.name}${sharedContact.phone ? ` (${sharedContact.phone})` : ''} como quien recibe / regalo`}
+                            aria-label="Usar contacto como destinatario del pedido"
+                            className={`w-8 h-8 rounded-full border shadow-xs inline-flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
+                              recipientType &&
+                              ((sharedContact.phone && recipientPhone === sharedContact.phone) ||
+                                recipientName.trim().toLowerCase() === sharedContact.name.trim().toLowerCase())
+                                ? 'bg-violet-600 text-white border-violet-600'
+                                : 'bg-violet-50 hover:bg-violet-600 text-violet-700 hover:text-white border-violet-200'
+                            }`}
+                          >
+                            <i className="bi bi-person-plus-fill text-xs"></i>
+                          </button>
+                        )}
                         {locationPreview && (
                           <button
                             type="button"
@@ -3912,20 +4119,53 @@ export function WhatsAppChatPreorderView({
             </p>
           )}
 
-          {(conversation.pendingReply?.status === 'pending' ||
-            (optimisticReply &&
-              !conversation.chatHistory?.some((m) => m.id === optimisticReply.id) &&
-              !conversation.sentReplies?.some((r) => r.id === optimisticReply.id))) && (
-            <div className="self-end max-w-[88%] sm:max-w-[75%] bg-[#dcf8c6]/80 border border-emerald-200 rounded-xl rounded-tr-xs px-3 py-1.5 text-xs text-slate-800 shadow-2xs">
-              <p className="whitespace-pre-wrap break-words leading-snug">
-                {formatWhatsAppMessageText(conversation.pendingReply?.text || optimisticReply?.text)}
-              </p>
-              <div className="flex items-center justify-end gap-1 pt-0.5 text-[10px] text-emerald-800">
-                <span>Enviando...</span>
-                <i className="bi bi-clock text-[10px]"></i>
+          {conversation.pendingReply?.status === 'pending' &&
+            !optimisticReplies.some((opt) => opt.id === conversation.pendingReply?.id) && (
+              <div className="self-end max-w-[88%] sm:max-w-[75%] bg-[#dcf8c6]/80 border border-emerald-200 rounded-xl rounded-tr-xs px-3 py-1.5 text-xs text-slate-800 shadow-2xs">
+                <p className="whitespace-pre-wrap break-words leading-snug">
+                  {formatWhatsAppMessageText(conversation.pendingReply.text)}
+                </p>
+                <div className="flex items-center justify-end gap-1 pt-0.5 text-[10px] text-emerald-800">
+                  <span>Enviando...</span>
+                  <i className="bi bi-clock text-[10px]"></i>
+                </div>
               </div>
-            </div>
-          )}
+            )}
+
+          {optimisticReplies
+            .filter(
+              (opt) =>
+                !conversation.chatHistory?.some(
+                  (m) =>
+                    m.id === opt.id ||
+                    (m.fromMe === true &&
+                      String(m.text || '').trim() === opt.text.trim() &&
+                      Number(m.timestampMillis || 0) >= opt.createdAt - 10_000)
+                ) && !conversation.sentReplies?.some((r) => r.id === opt.id)
+            )
+            .map((opt) => (
+              <div
+                key={opt.id}
+                className="self-end max-w-[88%] sm:max-w-[75%] bg-[#dcf8c6]/80 border border-emerald-200 rounded-xl rounded-tr-xs px-3 py-1.5 text-xs text-slate-800 shadow-2xs space-y-1"
+              >
+                {opt.mediaUrl && (
+                  <img
+                    src={opt.mediaUrl}
+                    alt="Enviando imagen"
+                    className="max-h-48 rounded-lg object-cover border border-emerald-200/70"
+                  />
+                )}
+                {opt.text && (
+                  <p className="whitespace-pre-wrap break-words leading-snug">
+                    {formatWhatsAppMessageText(opt.text)}
+                  </p>
+                )}
+                <div className="flex items-center justify-end gap-1 pt-0.5 text-[10px] text-emerald-800">
+                  <span>Enviando...</span>
+                  <i className="bi bi-clock text-[10px]"></i>
+                </div>
+              </div>
+            ))}
 
           {conversation.pendingReply?.status === 'failed' && (
             <div className="self-end max-w-[88%] sm:max-w-[75%] bg-amber-50 border border-amber-200 rounded-xl rounded-tr-xs px-3 py-2 text-xs text-amber-900 shadow-2xs space-y-1">
@@ -4380,6 +4620,96 @@ export function WhatsAppChatPreorderView({
                   />
                 </div>
               )}
+
+              {/* Segundo contacto: Recibe otra persona / Regalo para */}
+              <div className="pt-2 border-t border-slate-200/80 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    style={{ minHeight: 0 }}
+                    onClick={() => {
+                      if (recipientType) {
+                        setRecipientType('')
+                        setRecipientName('')
+                        setRecipientPhone('')
+                      } else {
+                        setRecipientType('receiver')
+                      }
+                    }}
+                    className={`inline-flex items-center gap-1.5 text-[11px] font-bold transition-colors cursor-pointer ${
+                      recipientType ? 'text-violet-700' : 'text-slate-600 hover:text-violet-700'
+                    }`}
+                  >
+                    <i className={`bi ${recipientType === 'gift' ? 'bi-gift-fill text-pink-600' : recipientType === 'receiver' ? 'bi-person-check-fill text-violet-600' : 'bi-person-plus'}`}></i>
+                    <span>
+                      {recipientType ? 'Segundo contacto activo' : '+ Agregar quien recibe o regalo'}
+                    </span>
+                  </button>
+                  {recipientType && (
+                    <button
+                      type="button"
+                      style={{ minHeight: 0 }}
+                      onClick={() => {
+                        setRecipientType('')
+                        setRecipientName('')
+                        setRecipientPhone('')
+                      }}
+                      className="text-[10px] font-bold text-rose-600 hover:text-rose-700 cursor-pointer"
+                    >
+                      Quitar
+                    </button>
+                  )}
+                </div>
+
+                {recipientType && (
+                  <div className="bg-white border border-violet-200/80 rounded-lg p-2 space-y-2">
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        style={{ minHeight: 0 }}
+                        onClick={() => setRecipientType('receiver')}
+                        className={`py-1.5 px-2 rounded-md border text-[11px] font-bold inline-flex items-center justify-center gap-1 transition-all cursor-pointer ${
+                          recipientType === 'receiver'
+                            ? 'bg-violet-50 border-violet-400 text-violet-800'
+                            : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
+                        }`}
+                      >
+                        <i className="bi bi-person-check-fill"></i>
+                        <span>Recibe:</span>
+                      </button>
+                      <button
+                        type="button"
+                        style={{ minHeight: 0 }}
+                        onClick={() => setRecipientType('gift')}
+                        className={`py-1.5 px-2 rounded-md border text-[11px] font-bold inline-flex items-center justify-center gap-1 transition-all cursor-pointer ${
+                          recipientType === 'gift'
+                            ? 'bg-pink-50 border-pink-400 text-pink-800'
+                            : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
+                        }`}
+                      >
+                        <i className="bi bi-gift-fill"></i>
+                        <span>Regalo para:</span>
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                      <input
+                        type="text"
+                        value={recipientName}
+                        onChange={(e) => setRecipientName(e.target.value)}
+                        placeholder={recipientType === 'gift' ? 'Nombre de quien recibe el regalo' : 'Nombre de quien recibe'}
+                        className="w-full px-2.5 py-1.5 text-xs bg-white border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-violet-500/30"
+                      />
+                      <input
+                        type="tel"
+                        value={recipientPhone}
+                        onChange={(e) => setRecipientPhone(e.target.value)}
+                        placeholder="Número (ej: 0991234567)"
+                        className="w-full px-2.5 py-1.5 text-xs bg-white border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-violet-500/30"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
@@ -5395,10 +5725,10 @@ export function WhatsAppChatPreorderView({
               </div>
               <div className="min-w-0">
                 <h3 className="text-sm font-black text-gray-900 tracking-tight leading-tight">
-                  ¿Pausar al agente?
+                  ¿Pausar a Iris?
                 </h3>
                 <p className="text-xs font-medium text-gray-500 leading-relaxed mt-1">
-                  El agente de IA está respondiendo automáticamente en este chat. Si lo pausas, podrás escribir manualmente.
+                  Iris está respondiendo automáticamente en este chat. Si la pausas, podrás escribir manualmente.
                 </p>
               </div>
             </div>

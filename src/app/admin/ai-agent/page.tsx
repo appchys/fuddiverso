@@ -4,9 +4,12 @@ import React, { useCallback, useEffect, useState } from 'react'
 import type {
   AiAgentGlobalConfig,
   AiDailyUsageSummary,
+  AiProviderId,
   AiProviderUsageItem,
+  AiTone,
   AvailableAiProviders,
 } from '@/lib/ai-chat-agent'
+import type { StoreAssistantConfig } from '@/lib/store-assistant-agent'
 
 function CircularQuotaRing({ item }: { item: AiProviderUsageItem }) {
   const size = 78
@@ -92,10 +95,25 @@ const DYNAMIC_CONTEXT_ITEMS = [
   { icon: 'bi-image', title: 'Lectura de imágenes', desc: 'Analiza comprobantes de pago, capturas de productos o mapas enviados en el chat.' },
 ]
 
+const STORE_ASSISTANT_CAPABILITIES = [
+  { icon: 'bi-bag-check', title: 'Pedidos de hoy y mañana', desc: 'Cantidad de pedidos válidos, cancelados, pendientes, en curso y agendados para mañana.' },
+  { icon: 'bi-graph-up-arrow', title: 'Resumen de ventas', desc: 'Totales de hoy, ayer, esta semana (con desglose diario), semana pasada y este mes.' },
+  { icon: 'bi-cash-stack', title: 'Métodos de pago y top', desc: 'Desglose por efectivo, transferencia y mixto, ticket promedio y productos más pedidos.' },
+  { icon: 'bi-shield-check', title: 'Identificación automática', desc: 'Solo responde a teléfonos registrados en la tienda (whatsappNotificationPhones, whatsapp o phone).' },
+]
+
 export default function AdminAiAgentPage() {
+  const [activeTab, setActiveTab] = useState<'clients' | 'stores'>('clients')
   const [config, setConfig] = useState<AiAgentGlobalConfig>({
     baseRules: '',
     extraGlobalInstructions: '',
+  })
+  const [storeAssistantConfig, setStoreAssistantConfig] = useState<StoreAssistantConfig>({
+    enabled: false,
+    provider: 'auto',
+    tone: 'friendly',
+    customInstructions: '',
+    cooldownSeconds: 4,
   })
   const [defaultBaseRules, setDefaultBaseRules] = useState('')
   const [availableProviders, setAvailableProviders] = useState<AvailableAiProviders>({
@@ -109,8 +127,11 @@ export default function AdminAiAgentPage() {
   const [refreshingUsage, setRefreshingUsage] = useState(false)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [savingStoreAssistant, setSavingStoreAssistant] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [successMsg, setSuccessMsg] = useState<string | null>(null)
+  const [storeSuccessMsg, setStoreSuccessMsg] = useState<string | null>(null)
+  const [storeErrorMsg, setStoreErrorMsg] = useState<string | null>(null)
 
   const loadAll = useCallback(async (onlyRefreshUsage = false) => {
     if (onlyRefreshUsage) {
@@ -130,6 +151,9 @@ export default function AdminAiAgentPage() {
       }
       if (!onlyRefreshUsage) {
         setConfig(data.config)
+        if (data.storeAssistantConfig) {
+          setStoreAssistantConfig(data.storeAssistantConfig)
+        }
         setDefaultBaseRules(String(data.defaultBaseRules || ''))
       }
       if (data.availableProviders) setAvailableProviders(data.availableProviders)
@@ -179,6 +203,40 @@ export default function AdminAiAgentPage() {
     }
   }
 
+  const handleSaveStoreAssistant = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (savingStoreAssistant) return
+    setSavingStoreAssistant(true)
+    setStoreErrorMsg(null)
+    setStoreSuccessMsg(null)
+    try {
+      const res = await fetch('/api/ai-agent/global-config', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-fuddi-admin': 'authenticated',
+        },
+        body: JSON.stringify({ storeAssistantConfig }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || !data?.ok) {
+        throw new Error(data?.error || 'No se pudo guardar la configuración del asistente para tiendas')
+      }
+      if (data.storeAssistantConfig) {
+        setStoreAssistantConfig(data.storeAssistantConfig)
+      }
+      setStoreSuccessMsg(
+        storeAssistantConfig.enabled
+          ? 'Asistente para tiendas activado y guardado. Aplicará en menos de 1 minuto en el WhatsApp Admin.'
+          : 'Configuración guardada (asistente para tiendas desactivado).'
+      )
+    } catch (err: any) {
+      setStoreErrorMsg(err?.message || 'Error guardando configuración.')
+    } finally {
+      setSavingStoreAssistant(false)
+    }
+  }
+
   const handleResetDefaults = () => {
     if (!defaultBaseRules) return
     if (!window.confirm('¿Restaurar las reglas base globales a los valores por defecto?')) return
@@ -196,7 +254,7 @@ export default function AdminAiAgentPage() {
           </div>
           <div>
             <h1 className="text-xl sm:text-2xl font-black text-gray-900 tracking-tight leading-tight">
-              Agente de IA Global
+              Iris · Agente de IA Global
             </h1>
             <p className="text-xs sm:text-sm font-medium text-gray-500 leading-relaxed">
               Configura las reglas e instrucciones generales que comparten todas las tiendas en Fuddi
@@ -262,6 +320,45 @@ export default function AdminAiAgentPage() {
         </div>
       )}
 
+      {/* Selector de pestañas */}
+      <div className="bg-slate-100/90 p-1 rounded-2xl border border-slate-200/80 grid grid-cols-2 gap-1">
+        <button
+          type="button"
+          onClick={() => setActiveTab('clients')}
+          className={`px-4 py-2.5 rounded-xl text-xs sm:text-sm font-black tracking-tight transition-all cursor-pointer inline-flex items-center justify-center gap-2 ${
+            activeTab === 'clients'
+              ? 'bg-white text-gray-900 shadow-xs'
+              : 'text-gray-500 hover:text-gray-800'
+          }`}
+        >
+          <i className="bi bi-chat-dots-fill text-violet-600"></i>
+          <span>Agente para Clientes</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('stores')}
+          className={`px-4 py-2.5 rounded-xl text-xs sm:text-sm font-black tracking-tight transition-all cursor-pointer inline-flex items-center justify-center gap-2 ${
+            activeTab === 'stores'
+              ? 'bg-white text-gray-900 shadow-xs'
+              : 'text-gray-500 hover:text-gray-800'
+          }`}
+        >
+          <i className="bi bi-shop-window text-emerald-600"></i>
+          <span>Asistente para Tiendas</span>
+          <span
+            className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+              storeAssistantConfig.enabled
+                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                : 'bg-slate-200/80 text-slate-500'
+            }`}
+          >
+            {storeAssistantConfig.enabled ? 'Activo' : 'Inactivo'}
+          </span>
+        </button>
+      </div>
+
+      {activeTab === 'clients' ? (
+        <>
       {/* Resumen de datos automáticos */}
       <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-2xs space-y-3">
         <div className="flex items-center gap-2">
@@ -380,6 +477,204 @@ export default function AdminAiAgentPage() {
           </>
         )}
       </form>
+        </>
+      ) : (
+        <>
+          {/* Capacidades del Asistente para Tiendas */}
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-2xs space-y-3">
+            <div className="flex items-center gap-2">
+              <i className="bi bi-whatsapp text-emerald-600 text-base"></i>
+              <h2 className="text-sm font-black text-gray-900 tracking-tight leading-tight">
+                Consultas automáticas por el WhatsApp de Administrador
+              </h2>
+            </div>
+            <p className="text-xs font-medium text-gray-500 leading-relaxed">
+              Cuando una tienda escribe al WhatsApp conectado en <span className="font-bold text-gray-700">/admin</span> (por ejemplo: <em>&ldquo;¿cuántos pedidos tengo para hoy?&rdquo;</em> o <em>&ldquo;dame un resumen de ventas de la semana&rdquo;</em>), el asistente consulta sus datos reales en Firestore y responde al instante. Los números no registrados en ninguna tienda se ignoran silenciosamente.
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {STORE_ASSISTANT_CAPABILITIES.map((item) => (
+                <div
+                  key={item.title}
+                  className="p-3 rounded-xl bg-slate-50/80 border border-slate-200/70 space-y-1"
+                >
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-gray-900">
+                    <i className={`bi ${item.icon} text-emerald-600`}></i>
+                    <span>{item.title}</span>
+                  </div>
+                  <p className="text-[11px] font-medium text-gray-500 leading-relaxed">{item.desc}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Formulario del Asistente para Tiendas */}
+          <form
+            onSubmit={handleSaveStoreAssistant}
+            className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-6 shadow-2xs space-y-5"
+          >
+            {loading ? (
+              <div className="py-12 text-center text-xs font-medium text-gray-500">
+                Cargando configuración del asistente...
+              </div>
+            ) : (
+              <>
+                {storeErrorMsg && (
+                  <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
+                    {storeErrorMsg}
+                  </div>
+                )}
+                {storeSuccessMsg && (
+                  <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-semibold flex items-center gap-2">
+                    <i className="bi bi-check-circle-fill"></i>
+                    <span>{storeSuccessMsg}</span>
+                  </div>
+                )}
+
+                {/* Switch Activar / Desactivar */}
+                <div className="flex items-center justify-between gap-4 p-4 rounded-2xl border border-slate-200 bg-slate-50/60">
+                  <div className="space-y-0.5">
+                    <p className="text-sm font-black text-gray-900 tracking-tight">
+                      Activar Asistente para Tiendas por WhatsApp Admin
+                    </p>
+                    <p className="text-xs font-medium text-gray-500 leading-relaxed">
+                      Responde automáticamente a dueños de tiendas que consulten sus pedidos y ventas al número de WhatsApp vinculado en /admin.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={storeAssistantConfig.enabled}
+                    onClick={() =>
+                      setStoreAssistantConfig((prev) => ({ ...prev, enabled: !prev.enabled }))
+                    }
+                    className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                      storeAssistantConfig.enabled ? 'bg-emerald-600' : 'bg-slate-300'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-5 w-5 transform rounded-full bg-white shadow-sm transition-transform ${
+                        storeAssistantConfig.enabled ? 'translate-x-6' : 'translate-x-1'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                {/* Proveedor, Tono y Cooldown */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-black text-gray-900 tracking-tight">
+                      Proveedor de IA
+                    </label>
+                    <select
+                      value={storeAssistantConfig.provider}
+                      onChange={(e) =>
+                        setStoreAssistantConfig((prev) => ({
+                          ...prev,
+                          provider: e.target.value as AiProviderId,
+                        }))
+                      }
+                      className="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-xs sm:text-sm text-gray-900 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/30 focus:border-emerald-400"
+                    >
+                      <option value="auto">Automático (recomendado)</option>
+                      <option value="gemini">Gemini</option>
+                      <option value="groq">Groq</option>
+                      <option value="mistral">Mistral</option>
+                      <option value="openrouter">OpenRouter</option>
+                      <option value="moonshot">Moonshot</option>
+                    </select>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-black text-gray-900 tracking-tight">
+                      Tono de respuesta
+                    </label>
+                    <select
+                      value={storeAssistantConfig.tone}
+                      onChange={(e) =>
+                        setStoreAssistantConfig((prev) => ({
+                          ...prev,
+                          tone: e.target.value as AiTone,
+                        }))
+                      }
+                      className="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-xs sm:text-sm text-gray-900 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/30 focus:border-emerald-400"
+                    >
+                      <option value="friendly">Cercano y amable</option>
+                      <option value="professional">Profesional y directo</option>
+                      <option value="concise">Ultra breve / ejecutivo</option>
+                    </select>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-black text-gray-900 tracking-tight">
+                      Espera mínima entre respuestas (seg)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={60}
+                      value={storeAssistantConfig.cooldownSeconds}
+                      onChange={(e) =>
+                        setStoreAssistantConfig((prev) => ({
+                          ...prev,
+                          cooldownSeconds: Math.max(0, Math.min(60, Number(e.target.value) || 0)),
+                        }))
+                      }
+                      className="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-xs sm:text-sm text-gray-900 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/30 focus:border-emerald-400"
+                    />
+                  </div>
+                </div>
+
+                {/* Instrucciones adicionales */}
+                <div className="space-y-1.5">
+                  <label className="block text-sm font-black text-gray-900 tracking-tight">
+                    Instrucciones adicionales para el asistente de tiendas (opcional)
+                  </label>
+                  <p className="text-xs font-medium text-gray-500 leading-relaxed">
+                    Indica reglas extra, estilo de presentación o mensajes de cierre que quieras incluir cuando las tiendas consulten sus métricas.
+                  </p>
+                  <textarea
+                    rows={5}
+                    value={storeAssistantConfig.customInstructions}
+                    onChange={(e) =>
+                      setStoreAssistantConfig((prev) => ({
+                        ...prev,
+                        customInstructions: e.target.value,
+                      }))
+                    }
+                    maxLength={3000}
+                    placeholder="Ej. Cuando muestres el resumen semanal, incluye siempre la comparación con la semana pasada y felicita a la tienda si superó sus ventas..."
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs sm:text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/30 focus:border-emerald-400 leading-relaxed"
+                  />
+                  <div className="text-right text-[11px] font-medium text-slate-400">
+                    {storeAssistantConfig.customInstructions.length} / 3000 caracteres
+                  </div>
+                </div>
+
+                {/* Footer */}
+                <div className="pt-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                  <p className="text-[11px] font-medium text-gray-500">
+                    {storeAssistantConfig.updatedAtMillis
+                      ? `Última actualización: ${new Date(storeAssistantConfig.updatedAtMillis).toLocaleString('es-EC')}`
+                      : 'Sin guardar cambios todavía'}
+                  </p>
+                  <button
+                    type="submit"
+                    disabled={savingStoreAssistant}
+                    className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs sm:text-sm font-bold shadow-sm transition-colors cursor-pointer inline-flex items-center justify-center gap-2"
+                  >
+                    <i className="bi bi-check2-circle"></i>
+                    <span>
+                      {savingStoreAssistant
+                        ? 'Guardando...'
+                        : 'Guardar asistente para tiendas'}
+                    </span>
+                  </button>
+                </div>
+              </>
+            )}
+          </form>
+        </>
+      )}
     </div>
   )
 }

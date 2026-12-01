@@ -8,6 +8,7 @@ import { db } from '@/lib/firebase'
 import { WhatsAppBaileysModal, type BaileysStatus } from '@/components/WhatsAppBaileysModal'
 
 const ADMIN_WHATSAPP_ID = '__fuddi_admin__'
+const ADMIN_WHATSAPP_FIRESTORE_DOC_ID = 'fuddi_admin'
 
 export default function AdminLayoutClient({
   children,
@@ -115,8 +116,27 @@ function AdminLayoutContent({
 
   useEffect(() => {
     if (!isAuthenticated) return
+    let cancelled = false
+
+    // Consultar el estado real en vivo desde el worker al cargar /admin
+    fetch(`/api/whatsapp/bridge?businessId=${encodeURIComponent(ADMIN_WHATSAPP_ID)}`, {
+      headers: { 'x-fuddi-admin': 'authenticated' },
+      cache: 'no-store',
+    })
+      .then((res) => res.json().catch(() => null))
+      .then((data) => {
+        if (cancelled || !data || !data.status) return
+        const status: BaileysStatus =
+          data.status === 'connected' || data.status === 'qr' || data.status === 'connecting'
+            ? data.status
+            : 'disconnected'
+        setAdminWaStatus(status)
+        setAdminWaPhone(data.connectedPhone || null)
+      })
+      .catch(() => {})
+
     const unsub = onSnapshot(
-      doc(db, 'businesses', ADMIN_WHATSAPP_ID, 'whatsappConnection', 'status'),
+      doc(db, 'businesses', ADMIN_WHATSAPP_FIRESTORE_DOC_ID, 'whatsappConnection', 'status'),
       (snap) => {
         if (!snap.exists()) return
         const data = snap.data() || {}
@@ -129,7 +149,10 @@ function AdminLayoutContent({
       },
       () => {}
     )
-    return () => unsub()
+    return () => {
+      cancelled = true
+      unsub()
+    }
   }, [isAuthenticated])
 
   const navLinks = [
@@ -143,7 +166,7 @@ function AdminLayoutContent({
     { href: '/admin/confirmations', label: 'Origen Confirmaciones', icon: 'bi-check-all' },
     { href: '/admin/coverage-groups', label: 'Grupos de Cobertura', icon: 'bi-tags-fill' },
     { href: '/admin/coverage-zones', label: 'Zonas de Cobertura', icon: 'bi-geo-alt-fill' },
-    { href: '/admin/ai-agent', label: 'Agente de IA', icon: 'bi-stars' },
+    { href: '/admin/ai-agent', label: 'Iris (Agente IA)', icon: 'bi-stars' },
     { href: '/admin/logs', label: 'Logs del Sistema', icon: 'bi-journal-text' },
   ]
 
@@ -156,7 +179,7 @@ function AdminLayoutContent({
     { href: '/admin/confirmations', label: 'Confirmaciones WhatsApp', desc: 'Orígenes y mensajes', icon: 'bi-check-all' },
     { href: '/admin/coverage-groups', label: 'Grupos de Cobertura', desc: 'Ciudades y zonas agrupadas', icon: 'bi-tags-fill' },
     { href: '/admin/coverage-zones', label: 'Zonas de Cobertura', desc: 'Polígonos y tarifas por zona', icon: 'bi-geo-alt-fill' },
-    { href: '/admin/ai-agent', label: 'Agente de IA', desc: 'Instrucciones globales del bot', icon: 'bi-stars' },
+    { href: '/admin/ai-agent', label: 'Iris (Agente IA)', desc: 'Instrucciones globales de Iris', icon: 'bi-stars' },
     { href: '/admin/logs', label: 'Logs del Sistema', desc: 'Registro de eventos técnicos', icon: 'bi-journal-text' },
   ]
 

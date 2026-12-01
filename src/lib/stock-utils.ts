@@ -1,5 +1,5 @@
 import { Product, ProductVariant, Ingredient } from '@/types'
-import { IngredientStockSummary } from '@/lib/database'
+import type { IngredientStockSummary } from '@/lib/database'
 import { parseVariantUnitCount } from '@/lib/combo-utils'
 
 /**

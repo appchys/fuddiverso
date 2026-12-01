@@ -409,6 +409,32 @@ export function OrderCard({
                                 </span>
                             )}
 
+                            {order.recipient?.name && (
+                                <div className="flex items-center gap-1.5 mt-0.5 flex-wrap" onClick={(e) => e.stopPropagation()}>
+                                    <span
+                                        className={`inline-flex items-center gap-1 text-[11px] font-bold px-1.5 py-0.5 rounded-md border ${
+                                            order.recipient.type === 'gift'
+                                                ? 'bg-pink-50 text-pink-700 border-pink-200'
+                                                : 'bg-violet-50 text-violet-700 border-violet-200'
+                                        }`}
+                                    >
+                                        <i className={`bi ${order.recipient.type === 'gift' ? 'bi-gift-fill' : 'bi-person-check-fill'} text-[10px]`}></i>
+                                        <span>
+                                            {order.recipient.type === 'gift' ? 'Regalo para:' : 'Recibe:'} {order.recipient.name}
+                                        </span>
+                                        {order.recipient.phone && (
+                                            <a
+                                                href={`tel:${order.recipient.phone}`}
+                                                className="underline decoration-dotted ml-0.5 hover:opacity-80"
+                                                title={`Llamar a ${order.recipient.name}`}
+                                            >
+                                                {order.recipient.phone}
+                                            </a>
+                                        )}
+                                    </span>
+                                </div>
+                            )}
+
                             <div className="flex items-center gap-2 mt-0.5">
                                 <i className={`bi ${order.timing?.type === 'scheduled' ? 'bi-clock text-blue-600' : 'bi-lightning-fill text-yellow-500'}`}></i>
                                 <span className="font-mono text-sm sm:font-medium text-gray-600">

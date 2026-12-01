@@ -78,8 +78,10 @@ export function WhatsAppBaileysModal({
   // Escuchar cambios en tiempo real desde Firestore
   useEffect(() => {
     if (!businessId) return
+    const firestoreBusinessId =
+      businessId === '__fuddi_admin__' ? 'fuddi_admin' : businessId
     const unsub = onSnapshot(
-      doc(db, 'businesses', businessId, 'whatsappConnection', 'status'),
+      doc(db, 'businesses', firestoreBusinessId, 'whatsappConnection', 'status'),
       (snap) => {
         if (!snap.exists()) return
         const data = snap.data() || {}

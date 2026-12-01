@@ -18,10 +18,14 @@ Copy-Item (Join-Path $PSScriptRoot "tsconfig.json") $BundleDir
 Copy-Item (Join-Path $PSScriptRoot "server.ts") $BundleDir
 Copy-Item (Join-Path $RootDir "src\lib\whatsapp-baileys-manager.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\ai-chat-agent.ts") (Join-Path $BundleDir "src\lib")
+Copy-Item (Join-Path $RootDir "src\lib\store-assistant-agent.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\ai-receipt-validator.ts") (Join-Path $BundleDir "src\lib")
+Copy-Item (Join-Path $RootDir "src\lib\ai-audio-transcriber.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\firebase-admin.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\link-preview.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\store-utils.ts") (Join-Path $BundleDir "src\lib")
+Copy-Item (Join-Path $RootDir "src\lib\stock-utils.ts") (Join-Path $BundleDir "src\lib")
+Copy-Item (Join-Path $RootDir "src\lib\combo-utils.ts") (Join-Path $BundleDir "src\lib")
 if (Test-Path (Join-Path $RootDir "src\types")) { Copy-Item -Recurse (Join-Path $RootDir "src\types") (Join-Path $BundleDir "src\types") }
 
 if (Test-Path $ArchivePath) { Remove-Item -Force $ArchivePath }

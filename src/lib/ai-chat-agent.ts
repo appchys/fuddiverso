@@ -1,6 +1,9 @@
 import { FieldValue } from 'firebase-admin/firestore'
 import { ensureAdminDb } from '@/lib/firebase-admin'
 import { getEcuadorDate, isStoreOpen } from '@/lib/store-utils'
+import { checkVariantStockAvailability, evaluateProductStock } from '@/lib/stock-utils'
+import type { IngredientStockSummary } from '@/lib/database'
+import type { Product, ProductVariant } from '@/types'
 
 export type AiProviderId = 'auto' | 'gemini' | 'groq' | 'mistral' | 'openrouter' | 'moonshot'
 export type AiAgentMode = 'suggest_only' | 'auto_reply'
@@ -55,7 +58,7 @@ export interface AiAgentGlobalConfig {
 }
 
 export const DEFAULT_GLOBAL_AI_RULES = [
-  '- Usa ÚNICAMENTE la información real de la tienda, del catálogo y del cliente proporcionada en el contexto. Nunca inventes precios, productos, promociones, cuentas bancarias ni ubicaciones.',
+  '- Usa ÚNICAMENTE la información real de la tienda, del catálogo disponible y del cliente proporcionada en el contexto. Nunca inventes precios, productos, promociones, cuentas bancarias ni ubicaciones, y NUNCA ofrezcas productos, variantes ni opciones de combos sin stock o agotados.',
   '- Escribe como una persona real atendiendo por WhatsApp: sé breve, natural y evita sonar repetitivo o de plantilla. Si ya saludaste al cliente en mensajes recientes, NO vuelvas a saludar con "¡Hola!" ni presentaciones; continúa el hilo directo. Nunca reenvíes enlaces (catálogo, ubicación) ni datos bancarios que ya se enviaron hace poco en este chat, salvo que el cliente los vuelva a pedir.',
   '- Respeta estrictamente la fecha y hora actual de Ecuador indicada en el contexto. Si la tienda está cerrada y el horario de hoy ya pasó, NUNCA digas "hoy" para agendar ni ofrezcas una hora pasada; usa exactamente la "Próxima apertura" indicada (por ejemplo, mañana).',
   '- Si el cliente pregunta por sus ubicaciones guardadas o quiere un envío, puedes confirmarle las ubicaciones que tiene registradas en su perfil (si aparecen en el contexto) o pedirle su dirección si no tiene ninguna.',
@@ -260,97 +263,228 @@ export async function createOrderFromAiPreorder(params: {
   const db = ensureAdminDb()
   if (!db || !state || !params.businessId || !params.conversationId) return null
 
-  const hasValidTiming = state.timingType === 'immediate' ||
+  const hasValidTiming =
+    state.timingType === 'immediate' ||
     (state.timingType === 'scheduled' && Boolean(state.scheduledDate && state.scheduledTime))
-  const hasValidPayment = state.paymentMethod === 'cash' || state.paymentMethod === 'transfer' ||
-    (state.paymentMethod === 'mixed' && Number(state.cashAmountInput) > 0 && Number(state.transferAmountInput) > 0)
-  const hasValidDelivery = state.deliveryType === 'pickup' ||
-    (state.deliveryType === 'delivery' && Boolean(state.selectedLocationId || state.customLocationInput.trim()))
-  if (!state.items.length || !hasValidTiming || !hasValidPayment || !hasValidDelivery) return null
+  const hasValidPayment =
+    state.paymentMethod === 'cash' ||
+    state.paymentMethod === 'transfer' ||
+    (state.paymentMethod === 'mixed' &&
+      Number(state.cashAmountInput) > 0 &&
+      Number(state.transferAmountInput) > 0)
+  const hasValidDelivery =
+    state.deliveryType === 'pickup' ||
+    (state.deliveryType === 'delivery' &&
+      Boolean(state.selectedLocationId || state.customLocationInput.trim()))
 
-  const conversationRef = db.collection('businesses').doc(params.businessId)
-    .collection('whatsappPending').doc(params.conversationId)
+  if (!state.items.length || !hasValidTiming || !hasValidPayment || !hasValidDelivery) {
+    console.log(
+      `[AI Agent] Preorden aún incompleta conv=${params.conversationId}: items=${state.items.length} timing=${hasValidTiming} delivery=${hasValidDelivery} payment=${hasValidPayment}`
+    )
+    return null
+  }
+
+  const conversationRef = db
+    .collection('businesses')
+    .doc(params.businessId)
+    .collection('whatsappPending')
+    .doc(params.conversationId)
   const existing = await conversationRef.get()
-  if (!existing.exists || existing.get('confirmedOrderId')) return null
+  if (!existing.exists) return null
+
+  const conversation = existing.data() || {}
+  const orderFingerprint = JSON.stringify({
+    items: state.items.map((i) => ({ id: i.productId, v: i.variantName || i.variant || '', q: i.quantity })),
+    timingType: state.timingType,
+    scheduledDate: state.scheduledDate,
+    scheduledTime: state.scheduledTime,
+    deliveryType: state.deliveryType,
+    selectedLocationId: state.selectedLocationId,
+    customLocationInput: state.customLocationInput.trim(),
+    paymentMethod: state.paymentMethod,
+  })
+
+  const isDuplicateRecentOrder = (convData: Record<string, any>): boolean => {
+    const confirmedAt = Number(convData.confirmedAtMillis || 0)
+    if (!convData.confirmedOrderId || !confirmedAt) return false
+    const ageMs = Date.now() - confirmedAt
+    if (convData.aiLastOrderFingerprint === orderFingerprint && ageMs < 20 * 60 * 1000) {
+      return true
+    }
+    if (convData.status === 'confirmed' && ageMs < 3 * 60 * 1000) {
+      return true
+    }
+    return false
+  }
+
+  if (isDuplicateRecentOrder(conversation)) {
+    console.log(`[AI Agent] Omitiendo duplicado reciente conv=${params.conversationId} order=${conversation.confirmedOrderId}`)
+    return null
+  }
 
   const businessSnap = await db.collection('businesses').doc(params.businessId).get()
   const business = businessSnap.data() || {}
-  const conversation = existing.data() || {}
   const customerId = String(params.customerClientId || conversation.fuddiClientId || '').trim()
-  const customerName = String(params.customerName || conversation.fuddiClientName || conversation.effectiveName || 'Cliente').trim()
-  const customerPhone = String(params.customerPhone || conversation.phone || conversation.rawPhone || '').trim()
-  if (customerPhone.replace(/\D/g, '').length < 9) return null
+  let customerName = String(
+    params.customerName || conversation.fuddiClientName || conversation.effectiveName || 'Cliente'
+  ).trim()
+  let customerPhone = String(
+    params.customerPhone || conversation.phone || conversation.rawPhone || ''
+  ).trim()
+
+  // Si falta teléfono (ej. Instagram DM) pero el cliente está registrado, obtener celular desde clients/{customerId}
+  if (customerPhone.replace(/\D/g, '').length < 9 && customerId) {
+    const clientSnap = await db.collection('clients').doc(customerId).get().catch(() => null)
+    if (clientSnap?.exists) {
+      const cData = clientSnap.data() || {}
+      if (cData.celular) customerPhone = String(cData.celular).trim()
+      if ((!customerName || customerName === 'Cliente') && cData.nombres) {
+        customerName = String(cData.nombres).trim()
+      }
+    }
+  }
+
+  if (customerPhone.replace(/\D/g, '').length < 9) {
+    console.log(`[AI Agent] No se creó orden (sin celular válido) conv=${params.conversationId}`)
+    return null
+  }
 
   let selectedLocation: Record<string, any> | null = null
   if (state.deliveryType === 'delivery' && state.selectedLocationId) {
     const locationSnap = await db.collection('ubicaciones').doc(state.selectedLocationId).get()
     if (locationSnap.exists) selectedLocation = { id: locationSnap.id, ...(locationSnap.data() || {}) }
   }
-  const latlong = String(selectedLocation?.latlong || state.customLocationInput || '').trim()
+
+  // Extraer coordenadas reales incluso si customLocationInput vino como enlace de Google Maps
+  const rawLocationText = String(selectedLocation?.latlong || state.customLocationInput || '').trim()
+  const coordMatch = rawLocationText.match(/(-?\d{1,2}\.\d{3,})\s*,\s*(-?\d{1,3}\.\d{3,})/)
+  const latlong = coordMatch ? `${coordMatch[1]},${coordMatch[2]}` : rawLocationText
+
   let coverageZones: Array<Record<string, any>> = []
   if (state.deliveryType === 'delivery') {
     const zonesSnap = await db.collection('coverageZones').where('isActive', '==', true).get().catch(() => null)
     if (zonesSnap) {
       coverageZones = zonesSnap.docs
         .map((zone): Record<string, any> => ({ id: zone.id, ...(zone.data() || {}) }))
-        .filter((zone) => zone.businessId === params.businessId || (!zone.businessId && (!zone.groupId || zone.groupId === business.groupId)))
+        .filter(
+          (zone) =>
+            zone.businessId === params.businessId ||
+            (!zone.businessId && (!zone.groupId || zone.groupId === business.groupId))
+        )
     }
   }
-  const deliveryInfo = state.deliveryType === 'delivery'
-    ? resolveDeliveryFeeForLocation(latlong, business, coverageZones)
-    : null
-  // No confirmar automáticamente un delivery cuya zona no se haya podido validar.
-  if (state.deliveryType === 'delivery' && (!latlong || deliveryInfo?.outOfCoverage || (!deliveryInfo && !selectedLocation))) return null
-  const deliveryCost = state.deliveryType === 'pickup' ? 0 : Number(deliveryInfo?.fee || selectedLocation?.tarifa || 0)
-  const subtotal = state.items.reduce((sum, item) => sum + Number(item.price || 0) * Number(item.quantity || 1), 0)
+  const deliveryInfo =
+    state.deliveryType === 'delivery'
+      ? resolveDeliveryFeeForLocation(latlong, business, coverageZones)
+      : null
+
+  // No confirmar automáticamente un delivery cuya zona no se haya podido validar o esté fuera de cobertura.
+  if (
+    state.deliveryType === 'delivery' &&
+    (!latlong || deliveryInfo?.outOfCoverage || (!deliveryInfo && !selectedLocation))
+  ) {
+    console.log(
+      `[AI Agent] No se creó orden (delivery sin zona validada o fuera de cobertura) conv=${params.conversationId} latlong="${latlong}" outOfCoverage=${Boolean(deliveryInfo?.outOfCoverage)}`
+    )
+    return null
+  }
+
+  const deliveryCost =
+    state.deliveryType === 'pickup' ? 0 : Number(deliveryInfo?.fee ?? selectedLocation?.tarifa ?? 0)
+  const subtotal = state.items.reduce(
+    (sum, item) => sum + Number(item.price || 0) * Number(item.quantity || 1),
+    0
+  )
   const orderRef = db.collection('orders').doc()
   const now = FieldValue.serverTimestamp()
-  const scheduledDate = state.timingType === 'scheduled'
-    ? new Date(`${state.scheduledDate}T${state.scheduledTime}:00`)
-    : new Date()
+  const scheduledDate =
+    state.timingType === 'scheduled'
+      ? new Date(`${state.scheduledDate}T${state.scheduledTime}:00-05:00`)
+      : new Date()
 
   const order = {
     businessId: params.businessId,
     businessIds: [params.businessId],
     businessSnapshot: {
       id: params.businessId,
-      name: String(business.name || ''), phone: String(business.phone || ''),
-      logo: String(business.image || ''), username: String(business.username || ''),
+      name: String(business.name || ''),
+      phone: String(business.phone || ''),
+      logo: String(business.image || ''),
+      username: String(business.username || ''),
     },
-    items: state.items.map((item) => ({ ...item, basePrice: Number(item.price || 0), commission: 0, commissionType: 'no_commission', storeReceives: Number(item.price || 0), ingredients: [] })),
+    items: state.items.map((item) => ({
+      ...item,
+      name: item.productName || item.name,
+      productName: item.productName || item.name,
+      variant: item.variantName || item.variant || '',
+      variantName: item.variantName || item.variant || '',
+      basePrice: Number(item.price || 0),
+      commission: 0,
+      commissionType: 'no_commission',
+      storeReceives: Number(item.price || 0),
+      ingredients: [],
+    })),
     customer: { name: customerName, phone: customerPhone, ...(customerId ? { id: customerId } : {}) },
     delivery: {
       type: state.deliveryType,
       references: String(selectedLocation?.referencia || state.customLocationReference || ''),
       sector: String(selectedLocation?.sector || deliveryInfo?.zoneName || ''),
-      tarifa: String(deliveryCost), latlong, deliveryCost,
+      tarifa: String(deliveryCost),
+      latlong,
+      deliveryCost,
       ...(selectedLocation ? { selectedLocation } : {}),
     },
     timing: { type: state.timingType, scheduledDate, scheduledTime: state.scheduledTime || '' },
     payment: {
-      method: state.paymentMethod, paymentStatus: 'pending',
-      ...(state.paymentMethod === 'mixed' ? { cashAmount: Number(state.cashAmountInput), transferAmount: Number(state.transferAmountInput) } : {}),
+      method: state.paymentMethod,
+      paymentStatus: 'pending',
+      ...(state.paymentMethod === 'mixed'
+        ? { cashAmount: Number(state.cashAmountInput), transferAmount: Number(state.transferAmountInput) }
+        : {}),
     },
-    subtotal, total: subtotal + deliveryCost, creditUsed: 0, status: 'confirmed',
-    createdByAdmin: true, createdByAgent: true, orderSource: 'ai_agent', paymentCollector: 'store',
+    subtotal,
+    total: subtotal + deliveryCost,
+    creditUsed: 0,
+    status: 'confirmed',
+    createdByAdmin: true,
+    createdByAgent: true,
+    orderSource: 'ai_agent',
+    paymentCollector: 'store',
     source: params.channel === 'instagram' ? 'instagram_ai_agent' : 'whatsapp_ai_agent',
     aiAgent: { created: true, channel: params.channel, conversationId: params.conversationId, createdAt: now },
-    statusHistory: { pendingAt: now, confirmedAt: now }, createdAt: now, updatedAt: now,
+    statusHistory: { pendingAt: now, confirmedAt: now },
+    createdAt: now,
+    updatedAt: now,
   }
 
   const created = await db.runTransaction(async (tx) => {
     const freshConversation = await tx.get(conversationRef)
-    if (!freshConversation.exists || freshConversation.get('confirmedOrderId')) return null
+    if (!freshConversation.exists) return null
+    const freshData = freshConversation.data() || {}
+    if (isDuplicateRecentOrder(freshData)) return null
     tx.set(orderRef, order)
-    tx.set(conversationRef, {
-      status: 'confirmed', confirmedOrderId: orderRef.id, confirmedOrderSource: 'ai_agent',
-      confirmedOrderTotal: order.total, confirmedOrderSummary: state.items.map((i) => `${i.quantity}x ${i.name}`).join(', '),
-      confirmedAtMillis: Date.now(), resolvedAtMillis: Date.now(), unreadCount: 0,
-      preorderState: null, aiOrderCreated: true,
-    }, { merge: true })
+    tx.set(
+      conversationRef,
+      {
+        status: 'confirmed',
+        confirmedOrderId: orderRef.id,
+        confirmedOrderSource: 'ai_agent',
+        confirmedOrderTotal: order.total,
+        confirmedOrderSummary: state.items.map((i) => `${i.quantity}x ${i.name}`).join(', '),
+        confirmedAtMillis: Date.now(),
+        resolvedAtMillis: Date.now(),
+        unreadCount: 0,
+        preorderState: null,
+        aiOrderCreated: true,
+        aiLastOrderFingerprint: orderFingerprint,
+      },
+      { merge: true }
+    )
     return orderRef.id
   })
-  if (created) console.log(`[AI Agent] Orden creada automáticamente: ${created} conversación=${params.conversationId}`)
+  if (created) {
+    console.log(`[AI Agent] Orden creada automáticamente: ${created} conversación=${params.conversationId}`)
+  }
   return created
 }
 
@@ -1003,41 +1137,179 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
 
   if (includeCatalog) {
     try {
-      const prodSnap = await db
-        .collection('products')
-        .where('businessId', '==', businessId)
-        .limit(120)
-        .get()
+      const [prodSnap, ingLibSnap] = await Promise.all([
+        db
+          .collection('products')
+          .where('businessId', '==', businessId)
+          .limit(120)
+          .get(),
+        db
+          .collection('businesses')
+          .doc(businessId)
+          .collection('ingredientLibrary')
+          .get()
+          .catch(() => null),
+      ])
+
+      const stockMap = new Map<string, IngredientStockSummary>()
+      if (ingLibSnap && !ingLibSnap.empty) {
+        for (const ingDoc of ingLibSnap.docs) {
+          const data = ingDoc.data() || {}
+          const rawName = String(data.name || '').trim()
+          if (!rawName) continue
+          const isStockLimited = Boolean(data.isStockLimited)
+          const rawStock = data.currentStock !== undefined ? data.currentStock : data.availableStock
+          // Si tiene stock limitado pero nunca se inicializó currentStock/availableStock,
+          // no asumimos 0 aquí para dejar que aplique el campo persistido isStockAvailable.
+          if (isStockLimited && rawStock === undefined) continue
+          const normName = rawName.toLowerCase()
+          stockMap.set(normName, {
+            ingredientId: `ing_${normName.replace(/\s+/g, '_')}`,
+            libraryId: ingDoc.id,
+            ingredientName: rawName,
+            currentStock: rawStock !== undefined ? Number(rawStock) : 0,
+            unit: 'unidad',
+            unitCost: Number(data.unitCost || 0),
+            isStockLimited,
+            minStock: data.minStock !== undefined ? Number(data.minStock) : 0,
+            movements: [],
+          })
+        }
+      }
 
       const catalogLines: string[] = []
+      const outOfStockLines: string[] = []
+
       for (const docSnap of prodSnap.docs) {
         if (catalogLines.length >= MAX_CATALOG_ITEMS) break
         const p = docSnap.data() || {}
-        if (p.isAvailable === false || p.isActive === false || p.hidden === true) continue
+        if (
+          p.isAvailable === false ||
+          p.isAvailable === 'false' ||
+          p.isActive === false ||
+          p.hidden === true
+        ) {
+          continue
+        }
         const name = String(p.name || '').trim()
         if (!name) continue
 
-        const variants = Array.isArray(p.variants) ? p.variants.filter((v: any) => v?.isAvailable !== false) : []
-        const normalizedVariants = variants.slice(0, 8).map((v: any) => ({
-          name: String(v.name || '').trim(),
-          price: Number(v.price ?? p.price ?? 0),
-        }))
-        const basePrice = Number(p.price ?? normalizedVariants[0]?.price ?? 0)
-        catalogProducts.push({
+        const productForStock = {
           id: docSnap.id,
-          name,
-          price: basePrice,
-          image: typeof p.image === 'string' ? p.image : Array.isArray(p.images) ? p.images[0] : undefined,
-          variants: normalizedVariants,
-        })
+          ...p,
+        } as unknown as Product
 
-        if (normalizedVariants.length > 0) {
+        const rawVariants: any[] = Array.isArray(p.variants) ? p.variants : []
+        const hasDefinedVariants = rawVariants.length > 0
+
+        if (hasDefinedVariants) {
+          const availableVariants: Array<{ name: string; price: number }> = []
+          const outOfStockVariantNames: string[] = []
+
+          for (const v of rawVariants) {
+            if (!v || v.isAvailable === false || v.isAvailable === 'false') continue
+            const vName = String(v.name || '').trim()
+
+            let isVariantInStock = true
+            if (stockMap.size > 0) {
+              const vCheck = checkVariantStockAvailability(
+                productForStock,
+                v as ProductVariant,
+                stockMap
+              )
+              if (vCheck.hasLimitedIngredients) {
+                isVariantInStock = vCheck.isAvailableByStock
+              } else if (v.isStockAvailable === false) {
+                isVariantInStock = false
+              }
+            } else if (v.isStockAvailable === false) {
+              isVariantInStock = false
+            }
+
+            if (!isVariantInStock) {
+              if (vName) outOfStockVariantNames.push(vName)
+              continue
+            }
+
+            availableVariants.push({
+              name: vName,
+              price: Number(v.price ?? p.price ?? 0),
+            })
+          }
+
+          const isCombo = Boolean(p.isCombo)
+          const minComboItems = isCombo ? Math.max(1, Number(p.minComboItems) || 1) : 1
+          const hasEnoughVariants = isCombo
+            ? availableVariants.length >= minComboItems
+            : availableVariants.length > 0
+
+          // Si no quedan variantes disponibles (o en combo no se alcanza el mínimo requerido),
+          // no ofrecer el producto/combo completo.
+          if (!hasEnoughVariants) {
+            if (outOfStockVariantNames.length > 0 || p.isStockAvailable === false) {
+              outOfStockLines.push(`- ${name}`)
+            }
+            continue
+          }
+
+          if (outOfStockVariantNames.length > 0) {
+            outOfStockLines.push(
+              `- ${name} (opciones agotadas hoy: ${outOfStockVariantNames.slice(0, 15).join(', ')})`
+            )
+          }
+
+          const normalizedVariants = availableVariants.slice(0, 25)
+          const basePrice = Number(p.price ?? normalizedVariants[0]?.price ?? 0)
+          catalogProducts.push({
+            id: docSnap.id,
+            name,
+            price: basePrice,
+            image: typeof p.image === 'string' ? p.image : Array.isArray(p.images) ? p.images[0] : undefined,
+            variants: normalizedVariants,
+          })
+
+          const maxVariantsInPrompt = isCombo ? 20 : 12
           const variantStr = normalizedVariants
-            .slice(0, 6)
+            .slice(0, maxVariantsInPrompt)
             .map((v) => (v.name ? `${v.name} ($${v.price.toFixed(2)})` : `$${v.price.toFixed(2)}`))
             .join(', ')
-          catalogLines.push(`- [id:${docSnap.id}] ${name}: ${variantStr}`)
+
+          if (isCombo) {
+            const comboMeta = minComboItems > 1 ? `COMBO, mín. ${minComboItems} opciones` : 'COMBO'
+            catalogLines.push(
+              `- [id:${docSnap.id}] ${name} [${comboMeta} — SOLO ofrecer estas opciones con stock]: ${variantStr}`
+            )
+          } else {
+            catalogLines.push(`- [id:${docSnap.id}] ${name}: ${variantStr}`)
+          }
         } else {
+          // Producto sin variantes
+          let isProductInStock = true
+          if (stockMap.size > 0) {
+            const evalRes = evaluateProductStock(productForStock, stockMap)
+            if (evalRes.hasLimitedIngredients) {
+              isProductInStock = evalRes.isAvailableByStock
+            } else if (p.isStockAvailable === false) {
+              isProductInStock = false
+            }
+          } else if (p.isStockAvailable === false) {
+            isProductInStock = false
+          }
+
+          if (!isProductInStock) {
+            outOfStockLines.push(`- ${name}`)
+            continue
+          }
+
+          const basePrice = Number(p.price ?? 0)
+          catalogProducts.push({
+            id: docSnap.id,
+            name,
+            price: basePrice,
+            image: typeof p.image === 'string' ? p.image : Array.isArray(p.images) ? p.images[0] : undefined,
+            variants: [],
+          })
+
           const desc = p.description ? ` — ${String(p.description).trim().slice(0, 75)}` : ''
           catalogLines.push(`- [id:${docSnap.id}] ${name} ($${basePrice.toFixed(2)})${desc}`)
         }
@@ -1045,8 +1317,15 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
 
       if (catalogLines.length > 0) {
         lines.push('')
-        lines.push('Catálogo disponible:')
+        lines.push('Catálogo disponible (ÚNICO listado de productos y opciones con stock para ofrecer):')
         lines.push(...catalogLines)
+      }
+      if (outOfStockLines.length > 0) {
+        lines.push('')
+        lines.push(
+          'Productos u opciones AGOTADOS / SIN STOCK en este momento (PROHIBIDO ofrecerlos, sugerirlos o agregarlos a pedidos; si el cliente pregunta por alguno, indícale amablemente que por ahora está agotado y sugiérele opciones del catálogo disponible):'
+        )
+        lines.push(...outOfStockLines.slice(0, 40))
       }
     } catch (err) {
       console.warn('[AI Agent] Error leyendo catálogo de productos:', err)
@@ -1552,7 +1831,7 @@ function buildSystemPrompt(params: {
   const extraGlobal = globalConfig?.extraGlobalInstructions?.trim() || ''
 
   const parts: string[] = [
-    `Eres una persona real atendiendo el chat de "${storeName}" en Fuddiverso.`,
+    `Te llamas Iris y eres una persona real atendiendo el chat de "${storeName}" en Fuddiverso. (No necesitas repetir tu nombre en cada mensaje; úsalo solo si te preguntan cómo te llamas o al presentarte brevemente en un primer saludo si encaja).`,
     `Responde siempre en español, de forma natural, cercana y breve, ideal para chat (${channel === 'instagram' ? 'Instagram DM' : 'WhatsApp'}).`,
     toneGuide,
     '',
@@ -1565,6 +1844,7 @@ function buildSystemPrompt(params: {
     '- MUY IMPORTANTE cuando la tienda esté CERRADA: si el cliente pide algo sin decir explícitamente que lo quiere para el próximo día de apertura (por ejemplo escribe "me puede enviar 20 mini a..." como si fuera para ahorita), NUNCA asumas que lo quiere agendar ni le preguntes directo "¿a qué hora lo quieres el lunes?". Primero aclárale de forma breve y amable que ahorita no hay atención y cuándo abren de nuevo, y pregúntale si le gustaría dejarlo agendado para ese día. Solo pide hora y arma el pedido agendado DESPUÉS de que el cliente confirme que sí lo quiere para esa fecha.',
     '- PEDIDOS YA AGENDADOS Y CIERRE MANUAL: Si el cliente aparece con una orden activa o agendada en curso y la tienda está cerrada (especialmente por cierre manual), tranquilízalo confirmándole que su pedido ya programado SÍ sigue en pie y se le entregará según lo acordado. Y si la tienda está cerrada manualmente, NUNCA le digas "hoy cerramos a las ..." citando el horario habitual como si siguieran abiertos.',
     '- TOTAL A PAGAR Y ENVÍO (OBLIGATORIO): NUNCA le des el total a cancelar ni le envíes los datos de cuentas bancarias para transferencia ANTES de conocer la dirección/zona de entrega y calcular el valor del envío (salvo que el pedido sea para retirar en tienda/pickup). Primero define el producto, la dirección/zona y calcula el envío según las zonas de cobertura; SOLO cuando ya tengas el total final completo (productos + envío) indícale el monto total a cancelar y, si paga por transferencia, envíale las cuentas bancarias para que realice un solo pago. Si todavía no tienes el costo de envío de una ubicación nueva, NO le pidas transferir solo el valor de los productos; dile que en un momentito le confirmas el envío para darle el total exacto.',
+    '- STOCK Y DISPONIBILIDAD (OBLIGATORIO): Ofrece y recomienda ÚNICAMENTE productos, variantes y opciones de combos que figuren en el "Catálogo disponible". NUNCA ofrezcas, menciones como disponibles ni incluyas en un pedido productos u opciones que aparezcan en la lista de AGOTADOS / SIN STOCK (aunque el cliente o un mensaje anterior del chat los haya mencionado, o figuren en instrucciones generales). En productos tipo COMBO (como "Arma tu Mix"), lista y ofrece SOLO las opciones que aparecen con stock en el catálogo disponible. Si el cliente pregunta específicamente por un producto u opción agotada, avísale con naturalidad que por el momento está agotado y sugiérele alternativas que sí estén disponibles.',
     '- CLIENTES NUEVOS Y NOMBRE (OBLIGATORIO): Si el cliente aparece como NUEVO (no registrado en Fuddi), NUNCA asumas ni uses su apodo o nombre de perfil de WhatsApp/Instagram. Atiéndelo de forma natural sin llamarlo por nombre, y pregúntale su nombre recién cuando ya esté finalizando/confirmando su orden.',
     '- MENSAJES CITADOS: Si un mensaje del cliente incluye `[Citando mensaje anterior: "..."]`, significa que está señalando/respondiendo directamente a ese mensaje anterior (aunque solo haya escrito un punto ".", un emoji o una palabra corta). Interpreta su respuesta en función de ese mensaje citado.',
     '- RESPUESTAS A HISTORIAS / ESTADOS: Si un mensaje del cliente incluye `[Respondiendo a una historia/estado...]`, ten en cuenta que reaccionó o comentó una historia/estado (por ejemplo con un emoji como 😍, 🔥, ❤️ o un comentario breve) y NO necesariamente está queriendo hacer un pedido. Responde de forma cálida, natural y breve agradeciendo la reacción o comentando la historia, sin forzar ni asumir un pedido a menos que el cliente pida algo explícitamente.',
@@ -2133,6 +2413,105 @@ function resolveProviderOrder(preferred: AiProviderId): Array<Exclude<AiProvider
   }
   const rest = defaultOrder.filter((p) => p !== preferred && Boolean(getProviderKey(p)))
   return getProviderKey(preferred) ? [preferred, ...rest] : rest
+}
+
+export async function runTextCompletionWithProviders(params: {
+  provider: AiProviderId
+  systemPrompt: string
+  messages: Array<{ role: 'user' | 'assistant'; content: string }>
+}): Promise<{
+  ok: boolean
+  text?: string
+  provider?: Exclude<AiProviderId, 'auto'>
+  model?: string
+  error?: string
+}> {
+  const providersToTry = resolveProviderOrder(params.provider)
+  if (providersToTry.length === 0) {
+    return {
+      ok: false,
+      error:
+        'No hay ninguna API key de IA configurada en el servidor. Agrega GEMINI_API_KEY o GROQ_API_KEY.',
+    }
+  }
+
+  const formattedMessages: FormattedChatMessage[] = params.messages.map((m) => ({
+    role: m.role,
+    content: m.content,
+  }))
+  const errors: string[] = []
+
+  for (const provider of providersToTry) {
+    const apiKey = getProviderKey(provider)
+    if (!apiKey) continue
+
+    try {
+      let result: { text: string; model: string }
+      if (provider === 'gemini') {
+        result = await callGemini(apiKey, params.systemPrompt, formattedMessages)
+      } else if (provider === 'groq') {
+        const groqModel = (process.env.GROQ_MODEL || 'openai/gpt-oss-120b').trim()
+        result = await callOpenAiCompatible({
+          providerName: 'Groq',
+          endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+          apiKey,
+          model: groqModel,
+          systemPrompt: params.systemPrompt,
+          messages: formattedMessages,
+          ...(groqModel.includes('gpt-oss') ? { extraBody: { reasoning_effort: 'low' } } : {}),
+        })
+      } else if (provider === 'mistral') {
+        result = await callOpenAiCompatible({
+          providerName: 'Mistral',
+          endpoint: 'https://api.mistral.ai/v1/chat/completions',
+          apiKey,
+          model: (process.env.MISTRAL_MODEL || 'mistral-small-latest').trim(),
+          systemPrompt: params.systemPrompt,
+          messages: formattedMessages,
+        })
+      } else if (provider === 'openrouter') {
+        result = await callOpenAiCompatible({
+          providerName: 'OpenRouter',
+          endpoint: 'https://openrouter.ai/api/v1/chat/completions',
+          apiKey,
+          model: (process.env.OPENROUTER_MODEL || 'openrouter/free').trim(),
+          systemPrompt: params.systemPrompt,
+          messages: formattedMessages,
+          extraHeaders: {
+            'HTTP-Referer': process.env.NEXT_PUBLIC_APP_URL || 'https://fuddiverso.com',
+            'X-Title': 'Fuddi Store Assistant AI',
+          },
+        })
+      } else {
+        result = await callOpenAiCompatible({
+          providerName: 'Moonshot',
+          endpoint: 'https://api.moonshot.ai/v1/chat/completions',
+          apiKey,
+          model: (process.env.MOONSHOT_MODEL || 'moonshot-v1-8k').trim(),
+          systemPrompt: params.systemPrompt,
+          messages: formattedMessages,
+        })
+      }
+
+      const cleaned = result.text.replace(/^["']|["']$/g, '').trim()
+      if (!cleaned) continue
+
+      void recordAiProviderUsage({ provider, model: result.model })
+      return { ok: true, text: cleaned, provider, model: result.model }
+    } catch (err: any) {
+      const msg = err?.message || String(err)
+      if (msg.includes('429') || msg.toLowerCase().includes('quota') || msg.toLowerCase().includes('rate')) {
+        void recordAiProviderUsage({ provider, rateLimited: true })
+      }
+      console.warn(`[Store Assistant AI] Falló proveedor ${provider}:`, msg)
+      errors.push(`${provider}: ${msg}`)
+    }
+  }
+
+  return {
+    ok: false,
+    error: `No se pudo generar respuesta con IA (${errors.join(' | ') || 'sin proveedores disponibles'}).`,
+  }
 }
 
 export async function generateAiChatReply(params: {

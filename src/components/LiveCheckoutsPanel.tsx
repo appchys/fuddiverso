@@ -59,6 +59,7 @@ export interface WhatsAppPreorderDraft {
     paymentStatus?: 'pending' | 'validating' | 'pre_validated' | 'paid' | 'rejected';
     selectedBank?: string;
     aiValidation?: import('@/types').PaymentAiValidation;
+    recipient?: import('@/types').OrderRecipient | null;
 }
 
 interface ResolvedWhatsAppClientProfile {
@@ -1763,8 +1764,8 @@ function WhatsAppConversationCard({
             onClick={(e) => void handleToggleCardAiPause(e)}
             title={
                 !localAiPaused
-                    ? 'Agente de IA activo en este chat · Clic para pausar'
-                    : 'Agente de IA pausado en este chat · Clic para reactivar'
+                    ? 'Iris activa en este chat · Clic para pausar'
+                    : 'Iris pausada en este chat · Clic para reactivar'
             }
             aria-label={!localAiPaused ? 'Agente de IA activo' : 'Agente de IA pausado'}
             className={`relative w-6 h-6 min-h-0 min-w-0 p-0 shrink-0 rounded-full border inline-flex items-center justify-center transition-colors cursor-pointer disabled:opacity-50 ${

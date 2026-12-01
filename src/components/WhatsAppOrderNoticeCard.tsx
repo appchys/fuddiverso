@@ -147,10 +147,10 @@ export function WhatsAppOrderNoticeCard({
         <div className="inline-flex items-center gap-1.5">
           {order.createdByAgent && (
             <span
-              title="Pedido creado automáticamente por el agente de IA"
+              title="Pedido creado automáticamente por Iris"
               className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-violet-100 text-violet-800 border border-violet-200"
             >
-              <i className="bi bi-stars mr-1"></i>IA
+              <i className="bi bi-stars mr-1"></i>Iris
             </span>
           )}
           <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/80 text-amber-900 border border-[#E8D59C]">
@@ -185,6 +185,16 @@ export function WhatsAppOrderNoticeCard({
       ) : order._fallbackSummary ? (
         <p className="text-[11px] text-amber-950/90 leading-snug">{order._fallbackSummary}</p>
       ) : null}
+
+      {order.recipient?.name && (
+        <p className="text-[11px] text-amber-950 font-semibold flex items-center gap-1.5">
+          <i className={`bi ${order.recipient.type === 'gift' ? 'bi-gift-fill text-pink-600' : 'bi-person-check-fill text-violet-700'} shrink-0`}></i>
+          <span className="truncate">
+            {order.recipient.type === 'gift' ? 'Regalo para:' : 'Recibe:'} {order.recipient.name}
+            {order.recipient.phone ? ` · ${order.recipient.phone}` : ''}
+          </span>
+        </p>
+      )}
 
       {order.delivery && (
         <p className="text-[11px] text-amber-900/80 flex items-center gap-1">

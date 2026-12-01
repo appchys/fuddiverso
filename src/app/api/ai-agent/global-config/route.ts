@@ -6,6 +6,10 @@ import {
   getGlobalAiAgentConfig,
   saveGlobalAiAgentConfig,
 } from '@/lib/ai-chat-agent'
+import {
+  getStoreAssistantConfig,
+  saveStoreAssistantConfig,
+} from '@/lib/store-assistant-agent'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -24,8 +28,9 @@ export async function GET(req: NextRequest) {
       )
     }
 
-    const [config, usageSummary] = await Promise.all([
+    const [config, storeAssistantConfig, usageSummary] = await Promise.all([
       getGlobalAiAgentConfig(true),
+      getStoreAssistantConfig(true),
       getAiDailyUsageSummary(),
     ])
     const availableProviders = getAvailableAiProviders()
@@ -33,6 +38,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({
       ok: true,
       config,
+      storeAssistantConfig,
       defaultBaseRules: DEFAULT_GLOBAL_AI_RULES,
       availableProviders,
       usageSummary,
@@ -56,19 +62,49 @@ export async function POST(req: NextRequest) {
     }
 
     const body = await req.json()
-    const payload = body?.config && typeof body.config === 'object' ? body.config : body
-    const saved = await saveGlobalAiAgentConfig({
-      baseRules: typeof payload?.baseRules === 'string' ? payload.baseRules : undefined,
-      extraGlobalInstructions:
-        typeof payload?.extraGlobalInstructions === 'string'
-          ? payload.extraGlobalInstructions
-          : undefined,
-    })
+    const hasStoreAssistantPayload =
+      body?.storeAssistantConfig && typeof body.storeAssistantConfig === 'object'
+    const hasGlobalPayload =
+      (body?.config && typeof body.config === 'object') ||
+      typeof body?.baseRules === 'string' ||
+      typeof body?.extraGlobalInstructions === 'string'
+
+    let savedGlobal = undefined
+    if (hasGlobalPayload) {
+      const payload = body?.config && typeof body.config === 'object' ? body.config : body
+      savedGlobal = await saveGlobalAiAgentConfig({
+        baseRules: typeof payload?.baseRules === 'string' ? payload.baseRules : undefined,
+        extraGlobalInstructions:
+          typeof payload?.extraGlobalInstructions === 'string'
+            ? payload.extraGlobalInstructions
+            : undefined,
+      })
+    } else {
+      savedGlobal = await getGlobalAiAgentConfig(true)
+    }
+
+    let savedStoreAssistant = undefined
+    if (hasStoreAssistantPayload) {
+      const sa = body.storeAssistantConfig
+      savedStoreAssistant = await saveStoreAssistantConfig({
+        enabled: typeof sa.enabled === 'boolean' ? sa.enabled : undefined,
+        provider: typeof sa.provider === 'string' ? sa.provider : undefined,
+        tone: typeof sa.tone === 'string' ? sa.tone : undefined,
+        customInstructions:
+          typeof sa.customInstructions === 'string' ? sa.customInstructions : undefined,
+        cooldownSeconds:
+          typeof sa.cooldownSeconds === 'number' ? sa.cooldownSeconds : undefined,
+      })
+    } else {
+      savedStoreAssistant = await getStoreAssistantConfig(true)
+    }
+
     const availableProviders = getAvailableAiProviders()
 
     return NextResponse.json({
       ok: true,
-      config: saved,
+      config: savedGlobal,
+      storeAssistantConfig: savedStoreAssistant,
       defaultBaseRules: DEFAULT_GLOBAL_AI_RULES,
       availableProviders,
     })

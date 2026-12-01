@@ -195,6 +195,18 @@ export async function printOrder({ order, businessName, businessLogo, groupItems
               </div>
             ` : ''}
 
+            ${order.recipient?.name ? `
+              <div style="margin-top: 2mm; padding: 1.5mm 2mm; border: 1px dashed #000;">
+                <div class="text-bold" style="font-size: 0.95em; text-transform: uppercase;">
+                  ${order.recipient.type === 'gift' ? 'REGALO PARA:' : 'RECIBE:'}
+                </div>
+                <div class="text-large text-bold" style="text-transform: uppercase;">
+                  ${order.recipient.name}
+                </div>
+                ${order.recipient.phone ? `<div style="font-size: 1em;">Tel: ${order.recipient.phone}</div>` : ''}
+              </div>
+            ` : ''}
+
             <div style="margin-top: 2mm;">
               ${order.delivery?.type === 'delivery' ? `
                 <div class="text-bold">DOMICILIO</div>

@@ -247,7 +247,7 @@ export function AiAgentConfigModal({
             </div>
             <div className="min-w-0">
               <h2 className="text-sm sm:text-base font-black text-gray-900 tracking-tight leading-tight truncate">
-                Agente de IA para Mensajes
+                Iris · Agente de IA para Mensajes
               </h2>
               <p className="text-[11px] font-medium text-gray-500 leading-relaxed truncate">
                 Sugiere o responde automáticamente usando el catálogo de tu tienda
@@ -328,7 +328,7 @@ export function AiAgentConfigModal({
               <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/60 flex items-center justify-between gap-3">
                 <div>
                   <p className="text-xs font-black text-gray-900 tracking-tight">
-                    Activar Agente de IA
+                    Activar a Iris (Agente de IA)
                   </p>
                   <p className="text-[11px] font-medium text-gray-500 leading-relaxed">
                     Habilita sugerencias o respuestas automáticas en el chat de tu tienda

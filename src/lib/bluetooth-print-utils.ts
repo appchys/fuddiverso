@@ -556,6 +556,16 @@ export async function printOrderBluetooth({ order, businessName, businessLogo, g
             
             commands.push(...ESC_POS.TEXT_NORMAL, ...ESC_POS.TEXT_BOLD_OFF);
         }
+        if (order.recipient?.name) {
+            const recLabel = order.recipient.type === 'gift' ? 'REGALO PARA:' : 'RECIBE:';
+            commands.push(...ESC_POS.TEXT_BOLD_ON);
+            addLine(recLabel);
+            addLine(order.recipient.name.toUpperCase());
+            commands.push(...ESC_POS.TEXT_BOLD_OFF);
+            if (order.recipient.phone) {
+                addLine(`Tel: ${order.recipient.phone}`);
+            }
+        }
         if (order.delivery?.type === 'delivery' && order.delivery.references) {
             // Word wrap para dirección - dividir por palabras
             const addressText = order.delivery.references;

@@ -1,7 +1,7 @@
 import crypto from 'crypto'
 import { ensureAdminDb } from '@/lib/firebase-admin'
 import { getEcuadorDate, isStoreOpen } from '@/lib/store-utils'
-import { evaluateAndGenerateAutoAiReply } from '@/lib/ai-chat-agent'
+import { createOrderFromAiPreorder, evaluateAndGenerateAutoAiReply } from '@/lib/ai-chat-agent'
 import { processChatImageReceiptForBusiness } from '@/lib/ai-receipt-validator'
 import { processChatAudioTranscriptionForBusiness } from '@/lib/ai-audio-transcriber'
 
@@ -555,6 +555,16 @@ export async function processIncomingInstagramWebhook(body: any): Promise<{ proc
                 { merge: true }
               )
               .catch(() => {})
+            if (aiResult.preorderState) {
+              await createOrderFromAiPreorder({
+                businessId,
+                conversationId: docId,
+                channel: 'instagram',
+                preorderState: aiResult.preorderState,
+                customerName: aiResult.createdClient?.nombres || effectiveName,
+                customerClientId: aiResult.createdClient?.id,
+              }).catch((err) => console.warn('[Instagram] No se pudo crear orden por IA:', err))
+            }
           }
         })()
       }

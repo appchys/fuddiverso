@@ -21,6 +21,9 @@ export interface PersistedPreorderState {
   selectedLocationId: string | null
   customLocationInput: string
   customLocationReference?: string
+  recipientType?: '' | 'receiver' | 'gift'
+  recipientName?: string
+  recipientPhone?: string
   paymentMethod: '' | 'cash' | 'transfer' | 'mixed'
   paymentStatus?: '' | 'pending' | 'validating' | 'pre_validated' | 'paid' | 'rejected'
   cashAmountInput: string
@@ -46,6 +49,9 @@ export function buildBasePreorderState(_detectedLocationLink?: string | null): P
     selectedLocationId: null,
     customLocationInput: '',
     customLocationReference: '',
+    recipientType: '',
+    recipientName: '',
+    recipientPhone: '',
     paymentMethod: '',
     cashAmountInput: '',
     transferAmountInput: '',
@@ -66,6 +72,9 @@ function normalizeState(
     selectedLocationId: raw.selectedLocationId || null,
     customLocationInput: typeof raw.customLocationInput === 'string' ? raw.customLocationInput : base.customLocationInput,
     customLocationReference: typeof raw.customLocationReference === 'string' ? raw.customLocationReference : '',
+    recipientType: raw.recipientType === 'receiver' || raw.recipientType === 'gift' ? raw.recipientType : '',
+    recipientName: typeof raw.recipientName === 'string' ? raw.recipientName : '',
+    recipientPhone: typeof raw.recipientPhone === 'string' ? raw.recipientPhone : '',
     paymentMethod: raw.paymentMethod || '',
     paymentStatus: raw.paymentStatus || '',
     cashAmountInput: raw.cashAmountInput || '',

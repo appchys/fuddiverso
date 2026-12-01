@@ -9,7 +9,8 @@ import pino from 'pino'
 import QRCode from 'qrcode'
 import { ensureAdminDb, uploadWhatsAppMediaToStorage } from '@/lib/firebase-admin'
 import { getEcuadorDate, isStoreOpen } from '@/lib/store-utils'
-import { evaluateAndGenerateAutoAiReply } from '@/lib/ai-chat-agent'
+import { createOrderFromAiPreorder, evaluateAndGenerateAutoAiReply } from '@/lib/ai-chat-agent'
+import { handleAdminWhatsAppStoreInquiry } from '@/lib/store-assistant-agent'
 import { processChatImageReceiptForBusiness } from '@/lib/ai-receipt-validator'
 import { processChatAudioTranscriptionForBusiness } from '@/lib/ai-audio-transcriber'
 import {
@@ -34,6 +35,18 @@ export type BaileysConnectionStatus = 'disconnected' | 'connecting' | 'qr' | 'co
 
 /** ID reservado para la sesión de WhatsApp del Administrador (/admin) que notifica pedidos a las tiendas */
 export const ADMIN_WHATSAPP_SESSION_ID = '__fuddi_admin__'
+
+/**
+ * Firestore prohíbe IDs de documento que coincidan con el patrón `__.*__` (reservados por el sistema).
+ * Mapeamos de forma determinista el ID lógico de sesión a un ID de documento válido en Firestore,
+ * manteniendo compatibilidad total con clientes que envían `businessId: '__fuddi_admin__'`.
+ */
+function toSafeFirestoreDocId(businessId: string): string {
+  if (/^__.*__$/.test(businessId)) {
+    return businessId.replace(/^_+/, '').replace(/_+$/, '') || 'fuddi_admin'
+  }
+  return businessId
+}
 
 export interface BaileysBusinessState {
   businessId: string
@@ -947,7 +960,10 @@ async function useFirestoreAuthState(businessId: string): Promise<{
     throw new Error('Firebase Admin no está disponible para guardar la sesión de WhatsApp')
   }
 
-  const colRef = db.collection('businesses').doc(businessId).collection('whatsappAuth')
+  const colRef = db
+    .collection('businesses')
+    .doc(toSafeFirestoreDocId(businessId))
+    .collection('whatsappAuth')
   const credsDocRef = colRef.doc('creds')
   const keyCache = new Map<string, any>()
 
@@ -1119,7 +1135,19 @@ async function useFirestoreAuthState(businessId: string): Promise<{
   }
 }
 
-const MANAGER_VERSION = 36
+const MANAGER_VERSION = 39
+const FALLBACK_WA_WEB_VERSION: [number, number, number] = [2, 3000, 1056616254]
+const WA_VERSION_CACHE_TTL_MS = 30 * 60 * 1000
+
+function isNewerWaVersion(
+  candidate: [number, number, number],
+  baseline: [number, number, number]
+): boolean {
+  for (let i = 0; i < 3; i++) {
+    if (candidate[i] !== baseline[i]) return candidate[i] > baseline[i]
+  }
+  return false
+}
 
 // Neutralizar timers huérfanos de instancias anteriores (v1..v6) tras Hot Reload en Next.js dev
 const globalForTimerPatch = globalThis as unknown as {
@@ -1144,7 +1172,64 @@ class WhatsAppBaileysManager {
   private sessions = new Map<string, ManagedSession>()
   private lidToPhoneCache = new Map<string, string>()
   private phoneToLidCache = new Map<string, string>()
+  private processedAdminMsgIds = new Set<string>()
   private logger = pino({ level: 'silent' })
+  private cachedWaVersion: { version: [number, number, number]; fetchedAt: number } | null = null
+
+  private async resolveLatestWaVersion(
+    baileys: BaileysModule,
+    forceRefresh = false
+  ): Promise<[number, number, number]> {
+    if (
+      !forceRefresh &&
+      this.cachedWaVersion &&
+      Date.now() - this.cachedWaVersion.fetchedAt < WA_VERSION_CACHE_TTL_MS
+    ) {
+      return this.cachedWaVersion.version
+    }
+
+    let resolved: [number, number, number] = FALLBACK_WA_WEB_VERSION
+
+    try {
+      const fetchWaWeb = (baileys as any).fetchLatestWaWebVersion
+      if (typeof fetchWaWeb === 'function') {
+        const waLatest = await fetchWaWeb({})
+        if (
+          Array.isArray(waLatest?.version) &&
+          waLatest.version.length === 3 &&
+          waLatest.isLatest !== false
+        ) {
+          resolved = waLatest.version as [number, number, number]
+        }
+      }
+    } catch {
+      // Fallback abajo
+    }
+
+    if (resolved === FALLBACK_WA_WEB_VERSION) {
+      try {
+        const fetchBaileys = baileys.fetchLatestBaileysVersion
+        if (typeof fetchBaileys === 'function') {
+          const baileysLatest = await fetchBaileys()
+          if (
+            Array.isArray(baileysLatest?.version) &&
+            baileysLatest.version.length === 3 &&
+            isNewerWaVersion(
+              baileysLatest.version as [number, number, number],
+              FALLBACK_WA_WEB_VERSION
+            )
+          ) {
+            resolved = baileysLatest.version as [number, number, number]
+          }
+        }
+      } catch {
+        // Usar FALLBACK_WA_WEB_VERSION
+      }
+    }
+
+    this.cachedWaVersion = { version: resolved, fetchedAt: Date.now() }
+    return resolved
+  }
 
   public shutdownForUpgrade() {
     for (const s of this.sessions.values()) {
@@ -1162,6 +1247,7 @@ class WhatsAppBaileysManager {
       try {
         s.socket?.ev?.removeAllListeners?.('connection.update')
         s.socket?.ev?.removeAllListeners?.('messages.upsert')
+        s.socket?.ev?.removeAllListeners?.('messages.update')
         s.socket?.ev?.removeAllListeners?.('creds.update')
       } catch {}
       try {
@@ -1183,7 +1269,7 @@ class WhatsAppBaileysManager {
     try {
       const snap = await db
         .collection('businesses')
-        .doc(businessId)
+        .doc(toSafeFirestoreDocId(businessId))
         .collection('whatsappAuth')
         .doc(`key_lid-mapping_${lidDigits}_reverse`)
         .get()
@@ -1215,7 +1301,7 @@ class WhatsAppBaileysManager {
     try {
       const snap = await db
         .collection('businesses')
-        .doc(businessId)
+        .doc(toSafeFirestoreDocId(businessId))
         .collection('whatsappAuth')
         .doc(`key_lid-mapping_${intl}`)
         .get()
@@ -1344,7 +1430,7 @@ class WhatsAppBaileysManager {
     try {
       await db
         .collection('businesses')
-        .doc(session.businessId)
+        .doc(toSafeFirestoreDocId(session.businessId))
         .collection('whatsappConnection')
         .doc('status')
         .set(
@@ -1556,20 +1642,18 @@ class WhatsAppBaileysManager {
     try {
       const baileys = await loadBaileys()
       const makeWASocket = baileys.makeWASocket || baileys.default
-      const { DisconnectReason, fetchLatestBaileysVersion } = baileys
+      const { DisconnectReason } = baileys
       const { state, saveCreds, clearState } = await useFirestoreAuthState(businessId)
-      let version: [number, number, number] = [2, 3000, 1017531287]
-      try {
-        const latest = await fetchLatestBaileysVersion()
-        if (latest?.version) version = latest.version
-      } catch {
-        // Usar versión por defecto
-      }
+      const version = await this.resolveLatestWaVersion(baileys)
+      console.log(
+        `[Baileys] Conectando business=${businessId} waVersion=${version.join('.')}`
+      )
 
       try {
         if (session.socket) {
           session.socket.ev?.removeAllListeners?.('connection.update')
           session.socket.ev?.removeAllListeners?.('messages.upsert')
+          session.socket.ev?.removeAllListeners?.('messages.update')
           session.socket.ev?.removeAllListeners?.('creds.update')
           session.socket.end?.(undefined)
           session.socket = null
@@ -1678,6 +1762,10 @@ class WhatsAppBaileysManager {
             session.state.lastError = 'Sesión cerrada desde el teléfono'
             await this.persistConnectionState(session)
           } else if (isAuthForbidden) {
+            if (statusCode === 405) {
+              // Invalidar cache de versión de WhatsApp Web para forzar consulta fresca en el próximo intento
+              this.cachedWaVersion = null
+            }
             session.state.status = 'disconnected'
             session.state.qrDataUrl = null
             session.state.pairingCode = null
@@ -1714,13 +1802,45 @@ class WhatsAppBaileysManager {
       })
 
       sock.ev.on('messages.upsert', async ({ messages, type }) => {
-        if (session.businessId === ADMIN_WHATSAPP_SESSION_ID) return
+        if (session.businessId === ADMIN_WHATSAPP_SESSION_ID) {
+          if (type !== 'notify') return
+          for (const msg of messages) {
+            try {
+              await this.handleAdminIncomingMessage(session, sock, msg)
+            } catch (err) {
+              console.warn('[Baileys Admin Assistant] Error procesando mensaje:', err)
+            }
+          }
+          return
+        }
         if (type !== 'notify' && type !== 'append') return
         for (const msg of messages) {
           try {
             await this.handleUpsertedMessage(session, msg, type)
           } catch (err) {
             console.warn('[Baileys] Error procesando mensaje:', err)
+          }
+        }
+      })
+
+      // Capturar mensajes cuyo contenido llegó diferido tras retry de descifrado Signal
+      // (muy frecuente en el PRIMER mensaje de un cliente nuevo)
+      sock.ev.on('messages.update', async (updates) => {
+        if (session.businessId === ADMIN_WHATSAPP_SESSION_ID) return
+        for (const item of updates) {
+          try {
+            const updatedMessage = item?.update?.message
+            if (!updatedMessage || !item?.key?.remoteJid) continue
+            const reconstructed: proto.IWebMessageInfo = {
+              key: item.key,
+              message: updatedMessage,
+              messageTimestamp:
+                (item.update as any)?.messageTimestamp || Math.floor(Date.now() / 1000),
+              pushName: (item.update as any)?.pushName || undefined,
+            }
+            await this.handleUpsertedMessage(session, reconstructed, 'notify')
+          } catch (err) {
+            console.warn('[Baileys] Error procesando messages.update:', err)
           }
         }
       })
@@ -1875,6 +1995,7 @@ class WhatsAppBaileysManager {
   }
 
   private async markAllConversationsDirectReplyReady(businessId: string, ready: boolean) {
+    if (businessId === ADMIN_WHATSAPP_SESSION_ID) return
     const db = ensureAdminDb()
     if (!db) return
     try {
@@ -2144,87 +2265,113 @@ class WhatsAppBaileysManager {
     const convId = existing?.id || `phone:${normPhone}`
     const docRef = colRef.doc(docId)
 
-    // Si se resolvió un @lid a su número real (09...) y quedó un documento huérfano phone_{lid}, unificar y borrar el duplicado
-    if (isLid && !isWhatsAppLidDigits(normPhone)) {
-      const lidDigits = remoteJid.split('@')[0].split(':')[0].replace(/\D/g, '')
-      const orphanIds = [`phone_${lidDigits}`, `phone:${lidDigits}`].filter((id) => id !== docId)
-      for (const orphanId of orphanIds) {
-        try {
-          const orphanRef = colRef.doc(orphanId)
-          const orphanSnap = await orphanRef.get()
-          if (orphanSnap.exists) {
-            const orphanData = orphanSnap.data() || {}
-            if (existing) {
-              const mergedHistory = [
-                ...(Array.isArray(existing.chatHistory) ? existing.chatHistory : []),
-                ...(Array.isArray(orphanData.chatHistory) ? orphanData.chatHistory : []),
-              ]
-                .filter((item, idx, arr) => item?.id ? arr.findIndex((x) => x?.id === item.id) === idx : true)
-                .sort((a, b) => Number(a?.timestampMillis || 0) - Number(b?.timestampMillis || 0))
-                .slice(-MAX_CHAT_HISTORY)
-              existing.chatHistory = mergedHistory
-              if (!existing.detectedLocationLink && orphanData.detectedLocationLink) {
-                existing.detectedLocationLink = orphanData.detectedLocationLink
+    // Si se resolvió un @lid a su número real (09...) — o si este mensaje llegó por @s.whatsapp.net
+    // pero el primer mensaje del cliente se había guardado bajo un documento huérfano phone:<lid> —
+    // unificar historial y borrar el duplicado.
+    if (!isWhatsAppLidDigits(normPhone)) {
+      let lidDigits = ''
+      if (isLid) {
+        lidDigits = remoteJid.split('@')[0].split(':')[0].replace(/\D/g, '')
+      } else if (altParticipant.endsWith('@lid')) {
+        lidDigits = altParticipant.split('@')[0].split(':')[0].replace(/\D/g, '')
+      } else {
+        const mappedLid = await this.resolveLidFromPhone(session.businessId, normPhone)
+        if (mappedLid) {
+          lidDigits = mappedLid.split('@')[0].split(':')[0].replace(/\D/g, '')
+        }
+      }
+
+      if (lidDigits) {
+        const orphanIds = [`phone_${lidDigits}`, `phone:${lidDigits}`].filter((id) => id !== docId)
+        for (const orphanId of orphanIds) {
+          try {
+            const orphanRef = colRef.doc(orphanId)
+            const orphanSnap = await orphanRef.get()
+            if (orphanSnap.exists) {
+              const orphanData = orphanSnap.data() || {}
+              if (existing) {
+                const mergedHistory = [
+                  ...(Array.isArray(existing.chatHistory) ? existing.chatHistory : []),
+                  ...(Array.isArray(orphanData.chatHistory) ? orphanData.chatHistory : []),
+                ]
+                  .filter((item, idx, arr) =>
+                    item?.id ? arr.findIndex((x) => x?.id === item.id) === idx : true
+                  )
+                  .sort((a, b) => Number(a?.timestampMillis || 0) - Number(b?.timestampMillis || 0))
+                  .slice(-MAX_CHAT_HISTORY)
+                existing.chatHistory = mergedHistory
+                if (!existing.detectedLocationLink && orphanData.detectedLocationLink) {
+                  existing.detectedLocationLink = orphanData.detectedLocationLink
+                }
+              } else {
+                existing = orphanData
               }
-            } else {
-              existing = orphanData
+              await orphanRef.delete()
             }
-            await orphanRef.delete()
+          } catch {
+            // Ignorar error limpiando duplicado
           }
-        } catch {
-          // Ignorar error limpiando duplicado
         }
       }
     }
 
     if (fromMe) {
       if (!existing) return
-      const currentReplies: any[] = Array.isArray(existing.sentReplies) ? existing.sentReplies : []
-      const currentHistory: any[] = Array.isArray(existing.chatHistory) ? existing.chatHistory : []
-      if (
-        currentReplies.some((r) => r?.id === msgId || r?.text === text) ||
-        currentHistory.some(
-          (h) =>
-            h?.id === msgId ||
-            h?.waMsgId === msgId ||
-            (h?.fromMe === true &&
-              h?.text === text &&
-              Math.abs(Number(h?.timestampMillis || 0) - msgMillis) < 20_000)
-        )
-      ) {
-        return
+      const outgoingFromPhoneEntry = {
+        id: msgId,
+        text,
+        timestampMillis: msgMillis,
+        fromMe: true,
+        source: 'whatsapp',
+        ...(mediaUrl ? { mediaUrl } : {}),
+        ...(mediaType ? { mediaType } : {}),
+        ...(fileName ? { fileName } : {}),
       }
-      const nextReplies = [
-        ...currentReplies,
-        {
-          id: msgId,
-          text,
-          timestampMillis: msgMillis,
-          source: 'whatsapp',
-        },
-      ].slice(-MAX_RECENT_MESSAGES)
-      const nextHistory = [
-        ...currentHistory,
-        {
-          id: msgId,
-          text,
-          timestampMillis: msgMillis,
-          fromMe: true,
-          source: 'whatsapp',
-          ...(mediaUrl ? { mediaUrl } : {}),
-          ...(mediaType ? { mediaType } : {}),
-          ...(fileName ? { fileName } : {}),
-        },
-      ].slice(-MAX_CHAT_HISTORY)
-      await docRef.set(
-        {
-          whatsappJid: remoteJid,
-          sentReplies: nextReplies,
-          chatHistory: nextHistory,
-          canReplyDirectly: true,
-        },
-        { merge: true }
-      )
+      await db.runTransaction(async (tx) => {
+        const freshSnap = await tx.get(docRef)
+        const freshData = freshSnap.exists ? freshSnap.data() || {} : existing || {}
+        const currentReplies: any[] = Array.isArray(freshData.sentReplies) ? freshData.sentReplies : []
+        const currentHistory: any[] = Array.isArray(freshData.chatHistory) ? freshData.chatHistory : []
+        if (
+          currentReplies.some((r) => r?.id === msgId) ||
+          currentHistory.some(
+            (h) =>
+              h?.id === msgId ||
+              h?.waMsgId === msgId ||
+              (h?.fromMe === true &&
+                h?.text === text &&
+                Math.abs(Number(h?.timestampMillis || 0) - msgMillis) < 20_000)
+          )
+        ) {
+          return
+        }
+        recordBaileysHistoryEntry(session, docId, outgoingFromPhoneEntry)
+        const nextReplies = [
+          ...currentReplies,
+          {
+            id: msgId,
+            text,
+            timestampMillis: msgMillis,
+            source: 'whatsapp',
+          },
+        ].slice(-MAX_RECENT_MESSAGES)
+        const nextHistory = mergeWithBaileysRichHistory(session, docId, [
+          ...currentHistory.filter((h) => h?.id !== msgId),
+          outgoingFromPhoneEntry,
+        ])
+        tx.set(
+          docRef,
+          {
+            whatsappJid: remoteJid,
+            sentReplies: nextReplies,
+            chatHistory: nextHistory,
+            lastMessage: text,
+            timestampMillis: Math.max(Number(freshData.timestampMillis || 0), msgMillis),
+            canReplyDirectly: true,
+          },
+          { merge: true }
+        )
+      })
       return
     }
     const prevRecent: string[] = Array.isArray(existing?.recentMessages)
@@ -2275,8 +2422,6 @@ class WhatsAppBaileysManager {
       resolvedAtMillis = null
     }
 
-    const prevUnread = typeof existing?.unreadCount === 'number' ? existing.unreadCount : 0
-    const prevHistory: any[] = Array.isArray(existing?.chatHistory) ? existing.chatHistory : []
     const newBaileysEntry = {
       id: msgId,
       text,
@@ -2290,39 +2435,66 @@ class WhatsAppBaileysManager {
       ...(isStoryReply ? { isStoryReply: true } : {}),
     }
     recordBaileysHistoryEntry(session, docId, newBaileysEntry)
-    const nextHistory = mergeWithBaileysRichHistory(session, docId, [
-      ...prevHistory.filter((h) => h?.id !== msgId),
-      newBaileysEntry,
-    ])
 
-    await docRef.set(
-      {
-        id: convId,
-        whatsappJid: remoteJid,
-        phone: normPhone,
-        rawPhone: normPhone,
-        displayName,
-        effectiveName,
-        fuddiClientId,
-        fuddiClientName,
-        fuddiClientEmail,
-        fuddiClientNotes,
-        isRegisteredClient,
-        lastMessage: text,
-        recentMessages: nextRecent,
-        chatHistory: nextHistory,
-        detectedLocationLink: locationLink || existing?.detectedLocationLink || null,
-        timestampMillis: Math.max(nowMillis, msgMillis),
-        unreadCount: prevUnread + 1,
-        sourcePackage: 'baileys',
-        canReplyDirectly: true,
-        status: nextStatus,
-        reopenedAtMillis,
-        closedAtMillis,
-        resolvedAtMillis,
-      },
-      { merge: true }
-    )
+    const mergedOrphanHistory: any[] = Array.isArray(existing?.chatHistory) ? existing.chatHistory : []
+    const nextHistory = await db.runTransaction(async (tx) => {
+      const freshSnap = await tx.get(docRef)
+      const freshData = freshSnap.exists ? freshSnap.data() || {} : {}
+      const freshHistory: any[] = Array.isArray(freshData.chatHistory) ? freshData.chatHistory : []
+      // Combinar historial fresco de Firestore con cualquier historial heredado de un documento huérfano @lid
+      const baseHistory = freshSnap.exists
+        ? [
+            ...mergedOrphanHistory.filter((oh) => !freshHistory.some((fh) => fh?.id && fh.id === oh?.id)),
+            ...freshHistory,
+          ]
+        : mergedOrphanHistory
+
+      const alreadyHasMsg = baseHistory.some((h) => h?.id === msgId)
+      const txNextHistory = mergeWithBaileysRichHistory(session, docId, [
+        ...baseHistory.filter((h) => h?.id !== msgId),
+        newBaileysEntry,
+      ])
+
+      const freshRecent: string[] = Array.isArray(freshData.recentMessages)
+        ? freshData.recentMessages
+        : prevRecent
+      const txNextRecent =
+        freshRecent[freshRecent.length - 1] === text
+          ? freshRecent
+          : [...freshRecent, text].slice(-MAX_RECENT_MESSAGES)
+      const freshUnread = typeof freshData.unreadCount === 'number' ? freshData.unreadCount : 0
+
+      tx.set(
+        docRef,
+        {
+          id: convId,
+          whatsappJid: remoteJid,
+          phone: normPhone,
+          rawPhone: normPhone,
+          displayName,
+          effectiveName,
+          fuddiClientId,
+          fuddiClientName,
+          fuddiClientEmail,
+          fuddiClientNotes,
+          isRegisteredClient,
+          lastMessage: text,
+          recentMessages: txNextRecent,
+          chatHistory: txNextHistory,
+          detectedLocationLink: locationLink || freshData.detectedLocationLink || existing?.detectedLocationLink || null,
+          timestampMillis: Math.max(Number(freshData.timestampMillis || 0), nowMillis, msgMillis),
+          unreadCount: alreadyHasMsg ? freshUnread : freshUnread + 1,
+          sourcePackage: 'baileys',
+          canReplyDirectly: true,
+          status: nextStatus,
+          reopenedAtMillis,
+          closedAtMillis,
+          resolvedAtMillis,
+        },
+        { merge: true }
+      )
+      return txNextHistory
+    })
     console.log(
       `[Baileys] Mensaje entrante guardado business=${session.businessId} doc=${docId} phone=${normPhone} media=${mediaType || 'text'}`
     )
@@ -2910,6 +3082,17 @@ class WhatsAppBaileysManager {
           { merge: true }
         )
         .catch(() => {})
+      if (aiResult.preorderState) {
+        await createOrderFromAiPreorder({
+          businessId: session.businessId,
+          conversationId: docId,
+          channel: 'whatsapp',
+          preorderState: aiResult.preorderState,
+          customerName: aiResult.createdClient?.nombres || customerName,
+          customerPhone: aiResult.createdClient?.celular || normPhone,
+          customerClientId: aiResult.createdClient?.id || customerClientId,
+        }).catch((err) => console.warn('[Baileys] No se pudo crear orden por IA:', err))
+      }
       console.log(
         `[Baileys] Agente IA respondió business=${session.businessId} doc=${docId} provider=${aiResult.provider}`
       )
@@ -3152,29 +3335,13 @@ class WhatsAppBaileysManager {
         session.sentByBridgeMsgIds.add(sentMsg.key.id)
       }
 
-      if (docRef) {
-        const currentReplies: any[] = Array.isArray(existingDocData.sentReplies)
-          ? existingDocData.sentReplies
-          : []
+      if (docRef && db) {
         const nowOut = Date.now()
         const resolvedSource = replyId.startsWith('ai_')
           ? 'ai_agent'
           : replyId.startsWith('auto_')
           ? 'auto_reply'
           : 'baileys'
-        const nextReplies = [
-          ...currentReplies.filter((r) => r?.id !== replyId),
-          {
-            id: replyId,
-            text: cleanText,
-            timestampMillis: nowOut,
-            source: resolvedSource,
-          },
-        ].slice(-MAX_RECENT_MESSAGES)
-
-        const currentHistory: any[] = Array.isArray(existingDocData.chatHistory)
-          ? existingDocData.chatHistory
-          : []
         const outgoingEntry: Record<string, any> = {
           id: replyId,
           ...(sentMsg?.key?.id ? { waMsgId: sentMsg.key.id } : {}),
@@ -3194,33 +3361,56 @@ class WhatsAppBaileysManager {
             siteName: resolvedPreview.siteName,
           }
         }
-        recordBaileysHistoryEntry(session, resolvedDocId || docId, outgoingEntry)
-        const nextHistory = [
-          ...currentHistory.filter((h) => h?.id !== replyId),
-          outgoingEntry,
-        ].slice(-MAX_CHAT_HISTORY)
+        const targetDocKey = resolvedDocId || docId
+        recordBaileysHistoryEntry(session, targetDocKey, outgoingEntry)
 
         const normPhoneForDoc = normalizeEcuadorPhone(rawCandidatePhone)
-        const docPayload: Record<string, any> = {
-          whatsappJid: jid,
-          sentReplies: nextReplies,
-          chatHistory: nextHistory,
-          pendingReply: null,
-          canReplyDirectly: true,
-          lastMessage: cleanText || (cleanMediaUrl ? '📷 Imagen' : ''),
-          timestampMillis: nowOut,
-        }
-        if (!existingDocExists) {
-          docPayload.id = resolvedDocId
-          docPayload.phone = normPhoneForDoc || rawCandidatePhone
-          docPayload.rawPhone = rawCandidatePhone
-          docPayload.displayName = normPhoneForDoc || rawCandidatePhone || 'WhatsApp'
-          docPayload.unreadCount = 0
-          docPayload.status = 'pending'
-          docPayload.recentMessages = []
-        }
+        await db.runTransaction(async (tx) => {
+          const freshSnap = await tx.get(docRef!)
+          const freshData = freshSnap.exists ? freshSnap.data() || {} : {}
+          const currentReplies: any[] = Array.isArray(freshData.sentReplies)
+            ? freshData.sentReplies
+            : []
+          const currentHistory: any[] = Array.isArray(freshData.chatHistory)
+            ? freshData.chatHistory
+            : []
 
-        await docRef.set(docPayload, { merge: true })
+          const nextReplies = [
+            ...currentReplies.filter((r) => r?.id !== replyId),
+            {
+              id: replyId,
+              text: cleanText,
+              timestampMillis: nowOut,
+              source: resolvedSource,
+            },
+          ].slice(-MAX_RECENT_MESSAGES)
+
+          const nextHistory = mergeWithBaileysRichHistory(session, targetDocKey, [
+            ...currentHistory.filter((h) => h?.id !== replyId),
+            outgoingEntry,
+          ])
+
+          const docPayload: Record<string, any> = {
+            whatsappJid: jid,
+            sentReplies: nextReplies,
+            chatHistory: nextHistory,
+            pendingReply: null,
+            canReplyDirectly: true,
+            lastMessage: cleanText || (cleanMediaUrl ? '📷 Imagen' : ''),
+            timestampMillis: Math.max(Number(freshData.timestampMillis || 0), nowOut),
+          }
+          if (!freshSnap.exists) {
+            docPayload.id = resolvedDocId
+            docPayload.phone = normPhoneForDoc || rawCandidatePhone
+            docPayload.rawPhone = rawCandidatePhone
+            docPayload.displayName = normPhoneForDoc || rawCandidatePhone || 'WhatsApp'
+            docPayload.unreadCount = 0
+            docPayload.status = 'pending'
+            docPayload.recentMessages = []
+          }
+
+          tx.set(docRef!, docPayload, { merge: true })
+        })
       }
 
       return { ok: true }
@@ -4041,6 +4231,117 @@ class WhatsAppBaileysManager {
   }
 
   /**
+   * Procesa mensajes entrantes al WhatsApp del Administrador (__fuddi_admin__) enviados por dueños o
+   * teléfonos registrados de tiendas, respondiendo consultas sobre pedidos y ventas con IA.
+   */
+  private async handleAdminIncomingMessage(
+    session: ManagedSession,
+    sock: WASocket,
+    msg: proto.IWebMessageInfo
+  ): Promise<void> {
+    if (!msg?.key || msg.key.fromMe) return
+
+    const remoteJid = String(msg.key.remoteJid || '').trim()
+    if (
+      !remoteJid ||
+      remoteJid.endsWith('@g.us') ||
+      remoteJid === 'status@broadcast' ||
+      remoteJid.endsWith('@broadcast') ||
+      remoteJid.endsWith('@newsletter')
+    ) {
+      return
+    }
+
+    const msgId = String(msg.key.id || '').trim()
+    if (msgId) {
+      if (this.processedAdminMsgIds.has(msgId)) return
+      this.processedAdminMsgIds.add(msgId)
+      if (this.processedAdminMsgIds.size > 400) {
+        const first = this.processedAdminMsgIds.values().next().value
+        if (first) this.processedAdminMsgIds.delete(first)
+      }
+    }
+
+    // Extraer texto del mensaje (soportando efímeros y respuestas citadas)
+    const unwrapMessage = (raw: any): any => {
+      let cur = raw
+      for (let i = 0; i < 4 && cur; i++) {
+        if (cur.ephemeralMessage?.message) cur = cur.ephemeralMessage.message
+        else if (cur.viewOnceMessage?.message) cur = cur.viewOnceMessage.message
+        else if (cur.viewOnceMessageV2?.message) cur = cur.viewOnceMessageV2.message
+        else if (cur.documentWithCaptionMessage?.message) cur = cur.documentWithCaptionMessage.message
+        else break
+      }
+      return cur
+    }
+
+    const inner = unwrapMessage(msg.message)
+    const incomingText = String(
+      inner?.conversation ||
+        inner?.extendedTextMessage?.text ||
+        inner?.imageMessage?.caption ||
+        inner?.videoMessage?.caption ||
+        inner?.documentMessage?.caption ||
+        ''
+    ).trim()
+
+    if (!incomingText) return
+
+    // Resolver teléfono real del remitente (soportando @s.whatsapp.net y @lid de Baileys v7)
+    const remoteJidAlt = String((msg.key as any)?.remoteJidAlt || '').trim()
+    let rawPhone = ''
+    if (remoteJidAlt && remoteJidAlt.endsWith('@s.whatsapp.net')) {
+      rawPhone = remoteJidAlt.split('@')[0]?.split(':')[0] || ''
+    } else if (remoteJid.endsWith('@s.whatsapp.net')) {
+      rawPhone = remoteJid.split('@')[0]?.split(':')[0] || ''
+    } else if (remoteJid.endsWith('@lid')) {
+      const lidDigits = remoteJid.split('@')[0]?.split(':')[0] || ''
+      const resolvedFromLid = await this.resolvePhoneFromLid(session.businessId, lidDigits)
+      if (resolvedFromLid) {
+        rawPhone = resolvedFromLid
+      } else {
+        // Fallback: consultar mapeo directo en señal/auth del socket si existe
+        try {
+          const pnJid = await (sock as any)?.signalRepository?.lidMapping?.getPNForLID?.(remoteJid)
+          if (typeof pnJid === 'string' && pnJid.includes('@')) {
+            rawPhone = pnJid.split('@')[0]?.split(':')[0] || ''
+          }
+        } catch {
+          // Ignorar
+        }
+      }
+    }
+
+    const senderPhone = normalizeEcuadorPhone(rawPhone) || rawPhone.replace(/\D/g, '')
+    if (!senderPhone || senderPhone.length < 9) {
+      return
+    }
+
+    const result = await handleAdminWhatsAppStoreInquiry({
+      senderPhone,
+      senderName: typeof msg.pushName === 'string' ? msg.pushName.trim() : undefined,
+      incomingText,
+    })
+
+    if (!result.handled || !result.reply) {
+      return
+    }
+
+    if (session.socket !== sock) return
+
+    try {
+      await sock.sendPresenceUpdate('composing', remoteJid).catch(() => {})
+      await sock.sendMessage(remoteJid, { text: result.reply })
+      await sock.sendPresenceUpdate('paused', remoteJid).catch(() => {})
+      console.log(
+        `[Baileys Admin Assistant] Respondido a ${senderPhone} (tiendas=${(result.matchedBusinesses || []).join(', ')}) vía ${result.provider || '-'}/${result.model || '-'}`
+      )
+    } catch (sendErr) {
+      console.warn('[Baileys Admin Assistant] Error enviando respuesta por WhatsApp:', sendErr)
+    }
+  }
+
+  /**
    * Envía la notificación de nuevo pedido a la tienda desde el WhatsApp vinculado del Administrador (__fuddi_admin__),
    * replicando el flujo del bot de Telegram para tiendas.
    */
@@ -4181,8 +4482,12 @@ class WhatsAppBaileysManager {
     const connectedIds: string[] = []
     try {
       const businessesSnap = await db.collection('businesses').select().get()
+      const adminSafeId = toSafeFirestoreDocId(ADMIN_WHATSAPP_SESSION_ID)
       const candidateIds = Array.from(
-        new Set([ADMIN_WHATSAPP_SESSION_ID, ...businessesSnap.docs.map((d) => d.id)])
+        new Set([
+          ADMIN_WHATSAPP_SESSION_ID,
+          ...businessesSnap.docs.map((d) => d.id).filter((id) => id !== adminSafeId),
+        ])
       )
       for (const businessId of candidateIds) {
         try {
@@ -4253,6 +4558,7 @@ export function getWhatsAppBaileysManager(): WhatsAppBaileysManager {
             try {
               s.socket?.ev?.removeAllListeners?.('connection.update')
               s.socket?.ev?.removeAllListeners?.('messages.upsert')
+              s.socket?.ev?.removeAllListeners?.('messages.update')
               s.socket?.ev?.removeAllListeners?.('creds.update')
             } catch {}
             try {

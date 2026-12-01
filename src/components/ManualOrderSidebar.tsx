@@ -150,6 +150,9 @@ interface ManualOrderData {
   notaImageUrl?: string
   receiptImageUrl?: string
   customDeliveryCost?: number | null
+  recipientType?: '' | 'receiver' | 'gift'
+  recipientName?: string
+  recipientPhone?: string
 }
 
 interface ManualOrderSidebarProps {
@@ -217,7 +220,10 @@ export default function ManualOrderSidebar({
     notas: '',
     notaImageUrl: '',
     receiptImageUrl: '',
-    customDeliveryCost: null
+    customDeliveryCost: null,
+    recipientType: '',
+    recipientName: '',
+    recipientPhone: ''
   })
 
   const [searchingClient, setSearchingClient] = useState(false)
@@ -797,6 +803,9 @@ export default function ManualOrderSidebar({
         selectedDelivery: selectedDeliveryFromId(availableDeliveries, eo.delivery?.assignedDelivery),
         orderStatus: eo.status || 'pending',
         notas: eo.notas || '',
+        recipientType: (eo as any).recipient?.type === 'gift' || (eo as any).recipient?.type === 'receiver' ? (eo as any).recipient.type : '',
+        recipientName: (eo as any).recipient?.name || '',
+        recipientPhone: (eo as any).recipient?.phone || '',
         notaImageUrl: eo.notaImageUrl || '',
         receiptImageUrl: eo.payment?.receiptImageUrl || '',
         customDeliveryCost: deliveryType === 'delivery'
@@ -943,7 +952,10 @@ export default function ManualOrderSidebar({
         : prev.cashAmount,
       transferAmount: draft?.paymentMethod === 'mixed' && typeof draft.transferAmount === 'number'
         ? draft.transferAmount
-        : prev.transferAmount
+        : prev.transferAmount,
+      recipientType: draft?.recipient?.type || prev.recipientType,
+      recipientName: draft?.recipient?.name || prev.recipientName,
+      recipientPhone: draft?.recipient?.phone || prev.recipientPhone
     }))
 
     if (draftProducts) {
@@ -2045,7 +2057,10 @@ export default function ManualOrderSidebar({
       ...prev,
       customerLocations: [...prev.customerLocations, optimisticLocation],
       selectedLocation: optimisticLocation,
-      customDeliveryCost: null
+      customDeliveryCost: null,
+    recipientType: '',
+    recipientName: '',
+    recipientPhone: ''
     }));
 
     // Calcular tarifa de forma optimista si hay coordenadas
@@ -3287,7 +3302,14 @@ export default function ManualOrderSidebar({
         createdAt: new Date(),
         updatedAt: new Date(),
         notas: manualOrderData.notas,
-        notaImageUrl
+        notaImageUrl,
+        recipient: manualOrderData.recipientType && (manualOrderData.recipientName?.trim() || manualOrderData.recipientPhone?.trim())
+          ? {
+              type: manualOrderData.recipientType,
+              name: manualOrderData.recipientName?.trim() || 'Destinatario',
+              ...(manualOrderData.recipientPhone?.trim() ? { phone: manualOrderData.recipientPhone.trim() } : {})
+            }
+          : null
       }
 
       // Soportar órdenes multi-tienda
@@ -3385,7 +3407,8 @@ export default function ManualOrderSidebar({
               status: finalStatus,
               updatedAt: new Date(),
               notas: orderData.notas,
-              notaImageUrl: orderData.notaImageUrl
+              notaImageUrl: orderData.notaImageUrl,
+              recipient: orderData.recipient ?? null
             }
             // Actualizar subcampos de payment con notación de puntos en Firestore para nunca
             // sobrescribir ni borrar payment.receiptImageUrl u otros campos adjuntados por el cliente
@@ -3503,7 +3526,10 @@ export default function ManualOrderSidebar({
       notas: '',
       notaImageUrl: '',
       receiptImageUrl: '',
-      customDeliveryCost: null
+      customDeliveryCost: null,
+    recipientType: '',
+    recipientName: '',
+    recipientPhone: ''
     })
     setNotaImageFile(null)
     setNotaImagePreview('')
@@ -4853,6 +4879,101 @@ export default function ManualOrderSidebar({
                       </div>
                     </div>
                   )}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Segundo contacto: Recibe otra persona / Regalo para */}
+          <div className="mb-4">
+            <button
+              type="button"
+              onClick={() => {
+                if (manualOrderData.recipientType) {
+                  setManualOrderData(prev => ({
+                    ...prev,
+                    recipientType: '',
+                    recipientName: '',
+                    recipientPhone: ''
+                  }))
+                } else {
+                  setManualOrderData(prev => ({
+                    ...prev,
+                    recipientType: 'receiver'
+                  }))
+                }
+              }}
+              className={`w-full flex items-center justify-between p-3.5 rounded-lg border transition-all duration-200 shadow-sm ${
+                manualOrderData.recipientType
+                  ? 'bg-gradient-to-r from-violet-50 to-pink-50 border-violet-300'
+                  : 'bg-white border-gray-200 hover:border-violet-300 hover:bg-violet-50/40'
+              }`}
+            >
+              <span className="text-sm font-semibold text-gray-800 flex items-center gap-2">
+                <i className={`bi ${manualOrderData.recipientType === 'gift' ? 'bi-gift-fill text-pink-600' : 'bi-person-plus-fill text-violet-600'}`}></i>
+                {manualOrderData.recipientType
+                  ? (manualOrderData.recipientType === 'gift' ? 'Regalo para otra persona' : 'Recibe otra persona')
+                  : '¿Recibe otra persona o es regalo?'}
+              </span>
+              <span className="text-xs font-bold text-violet-600">
+                {manualOrderData.recipientType ? 'Quitar' : '+ Agregar'}
+              </span>
+            </button>
+
+            {manualOrderData.recipientType && (
+              <div className="mt-2.5 p-3.5 bg-violet-50/50 border border-violet-200 rounded-lg space-y-3">
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setManualOrderData(prev => ({ ...prev, recipientType: 'receiver' }))}
+                    className={`py-2 px-3 rounded-lg border text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
+                      manualOrderData.recipientType === 'receiver'
+                        ? 'bg-violet-600 text-white border-violet-600 shadow-sm'
+                        : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
+                    }`}
+                  >
+                    <i className="bi bi-person-check-fill"></i>
+                    <span>Recibe:</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setManualOrderData(prev => ({ ...prev, recipientType: 'gift' }))}
+                    className={`py-2 px-3 rounded-lg border text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
+                      manualOrderData.recipientType === 'gift'
+                        ? 'bg-pink-600 text-white border-pink-600 shadow-sm'
+                        : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
+                    }`}
+                  >
+                    <i className="bi bi-gift-fill"></i>
+                    <span>Regalo para:</span>
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-600 mb-1">
+                      {manualOrderData.recipientType === 'gift' ? 'Nombre (Regalo para)' : 'Nombre (Quien recibe)'}
+                    </label>
+                    <input
+                      type="text"
+                      value={manualOrderData.recipientName || ''}
+                      onChange={(e) => setManualOrderData(prev => ({ ...prev, recipientName: e.target.value }))}
+                      placeholder="Nombre completo"
+                      className="w-full px-3 py-2 text-sm bg-white border border-gray-300 rounded-lg focus:ring-2 focus:ring-violet-500 focus:border-transparent"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-600 mb-1">
+                      Teléfono (opcional)
+                    </label>
+                    <input
+                      type="tel"
+                      value={manualOrderData.recipientPhone || ''}
+                      onChange={(e) => setManualOrderData(prev => ({ ...prev, recipientPhone: e.target.value }))}
+                      placeholder="0991234567"
+                      className="w-full px-3 py-2 text-sm bg-white border border-gray-300 rounded-lg focus:ring-2 focus:ring-violet-500 focus:border-transparent"
+                    />
+                  </div>
                 </div>
               </div>
             )}

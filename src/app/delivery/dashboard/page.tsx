@@ -249,7 +249,12 @@ function DeliveryDashboardContent() {
 
     let message = `*Datos del cliente*\n`
     message += `Cliente: ${customerName}\n`
-    message += `Celular: ${customerPhone}\n\n`
+    message += `Celular: ${customerPhone}\n`
+    if (order.recipient?.name) {
+      const recLabel = order.recipient.type === 'gift' ? 'Regalo para' : 'Recibe'
+      message += `${recLabel}: ${order.recipient.name}${order.recipient.phone ? ` (${order.recipient.phone})` : ''}\n`
+    }
+    message += `\n`
 
     message += `*Detalles de la entrega*\n`
     message += `${orderType}\n`
@@ -1065,6 +1070,15 @@ function DeliveryDashboardContent() {
                                     <p className={`text-xs line-clamp-1 transition-all ${readOrderIds.has(order.id) ? 'font-medium text-gray-500' : 'font-bold text-gray-800'}`}>
                                       {order.delivery.references || 'Sin referencia'}
                                     </p>
+                                    {order.recipient?.name && (
+                                      <div className="mt-1 flex items-center gap-1.5 flex-wrap">
+                                        <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] font-bold border ${order.recipient.type === 'gift' ? 'bg-pink-50 text-pink-700 border-pink-200' : 'bg-violet-50 text-violet-700 border-violet-200'}`}>
+                                          <i className={`bi ${order.recipient.type === 'gift' ? 'bi-gift-fill' : 'bi-person-check-fill'} text-[10px]`}></i>
+                                          {order.recipient.type === 'gift' ? 'Regalo para:' : 'Recibe:'} {order.recipient.name}
+                                          {order.recipient.phone ? ` · ${order.recipient.phone}` : ''}
+                                        </span>
+                                      </div>
+                                    )}
 
                                     {/* Método de Pago debajo de referencias */}
                                     <div className="mt-1 flex items-center gap-1.5">
@@ -1355,6 +1369,37 @@ function DeliveryDashboardContent() {
                                 </div>
 
                                 {/* Acciones */}
+                                {order.recipient?.name && order.recipient.phone && (
+                                  <div className={`p-2.5 rounded-xl border flex items-center justify-between gap-2 ${order.recipient.type === 'gift' ? 'bg-pink-50/70 border-pink-200' : 'bg-violet-50/70 border-violet-200'}`}>
+                                    <div className="min-w-0">
+                                      <p className={`text-[10px] font-black uppercase tracking-wide ${order.recipient.type === 'gift' ? 'text-pink-700' : 'text-violet-700'}`}>
+                                        {order.recipient.type === 'gift' ? '🎁 Regalo para' : '👤 Recibe'}
+                                      </p>
+                                      <p className="text-xs font-bold text-gray-900 truncate">{order.recipient.name}</p>
+                                      <p className="text-[11px] text-gray-600">{order.recipient.phone}</p>
+                                    </div>
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      <a
+                                        href={`https://wa.me/${order.recipient.phone.replace(/\D/g, '').startsWith('0') ? `593${order.recipient.phone.replace(/\D/g, '').slice(1)}` : order.recipient.phone.replace(/\D/g, '')}`}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        onClick={(e) => e.stopPropagation()}
+                                        className="px-2.5 py-1.5 bg-white border border-green-500 text-green-600 rounded-lg font-bold text-[11px] hover:bg-green-50 inline-flex items-center gap-1"
+                                      >
+                                        <i className="bi bi-whatsapp"></i>
+                                        Chat
+                                      </a>
+                                      <a
+                                        href={`tel:${order.recipient.phone}`}
+                                        onClick={(e) => e.stopPropagation()}
+                                        className="px-2.5 py-1.5 bg-white border border-blue-500 text-blue-600 rounded-lg font-bold text-[11px] hover:bg-blue-50 inline-flex items-center gap-1"
+                                      >
+                                        <i className="bi bi-telephone-fill"></i>
+                                        Llamar
+                                      </a>
+                                    </div>
+                                  </div>
+                                )}
                                 <div className="grid grid-cols-3 gap-2">
                                   <a
                                     href={`https://wa.me/593${order.customer.phone.slice(1)}`}
@@ -1579,6 +1624,35 @@ function DeliveryDashboardContent() {
                 </div>
 
                 {/* Dirección de entrega */}
+                {selectedOrder.recipient?.name && (
+                  <div className={`border rounded-lg p-4 ${selectedOrder.recipient.type === 'gift' ? 'bg-pink-50/40 border-pink-200' : 'bg-violet-50/40 border-violet-200'}`}>
+                    <h3 className="font-semibold text-gray-900 mb-2">
+                      {selectedOrder.recipient.type === 'gift' ? '🎁 Regalo para' : '👤 Quien recibe'}
+                    </h3>
+                    <div className="space-y-1.5 text-sm">
+                      <p><span className="text-gray-600">Nombre:</span> <span className="font-medium">{selectedOrder.recipient.name}</span></p>
+                      {selectedOrder.recipient.phone && (
+                        <>
+                          <p>
+                            <span className="text-gray-600">Teléfono:</span>{' '}
+                            <a href={`tel:${selectedOrder.recipient.phone}`} className="font-medium text-blue-600 hover:underline">
+                              {selectedOrder.recipient.phone}
+                            </a>
+                          </p>
+                          <a
+                            href={`https://wa.me/${selectedOrder.recipient.phone.replace(/\D/g, '').startsWith('0') ? `593${selectedOrder.recipient.phone.replace(/\D/g, '').slice(1)}` : selectedOrder.recipient.phone.replace(/\D/g, '')}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-2 px-3 py-1.5 bg-green-500 text-white rounded-lg text-xs font-medium hover:bg-green-600 transition-colors mt-1"
+                          >
+                            <i className="bi bi-whatsapp"></i>
+                            WhatsApp destinatario
+                          </a>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                )}
                 {selectedOrder.delivery.type === 'delivery' && (
                   <div className="border rounded-lg p-4">
                     <h3 className="font-semibold text-gray-900 mb-3">Dirección de Entrega</h3>
