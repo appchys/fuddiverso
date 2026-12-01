@@ -53,6 +53,11 @@ export function DeliveryStatusModal({
         }
     }, [isOpen, order?.id])
 
+    useEffect(() => {
+        setDirectSendSuccess(false)
+        setDirectSendError(null)
+    }, [order?.delivery?.assignedDelivery])
+
     if (!isOpen || !order) return null
 
     const status = order.delivery?.acceptanceStatus
@@ -69,7 +74,6 @@ export function DeliveryStatusModal({
         setIsAssigning(true)
         try {
             await onDeliveryAssign(order.id, defaultDelivery.id)
-            onClose()
         } finally {
             setIsAssigning(false)
         }
@@ -326,10 +330,9 @@ export function DeliveryStatusModal({
                                         if (onAutoAssignFuddi) await onAutoAssignFuddi(order)
                                     } finally {
                                         setIsSearchingFuddi(false)
-                                        onClose()
                                     }
                                 }}
-                                className="w-full flex items-center justify-center gap-2 py-2 px-3 border border-blue-200 bg-blue-50/50 hover:bg-blue-100/70 active:scale-98 text-blue-700 rounded-xl text-xs font-bold transition-all"
+                                className="w-full flex items-center justify-center gap-2 py-2 px-3 border border-blue-200 bg-blue-50/50 hover:bg-blue-100/70 active:scale-98 text-blue-700 rounded-xl text-xs font-bold transition-all select-none touch-manipulation"
                             >
                                 {isSearchingFuddi ? (
                                     <span className="animate-spin rounded-full h-3.5 w-3.5 border-2 border-blue-600 border-t-transparent" />
@@ -347,7 +350,8 @@ export function DeliveryStatusModal({
                                     <button
                                         type="button"
                                         onClick={handleCopyMessage}
-                                        className={`p-2.5 rounded-xl border transition-all active:scale-95 shrink-0 flex items-center justify-center ${
+                                        style={{ WebkitUserSelect: 'none', WebkitTouchCallout: 'none' }}
+                                        className={`p-2.5 rounded-xl border transition-all active:scale-95 shrink-0 flex items-center justify-center select-none touch-manipulation ${
                                             isCopied
                                                 ? 'bg-emerald-50 border-emerald-300 text-emerald-600'
                                                 : 'bg-gray-50 hover:bg-gray-100 border-gray-200 text-gray-600 hover:text-gray-900'
@@ -359,7 +363,8 @@ export function DeliveryStatusModal({
                                     <button
                                         type="button"
                                         onClick={onWhatsApp}
-                                        className="flex-1 flex items-center justify-center gap-1.5 py-2.5 px-3 bg-green-50 hover:bg-green-100 active:scale-98 text-green-700 border border-green-200 rounded-xl font-bold text-xs transition-all whitespace-nowrap"
+                                        style={{ WebkitUserSelect: 'none', WebkitTouchCallout: 'none' }}
+                                        className="flex-1 flex items-center justify-center gap-1.5 py-2.5 px-3 bg-green-50 hover:bg-green-100 active:scale-98 text-green-700 border border-green-200 rounded-xl font-bold text-xs transition-all whitespace-nowrap select-none touch-manipulation"
                                         title="Abrir WhatsApp con el mensaje listo"
                                     >
                                         <i className="bi bi-whatsapp text-sm"></i>
@@ -369,7 +374,8 @@ export function DeliveryStatusModal({
                                         type="button"
                                         disabled={isSendingDirect}
                                         onClick={handleSendDirectWhatsApp}
-                                        className={`flex-1 flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl font-bold text-xs transition-all shadow-xs active:scale-98 disabled:opacity-70 ${
+                                        style={{ WebkitUserSelect: 'none', WebkitTouchCallout: 'none' }}
+                                        className={`flex-1 flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl font-bold text-xs transition-all shadow-xs active:scale-98 disabled:opacity-70 select-none touch-manipulation ${
                                             directSendSuccess
                                                 ? 'bg-emerald-600 text-white'
                                                 : 'bg-green-600 hover:bg-green-700 text-white'

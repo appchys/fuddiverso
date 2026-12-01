@@ -73,7 +73,6 @@ export default function DeliveryStatusModal({
                                         onClick={async () => {
                                             if (defaultDeliveryId && availableDeliveries.some(d => d.id === defaultDeliveryId)) {
                                                 await onDeliveryAssign(order.id, defaultDeliveryId)
-                                                onClose()
                                             } else {
                                                 setShowSelfSelect(prev => !prev)
                                             }
@@ -104,7 +103,6 @@ export default function DeliveryStatusModal({
                                                 onChange={async (e) => {
                                                     if (e.target.value) {
                                                         await onDeliveryAssign(order.id, e.target.value)
-                                                        onClose()
                                                     }
                                                 }}
                                                 className="w-full bg-white border border-gray-300 rounded-lg px-3 py-2 text-sm font-bold text-gray-900 outline-none focus:ring-2 focus:ring-orange-200 focus:border-orange-400"
@@ -131,7 +129,6 @@ export default function DeliveryStatusModal({
                                                 }
                                             } finally {
                                                 setIsSearchingFuddi(false)
-                                                onClose()
                                             }
                                         }}
                                         className="w-full text-left flex items-start gap-3"
