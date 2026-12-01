@@ -16,6 +16,7 @@ New-Item -ItemType Directory -Path (Join-Path $BundleDir "src\lib") -Force | Out
 Copy-Item (Join-Path $PSScriptRoot "package.json") $BundleDir
 Copy-Item (Join-Path $PSScriptRoot "tsconfig.json") $BundleDir
 Copy-Item (Join-Path $PSScriptRoot "server.ts") $BundleDir
+Copy-Item (Join-Path $PSScriptRoot "patch-baileys-status.mjs") $BundleDir
 Copy-Item (Join-Path $RootDir "src\lib\whatsapp-baileys-manager.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\ai-chat-agent.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\store-assistant-agent.ts") (Join-Path $BundleDir "src\lib")

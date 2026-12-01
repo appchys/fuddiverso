@@ -247,6 +247,17 @@ function cleanWhatsAppDisplayName(
   return formatEcuadorPhoneDisplay((fallbackPhone || '').trim()) || 'WhatsApp'
 }
 
+function formatWhatsAppBubbleTime(dateInput: Date | number | undefined | null): string {
+  if (!dateInput) return ''
+  const date = typeof dateInput === 'number' ? new Date(dateInput) : dateInput
+  if (Number.isNaN(date.getTime())) return ''
+  return date.toLocaleTimeString('es-EC', {
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  })
+}
+
 function formatWhatsAppTime(dateInput: Date | number | undefined | null): string {
   if (!dateInput) return ''
   const d = dateInput instanceof Date ? dateInput : new Date(dateInput)
@@ -3557,7 +3568,7 @@ export function WhatsAppChatPreorderView({
                   />
                   {msg.timestampMillis ? (
                     <span className="mt-0.5 px-1.5 py-0.5 rounded-full bg-slate-900/50 text-[10px] font-medium text-white">
-                      {formatWhatsAppTime(msg.timestampMillis)}
+                      {formatWhatsAppBubbleTime(msg.timestampMillis)}
                     </span>
                   ) : null}
                 </button>
@@ -3627,7 +3638,7 @@ export function WhatsAppChatPreorderView({
                   )}
                   <p className="whitespace-pre-wrap break-words leading-snug">{formatWhatsAppMessageText(msg.text)}</p>
                   <div className="flex items-center justify-end gap-1 pt-0.5 text-[10px] text-emerald-800/80">
-                    <span>{formatWhatsAppTime(msg.timestampMillis)}</span>
+                    <span>{formatWhatsAppBubbleTime(msg.timestampMillis)}</span>
                     <i className="bi bi-check2-all text-sky-600 text-xs"></i>
                   </div>
                 </div>
@@ -3688,7 +3699,7 @@ export function WhatsAppChatPreorderView({
                                 .join(' · ') || 'Ubicación registrada del cliente'}
                             </span>
                             <span className="text-[10px] text-slate-400 shrink-0">
-                              {formatWhatsAppTime(msg.timestampMillis)}
+                              {formatWhatsAppBubbleTime(msg.timestampMillis)}
                             </span>
                           </div>
                         </>
@@ -3726,7 +3737,7 @@ export function WhatsAppChatPreorderView({
                                 : ''}
                             </span>
                             <span className="text-[10px] text-slate-400 shrink-0">
-                              {formatWhatsAppTime(msg.timestampMillis)}
+                              {formatWhatsAppBubbleTime(msg.timestampMillis)}
                             </span>
                           </div>
                         </>
@@ -3761,7 +3772,7 @@ export function WhatsAppChatPreorderView({
                     />
                     {!hasRealImageCaption && msg.timestampMillis ? (
                       <span className="absolute bottom-1.5 right-2 px-1.5 py-0.5 rounded-md bg-black/55 text-[10px] font-medium text-white">
-                        {formatWhatsAppTime(msg.timestampMillis)}
+                        {formatWhatsAppBubbleTime(msg.timestampMillis)}
                       </span>
                     ) : null}
                   </button>
@@ -3778,7 +3789,7 @@ export function WhatsAppChatPreorderView({
                       <span className="block">{formatWhatsAppMessageText(cleanedImageCaption)}</span>
                       {msg.timestampMillis ? (
                         <span className="flex items-center justify-end text-[10px] text-slate-400 pt-0.5">
-                          {formatWhatsAppTime(msg.timestampMillis)}
+                          {formatWhatsAppBubbleTime(msg.timestampMillis)}
                         </span>
                       ) : null}
                     </button>
@@ -3918,7 +3929,7 @@ export function WhatsAppChatPreorderView({
                   <span className="block">{formatWhatsAppMessageText(msg.text)}</span>
                   {msg.timestampMillis ? (
                     <span className="flex items-center justify-end text-[10px] text-slate-400 pt-0.5">
-                      {formatWhatsAppTime(msg.timestampMillis)}
+                      {formatWhatsAppBubbleTime(msg.timestampMillis)}
                     </span>
                   ) : null}
                 </button>

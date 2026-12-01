@@ -509,6 +509,23 @@ function mergeWithBaileysRichHistory(
     .slice(-MAX_CHAT_HISTORY)
 }
 
+function unwrapWaMessage(raw: any): any {
+  let cur = raw
+  for (let i = 0; i < 5 && cur; i++) {
+    if (cur.ephemeralMessage?.message) cur = cur.ephemeralMessage.message
+    else if (cur.viewOnceMessage?.message) cur = cur.viewOnceMessage.message
+    else if (cur.viewOnceMessageV2?.message) cur = cur.viewOnceMessageV2.message
+    else if (cur.viewOnceMessageV2Extension?.message) cur = cur.viewOnceMessageV2Extension.message
+    else if (cur.documentWithCaptionMessage?.message) cur = cur.documentWithCaptionMessage.message
+    else if (cur.editedMessage?.message) cur = cur.editedMessage.message
+    else if (cur.deviceSentMessage?.message) cur = cur.deviceSentMessage.message
+    else if (cur.associatedChildMessage?.message) cur = cur.associatedChildMessage.message
+    else if (cur.botInvokeMessage?.message) cur = cur.botInvokeMessage.message
+    else break
+  }
+  return cur
+}
+
 function extractQuotedContextFromMessage(msg: proto.IWebMessageInfo): {
   quotedText?: string
   isStoryReply?: boolean
@@ -516,13 +533,8 @@ function extractQuotedContextFromMessage(msg: proto.IWebMessageInfo): {
   const m = msg.message
   if (!m) return {}
 
-  const inner =
-    m.ephemeralMessage?.message ||
-    m.viewOnceMessage?.message ||
-    m.viewOnceMessageV2?.message ||
-    m.viewOnceMessageV2Extension?.message ||
-    m.documentWithCaptionMessage?.message ||
-    m
+  const inner = unwrapWaMessage(m)
+  if (!inner) return {}
 
   const ctx =
     inner.extendedTextMessage?.contextInfo ||
@@ -583,13 +595,8 @@ async function extractRichMessageContent(
   const m = msg.message
   if (!m) return { text: '', locationLink: null }
 
-  const inner =
-    m.ephemeralMessage?.message ||
-    m.viewOnceMessage?.message ||
-    m.viewOnceMessageV2?.message ||
-    m.viewOnceMessageV2Extension?.message ||
-    m.documentWithCaptionMessage?.message ||
-    m
+  const inner = unwrapWaMessage(m)
+  if (!inner) return { text: '', locationLink: null }
 
   // 1. Ubicaciones (fijas o en tiempo real)
   if (inner.locationMessage) {
@@ -944,6 +951,19 @@ function isSameLocalDay(millisA: number, millisB: number): boolean {
   )
 }
 
+function legacySafeAuthKeyDocId(type: string, id: string): string {
+  return `key_${type}_${id}`.replace(/[^a-zA-Z0-9_.-]/g, '_')
+}
+
+function safeAuthKeyDocId(type: string, id: string): string {
+  if (/^[a-zA-Z0-9.-]+$/.test(id) && /^[a-zA-Z0-9-]+$/.test(type)) {
+    return `key_${type}_${id}`
+  }
+  const safeType = String(type).replace(/[^a-zA-Z0-9_.-]/g, '_')
+  const encodedId = Buffer.from(String(id), 'utf8').toString('base64url')
+  return `key2_${safeType}_${encodedId}`
+}
+
 /**
  * AuthState de Baileys respaldado 100% en Firestore (compatible con Vercel Serverless,
  * donde /var/task es de solo lectura).
@@ -967,17 +987,8 @@ async function useFirestoreAuthState(businessId: string): Promise<{
   const credsDocRef = colRef.doc('creds')
   const keyCache = new Map<string, any>()
 
-  const legacySafeDocId = (type: string, id: string) =>
-    `key_${type}_${id}`.replace(/[^a-zA-Z0-9_.-]/g, '_')
-
-  const safeDocId = (type: string, id: string) => {
-    if (/^[a-zA-Z0-9.-]+$/.test(id) && /^[a-zA-Z0-9-]+$/.test(type)) {
-      return `key_${type}_${id}`
-    }
-    const safeType = String(type).replace(/[^a-zA-Z0-9_.-]/g, '_')
-    const encodedId = Buffer.from(String(id), 'utf8').toString('base64url')
-    return `key2_${safeType}_${encodedId}`
-  }
+  const legacySafeDocId = legacySafeAuthKeyDocId
+  const safeDocId = safeAuthKeyDocId
 
   let creds: AuthenticationCreds
   let hasExistingCreds = false
@@ -1135,9 +1146,29 @@ async function useFirestoreAuthState(businessId: string): Promise<{
   }
 }
 
-const MANAGER_VERSION = 40
+const MANAGER_VERSION = 42
 const FALLBACK_WA_WEB_VERSION: [number, number, number] = [2, 3000, 1056616254]
 const WA_VERSION_CACHE_TTL_MS = 30 * 60 * 1000
+
+function createSimpleRetryCache() {
+  const store = new Map<string, any>()
+  return {
+    get: <T>(key: string): T | undefined => store.get(key) as T | undefined,
+    set: <T>(key: string, value: T): void => {
+      store.set(key, value)
+      if (store.size > 2000) {
+        const first = store.keys().next().value
+        if (first !== undefined) store.delete(first)
+      }
+    },
+    del: (key: string): void => {
+      store.delete(key)
+    },
+    flushAll: (): void => {
+      store.clear()
+    },
+  }
+}
 
 function isNewerWaVersion(
   candidate: [number, number, number],
@@ -1173,7 +1204,7 @@ class WhatsAppBaileysManager {
   private lidToPhoneCache = new Map<string, string>()
   private phoneToLidCache = new Map<string, string>()
   private processedAdminMsgIds = new Set<string>()
-  private logger = pino({ level: 'silent' })
+  private logger = pino({ level: 'warn' })
   private cachedWaVersion: { version: [number, number, number]; fetchedAt: number } | null = null
 
   private async resolveLatestWaVersion(
@@ -1267,12 +1298,17 @@ class WhatsAppBaileysManager {
     const db = ensureAdminDb()
     if (!db) return null
     try {
-      const snap = await db
+      const authCol = db
         .collection('businesses')
         .doc(toSafeFirestoreDocId(businessId))
         .collection('whatsappAuth')
-        .doc(`key_lid-mapping_${lidDigits}_reverse`)
-        .get()
+      const keyId = `${lidDigits}_reverse`
+      const primaryId = safeAuthKeyDocId('lid-mapping', keyId)
+      const legacyId = legacySafeAuthKeyDocId('lid-mapping', keyId)
+      let snap = await authCol.doc(primaryId).get()
+      if ((!snap.exists || !snap.data()?.json) && legacyId !== primaryId) {
+        snap = await authCol.doc(legacyId).get()
+      }
       if (snap.exists && snap.data()?.json) {
         const parsed = String(JSON.parse(String(snap.data()!.json)) || '').replace(/\D/g, '')
         const norm = normalizeEcuadorPhone(parsed)
@@ -1299,12 +1335,16 @@ class WhatsAppBaileysManager {
     const db = ensureAdminDb()
     if (!db || !intl) return null
     try {
-      const snap = await db
+      const authCol = db
         .collection('businesses')
         .doc(toSafeFirestoreDocId(businessId))
         .collection('whatsappAuth')
-        .doc(`key_lid-mapping_${intl}`)
-        .get()
+      const primaryId = safeAuthKeyDocId('lid-mapping', intl)
+      const legacyId = legacySafeAuthKeyDocId('lid-mapping', intl)
+      let snap = await authCol.doc(primaryId).get()
+      if ((!snap.exists || !snap.data()?.json) && legacyId !== primaryId) {
+        snap = await authCol.doc(legacyId).get()
+      }
       if (snap.exists && snap.data()?.json) {
         const lidDigits = String(JSON.parse(String(snap.data()!.json)) || '').replace(/\D/g, '')
         if (lidDigits) {
@@ -1669,9 +1709,9 @@ class WhatsAppBaileysManager {
         printQRInTerminal: false,
         browser: ['Ubuntu', 'Chrome', '20.0.04'],
         syncFullHistory: false,
-        shouldSyncHistoryMessage: () => false,
         fireInitQueries: false,
         markOnlineOnConnect: false,
+        msgRetryCounterCache: createSimpleRetryCache() as any,
       })
 
       session.socket = sock
@@ -2180,12 +2220,32 @@ class WhatsAppBaileysManager {
       const mappedPhone = await this.resolvePhoneFromLid(session.businessId, remoteJid)
       if (mappedPhone) {
         phoneSource = mappedPhone
+      } else {
+        try {
+          const pnJid = await (session.socket as any)?.signalRepository?.lidMapping?.getPNForLID?.(remoteJid)
+          if (typeof pnJid === 'string' && pnJid.includes('@')) {
+            const resolvedPn = pnJid.split('@')[0]?.split(':')[0] || ''
+            if (resolvedPn) phoneSource = resolvedPn
+          }
+        } catch {
+          // Ignorar
+        }
       }
     }
 
     let normPhone = normalizeEcuadorPhone(phoneSource)
-    if (normPhone.length < 9) return
-    if (session.excludedPhones.has(normPhone)) return
+    if (normPhone.length < 9) {
+      console.warn(
+        `[Baileys] Mensaje descartado (teléfono < 9 dígitos) business=${session.businessId} jid=${remoteJid} phoneSource=${phoneSource} norm=${normPhone}`
+      )
+      return
+    }
+    if (session.excludedPhones.has(normPhone)) {
+      console.log(
+        `[Baileys] Mensaje ignorado (teléfono excluido) business=${session.businessId} phone=${normPhone}`
+      )
+      return
+    }
 
     // 0. Manejar reacciones entrantes/salientes si llegaran por messages.upsert
     const reactionMsg = msg.message?.reactionMessage
@@ -2202,7 +2262,19 @@ class WhatsAppBaileysManager {
 
     const { text, locationLink, mediaUrl, mediaType, fileName } =
       await extractRichMessageContent(session, msg, this.logger)
-    if (!text) return
+    if (!text) {
+      const msgKeys = Object.keys(msg.message || {}).filter(
+        (k) => k !== 'messageContextInfo' && k !== 'senderKeyDistributionMessage'
+      )
+      const isPureProtocol =
+        msgKeys.length === 1 && (msgKeys[0] === 'protocolMessage' || msgKeys[0] === 'encReactionMessage')
+      if (!isPureProtocol) {
+        console.warn(
+          `[Baileys] Mensaje sin texto extraíble business=${session.businessId} jid=${remoteJid} phone=${normPhone} fromMe=${Boolean(msg.key?.fromMe)} type=${upsertType} stubType=${msg.messageStubType ?? '-'} keys=${msgKeys.join(',') || 'empty'}`
+        )
+      }
+      return
+    }
     const { quotedText, isStoryReply } = extractQuotedContextFromMessage(msg)
 
     const msgId = msg.key?.id || `msg_${Date.now()}`

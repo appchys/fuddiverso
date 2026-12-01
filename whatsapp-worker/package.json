@@ -3,10 +3,11 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
-    "start": "tsx --tsconfig tsconfig.json server.ts"
+    "start": "tsx --tsconfig tsconfig.json server.ts",
+    "postinstall": "node patch-baileys-status.mjs"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "^7.0.0-rc14",
+    "@whiskeysockets/baileys": "^7.0.0",
     "firebase-admin": "^13.4.0",
     "pino": "^10.4.0",
     "qrcode": "^1.5.4",
