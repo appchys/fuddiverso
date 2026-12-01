@@ -551,6 +551,48 @@ export function WhatsAppChatPreorderView({
   onPrintOrder,
   embedded = false,
 }: WhatsAppChatPreorderViewProps) {
+  const [swipeOffsetX, setSwipeOffsetX] = useState(0)
+  const swipeStartRef = useRef<{ x: number; y: number; active: boolean } | null>(null)
+
+  const handleChatTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 1) return
+    const target = e.target as HTMLElement | null
+    if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return
+    const touch = e.touches[0]
+    swipeStartRef.current = { x: touch.clientX, y: touch.clientY, active: false }
+  }, [])
+
+  const handleChatTouchMove = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    const start = swipeStartRef.current
+    if (!start || e.touches.length !== 1) return
+    const touch = e.touches[0]
+    const dx = touch.clientX - start.x
+    const dy = touch.clientY - start.y
+    if (!start.active) {
+      if (Math.abs(dy) > 12 && Math.abs(dy) >= Math.abs(dx)) {
+        swipeStartRef.current = null
+        return
+      }
+      if (dx > 18 && dx > Math.abs(dy) * 1.4) {
+        start.active = true
+      } else {
+        return
+      }
+    }
+    setSwipeOffsetX(Math.min(180, Math.max(0, dx)))
+  }, [])
+
+  const handleChatTouchEnd = useCallback(() => {
+    const start = swipeStartRef.current
+    swipeStartRef.current = null
+    if (start?.active && swipeOffsetX >= 85) {
+      setSwipeOffsetX(0)
+      onBack()
+      return
+    }
+    setSwipeOffsetX(0)
+  }, [onBack, swipeOffsetX])
+
   // Mantener copia viva desde el snapshot directo del documento de la conversación,
   // así los mensajes enviados/recibidos se reflejan en tiempo real incluso si el chat
   // salió del top 100 de la lista padre o se abrió desde una referencia congelada.
@@ -2976,6 +3018,15 @@ export function WhatsAppChatPreorderView({
 
   return (
     <div
+      onTouchStart={handleChatTouchStart}
+      onTouchMove={handleChatTouchMove}
+      onTouchEnd={handleChatTouchEnd}
+      onTouchCancel={handleChatTouchEnd}
+      style={
+        swipeOffsetX > 0
+          ? { transform: `translateX(${swipeOffsetX}px)`, transition: 'none' }
+          : undefined
+      }
       className={
         embedded
           ? 'h-full w-full flex flex-col bg-slate-50 rounded-xl border border-blue-100/80 shadow-sm overflow-hidden animate-in fade-in duration-150'
