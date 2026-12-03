@@ -1,5 +1,6 @@
 import { FieldValue } from 'firebase-admin/firestore'
 import { ensureAdminDb } from '@/lib/firebase-admin'
+import { normalizeBankName, resolveMatchingBankAccount } from '@/lib/bank-utils'
 import type { ChatImageCategory, ChatImageClassification, PaymentAiValidation } from '@/types'
 
 const IMAGE_CATEGORY_LABELS: Record<ChatImageCategory, string> = {
@@ -167,7 +168,7 @@ export async function analyzeChatImage(params: {
     '  "shortSummary": "descripción muy corta en español (máx 10 palabras) de lo que se ve en la imagen",',
     '  "isReceipt": true/false,',
     '  "amount": numero_o_null,',
-    '  "bankName": "nombre del banco o app (ej. Banco Pichincha, Deuna!, Banco Guayaquil) o null",',
+    '  "bankName": "nombre del banco o app del comprobante (usa nombres estándar: Banco Pichincha, Banco Guayaquil, Banco del Pacífico, Produbanco, Deuna!, Banco Bolivariano, Banco Internacional, Banco del Austro, Cooperativa JEP, etc.) o null",',
     '  "destinationAccount": "últimos dígitos o número de cuenta destino visible o null",',
     '  "destinationHolder": "nombre del beneficiario/titular visible o null",',
     '  "referenceNumber": "número de comprobante/transacción/documento visible o null",',
@@ -180,6 +181,7 @@ export async function analyzeChatImage(params: {
     'Reglas estrictas:',
     '- Si imageCategory es "receipt", pon "isReceipt": true y completa los campos bancarios.',
     '- Si imageCategory NO es "receipt", pon "isReceipt": false y deja los campos bancarios en null.',
+    '- Para "bankName", identifica el banco o app del comprobante mirando logos, encabezados, colores corporativos, texto o cuenta destino (ej. si dice Deuna o Deuna!, devuelve "Deuna!"; si es Pichincha / Mi Vecino, "Banco Pichincha"; si es Produbanco, "Produbanco").',
     '- accountMatches debe ser true si la cuenta o el titular destino coincide con alguna de las cuentas válidas listadas arriba (incluso si el banco enmascara dígitos como ****7517); false si claramente pertenece a OTRA persona/cuenta distinta; null si el comprobante no muestra cuenta ni titular destino.',
     '- isRecentDate debe ser true si la fecha es de hoy o ayer; false si es de hace varios días/meses; null si no se ve fecha.',
   ].join('\n')
@@ -289,11 +291,27 @@ export async function analyzeChatImage(params: {
     typeof parsed.amount === 'number' && Number.isFinite(parsed.amount) && parsed.amount > 0
       ? Math.round(parsed.amount * 100) / 100
       : null
-  const bankName = typeof parsed.bankName === 'string' && parsed.bankName.trim() ? parsed.bankName.trim() : null
   const destinationAccount =
     typeof parsed.destinationAccount === 'string' && parsed.destinationAccount.trim()
       ? parsed.destinationAccount.trim()
       : null
+  let bankName: string | null =
+    typeof parsed.bankName === 'string' && parsed.bankName.trim()
+      ? normalizeBankName(parsed.bankName) || null
+      : null
+  if (!bankName && destinationAccount) {
+    const destDigits = destinationAccount.replace(/\D/g, '')
+    if (destDigits.length >= 4) {
+      const suffix = destDigits.slice(-4)
+      const matchedValid = validAccounts.find((a) => {
+        const accDigits = String(a.accountNumber || '').replace(/\D/g, '')
+        return accDigits.length >= 4 && (accDigits === destDigits || accDigits.endsWith(suffix))
+      })
+      if (matchedValid?.bankName) {
+        bankName = normalizeBankName(matchedValid.bankName) || matchedValid.bankName
+      }
+    }
+  }
   const destinationHolder =
     typeof parsed.destinationHolder === 'string' && parsed.destinationHolder.trim()
       ? parsed.destinationHolder.trim()
@@ -429,47 +447,79 @@ export async function processChatImageReceiptForBusiness(params: {
   const db = ensureAdminDb()
   if (!db || !params.businessId || !params.imageUrl) return null
 
+  // Leer conversación actual para aprovechar confirmedOrderId y luego acumular comprobantes previos
+  const convRef = params.docId
+    ? db
+        .collection('businesses')
+        .doc(params.businessId)
+        .collection('whatsappPending')
+        .doc(params.docId)
+    : null
+  const convSnap = convRef ? await convRef.get().catch(() => null) : null
+  const convData = convSnap?.exists ? convSnap.data() || {} : {}
+
   // 1. Buscar si existe una orden reciente (últimas 36 horas) sin pagar para este cliente en esta tienda
-  let matchedOrderDoc: FirebaseFirestore.QueryDocumentSnapshot | null = null
+  let matchedOrderDoc: FirebaseFirestore.DocumentSnapshot | null = null
   const cleanPhone = normalizePhoneDigits(params.customerPhone)
   const cutoffMs = Date.now() - 36 * 60 * 60 * 1000
 
-  try {
-    const ordersSnap = await db
-      .collection('orders')
-      .where('businessId', '==', params.businessId)
-      .orderBy('createdAt', 'desc')
-      .limit(25)
-      .get()
+  const isEligibleOrder = (o: Record<string, any>): boolean => {
+    if (o.status === 'cancelled') return false
+    const method = o.payment?.method
+    if (method !== 'transfer' && method !== 'mixed') return false
+    if (o.payment?.paymentStatus === 'paid') return false
+    const createdAtMs =
+      typeof o.createdAt?.toMillis === 'function'
+        ? o.createdAt.toMillis()
+        : typeof o.createdAt?.seconds === 'number'
+        ? o.createdAt.seconds * 1000
+        : Date.now()
+    return createdAtMs >= cutoffMs
+  }
 
-    for (const d of ordersSnap.docs) {
-      const o = d.data() || {}
-      if (o.status === 'cancelled') continue
-      const method = o.payment?.method
-      if (method !== 'transfer' && method !== 'mixed') continue
-      if (o.payment?.paymentStatus === 'paid') continue
-
-      const createdAtMs =
-        typeof o.createdAt?.toMillis === 'function'
-          ? o.createdAt.toMillis()
-          : typeof o.createdAt?.seconds === 'number'
-          ? o.createdAt.seconds * 1000
-          : Date.now()
-      if (createdAtMs < cutoffMs) continue
-
-      const orderPhone = normalizePhoneDigits(o.customer?.phone)
-      const orderClientId = String(o.customer?.id || '').trim()
-      const matchesClient =
-        (params.customerClientId && orderClientId && orderClientId === params.customerClientId) ||
-        (cleanPhone.length >= 9 && orderPhone === cleanPhone)
-
-      if (matchesClient) {
-        matchedOrderDoc = d
-        break
+  // Priorizar la orden confirmada vinculada directamente a esta conversación si sigue pendiente de pago
+  const confirmedOrderId = String(convData?.confirmedOrderId || '').trim()
+  if (confirmedOrderId) {
+    try {
+      const directSnap = await db.collection('orders').doc(confirmedOrderId).get()
+      if (directSnap.exists) {
+        const o = directSnap.data() || {}
+        if (o.businessId === params.businessId && isEligibleOrder(o)) {
+          matchedOrderDoc = directSnap
+        }
       }
+    } catch (err) {
+      console.warn('[AI Receipt Validator] Error verificando confirmedOrderId:', err)
     }
-  } catch (err) {
-    console.warn('[AI Receipt Validator] Error buscando orden activa del cliente:', err)
+  }
+
+  if (!matchedOrderDoc) {
+    try {
+      const ordersSnap = await db
+        .collection('orders')
+        .where('businessId', '==', params.businessId)
+        .orderBy('createdAt', 'desc')
+        .limit(25)
+        .get()
+
+      for (const d of ordersSnap.docs) {
+        const o = d.data() || {}
+        if (!isEligibleOrder(o)) continue
+
+        const orderPhone = normalizePhoneDigits(o.customer?.phone)
+        const orderClientId = String(o.customer?.id || '').trim()
+        const matchesClient =
+          (params.customerClientId && orderClientId && orderClientId === params.customerClientId) ||
+          (cleanPhone.length >= 9 && orderPhone === cleanPhone)
+
+        if (matchesClient) {
+          matchedOrderDoc = d
+          break
+        }
+      }
+    } catch (err) {
+      console.warn('[AI Receipt Validator] Error buscando orden activa del cliente:', err)
+    }
   }
 
   // Determinar monto esperado desde la orden activa o desde la preorden del chat
@@ -507,17 +557,7 @@ export async function processChatImageReceiptForBusiness(params: {
   const { classification, receiptValidation: rawValidation } = analyzed
   const isReceipt = Boolean(rawValidation?.isReceipt)
   const validation: PaymentAiValidation | undefined = rawValidation ? { ...rawValidation } : undefined
-
-  // Leer conversación actual para acumular comprobantes previos y actualizar preorderState si aplica
-  const convRef = params.docId
-    ? db
-        .collection('businesses')
-        .doc(params.businessId)
-        .collection('whatsappPending')
-        .doc(params.docId)
-    : null
-  const convSnap = convRef ? await convRef.get().catch(() => null) : null
-  const convData = convSnap?.exists ? convSnap.data() || {} : {}
+  const resolvedBankName = validation?.bankName ? normalizeBankName(validation.bankName) : ''
 
   // Calcular total de la orden (o preorden) y acumular comprobantes previos válidos
   const matchedOrderData = matchedOrderDoc ? matchedOrderDoc.data() || {} : null
@@ -649,8 +689,22 @@ export async function processChatImageReceiptForBusiness(params: {
     } else if (o.payment?.method !== 'transfer' && o.payment?.method !== 'mixed') {
       updatePayload['payment.method'] = 'transfer'
     }
-    if (validation.bankName && !o.payment?.selectedBank) {
-      updatePayload['payment.selectedBank'] = validation.bankName
+    if (resolvedBankName) {
+      if (!o.payment?.selectedBank) {
+        updatePayload['payment.selectedBank'] = resolvedBankName
+      }
+      if (!o.payment?.bankAccount) {
+        const bizSnap = await db.collection('businesses').doc(params.businessId).get().catch(() => null)
+        const bizDataForBank = bizSnap?.exists ? bizSnap.data() || {} : null
+        const matchedBankAccount = resolveMatchingBankAccount(
+          bizDataForBank,
+          resolvedBankName,
+          validation.destinationAccount
+        )
+        if (matchedBankAccount) {
+          updatePayload['payment.bankAccount'] = matchedBankAccount
+        }
+      }
     }
     await matchedOrderDoc.ref.update(updatePayload).catch((err) => {
       console.warn('[AI Receipt Validator] Error vinculando comprobante a orden:', err)
@@ -688,6 +742,11 @@ export async function processChatImageReceiptForBusiness(params: {
             ...(prevPreorder || {}),
             paymentMethod: resolvedMethod || prevPreorder?.paymentMethod || 'transfer',
             paymentStatus: validation.status,
+            ...(resolvedBankName
+              ? { selectedBank: resolvedBankName }
+              : prevPreorder?.selectedBank
+                ? { selectedBank: normalizeBankName(prevPreorder.selectedBank) }
+                : {}),
             ...(resolvedMethod === 'mixed'
               ? {
                   transferAmountInput: resolvedTransferAmount.toFixed(2),
@@ -781,6 +840,7 @@ export async function processChatImageReceiptForBusiness(params: {
                 receiptAttachment: {
                   imageUrl: params.imageUrl,
                   validation,
+                  selectedBank: resolvedBankName || null,
                   receipts: updatedReceipts,
                   totalTransferred,
                   linkedOrderId: linkedOrderId || null,

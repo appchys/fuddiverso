@@ -31,6 +31,7 @@ const DEFAULT_CONFIG: AiAgentConfig = {
   customInstructions: '',
   pauseOnHumanReplyMinutes: 30,
   cooldownSeconds: 6,
+  replyDelaySeconds: 0,
   ignoredLabels: [],
   channels: {
     whatsapp: true,
@@ -39,6 +40,16 @@ const DEFAULT_CONFIG: AiAgentConfig = {
 }
 
 const PRESET_IGNORED_LABELS = ['Delivery', 'Proveedor', 'Personal', 'VIP', 'Pendiente'] as const
+
+const REPLY_DELAY_OPTIONS = [
+  { seconds: 0, label: 'Inmediato (sin espera)' },
+  { seconds: 15, label: '15 segundos' },
+  { seconds: 30, label: '30 segundos' },
+  { seconds: 45, label: '45 segundos' },
+  { seconds: 60, label: '1 minuto' },
+  { seconds: 120, label: '2 minutos' },
+  { seconds: 180, label: '3 minutos' },
+]
 
 const DAY_OPTIONS = [
   { value: 1, short: 'L', label: 'Lun' },
@@ -532,6 +543,31 @@ export function AiAgentConfigModal({
                           </option>
                         ))}
                       </select>
+                    </div>
+
+                    <div className="sm:col-span-2">
+                      <label className="block text-xs font-bold text-slate-700 mb-1">
+                        Tiempo de espera antes de responder
+                      </label>
+                      <select
+                        value={config.replyDelaySeconds ?? 0}
+                        onChange={(e) =>
+                          setConfig((prev) => ({
+                            ...prev,
+                            replyDelaySeconds: Number(e.target.value),
+                          }))
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-gray-900"
+                      >
+                        {REPLY_DELAY_OPTIONS.map((opt) => (
+                          <option key={opt.seconds} value={opt.seconds}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        Si un humano responde antes de que pase este tiempo, la IA no interviene.
+                      </p>
                     </div>
                   </div>
 

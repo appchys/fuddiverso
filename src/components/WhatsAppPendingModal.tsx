@@ -832,7 +832,16 @@ export default function WhatsAppPendingModal({
                                 }`}
                               >
                                 {msg.fromMe && (
-                                  <span className="font-bold text-gray-500 mr-1">Tú:</span>
+                                  (msg as any).source === 'ai_agent' ||
+                                  (msg as any).source === 'auto_reply' ||
+                                  String((msg as any).id || '').startsWith('ai_') ||
+                                  String((msg as any).id || '').startsWith('auto_') ? (
+                                    <span className="font-bold text-gray-500 mr-1" title="Agente IA">
+                                      <i className="bi bi-robot" />
+                                    </span>
+                                  ) : (
+                                    <span className="font-bold text-gray-500 mr-1">Tú:</span>
+                                  )
                                 )}
                                 {formatWhatsAppMessageText(msg.text)}
                               </p>

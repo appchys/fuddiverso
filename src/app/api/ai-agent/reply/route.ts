@@ -93,6 +93,7 @@ export async function POST(req: NextRequest) {
     let customerName = typeof body?.customerName === 'string' ? body.customerName.trim() : ''
     let customerPhone = typeof body?.customerPhone === 'string' ? body.customerPhone.trim() : ''
     let customerClientId = typeof body?.customerClientId === 'string' ? body.customerClientId.trim() : ''
+    let confirmedOrderId = typeof body?.confirmedOrderId === 'string' ? body.confirmedOrderId.trim() : ''
     let chatHistory: ChatHistoryEntry[] = Array.isArray(body?.chatHistory) ? body.chatHistory : []
 
     if (!businessId) {
@@ -103,7 +104,7 @@ export async function POST(req: NextRequest) {
     if (!authCheck.ok) return authCheck.response
 
     // Si faltan datos o historial, leerlos de Firestore usando docId
-    if ((chatHistory.length === 0 || !customerPhone || !customerClientId) && docId) {
+    if ((chatHistory.length === 0 || !customerPhone || !customerClientId || !confirmedOrderId) && docId) {
       const adminDb = ensureAdminDb()
       if (adminDb) {
         const convSnap = await adminDb
@@ -127,6 +128,9 @@ export async function POST(req: NextRequest) {
           if (!customerClientId) {
             customerClientId = String(data.fuddiClientId || '').trim()
           }
+          if (!confirmedOrderId && data.confirmedOrderId) {
+            confirmedOrderId = String(data.confirmedOrderId).trim()
+          }
         }
       }
     }
@@ -137,6 +141,7 @@ export async function POST(req: NextRequest) {
       customerName: customerName || undefined,
       customerPhone: customerPhone || undefined,
       customerClientId: customerClientId || undefined,
+      confirmedOrderId: confirmedOrderId || undefined,
       channel,
       configOverride: body?.configOverride && typeof body.configOverride === 'object' ? body.configOverride : undefined,
       testMessage: testMessage || undefined,

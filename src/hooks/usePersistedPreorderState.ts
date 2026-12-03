@@ -28,6 +28,7 @@ export interface PersistedPreorderState {
   paymentStatus?: '' | 'pending' | 'validating' | 'pre_validated' | 'paid' | 'rejected'
   cashAmountInput: string
   transferAmountInput: string
+  notas?: string
   updatedAtMillis?: number
 }
 
@@ -55,6 +56,7 @@ export function buildBasePreorderState(_detectedLocationLink?: string | null): P
     paymentMethod: '',
     cashAmountInput: '',
     transferAmountInput: '',
+    notas: '',
   }
 }
 
@@ -79,6 +81,7 @@ function normalizeState(
     paymentStatus: raw.paymentStatus || '',
     cashAmountInput: raw.cashAmountInput || '',
     transferAmountInput: raw.transferAmountInput || '',
+    notas: typeof raw.notas === 'string' ? raw.notas : '',
   }
 }
 

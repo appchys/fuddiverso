@@ -955,8 +955,13 @@ export default function ManualOrderSidebar({
         : prev.transferAmount,
       recipientType: draft?.recipient?.type || prev.recipientType,
       recipientName: draft?.recipient?.name || prev.recipientName,
-      recipientPhone: draft?.recipient?.phone || prev.recipientPhone
+      recipientPhone: draft?.recipient?.phone || prev.recipientPhone,
+      notas: draft?.notas || prev.notas
     }))
+
+    if (draft?.notas && draft.notas.trim()) {
+      setShowNotasField(true)
+    }
 
     if (draftProducts) {
       calculateTotal(draftProducts)

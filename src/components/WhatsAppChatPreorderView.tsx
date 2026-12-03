@@ -14,6 +14,7 @@ import { Motorbike } from 'lucide-react'
 import type { WhatsAppPreorderDraft, WhatsAppPreorderDraftItem } from '@/components/LiveCheckoutsPanel'
 import { usePersistedPreorderState, buildBasePreorderState } from '@/hooks/usePersistedPreorderState'
 import { formatWhatsAppMessageText } from '@/lib/whatsapp-format'
+import { normalizeBankName, resolveMatchingBankAccount } from '@/lib/bank-utils'
 import { WhatsAppOrderNoticeCard } from '@/components/WhatsAppOrderNoticeCard'
 
 export type PreorderTabKey = 'products' | 'timing' | 'delivery' | 'payment'
@@ -627,6 +628,7 @@ export function WhatsAppChatPreorderView({
   const [selectedLocationId, setSelectedLocationId] = useState<string | null>(null)
   const [customLocationInput, setCustomLocationInput] = useState<string>('')
   const [customLocationReference, setCustomLocationReference] = useState<string>('')
+  const [orderNotas, setOrderNotas] = useState<string>('')
   const [recipientType, setRecipientType] = useState<'' | 'receiver' | 'gift'>('')
   const [recipientName, setRecipientName] = useState<string>('')
   const [recipientPhone, setRecipientPhone] = useState<string>('')
@@ -1812,6 +1814,7 @@ export function WhatsAppChatPreorderView({
       paymentStatus,
       cashAmountInput,
       transferAmountInput,
+      notas: orderNotas,
     },
     applyState: (s) => {
       setDraftItems(s.items)
@@ -1829,6 +1832,7 @@ export function WhatsAppChatPreorderView({
       setPaymentStatus(s.paymentStatus || '')
       setCashAmountInput(s.cashAmountInput)
       setTransferAmountInput(s.transferAmountInput)
+      setOrderNotas(s.notas || '')
     },
   })
 
@@ -2495,6 +2499,7 @@ export function WhatsAppChatPreorderView({
           : undefined),
     cashAmount: paymentMethod === 'mixed' ? parsedCashAmount : undefined,
     transferAmount: paymentMethod === 'mixed' ? parsedTransferAmount : undefined,
+    notas: orderNotas.trim() || undefined,
     ...(recipientType && (recipientName.trim() || recipientPhone.trim())
       ? {
           recipient: {
@@ -2510,7 +2515,12 @@ export function WhatsAppChatPreorderView({
           ...(conversation.receiptAttachment.receipts?.length
             ? { receipts: conversation.receiptAttachment.receipts }
             : {}),
-          selectedBank: conversation.receiptAttachment.validation?.bankName || undefined,
+          selectedBank:
+            normalizeBankName(
+              (conversation.receiptAttachment as any)?.selectedBank ||
+                conversation.receiptAttachment.validation?.bankName ||
+                ''
+            ) || undefined,
           aiValidation: conversation.receiptAttachment.validation,
         }
       : {}),
@@ -2878,17 +2888,15 @@ export function WhatsAppChatPreorderView({
       // 6. Construir payment igual que ManualOrderSidebar
       const resolvedMethod = draft.paymentMethod || 'cash'
       const isTransferOrMixed = resolvedMethod === 'transfer' || resolvedMethod === 'mixed'
-      const selectedBank = isTransferOrMixed ? (draft.selectedBank || '').trim() : ''
+      const selectedBank = isTransferOrMixed ? normalizeBankName(draft.selectedBank || '') : ''
       const matchedBankAccount =
-        isTransferOrMixed && selectedBank && businessData?.bankAccounts
-          ? businessData.bankAccounts.find(
-              (b) =>
-                (b.bankName || '').trim().toLowerCase() === selectedBank.toLowerCase() ||
-                b.accountNumber === selectedBank
+        isTransferOrMixed && (selectedBank || draft.aiValidation?.destinationAccount)
+          ? resolveMatchingBankAccount(
+              businessData,
+              selectedBank,
+              draft.aiValidation?.destinationAccount
             )
-          : isTransferOrMixed && businessData?.bankAccount
-            ? businessData.bankAccount
-            : undefined
+          : undefined
 
       const paymentPayload: any = {
         method: resolvedMethod,
@@ -2929,6 +2937,7 @@ export function WhatsAppChatPreorderView({
         subtotal,
         total,
         creditUsed: 0,
+        ...(draft.notas ? { notas: draft.notas } : {}),
         status: 'confirmed',
         createdByAdmin: true,
         paymentCollector: 'store',
@@ -2947,6 +2956,7 @@ export function WhatsAppChatPreorderView({
       setSelectedLocationId(null)
       setCustomLocationInput('')
       setCustomLocationReference('')
+      setOrderNotas('')
       setRecipientType('')
       setRecipientName('')
       setRecipientPhone('')
@@ -3689,6 +3699,15 @@ export function WhatsAppChatPreorderView({
                   )}
                   <p className="whitespace-pre-wrap break-words leading-snug">{formatWhatsAppMessageText(msg.text)}</p>
                   <div className="flex items-center justify-end gap-1 pt-0.5 text-[10px] text-emerald-800/80">
+                    {((msg as any).source === 'ai_agent' ||
+                      (msg as any).source === 'auto_reply' ||
+                      String((msg as any).id || '').startsWith('ai_') ||
+                      String((msg as any).id || '').startsWith('auto_')) && (
+                      <>
+                        <i className="bi bi-robot text-emerald-800/80" title="Agente IA" />
+                        <span aria-hidden="true">·</span>
+                      </>
+                    )}
                     <span>{formatWhatsAppBubbleTime(msg.timestampMillis)}</span>
                     <i className="bi bi-check2-all text-sky-600 text-xs"></i>
                   </div>

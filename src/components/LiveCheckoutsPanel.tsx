@@ -60,6 +60,7 @@ export interface WhatsAppPreorderDraft {
     selectedBank?: string;
     aiValidation?: import('@/types').PaymentAiValidation;
     recipient?: import('@/types').OrderRecipient | null;
+    notas?: string;
 }
 
 interface ResolvedWhatsAppClientProfile {
@@ -1424,6 +1425,7 @@ function WhatsAppConversationCard({
     const [paymentMethod, setPaymentMethod] = useState<'' | 'cash' | 'transfer' | 'mixed'>('');
     const [cashAmountInput, setCashAmountInput] = useState<string>('');
     const [transferAmountInput, setTransferAmountInput] = useState<string>('');
+    const [orderNotas, setOrderNotas] = useState<string>('');
 
     // Persistir la preorden en Firestore para no perderla al abrir el chat, recargar o cambiar de dispositivo
     const [basePreorderState] = useState(() => buildBasePreorderState());
@@ -1444,6 +1446,7 @@ function WhatsAppConversationCard({
             paymentMethod,
             cashAmountInput,
             transferAmountInput,
+            notas: orderNotas,
         },
         applyState: (s) => {
             setDraftItems(s.items);
@@ -1457,6 +1460,7 @@ function WhatsAppConversationCard({
             setPaymentMethod(s.paymentMethod);
             setCashAmountInput(s.cashAmountInput);
             setTransferAmountInput(s.transferAmountInput);
+            setOrderNotas(s.notas || '');
         },
     });
     const isConfirmedConversation = conversation.status === 'confirmed';
@@ -1566,6 +1570,8 @@ function WhatsAppConversationCard({
                     return {
                         text: txt || fallback,
                         fromMe: Boolean(m.fromMe),
+                        id: (m as any).id as string | undefined,
+                        source: (m as any).source as string | undefined,
                     };
                 })
                 .filter((m) => Boolean(m.text))
@@ -1577,7 +1583,12 @@ function WhatsAppConversationCard({
                 : conversation.lastMessage
                     ? [conversation.lastMessage]
                     : [];
-        return fallbackList.slice(-3).map((text) => ({ text, fromMe: false }));
+        return fallbackList.slice(-3).map((text) => ({
+            text,
+            fromMe: false,
+            id: undefined as string | undefined,
+            source: undefined as string | undefined,
+        }));
     }, [conversation.chatHistory, conversation.recentMessages, conversation.lastMessage]);
 
     const messages =
@@ -1725,6 +1736,7 @@ function WhatsAppConversationCard({
         paymentMethod: paymentMethod || undefined,
         cashAmount: paymentMethod === 'mixed' ? parsedCashAmount : undefined,
         transferAmount: paymentMethod === 'mixed' ? parsedTransferAmount : undefined,
+        notas: orderNotas.trim() || undefined,
     });
 
     const completedStepsCount = [
@@ -2266,7 +2278,9 @@ function WhatsAppConversationCard({
                                                 title="El cliente escribió después de crear el pedido"
                                             ></span>
                                         )}
-                                    <span>{timeLabel}</span>
+                                    <span className={(conversation.unreadCount || 0) > 0 ? 'font-bold text-gray-900' : ''}>
+                                        {timeLabel}
+                                    </span>
                                     {(conversation.unreadCount || 0) > 0 && (
                                         <span
                                             className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1.5 rounded-full bg-emerald-600 text-white text-[10px] font-bold leading-none shadow-2xs"
@@ -2285,19 +2299,38 @@ function WhatsAppConversationCard({
                 {/* Second row: Last 3 messages (client + mine) left + circular create-order button with progress ring right */}
                 <div className="flex items-center justify-between gap-2.5">
                     <div className="flex-1 min-w-0 space-y-0.5">
-                        {previewMessages.map((msg, idx) => (
-                            <p
-                                key={idx}
-                                className={`text-[11px] leading-snug line-clamp-1 ${
-                                    msg.fromMe ? 'text-gray-400' : 'text-gray-600'
-                                }`}
-                            >
-                                {msg.fromMe && (
-                                    <span className="font-bold text-gray-500 mr-1">Tú:</span>
-                                )}
-                                {formatWhatsAppMessageText(msg.text)}
-                            </p>
-                        ))}
+                        {previewMessages.map((msg, idx) => {
+                            const isUnreadLatest =
+                                (conversation.unreadCount || 0) > 0 &&
+                                !msg.fromMe &&
+                                idx === previewMessages.length - 1;
+                            return (
+                                <p
+                                    key={idx}
+                                    className={`text-[11px] leading-snug line-clamp-1 ${
+                                        msg.fromMe
+                                            ? 'text-gray-400'
+                                            : isUnreadLatest
+                                                ? 'font-bold text-gray-900'
+                                                : 'text-gray-600'
+                                    }`}
+                                >
+                                    {msg.fromMe && (
+                                        (msg as any).source === 'ai_agent' ||
+                                        (msg as any).source === 'auto_reply' ||
+                                        String((msg as any).id || '').startsWith('ai_') ||
+                                        String((msg as any).id || '').startsWith('auto_') ? (
+                                            <span className="font-bold text-gray-500 mr-1" title="Agente IA">
+                                                <i className="bi bi-robot" />
+                                            </span>
+                                        ) : (
+                                            <span className="font-bold text-gray-500 mr-1">Tú:</span>
+                                        )
+                                    )}
+                                    {formatWhatsAppMessageText(msg.text)}
+                                </p>
+                            );
+                        })}
                     </div>
                     <div className="shrink-0 flex items-center gap-1.5 self-end">
                         {activeOrder ? (

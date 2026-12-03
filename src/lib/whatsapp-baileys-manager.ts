@@ -9,7 +9,7 @@ import pino from 'pino'
 import QRCode from 'qrcode'
 import { ensureAdminDb, uploadWhatsAppMediaToStorage } from '@/lib/firebase-admin'
 import { getEcuadorDate, isStoreOpen } from '@/lib/store-utils'
-import { createOrderFromAiPreorder, evaluateAndGenerateAutoAiReply } from '@/lib/ai-chat-agent'
+import { createOrderFromAiPreorder, evaluateAndGenerateAutoAiReply, getAiAgentConfig } from '@/lib/ai-chat-agent'
 import { handleAdminWhatsAppStoreInquiry } from '@/lib/store-assistant-agent'
 import { processChatImageReceiptForBusiness } from '@/lib/ai-receipt-validator'
 import { processChatAudioTranscriptionForBusiness } from '@/lib/ai-audio-transcriber'
@@ -2307,28 +2307,30 @@ class WhatsAppBaileysManager {
       if (underscoreSnap.exists) {
         docId = underscoreSnap.id
         existing = underscoreSnap.data() || {}
-      } else if (isLid) {
-        // Si entró con @lid, buscar si ya existe una conversación por whatsappJid o con el mismo nombre de contacto en Android
+      } else if (isLid && isWhatsAppLidDigits(normPhone)) {
+        // Solo si el @lid NO pudo resolverse a un teléfono real, buscar si ya existe una conversación
+        // con exactamente el mismo whatsappJid (NUNCA hacer match por pushName para evitar cruzar chats entre personas distintas).
         const recentSnap = await colRef.orderBy('timestampMillis', 'desc').limit(30).get()
-        const cleanPush = pushName.toLowerCase()
         const matchedDoc = recentSnap.docs.find((d) => {
           const data = d.data() || {}
-          if (data.whatsappJid === remoteJid) return true
-          if (
-            cleanPush.length >= 2 &&
-            (String(data.displayName || '').trim().toLowerCase() === cleanPush ||
-              String(data.fuddiClientName || '').trim().toLowerCase() === cleanPush)
-          ) {
-            return true
-          }
-          return false
+          return data.whatsappJid === remoteJid
         })
         if (matchedDoc) {
-          docId = matchedDoc.id
-          existing = matchedDoc.data() || {}
-          const existingPhone = normalizeEcuadorPhone(existing.phone || existing.rawPhone)
+          const candidateData = matchedDoc.data() || {}
+          const existingPhone = normalizeEcuadorPhone(candidateData.phone || candidateData.rawPhone)
+          let conflictWithOtherLid = false
           if (existingPhone.length >= 9 && !isWhatsAppLidDigits(existingPhone)) {
-            normPhone = existingPhone
+            const expectedLid = await this.resolveLidFromPhone(session.businessId, existingPhone)
+            if (expectedLid && expectedLid !== remoteJid) {
+              conflictWithOtherLid = true
+            }
+          }
+          if (!conflictWithOtherLid) {
+            docId = matchedDoc.id
+            existing = candidateData
+            if (existingPhone.length >= 9 && !isWhatsAppLidDigits(existingPhone)) {
+              normPhone = existingPhone
+            }
           }
         }
       }
@@ -3104,11 +3106,45 @@ class WhatsAppBaileysManager {
 
     session.autoReplyCooldowns.set(memKey, nowMs)
 
+    let effectiveDocData = existingDocData
+    let effectiveChatHistory = chatHistory
+
+    const aiConfig = await getAiAgentConfig(session.businessId).catch(() => null)
+    const replyDelaySec = Number(aiConfig?.replyDelaySeconds || 0)
+    if (aiConfig?.enabled && aiConfig.mode === 'auto_reply' && replyDelaySec > 0) {
+      await new Promise((resolve) => setTimeout(resolve, replyDelaySec * 1000))
+      if (session.state.status !== 'connected' || !session.socket) {
+        session.autoReplyCooldowns.delete(memKey)
+        return
+      }
+      const freshSnap = await docRef.get().catch(() => null)
+      if (freshSnap?.exists) {
+        effectiveDocData = (freshSnap.data() || {}) as Record<string, any>
+        if (Array.isArray(effectiveDocData.chatHistory)) {
+          effectiveChatHistory = effectiveDocData.chatHistory
+        }
+      }
+      const humanRepliedDuringWait = effectiveChatHistory.some(
+        (m: any) =>
+          m?.fromMe === true &&
+          m?.source !== 'ai_agent' &&
+          m?.source !== 'auto_reply' &&
+          !String(m?.id || '').startsWith('ai_') &&
+          !String(m?.id || '').startsWith('auto_') &&
+          Number(m?.timestampMillis || 0) >= nowMs
+      )
+      if (humanRepliedDuringWait) {
+        console.log(`[Baileys] Agente IA omitido tras espera (${replyDelaySec}s): humano respondió en ${docId}`)
+        session.autoReplyCooldowns.delete(memKey)
+        return
+      }
+    }
+
     const aiResult = await evaluateAndGenerateAutoAiReply({
       businessId: session.businessId,
       channel: 'whatsapp',
-      existingDocData,
-      chatHistory,
+      existingDocData: effectiveDocData,
+      chatHistory: effectiveChatHistory,
       incomingText,
       customerName,
       customerPhone: normPhone,
@@ -3289,7 +3325,19 @@ class WhatsAppBaileysManager {
     }
 
     const rawCandidatePhone = phone || existingDocData.phone || existingDocData.rawPhone || ''
+    const normCandidatePhone = normalizeEcuadorPhone(rawCandidatePhone)
     let explicitJid = String(existingDocData.whatsappJid || '').trim()
+
+    // Salvaguarda: si explicitJid es un @lid pero en whatsappAuth corresponde a OTRO teléfono distinto, descartarlo
+    if (explicitJid.endsWith('@lid') && normCandidatePhone.length >= 9 && !isWhatsAppLidDigits(normCandidatePhone)) {
+      const lidOwnerPhone = await this.resolvePhoneFromLid(businessId, explicitJid)
+      if (lidOwnerPhone && lidOwnerPhone !== normCandidatePhone) {
+        console.warn(
+          `[Baileys] Descartando whatsappJid desalineado business=${businessId} doc=${resolvedDocId} phone=${normCandidatePhone} jid=${explicitJid} lidOwner=${lidOwnerPhone}`
+        )
+        explicitJid = ''
+      }
+    }
 
     // Si en WhatsApp Auth existe un LID mapeado para este teléfono (o viceversa), preferir el JID con sesión activa en Baileys
     if (!explicitJid) {
