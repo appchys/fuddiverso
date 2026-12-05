@@ -6,18 +6,11 @@ import { ensureAdminAuth, ensureAdminDb } from '@/lib/firebase-admin'
 const ADMIN_INBOX_DOC_ID = 'fuddi_admin'
 
 /**
- * Concede al usuario autenticado (Google) acceso al buzón de Mensajes de /admin
- * agregando su email a businesses/fuddi_admin.inboxAdminEmails, de modo que las reglas
- * de Firestore (isBusinessMember → isAdminInboxMember) le permitan leer/escribir whatsappPending, etc.
- *
- * Si se define FUDDI_ADMIN_INBOX_EMAILS (lista separada por comas), solo esos emails pueden obtener acceso.
+ * Verifica que el usuario autenticado con Google pertenezca a FUDDI_ADMIN_INBOX_EMAILS
+ * y le concede acceso en Firestore al buzón de Mensajes de /admin (businesses/fuddi_admin).
  */
 export async function POST(req: NextRequest) {
   try {
-    if ((req.headers.get('x-fuddi-admin') || '').trim() !== 'authenticated') {
-      return NextResponse.json({ error: 'Se requiere sesión de Administrador' }, { status: 401 })
-    }
-
     const adminAuth = ensureAdminAuth()
     const adminDb = ensureAdminDb()
     if (!adminAuth || !adminDb) {
@@ -40,9 +33,17 @@ export async function POST(req: NextRequest) {
       .split(',')
       .map((e) => e.trim().toLowerCase())
       .filter(Boolean)
-    if (allowList.length > 0 && !allowList.includes(email)) {
+
+    if (allowList.length === 0) {
       return NextResponse.json(
-        { error: 'Este email no está autorizado para el buzón de Administrador' },
+        { error: 'Configura la variable de entorno FUDDI_ADMIN_INBOX_EMAILS con los correos autorizados' },
+        { status: 403 }
+      )
+    }
+
+    if (!allowList.includes(email)) {
+      return NextResponse.json(
+        { error: 'Este correo no está autorizado para acceder al Panel Admin' },
         { status: 403 }
       )
     }

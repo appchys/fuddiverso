@@ -131,7 +131,6 @@ export default function AdminMessagesPage() {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${idToken}`,
-            'x-fuddi-admin': localStorage.getItem('adminAuth') || '',
           },
         })
         const data = await res.json().catch(() => ({}))

@@ -4,7 +4,8 @@ import { Suspense, useState, useEffect } from 'react'
 import Link from 'next/link'
 import { usePathname, useRouter, useSearchParams } from 'next/navigation'
 import { doc, onSnapshot } from 'firebase/firestore'
-import { db } from '@/lib/firebase'
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth'
+import { auth, db, googleProvider } from '@/lib/firebase'
 import { WhatsAppBaileysModal, type BaileysStatus } from '@/components/WhatsAppBaileysModal'
 
 const ADMIN_WHATSAPP_ID = '__fuddi_admin__'
@@ -26,73 +27,84 @@ export default function AdminLayoutClient({
   )
 }
 
-function AdminLoginForm({ onLoginSuccess }: { onLoginSuccess: () => void }) {
-  const [password, setPassword] = useState('')
-  const [error, setError] = useState('')
+function AdminLoginForm({
+  currentUser,
+  authError,
+  verifying,
+  onSignIn,
+  onSignOut,
+}: {
+  currentUser: User | null
+  authError: string
+  verifying: boolean
+  onSignIn: () => Promise<void>
+  onSignOut: () => Promise<void>
+}) {
   const router = useRouter()
-
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault()
-    if (password === 'admin123') {
-      localStorage.setItem('adminAuth', 'authenticated')
-      onLoginSuccess()
-    } else {
-      setError('Contraseña incorrecta')
-    }
-  }
 
   return (
     <div className="min-h-screen bg-[#111] flex items-center justify-center px-4">
       <div className="max-w-md w-full bg-[#1A1A1A] rounded-3xl border border-white/5 p-8 shadow-2xl text-white">
         <div className="flex flex-col items-center mb-8">
           <div className="w-14 h-14 bg-gradient-to-tr from-blue-600 to-cyan-500 rounded-2xl flex items-center justify-center shadow-lg shadow-blue-900/40 mb-4">
-            <i className="bi bi-rocket-takeoff-fill text-2xl text-white animate-pulse"></i>
+            <i className="bi bi-rocket-takeoff-fill text-2xl text-white"></i>
           </div>
           <h1 className="text-2xl font-black tracking-tight text-center">Fuddi Admin</h1>
-          <p className="text-xs text-gray-500 mt-1 uppercase tracking-widest font-bold">Ingreso Autorizado</p>
+          <p className="text-xs text-gray-500 mt-1 uppercase tracking-widest font-bold">Ingreso con Google</p>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <div>
-            <label className="block text-xs font-bold uppercase tracking-wider text-gray-400 mb-2">
-              Contraseña de Administrador
-            </label>
-            <input
-              type="password"
-              value={password}
-              onChange={(e) => {
-                setPassword(e.target.value)
-                setError('')
-              }}
-              placeholder="••••••••"
-              className="w-full bg-white/5 border border-white/10 rounded-2xl px-4 py-3.5 text-sm focus:outline-none focus:border-blue-500 focus:bg-white/10 transition-all placeholder-gray-600 text-white"
-              required
-            />
+        <p className="text-sm text-gray-400 text-center leading-relaxed mb-6">
+          Inicia sesión con una cuenta de Google autorizada para acceder al panel de administración.
+        </p>
+
+        {currentUser?.email && (
+          <div className="mb-4 rounded-2xl bg-white/5 border border-white/10 px-4 py-3 text-center">
+            <p className="text-[11px] uppercase tracking-wider text-gray-500 font-bold">Sesión actual</p>
+            <p className="text-sm font-semibold text-gray-200 mt-0.5 break-all">{currentUser.email}</p>
           </div>
+        )}
 
-          {error && (
-            <p className="text-xs font-bold text-red-400 flex items-center gap-1.5 animate-bounce">
-              <i className="bi bi-exclamation-triangle-fill"></i>
-              {error}
-            </p>
-          )}
+        {authError && (
+          <div className="mb-5 rounded-2xl bg-red-500/10 border border-red-500/20 px-4 py-3 text-xs font-bold text-red-400 flex items-center gap-2">
+            <i className="bi bi-exclamation-triangle-fill shrink-0"></i>
+            <span>{authError}</span>
+          </div>
+        )}
 
-          <div className="pt-2 flex gap-3">
+        <div className="space-y-3">
+          <button
+            type="button"
+            disabled={verifying}
+            onClick={() => void onSignIn()}
+            className="w-full bg-white hover:bg-gray-100 disabled:opacity-60 text-gray-900 py-3.5 rounded-2xl text-xs font-black uppercase tracking-wider shadow-lg transition-all active:scale-95 flex items-center justify-center gap-2.5"
+          >
+            <i className="bi bi-google text-base"></i>
+            {verifying
+              ? 'Verificando acceso...'
+              : currentUser
+                ? 'Usar otra cuenta de Google'
+                : 'Iniciar sesión con Google'}
+          </button>
+
+          <div className="flex gap-3">
             <button
               type="button"
               onClick={() => router.push('/')}
-              className="flex-1 bg-white/5 hover:bg-white/10 text-gray-300 py-3.5 rounded-2xl text-xs font-bold uppercase tracking-wider transition-all border border-white/5 active:scale-95"
+              className="flex-1 bg-white/5 hover:bg-white/10 text-gray-300 py-3 rounded-2xl text-xs font-bold uppercase tracking-wider transition-all border border-white/5 active:scale-95"
             >
-              Cancelar
+              Volver
             </button>
-            <button
-              type="submit"
-              className="flex-1 bg-gradient-to-r from-blue-600 to-blue-500 hover:from-blue-500 hover:to-blue-400 text-white py-3.5 rounded-2xl text-xs font-bold uppercase tracking-wider shadow-lg shadow-blue-950/50 transition-all active:scale-95"
-            >
-              Ingresar
-            </button>
+            {currentUser && (
+              <button
+                type="button"
+                onClick={() => void onSignOut()}
+                className="flex-1 bg-white/5 hover:bg-red-500/15 hover:text-red-300 text-gray-300 py-3 rounded-2xl text-xs font-bold uppercase tracking-wider transition-all border border-white/5 active:scale-95"
+              >
+                Cerrar sesión
+              </button>
+            )}
           </div>
-        </form>
+        </div>
       </div>
     </div>
   )
@@ -107,6 +119,9 @@ function AdminLayoutContent({
   const searchParams = useSearchParams()
   const router = useRouter()
   const [isAuthenticated, setIsAuthenticated] = useState(false)
+  const [currentUser, setCurrentUser] = useState<User | null>(null)
+  const [authError, setAuthError] = useState('')
+  const [verifyingAuth, setVerifyingAuth] = useState(false)
   const [loading, setLoading] = useState(true)
   const [isSidebarOpen, setIsSidebarOpen] = useState(false)
   const [isMoreMenuOpen, setIsMoreMenuOpen] = useState(false)
@@ -192,21 +207,84 @@ function AdminLayoutContent({
   }, [])
 
   useEffect(() => {
-    // Verificar si el administrador principal ya está autenticado en localStorage
-    const checkAdminAuth = () => {
-      const adminAuth = localStorage.getItem('adminAuth')
-      if (adminAuth === 'authenticated') {
-        setIsAuthenticated(true)
-      }
-      setLoading(false)
-    }
+    let cancelled = false
 
-    checkAdminAuth()
+    const unsub = onAuthStateChanged(auth, async (user) => {
+      if (cancelled) return
+      setCurrentUser(user)
+
+      if (!user) {
+        localStorage.removeItem('adminAuth')
+        setIsAuthenticated(false)
+        setAuthError('')
+        setVerifyingAuth(false)
+        setLoading(false)
+        return
+      }
+
+      setVerifyingAuth(true)
+      setAuthError('')
+      try {
+        const idToken = await user.getIdToken()
+        const res = await fetch('/api/admin/messages-access', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${idToken}` },
+        })
+        const data = await res.json().catch(() => ({}))
+        if (cancelled) return
+        if (!res.ok) {
+          localStorage.removeItem('adminAuth')
+          setIsAuthenticated(false)
+          setAuthError(data?.error || 'Este correo no está autorizado para acceder al Panel Admin')
+        } else {
+          localStorage.setItem('adminAuth', 'authenticated')
+          setIsAuthenticated(true)
+          setAuthError('')
+        }
+      } catch (err: any) {
+        if (cancelled) return
+        localStorage.removeItem('adminAuth')
+        setIsAuthenticated(false)
+        setAuthError(err?.message || 'No se pudo verificar el acceso')
+      } finally {
+        if (!cancelled) {
+          setVerifyingAuth(false)
+          setLoading(false)
+        }
+      }
+    })
+
+    return () => {
+      cancelled = true
+      unsub()
+    }
   }, [])
 
-  const handleLogout = () => {
+  const handleGoogleSignIn = async () => {
+    setAuthError('')
+    setVerifyingAuth(true)
+    try {
+      googleProvider.setCustomParameters({ prompt: 'select_account' })
+      await signInWithPopup(auth, googleProvider)
+    } catch (err: any) {
+      if (err?.code !== 'auth/popup-closed-by-user') {
+        setAuthError(err?.message || 'No se pudo iniciar sesión con Google')
+      }
+      setVerifyingAuth(false)
+    }
+  }
+
+  const handleSignOutOnly = async () => {
     localStorage.removeItem('adminAuth')
     setIsAuthenticated(false)
+    setAuthError('')
+    await signOut(auth).catch(() => {})
+  }
+
+  const handleLogout = async () => {
+    localStorage.removeItem('adminAuth')
+    setIsAuthenticated(false)
+    await signOut(auth).catch(() => {})
     router.push('/')
   }
 
@@ -220,7 +298,13 @@ function AdminLayoutContent({
 
   if (!isAuthenticated) {
     return (
-      <AdminLoginForm onLoginSuccess={() => setIsAuthenticated(true)} />
+      <AdminLoginForm
+        currentUser={currentUser}
+        authError={authError}
+        verifying={verifyingAuth}
+        onSignIn={handleGoogleSignIn}
+        onSignOut={handleSignOutOnly}
+      />
     )
   }
 
