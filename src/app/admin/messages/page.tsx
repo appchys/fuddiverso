@@ -1,7 +1,8 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import dynamic from 'next/dynamic'
+import { useRouter, useSearchParams } from 'next/navigation'
 import { onAuthStateChanged, signInWithPopup, type User } from 'firebase/auth'
 import {
   collection,
@@ -16,6 +17,8 @@ import {
 } from 'firebase/firestore'
 import { auth, db, googleProvider } from '@/lib/firebase'
 import { normalizeWhatsAppConversationPhone } from '@/lib/database'
+import { WhatsAppBaileysModal, type BaileysStatus } from '@/components/WhatsAppBaileysModal'
+import { AdminAiAgentPanel } from '@/components/AdminAiAgentPanel'
 import {
   WhatsAppChatPreorderView,
   type PreorderTabKey,
@@ -28,8 +31,12 @@ import type {
 
 const WhatsAppPendingModal = dynamic(() => import('@/components/WhatsAppPendingModal'), { ssr: false })
 
-/** Documento de Firestore del buzón del WhatsApp Administrador (sesión Baileys `__fuddi_admin__`) */
+/** ID lógico de la sesión Baileys del Administrador */
+const ADMIN_WHATSAPP_ID = '__fuddi_admin__'
+/** Documento de Firestore del buzón del WhatsApp Administrador */
 const ADMIN_INBOX_ID = 'fuddi_admin'
+
+type PanelTab = 'messages' | 'iris'
 
 type ActiveChat = {
   docId: string
@@ -101,13 +108,47 @@ function mapConversation(id: string, data: Record<string, any>): PendingWhatsApp
 }
 
 export default function AdminMessagesPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex items-center justify-center py-32">
+          <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-gray-900"></div>
+        </div>
+      }
+    >
+      <AdminWhatsAppHubContent />
+    </Suspense>
+  )
+}
+
+function AdminWhatsAppHubContent() {
+  const router = useRouter()
+  const searchParams = useSearchParams()
+  const initialTab: PanelTab = searchParams?.get('tab') === 'iris' ? 'iris' : 'messages'
+
+  const [panelTab, setPanelTab] = useState<PanelTab>(initialTab)
   const [user, setUser] = useState<User | null>(null)
   const [access, setAccess] = useState<AccessState>('checking')
   const [accessError, setAccessError] = useState('')
   const [conversations, setConversations] = useState<PendingWhatsAppConversation[]>([])
   const [excludedContacts, setExcludedContacts] = useState<ExcludedWhatsAppContact[]>([])
   const [activeChat, setActiveChat] = useState<ActiveChat | null>(null)
+  const [showWaModal, setShowWaModal] = useState(false)
+  const [waStatus, setWaStatus] = useState<BaileysStatus>('disconnected')
+  const [waPhone, setWaPhone] = useState<string | null>(null)
   const revivedIdsRef = useRef<Set<string>>(new Set())
+
+  // Sincronizar pestaña si cambia ?tab=... en la URL
+  useEffect(() => {
+    const t = searchParams?.get('tab')
+    if (t === 'iris') setPanelTab('iris')
+    else if (t === 'messages') setPanelTab('messages')
+  }, [searchParams])
+
+  const handleSelectTab = (next: PanelTab) => {
+    setPanelTab(next)
+    router.replace(next === 'iris' ? '/admin/messages?tab=iris' : '/admin/messages', { scroll: false })
+  }
 
   // 1. Sesión de Google (necesaria para las reglas de Firestore del buzón)
   useEffect(() => {
@@ -152,7 +193,48 @@ export default function AdminMessagesPage() {
     }
   }, [user])
 
-  // 3. Conversaciones en tiempo real
+  // 3. Estado en vivo del WhatsApp Administrador
+  useEffect(() => {
+    if (access !== 'granted') return
+    let cancelled = false
+
+    fetch(`/api/whatsapp/bridge?businessId=${encodeURIComponent(ADMIN_WHATSAPP_ID)}`, {
+      headers: { 'x-fuddi-admin': 'authenticated' },
+      cache: 'no-store',
+    })
+      .then((res) => res.json().catch(() => null))
+      .then((data) => {
+        if (cancelled || !data || !data.status) return
+        const status: BaileysStatus =
+          data.status === 'connected' || data.status === 'qr' || data.status === 'connecting'
+            ? data.status
+            : 'disconnected'
+        setWaStatus(status)
+        setWaPhone(data.connectedPhone || null)
+      })
+      .catch(() => {})
+
+    const unsub = onSnapshot(
+      doc(db, 'businesses', ADMIN_INBOX_ID, 'whatsappConnection', 'status'),
+      (snap) => {
+        if (!snap.exists()) return
+        const data = snap.data() || {}
+        const status: BaileysStatus =
+          data.status === 'connected' || data.status === 'qr' || data.status === 'connecting'
+            ? data.status
+            : 'disconnected'
+        setWaStatus(status)
+        setWaPhone(data.connectedPhone || null)
+      },
+      () => {}
+    )
+    return () => {
+      cancelled = true
+      unsub()
+    }
+  }, [access])
+
+  // 4. Conversaciones en tiempo real
   useEffect(() => {
     if (access !== 'granted') return
     const q = query(
@@ -188,7 +270,7 @@ export default function AdminMessagesPage() {
     return () => unsub()
   }, [access])
 
-  // 4. Contactos excluidos
+  // 5. Contactos excluidos
   useEffect(() => {
     if (access !== 'granted') return
     const q = query(
@@ -303,6 +385,11 @@ export default function AdminMessagesPage() {
     []
   )
 
+  const pendingCount = useMemo(
+    () => conversations.filter((c) => (c.status || 'pending') === 'pending').length,
+    [conversations]
+  )
+
   const liveActiveConv = useMemo(() => {
     if (!activeChat) return null
     return conversations.find((c) => (c.docId || c.id) === activeChat.docId) || activeChat.conversation
@@ -311,6 +398,7 @@ export default function AdminMessagesPage() {
   const handleGoogleSignIn = async () => {
     setAccessError('')
     try {
+      googleProvider.setCustomParameters({ prompt: 'select_account' })
       await signInWithPopup(auth, googleProvider)
     } catch (err: any) {
       setAccessError(err?.message || 'No se pudo iniciar sesión')
@@ -332,9 +420,9 @@ export default function AdminMessagesPage() {
           <div className="w-14 h-14 mx-auto bg-emerald-50 rounded-2xl flex items-center justify-center text-emerald-700 mb-4">
             <i className="bi bi-chat-dots-fill text-2xl"></i>
           </div>
-          <h1 className="text-xl font-black text-gray-900 tracking-tight leading-tight">Mensajes del Administrador</h1>
+          <h1 className="text-xl font-black text-gray-900 tracking-tight leading-tight">Mensajes e Iris</h1>
           <p className="text-sm font-medium text-gray-500 leading-relaxed mt-2">
-            Inicia sesión con tu cuenta de Google para ver y gestionar las conversaciones del WhatsApp Administrador.
+            Inicia sesión con tu cuenta de Google autorizada para gestionar el WhatsApp Administrador, los mensajes e Iris.
           </p>
           {accessError && (
             <p className="mt-4 text-xs font-bold text-rose-600 bg-rose-50 border border-rose-100 rounded-xl px-3 py-2">
@@ -356,45 +444,169 @@ export default function AdminMessagesPage() {
     )
   }
 
+  const waConnected = waStatus === 'connected'
+  const waConnecting = waStatus === 'qr' || waStatus === 'connecting'
+
   return (
-    <div className="h-[calc(100dvh-4rem)] lg:h-[100dvh] flex flex-col bg-gray-50 overflow-hidden">
-      {activeChat && liveActiveConv ? (
-        <WhatsAppChatPreorderView
-          key={activeChat.docId}
-          businessId={ADMIN_INBOX_ID}
-          conversation={liveActiveConv}
-          initialTab={activeChat.initialTab}
-          initialProfile={activeChat.resolvedProfile}
-          activeOrder={activeChat.activeOrder}
-          clientOrders={[]}
-          products={[]}
-          onBack={() => setActiveChat(null)}
-          onCreateOrder={() => {}}
-          onCloseConversation={(docId) => {
-            void handleClose(docId)
-            setActiveChat(null)
-          }}
-          onExcludeConversation={handleExclude}
-        />
+    <div className="space-y-4">
+      {/* Cabecera unificada: WA Admin + Tabs (Mensajes / Iris) */}
+      <div className="bg-white rounded-3xl border border-gray-200/80 shadow-xs p-3.5 sm:p-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3.5">
+        {/* Bloque de estado y gestión de WA Admin */}
+        <div className="flex items-center justify-between sm:justify-start gap-3 min-w-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <div
+              className={`w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 border ${
+                waConnected
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-600'
+                  : waConnecting
+                    ? 'bg-amber-50 border-amber-200 text-amber-600'
+                    : 'bg-slate-100 border-slate-200 text-slate-500'
+              }`}
+            >
+              <i className="bi bi-whatsapp text-xl"></i>
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h1 className="text-base sm:text-lg font-black text-gray-900 tracking-tight leading-tight truncate">
+                  WhatsApp Admin e Iris
+                </h1>
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-bold border shrink-0 ${
+                    waConnected
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                      : waConnecting
+                        ? 'bg-amber-50 border-amber-200 text-amber-700'
+                        : 'bg-slate-100 border-slate-200 text-slate-600'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      waConnected
+                        ? 'bg-emerald-500'
+                        : waConnecting
+                          ? 'bg-amber-500 animate-pulse'
+                          : 'bg-slate-400'
+                    }`}
+                  />
+                  {waConnected ? 'Conectado' : waConnecting ? 'Conectando' : 'Desconectado'}
+                </span>
+              </div>
+              <p className="text-xs font-medium text-gray-500 truncate mt-0.5">
+                {waConnected
+                  ? waPhone
+                    ? `Número vinculado: ${waPhone}`
+                    : 'Sesión activa para notificaciones y soporte'
+                  : 'Vincula el WhatsApp Administrador para recibir chats y activar Iris'}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShowWaModal(true)}
+            className={`px-3 py-2 rounded-xl text-xs font-bold border transition-all active:scale-95 shrink-0 inline-flex items-center gap-1.5 cursor-pointer ${
+              waConnected
+                ? 'bg-white hover:bg-gray-50 text-gray-700 border-gray-200'
+                : 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600 shadow-xs'
+            }`}
+          >
+            <i className={`bi ${waConnected ? 'bi-sliders' : 'bi-qr-code-scan'} text-sm`}></i>
+            <span className="hidden sm:inline">{waConnected ? 'Gestionar WA' : 'Vincular WA'}</span>
+          </button>
+        </div>
+
+        {/* Selector de pestañas: Mensajes | Iris (Agente IA) */}
+        <div className="flex items-center bg-gray-100/90 p-1 rounded-2xl border border-gray-200/70 shrink-0">
+          <button
+            type="button"
+            onClick={() => handleSelectTab('messages')}
+            className={`flex-1 lg:flex-initial px-4 py-2 rounded-xl text-xs font-bold transition-all inline-flex items-center justify-center gap-2 cursor-pointer ${
+              panelTab === 'messages'
+                ? 'bg-white text-gray-900 shadow-xs'
+                : 'text-gray-500 hover:text-gray-800'
+            }`}
+          >
+            <i className={`bi bi-chat-dots-fill ${panelTab === 'messages' ? 'text-emerald-600' : ''}`}></i>
+            <span>Mensajes</span>
+            {pendingCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-700 leading-none">
+                {pendingCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleSelectTab('iris')}
+            className={`flex-1 lg:flex-initial px-4 py-2 rounded-xl text-xs font-bold transition-all inline-flex items-center justify-center gap-2 cursor-pointer ${
+              panelTab === 'iris'
+                ? 'bg-white text-gray-900 shadow-xs'
+                : 'text-gray-500 hover:text-gray-800'
+            }`}
+          >
+            <i className={`bi bi-stars ${panelTab === 'iris' ? 'text-violet-600' : ''}`}></i>
+            <span>Iris (Agente IA)</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Contenido de la pestaña activa */}
+      {panelTab === 'messages' ? (
+        <div className="h-[calc(100dvh-14.5rem)] md:h-[calc(100dvh-10.5rem)] min-h-[520px] flex flex-col bg-white rounded-3xl border border-gray-200/80 shadow-xs overflow-hidden">
+          {activeChat && liveActiveConv ? (
+            <WhatsAppChatPreorderView
+              key={activeChat.docId}
+              businessId={ADMIN_INBOX_ID}
+              conversation={liveActiveConv}
+              initialTab={activeChat.initialTab}
+              initialProfile={activeChat.resolvedProfile}
+              activeOrder={activeChat.activeOrder}
+              clientOrders={[]}
+              products={[]}
+              onBack={() => setActiveChat(null)}
+              onCreateOrder={() => {}}
+              onCloseConversation={(docId) => {
+                void handleClose(docId)
+                setActiveChat(null)
+              }}
+              onExcludeConversation={handleExclude}
+            />
+          ) : (
+            <WhatsAppPendingModal
+              isOpen={true}
+              asPage={true}
+              businessId={ADMIN_INBOX_ID}
+              conversations={conversations}
+              excludedContacts={excludedContacts}
+              orders={[]}
+              onClose={() => {}}
+              onOpenChatView={openChat}
+              onSelectConversation={(conv) => openChat(conv)}
+              onCloseConversation={handleClose}
+              onExcludeConversation={handleExclude}
+              onUnexcludeContact={handleUnexclude}
+              onReopenConversation={handleReopen}
+              onRemoveConversation={handleRemove}
+              onClearAll={handleClearAll}
+            />
+          )}
+        </div>
       ) : (
-        <WhatsAppPendingModal
-          isOpen={true}
-          asPage={true}
-          businessId={ADMIN_INBOX_ID}
-          conversations={conversations}
-          excludedContacts={excludedContacts}
-          orders={[]}
-          onClose={() => {}}
-          onOpenChatView={openChat}
-          onSelectConversation={(conv) => openChat(conv)}
-          onCloseConversation={handleClose}
-          onExcludeConversation={handleExclude}
-          onUnexcludeContact={handleUnexclude}
-          onReopenConversation={handleReopen}
-          onRemoveConversation={handleRemove}
-          onClearAll={handleClearAll}
-        />
+        <div className="pt-1">
+          <AdminAiAgentPanel embedded />
+        </div>
       )}
+
+      <WhatsAppBaileysModal
+        isOpen={showWaModal}
+        businessId={ADMIN_WHATSAPP_ID}
+        onClose={() => setShowWaModal(false)}
+        onStatusChange={setWaStatus}
+        onConnectionChange={(connInfo) => {
+          setWaStatus(connInfo.status)
+          setWaPhone(connInfo.connectedPhone || null)
+        }}
+      />
     </div>
   )
 }

@@ -6,7 +6,7 @@ import { usePathname, useRouter, useSearchParams } from 'next/navigation'
 import { doc, onSnapshot } from 'firebase/firestore'
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth'
 import { auth, db, googleProvider } from '@/lib/firebase'
-import { WhatsAppBaileysModal, type BaileysStatus } from '@/components/WhatsAppBaileysModal'
+import type { BaileysStatus } from '@/components/WhatsAppBaileysModal'
 
 const ADMIN_WHATSAPP_ID = '__fuddi_admin__'
 const ADMIN_WHATSAPP_FIRESTORE_DOC_ID = 'fuddi_admin'
@@ -125,7 +125,6 @@ function AdminLayoutContent({
   const [loading, setLoading] = useState(true)
   const [isSidebarOpen, setIsSidebarOpen] = useState(false)
   const [isMoreMenuOpen, setIsMoreMenuOpen] = useState(false)
-  const [showAdminWaModal, setShowAdminWaModal] = useState(false)
   const [adminWaStatus, setAdminWaStatus] = useState<BaileysStatus>('disconnected')
   const [adminWaPhone, setAdminWaPhone] = useState<string | null>(null)
 
@@ -174,7 +173,7 @@ function AdminLayoutContent({
     { href: '/admin', label: 'Negocios', icon: 'bi-shop' },
     { href: '/admin?tab=map', label: 'Mapa de Tiendas', icon: 'bi-pin-map-fill' },
     { href: '/admin/dashboard', label: 'Métricas y Dashboard', icon: 'bi-bar-chart-fill' },
-    { href: '/admin/messages', label: 'Mensajes', icon: 'bi-chat-dots-fill' },
+    { href: '/admin/messages', label: 'WhatsApp e Iris', icon: 'bi-whatsapp', isWaHub: true },
     { href: '/admin/deliveries', label: 'Deliveries', icon: 'bi-scooter' },
     { href: '/admin/stores', label: 'Config. Repartos Tiendas', icon: 'bi-sliders' },
     { href: '/admin/credits', label: 'Gestión de Saldo', icon: 'bi-wallet2' },
@@ -182,21 +181,19 @@ function AdminLayoutContent({
     { href: '/admin/confirmations', label: 'Origen Confirmaciones', icon: 'bi-check-all' },
     { href: '/admin/coverage-groups', label: 'Grupos de Cobertura', icon: 'bi-tags-fill' },
     { href: '/admin/coverage-zones', label: 'Zonas de Cobertura', icon: 'bi-geo-alt-fill' },
-    { href: '/admin/ai-agent', label: 'Iris (Agente IA)', icon: 'bi-stars' },
     { href: '/admin/logs', label: 'Logs del Sistema', icon: 'bi-journal-text' },
   ]
 
   // Rutas secundarias para el menú "Más" en celular
   const secondaryLinks = [
     { href: '/admin?tab=map', label: 'Mapa de Tiendas', desc: 'Ubicaciones GPS y tiendas sin pin', icon: 'bi-pin-map-fill' },
-    { href: '/admin/messages', label: 'Mensajes', desc: 'Buzón del WhatsApp Administrador', icon: 'bi-chat-dots-fill' },
+    { href: '/admin/messages', label: 'WhatsApp e Iris', desc: 'WA Admin, buzón de mensajes e Iris IA', icon: 'bi-whatsapp' },
     { href: '/admin/stores', label: 'Config. Repartos', desc: 'Tarifas, check-in y empaque', icon: 'bi-sliders' },
     { href: '/admin/credits', label: 'Gestión de Saldo', desc: 'Billetera y comisiones', icon: 'bi-wallet2' },
     { href: '/admin/clients', label: 'Clientes por Referencia', desc: 'Directorio y contactos', icon: 'bi-people-fill' },
     { href: '/admin/confirmations', label: 'Confirmaciones WhatsApp', desc: 'Orígenes y mensajes', icon: 'bi-check-all' },
     { href: '/admin/coverage-groups', label: 'Grupos de Cobertura', desc: 'Ciudades y zonas agrupadas', icon: 'bi-tags-fill' },
     { href: '/admin/coverage-zones', label: 'Zonas de Cobertura', desc: 'Polígonos y tarifas por zona', icon: 'bi-geo-alt-fill' },
-    { href: '/admin/ai-agent', label: 'Iris (Agente IA)', desc: 'Instrucciones globales de Iris', icon: 'bi-stars' },
     { href: '/admin/logs', label: 'Logs del Sistema', desc: 'Registro de eventos técnicos', icon: 'bi-journal-text' },
   ]
 
@@ -323,11 +320,10 @@ function AdminLayoutContent({
         </div>
 
         <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => setShowAdminWaModal(true)}
+          <Link
+            href="/admin/messages"
             className="h-9 px-2.5 flex items-center gap-1.5 bg-green-50 hover:bg-green-100 text-green-700 border border-green-200 rounded-xl text-xs font-bold transition-colors"
-            title="Vincular WhatsApp Administrador para notificar pedidos a tiendas"
+            title="Panel de WhatsApp Admin, Mensajes e Iris"
           >
             <span
               className={`w-2 h-2 rounded-full ${
@@ -339,8 +335,8 @@ function AdminLayoutContent({
               }`}
             ></span>
             <i className="bi bi-whatsapp text-sm"></i>
-            <span>WA Admin</span>
-          </button>
+            <span>WA e Iris</span>
+          </Link>
           <button
             onClick={() => setIsMoreMenuOpen(true)}
             className="w-9 h-9 flex items-center justify-center text-gray-600 active:bg-gray-100 rounded-xl transition-colors"
@@ -392,42 +388,18 @@ function AdminLayoutContent({
             </button>
           </div>
 
-          {/* Botón WhatsApp Administrador (siempre visible arriba) */}
-          <button
-            type="button"
-            onClick={() => setShowAdminWaModal(true)}
-            className="w-full mb-5 flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-2xl text-xs font-bold bg-white/5 hover:bg-white/10 text-gray-200 border border-white/10 transition-all duration-200 cursor-pointer"
-            title="Vincular WhatsApp Administrador para enviar notificaciones de pedidos a las tiendas"
-          >
-            <span className="flex items-center gap-2.5 min-w-0">
-              <i className="bi bi-whatsapp text-green-400 text-base shrink-0"></i>
-              <span className="truncate">
-                {adminWaStatus === 'connected'
-                  ? `WA Admin${adminWaPhone ? ` · ${adminWaPhone}` : ' vinculado'}`
-                  : 'Vincular WA Admin'}
-              </span>
-            </span>
-            <span
-              className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                adminWaStatus === 'connected'
-                  ? 'bg-green-400 shadow-sm shadow-green-400/50'
-                  : adminWaStatus === 'qr' || adminWaStatus === 'connecting'
-                    ? 'bg-amber-400 animate-pulse'
-                    : 'bg-gray-500'
-              }`}
-            ></span>
-          </button>
-
           {/* Navigation */}
-          <nav className="flex-1 space-y-1.5 overflow-y-auto pr-1">
+          <nav className="flex-1 space-y-1.5 overflow-y-auto pr-1 mt-2">
             {navLinks.map((link) => {
               const currentPath = pathname ?? ''
               const currentTab = searchParams?.get('tab')
               const isActive = link.href === '/admin'
                 ? currentPath === '/admin' && !currentTab
-                : link.href.includes('?')
-                  ? `${currentPath}?tab=${currentTab || ''}` === link.href
-                  : currentPath === link.href && !currentTab
+                : link.isWaHub
+                  ? currentPath === '/admin/messages' || currentPath === '/admin/ai-agent'
+                  : link.href.includes('?')
+                    ? `${currentPath}?tab=${currentTab || ''}` === link.href
+                    : currentPath === link.href && !currentTab
               return (
                 <Link
                   key={link.href}
@@ -435,16 +407,36 @@ function AdminLayoutContent({
                   onClick={() => {
                     if (isSidebarOpen) setIsSidebarOpen(false)
                   }}
+                  title={
+                    link.isWaHub
+                      ? adminWaStatus === 'connected'
+                        ? `WA Admin conectado${adminWaPhone ? ` · ${adminWaPhone}` : ''}`
+                        : 'WhatsApp Admin, Mensajes e Iris'
+                      : undefined
+                  }
                   className={`
-                    flex items-center gap-3 px-3.5 py-3 rounded-2xl text-xs font-bold transition-all duration-200
+                    flex items-center justify-between gap-2 px-3.5 py-3 rounded-2xl text-xs font-bold transition-all duration-200
                     ${isActive
                       ? 'bg-gradient-to-r from-blue-600 to-blue-500 text-white shadow-lg shadow-blue-600/20 translate-x-1'
                       : 'text-gray-400 hover:text-gray-200 hover:bg-white/5'
                     }
                   `}
                 >
-                  <i className={`bi ${link.icon} text-base ${isActive ? 'text-white' : 'text-gray-500'}`}></i>
-                  <span>{link.label}</span>
+                  <span className="flex items-center gap-3 min-w-0">
+                    <i className={`bi ${link.icon} text-base shrink-0 ${isActive ? 'text-white' : link.isWaHub ? 'text-green-400' : 'text-gray-500'}`}></i>
+                    <span className="truncate">{link.label}</span>
+                  </span>
+                  {link.isWaHub && (
+                    <span
+                      className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                        adminWaStatus === 'connected'
+                          ? 'bg-green-400 shadow-sm shadow-green-400/50'
+                          : adminWaStatus === 'qr' || adminWaStatus === 'connecting'
+                            ? 'bg-amber-400 animate-pulse'
+                            : 'bg-gray-500'
+                      }`}
+                    ></span>
+                  )}
                 </Link>
               )
             })}
@@ -469,17 +461,6 @@ function AdminLayoutContent({
           {children}
         </div>
       </main>
-
-      <WhatsAppBaileysModal
-        isOpen={showAdminWaModal}
-        businessId={ADMIN_WHATSAPP_ID}
-        onClose={() => setShowAdminWaModal(false)}
-        onStatusChange={setAdminWaStatus}
-        onConnectionChange={(connInfo) => {
-          setAdminWaStatus(connInfo.status)
-          setAdminWaPhone(connInfo.connectedPhone || null)
-        }}
-      />
 
       {/* Bottom Sheet Móvil: Más Opciones */}
       {isMoreMenuOpen && (
