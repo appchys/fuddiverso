@@ -207,6 +207,7 @@ interface PublicStoreDirectoryEntry {
   id: string
   name: string
   username?: string
+  phone?: string
   description?: string
   categories?: string[]
   isActive: boolean
@@ -318,10 +319,19 @@ async function getBusinessIndex(): Promise<CachedBusinessPhoneIndex> {
         byPhoneKey.set(k, list)
       }
 
+      const primaryPhone =
+        (typeof data.phone === 'string' && data.phone.trim()) ||
+        (typeof data.whatsapp === 'string' && data.whatsapp.trim()) ||
+        (Array.isArray(data.whatsappNotificationPhones) &&
+          typeof data.whatsappNotificationPhones[0] === 'string' &&
+          data.whatsappNotificationPhones[0].trim()) ||
+        undefined
+
       const dirEntry: PublicStoreDirectoryEntry = {
         id: docSnap.id,
         name,
         username,
+        phone: primaryPhone,
         description:
           typeof data.description === 'string' ? data.description.trim().slice(0, 120) : undefined,
         categories: Array.isArray(data.categories)
@@ -373,7 +383,8 @@ async function buildSuperAdminOverviewContext(
       const openTag = isStoreOpen(s as any) ? 'Abierta' : 'Cerrada'
       const activeTag = s.isActive ? 'Activa' : 'Inactiva'
       const userTag = s.username ? ` (@${s.username})` : ''
-      return `- [BIZ:${s.id}] ${s.name}${userTag} | ${openTag} | ${activeTag}`
+      const phoneTag = s.phone ? ` | Tel: ${s.phone}` : ''
+      return `- [BIZ:${s.id}] ${s.name}${userTag}${phoneTag} | ${openTag} | ${activeTag}`
     })
 
   const todaySummaryLines: string[] = []
@@ -1247,8 +1258,31 @@ async function buildBusinessMetricsContext(
     .slice(0, 30)
     .map(([id, name]) => `- [DELIVERY:${id}] ${name}`)
 
+  const storePhone = String(bizData?.phone || '').trim()
+  const storeWhatsapp = String(bizData?.whatsapp || '').trim()
+  const storeNotifPhones = Array.isArray(bizData?.whatsappNotificationPhones)
+    ? bizData.whatsappNotificationPhones
+        .map((p: any) => String(p || '').trim())
+        .filter(Boolean)
+    : []
+  const storeEmail = String(bizData?.email || '').trim()
+  const storeUsername = String(bizData?.username || biz.username || '').trim()
+  const storeAddress = String(bizData?.address || '').trim()
+  const storeDescription = String(bizData?.description || '').trim().slice(0, 220)
+
   const lines: string[] = [
     `=== TIENDA: ${biz.name} (ID: ${biz.id}) ===`,
+    `[DATOS DE CONTACTO Y PERFIL PÚBLICO]`,
+    ...(storeUsername ? [`- Enlace público: https://fuddi.shop/${storeUsername}`] : []),
+    `- WhatsApp / Teléfono de pedidos: ${storePhone || storeWhatsapp || 'No registrado'}`,
+    ...(storeWhatsapp && storeWhatsapp !== storePhone ? [`- WhatsApp adicional: ${storeWhatsapp}`] : []),
+    ...(storeNotifPhones.length > 0
+      ? [`- Teléfonos de notificación de pedidos: ${storeNotifPhones.join(', ')}`]
+      : []),
+    ...(storeEmail ? [`- Email: ${storeEmail}`] : []),
+    ...(storeAddress ? [`- Dirección: ${storeAddress}`] : []),
+    ...(storeDescription ? [`- Descripción: ${storeDescription}`] : []),
+    '',
     `[ESTADO ACTUAL DE LA TIENDA]`,
     `- Estado ahora: ${currentlyOpen ? 'ABIERTA' : 'CERRADA'}`,
     `- Control manual: ${manualLabel}`,
@@ -2356,7 +2390,7 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
       : []),
     '',
     'REGLAS ESTRICTAS:',
-    '- Usa EXCLUSIVAMENTE los datos reales de pedidos, productos y tiendas proporcionados abajo. NUNCA inventes números, pedidos, clientes, IDs ni montos.',
+    '- Usa EXCLUSIVAMENTE los datos reales de pedidos, productos y tiendas proporcionados abajo. NUNCA inventes números de teléfono, correos, direcciones, pedidos, clientes, IDs ni montos. Si un dato no aparece explícitamente abajo (y como super-admin tampoco lo obtuviste con get_document/query_documents), di que no está disponible o consúltalo primero.',
     '- Los pedidos en estado "Cancelado" NO se suman a las ventas totales; menciónalos aparte solo si es relevante o si el usuario pregunta.',
     '- Formatea tus respuestas para WhatsApp de forma clara y fácil de leer (usa *negritas*, viñetas cortas y emojis sobrios como 📦, 💰, 📅, ✅).',
     '- Cuando la tienda te pida el *cierre*, *cierre de caja*, *cierre por delivery* o *reporte de repartidores* (de hoy, ayer, pendientes o de un repartidor específico), usa EXACTAMENTE el formato de Cierre por Delivery de los datos de abajo (conservando las líneas "Valor cobrado en efectivo: $X", "Delivery (N entregas): $X", "*Diferencia a entregar:*" o "*Diferencia a recibir:*", y las listas "Efectivo" y "Transferencias" con "° Cliente $X"). Si hay varios repartidores, sepáralos claramente con su nombre y estado (Pendiente / Liquidado).',
