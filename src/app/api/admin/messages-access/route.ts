@@ -5,6 +5,9 @@ import { ensureAdminAuth, ensureAdminDb } from '@/lib/firebase-admin'
 /** Documento de Firestore del buzón de WhatsApp del Administrador (/admin/messages) */
 const ADMIN_INBOX_DOC_ID = 'fuddi_admin'
 
+/** Correos de administradores autorizados por defecto (pueden sobrescribirse con FUDDI_ADMIN_INBOX_EMAILS) */
+const DEFAULT_ADMIN_EMAILS = ['fuddi.ec@gmail.com', 'appchys.ec@gmail.com']
+
 /**
  * Verifica que el usuario autenticado con Google pertenezca a FUDDI_ADMIN_INBOX_EMAILS
  * y le concede acceso en Firestore al buzón de Mensajes de /admin (businesses/fuddi_admin).
@@ -29,17 +32,12 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'La cuenta no tiene email' }, { status: 400 })
     }
 
-    const allowList = String(process.env.FUDDI_ADMIN_INBOX_EMAILS || '')
+    const envList = String(process.env.FUDDI_ADMIN_INBOX_EMAILS || '')
       .split(',')
       .map((e) => e.trim().toLowerCase())
       .filter(Boolean)
 
-    if (allowList.length === 0) {
-      return NextResponse.json(
-        { error: 'Configura la variable de entorno FUDDI_ADMIN_INBOX_EMAILS con los correos autorizados' },
-        { status: 403 }
-      )
-    }
+    const allowList = envList.length > 0 ? envList : DEFAULT_ADMIN_EMAILS
 
     if (!allowList.includes(email)) {
       return NextResponse.json(
