@@ -16,7 +16,7 @@ import {
   updateDoc,
 } from 'firebase/firestore'
 import { auth, db, googleProvider } from '@/lib/firebase'
-import { normalizeWhatsAppConversationPhone } from '@/lib/database'
+import { getAllBusinesses, normalizeWhatsAppConversationPhone } from '@/lib/database'
 import { WhatsAppBaileysModal, type BaileysStatus } from '@/components/WhatsAppBaileysModal'
 import { AdminAiAgentPanel } from '@/components/AdminAiAgentPanel'
 import {
@@ -35,6 +35,19 @@ const WhatsAppPendingModal = dynamic(() => import('@/components/WhatsAppPendingM
 const ADMIN_WHATSAPP_ID = '__fuddi_admin__'
 /** Documento de Firestore del buzón del WhatsApp Administrador */
 const ADMIN_INBOX_ID = 'fuddi_admin'
+
+function phoneLast9(raw?: string | null): string {
+  const digits = String(raw || '').replace(/\D/g, '')
+  return digits.length >= 9 ? digits.slice(-9) : ''
+}
+
+function isPhoneLikeName(raw?: string | null): boolean {
+  const trimmed = String(raw || '').trim()
+  if (!trimmed) return true
+  const lower = trimmed.toLowerCase()
+  if (lower === 'whatsapp' || /^cliente\s*\([^)]+\)$/i.test(trimmed)) return true
+  return /^[\d\s+\-().]+$/.test(trimmed)
+}
 
 type PanelTab = 'messages' | 'iris'
 
@@ -132,6 +145,7 @@ function AdminWhatsAppHubContent() {
   const [accessError, setAccessError] = useState('')
   const [conversations, setConversations] = useState<PendingWhatsAppConversation[]>([])
   const [excludedContacts, setExcludedContacts] = useState<ExcludedWhatsAppContact[]>([])
+  const [storeNamesByPhone, setStoreNamesByPhone] = useState<Map<string, string[]>>(new Map())
   const [activeChat, setActiveChat] = useState<ActiveChat | null>(null)
   const [showWaModal, setShowWaModal] = useState(false)
   const [waStatus, setWaStatus] = useState<BaileysStatus>('disconnected')
@@ -301,6 +315,47 @@ function AdminWhatsAppHubContent() {
     return () => unsub()
   }, [access])
 
+  // 6. Índice de teléfonos de tiendas para identificar automáticamente cada chat como tienda
+  useEffect(() => {
+    if (access !== 'granted') return
+    let cancelled = false
+    getAllBusinesses()
+      .then((businesses) => {
+        if (cancelled) return
+        const map = new Map<string, string[]>()
+        for (const biz of businesses) {
+          const name = String(biz?.name || '').trim()
+          if (!name) continue
+          const rawPhones: string[] = []
+          const notifPhones = (biz as any)?.whatsappNotificationPhones
+          if (Array.isArray(notifPhones)) {
+            for (const p of notifPhones) {
+              if (typeof p === 'string' && p.trim()) rawPhones.push(p.trim())
+            }
+          }
+          if (typeof (biz as any)?.whatsapp === 'string' && (biz as any).whatsapp.trim()) {
+            rawPhones.push((biz as any).whatsapp.trim())
+          }
+          if (typeof biz.phone === 'string' && biz.phone.trim()) {
+            rawPhones.push(biz.phone.trim())
+          }
+          for (const raw of rawPhones) {
+            const key = phoneLast9(raw)
+            if (!key) continue
+            const existing = map.get(key) || []
+            if (!existing.includes(name)) {
+              map.set(key, [...existing, name])
+            }
+          }
+        }
+        setStoreNamesByPhone(map)
+      })
+      .catch((err) => console.warn('No se pudo cargar índice de tiendas:', err))
+    return () => {
+      cancelled = true
+    }
+  }, [access])
+
   const convRef = (docId: string) => doc(db, 'businesses', ADMIN_INBOX_ID, 'whatsappPending', docId)
 
   const handleClose = useCallback(async (docId: string) => {
@@ -385,15 +440,55 @@ function AdminWhatsAppHubContent() {
     []
   )
 
+  const enrichedConversations = useMemo(() => {
+    if (storeNamesByPhone.size === 0) return conversations
+    return conversations.map((c) => {
+      const key = phoneLast9(c.phone || c.rawPhone)
+      const storeNames = key ? storeNamesByPhone.get(key) : undefined
+      if (!storeNames || storeNames.length === 0) return c
+
+      const storeLabel = storeNames.join(' · ')
+      const currentName = String(c.effectiveName || c.fuddiClientName || c.displayName || '').trim()
+      const resolvedTitle =
+        isPhoneLikeName(currentName) ||
+        storeNames.some((n) => currentName.toLowerCase().includes(n.toLowerCase()))
+          ? storeLabel
+          : `${storeLabel} (${currentName})`
+
+      const existingLabels = Array.isArray(c.labels) ? c.labels : []
+      const hasStoreLabel = existingLabels.some((l) => l.toLowerCase() === 'tienda')
+
+      return {
+        ...c,
+        effectiveName: resolvedTitle,
+        displayName: resolvedTitle,
+        labels: hasStoreLabel ? existingLabels : ['Tienda', ...existingLabels],
+      }
+    })
+  }, [conversations, storeNamesByPhone])
+
+  const enrichedExcludedContacts = useMemo(() => {
+    if (storeNamesByPhone.size === 0) return excludedContacts
+    return excludedContacts.map((c) => {
+      const key = phoneLast9(c.phone)
+      const storeNames = key ? storeNamesByPhone.get(key) : undefined
+      if (!storeNames || storeNames.length === 0) return c
+      return {
+        ...c,
+        displayName: storeNames.join(' · '),
+      }
+    })
+  }, [excludedContacts, storeNamesByPhone])
+
   const pendingCount = useMemo(
-    () => conversations.filter((c) => (c.status || 'pending') === 'pending').length,
-    [conversations]
+    () => enrichedConversations.filter((c) => (c.status || 'pending') === 'pending').length,
+    [enrichedConversations]
   )
 
   const liveActiveConv = useMemo(() => {
     if (!activeChat) return null
-    return conversations.find((c) => (c.docId || c.id) === activeChat.docId) || activeChat.conversation
-  }, [activeChat, conversations])
+    return enrichedConversations.find((c) => (c.docId || c.id) === activeChat.docId) || activeChat.conversation
+  }, [activeChat, enrichedConversations])
 
   const handleGoogleSignIn = async () => {
     setAccessError('')
@@ -579,8 +674,8 @@ function AdminWhatsAppHubContent() {
               embedded={true}
               showActiveTab={true}
               businessId={ADMIN_INBOX_ID}
-              conversations={conversations}
-              excludedContacts={excludedContacts}
+              conversations={enrichedConversations}
+              excludedContacts={enrichedExcludedContacts}
               orders={[]}
               onClose={() => {}}
               onOpenChatView={openChat}
