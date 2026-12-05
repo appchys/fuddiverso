@@ -159,6 +159,7 @@ function AdminLayoutContent({
     { href: '/admin', label: 'Negocios', icon: 'bi-shop' },
     { href: '/admin?tab=map', label: 'Mapa de Tiendas', icon: 'bi-pin-map-fill' },
     { href: '/admin/dashboard', label: 'Métricas y Dashboard', icon: 'bi-bar-chart-fill' },
+    { href: '/admin/messages', label: 'Mensajes', icon: 'bi-chat-dots-fill' },
     { href: '/admin/deliveries', label: 'Deliveries', icon: 'bi-scooter' },
     { href: '/admin/stores', label: 'Config. Repartos Tiendas', icon: 'bi-sliders' },
     { href: '/admin/credits', label: 'Gestión de Saldo', icon: 'bi-wallet2' },
@@ -173,6 +174,7 @@ function AdminLayoutContent({
   // Rutas secundarias para el menú "Más" en celular
   const secondaryLinks = [
     { href: '/admin?tab=map', label: 'Mapa de Tiendas', desc: 'Ubicaciones GPS y tiendas sin pin', icon: 'bi-pin-map-fill' },
+    { href: '/admin/messages', label: 'Mensajes', desc: 'Buzón del WhatsApp Administrador', icon: 'bi-chat-dots-fill' },
     { href: '/admin/stores', label: 'Config. Repartos', desc: 'Tarifas, check-in y empaque', icon: 'bi-sliders' },
     { href: '/admin/credits', label: 'Gestión de Saldo', desc: 'Billetera y comisiones', icon: 'bi-wallet2' },
     { href: '/admin/clients', label: 'Clientes por Referencia', desc: 'Directorio y contactos', icon: 'bi-people-fill' },

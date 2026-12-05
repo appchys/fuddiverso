@@ -23,6 +23,12 @@ const ALLOWED_ACTIONS = new Set([
 ])
 const MAX_MESSAGE_LENGTH = 4000
 
+/** El buzón de /admin usa el ID de Firestore 'fuddi_admin'; la sesión de WhatsApp usa '__fuddi_admin__' */
+function normalizeBridgeBusinessId(raw: unknown): string {
+  const id = String(raw || '').trim()
+  return id === 'fuddi_admin' ? ADMIN_WHATSAPP_SESSION_ID : id
+}
+
 async function verifyBusinessAccess(
   req: NextRequest,
   businessId: string
@@ -190,7 +196,7 @@ async function proxyToWorker(
 
 export async function GET(req: NextRequest) {
   try {
-    const businessId = req.nextUrl.searchParams.get('businessId')?.trim() || ''
+    const businessId = normalizeBridgeBusinessId(req.nextUrl.searchParams.get('businessId'))
     const hold = req.nextUrl.searchParams.get('hold') === 'true'
     if (!businessId) {
       return NextResponse.json({ error: 'businessId es requerido' }, { status: 400 })
@@ -200,7 +206,9 @@ export async function GET(req: NextRequest) {
     if (!authCheck.ok) return authCheck.response
 
     if (WORKER_URL) {
-      return await proxyToWorker('GET', req.nextUrl.searchParams.toString())
+      const workerParams = new URLSearchParams(req.nextUrl.searchParams)
+      workerParams.set('businessId', businessId)
+      return await proxyToWorker('GET', workerParams.toString())
     }
 
     const manager = getWhatsAppBaileysManager()
@@ -219,7 +227,8 @@ export async function POST(req: NextRequest) {
   try {
     const body = await req.json()
     const action = String(body?.action || '').trim()
-    const businessId = String(body?.businessId || '').trim()
+    const businessId = normalizeBridgeBusinessId(body?.businessId)
+    if (body && typeof body === 'object' && businessId) body.businessId = businessId
 
     if (!businessId) {
       return NextResponse.json({ error: 'businessId es requerido' }, { status: 400 })

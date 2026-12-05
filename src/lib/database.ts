@@ -689,7 +689,8 @@ export async function getAllBusinesses(): Promise<Business[]> {
   inFlightBusinessesPromise = (async () => {
     try {
       const querySnapshot = await getDocs(collection(db, 'businesses'))
-      const businesses = querySnapshot.docs.map(doc => {
+      // Excluir el documento técnico del buzón de WhatsApp del Administrador (/admin/messages)
+      const businesses = querySnapshot.docs.filter(doc => doc.id !== 'fuddi_admin').map(doc => {
         const bData = {
           id: doc.id,
           ...doc.data(),

@@ -70,6 +70,7 @@ interface ManagedSession {
   state: BaileysBusinessState
   firestoreUnsub: (() => void) | null
   excludedUnsub: (() => void) | null
+  adminOrdersUnsub?: (() => void) | null
   deliveredOrdersUnsub: (() => void) | null
   processedDeliveredOrderIds: Set<string>
   excludedPhones: Set<string>
@@ -1278,6 +1279,7 @@ class WhatsAppBaileysManager {
       } catch {}
       try {
         s.excludedUnsub?.()
+      s.adminOrdersUnsub?.()
         s.deliveredOrdersUnsub?.()
       } catch {}
       try {
@@ -1503,9 +1505,9 @@ class WhatsAppBaileysManager {
     // Para la sesión del Administrador (__fuddi_admin__), escuchar nuevas órdenes en Firestore
     // para notificar automáticamente por WhatsApp a la tienda (igual que el bot de Telegram)
     if (session.businessId === ADMIN_WHATSAPP_SESSION_ID) {
-      if (!session.firestoreUnsub) {
+      if (!session.adminOrdersUnsub) {
         const listenSince = new Date()
-        session.firestoreUnsub = db
+        session.adminOrdersUnsub = db
           .collection('orders')
           .where('createdAt', '>=', listenSince)
           .onSnapshot(
@@ -1536,13 +1538,13 @@ class WhatsAppBaileysManager {
             }
           )
       }
-      return
+      // Continuar: el Administrador también tiene buzón de Mensajes (excluidos y respuestas pendientes)
     }
 
     if (!session.excludedUnsub) {
       session.excludedUnsub = db
         .collection('businesses')
-        .doc(session.businessId)
+        .doc(toSafeFirestoreDocId(session.businessId))
         .collection('whatsappExcluded')
         .onSnapshot(
           (snap) => {
@@ -1561,7 +1563,7 @@ class WhatsAppBaileysManager {
     if (!session.firestoreUnsub) {
       session.firestoreUnsub = db
         .collection('businesses')
-        .doc(session.businessId)
+        .doc(toSafeFirestoreDocId(session.businessId))
         .collection('whatsappPending')
         .onSnapshot(
           (snap) => {
@@ -1851,8 +1853,15 @@ class WhatsAppBaileysManager {
 
       sock.ev.on('messages.upsert', async ({ messages, type }) => {
         if (session.businessId === ADMIN_WHATSAPP_SESSION_ID) {
-          if (type !== 'notify') return
+          if (type !== 'notify' && type !== 'append') return
           for (const msg of messages) {
+            // Persistir la conversación en el buzón de Mensajes de /admin (businesses/fuddi_admin/whatsappPending)
+            try {
+              await this.handleUpsertedMessage(session, msg, type)
+            } catch (err) {
+              console.warn('[Baileys Admin] Error guardando mensaje en buzón:', err)
+            }
+            if (type !== 'notify') continue
             try {
               await this.handleAdminIncomingMessage(session, sock, msg)
             } catch (err) {
@@ -1969,7 +1978,7 @@ class WhatsAppBaileysManager {
             if (!db) continue
             const colRef = db
               .collection('businesses')
-              .doc(session.businessId)
+              .doc(toSafeFirestoreDocId(session.businessId))
               .collection('whatsappPending')
             const snap = await colRef.where('whatsappJid', '==', remoteJid).limit(3).get()
             for (const docSnap of snap.docs) {
@@ -2067,7 +2076,7 @@ class WhatsAppBaileysManager {
     try {
       const snap = await db
         .collection('businesses')
-        .doc(businessId)
+        .doc(toSafeFirestoreDocId(businessId))
         .collection('whatsappPending')
         .where('status', 'in', ['pending', 'confirmed'])
         .limit(50)
@@ -2150,7 +2159,7 @@ class WhatsAppBaileysManager {
     if (!db) return
     const colRef = db
       .collection('businesses')
-      .doc(session.businessId)
+      .doc(toSafeFirestoreDocId(session.businessId))
       .collection('whatsappPending')
 
     let targetDocRef: FirebaseFirestore.DocumentReference | null = null
@@ -2313,6 +2322,7 @@ class WhatsAppBaileysManager {
     // Interceptar comandos de entrenamiento por WhatsApp (#aprender, #corregir, #reglas, #borrar, #global)
     // Solo en mensajes recientes (tiempo real) y enviados por un teléfono autorizado o en el chat consigo mismo (Tú).
     if (
+      session.businessId !== ADMIN_WHATSAPP_SESSION_ID &&
       upsertType === 'notify' &&
       Date.now() - msgMillis < 2 * 60 * 1000 &&
       looksLikeTrainingCommand(text)
@@ -2359,7 +2369,7 @@ class WhatsAppBaileysManager {
 
     const colRef = db
       .collection('businesses')
-      .doc(session.businessId)
+      .doc(toSafeFirestoreDocId(session.businessId))
       .collection('whatsappPending')
 
     const pushName = String(msg.pushName || '').trim()
@@ -2681,6 +2691,10 @@ class WhatsAppBaileysManager {
       `[Baileys] Mensaje entrante guardado business=${session.businessId} doc=${docId} phone=${normPhone} media=${mediaType || 'text'}`
     )
 
+    // La sesión del Administrador tiene su propio asistente (handleAdminIncomingMessage):
+    // no ejecutar comprobantes, mensajes automáticos ni el Agente de pedidos de tiendas.
+    if (session.businessId === ADMIN_WHATSAPP_SESSION_ID) return
+
     // Evaluar mensajes automáticos, validador de comprobantes y Agente de IA de forma secuencial:
     // Si ya se envió un mensaje automático fijo (ej. Bienvenida), omitir el Agente de IA en este mensaje para ahorrar cuota y evitar doble respuesta.
     void (async () => {
@@ -2928,7 +2942,7 @@ class WhatsAppBaileysManager {
 
     const rulesSnap = await db
       .collection('businesses')
-      .doc(session.businessId)
+      .doc(toSafeFirestoreDocId(session.businessId))
       .collection('whatsappAutoReplies')
       .where('enabled', '==', true)
       .get()
@@ -2948,7 +2962,7 @@ class WhatsAppBaileysManager {
     let storeIsOpenCached: boolean | null = null
     if (needsStoreStatus) {
       try {
-        const bizSnap = await db.collection('businesses').doc(session.businessId).get()
+        const bizSnap = await db.collection('businesses').doc(toSafeFirestoreDocId(session.businessId)).get()
         if (bizSnap.exists) {
           storeIsOpenCached = isStoreOpen({ id: bizSnap.id, ...(bizSnap.data() as any) })
         }
@@ -3112,7 +3126,7 @@ class WhatsAppBaileysManager {
     try {
       const rulesSnap = await db
         .collection('businesses')
-        .doc(session.businessId)
+        .doc(toSafeFirestoreDocId(session.businessId))
         .collection('whatsappAutoReplies')
         .get()
 
@@ -3387,7 +3401,7 @@ class WhatsAppBaileysManager {
     if (db && businessId !== ADMIN_WHATSAPP_SESSION_ID) {
       const colRef = db
         .collection('businesses')
-        .doc(businessId)
+        .doc(toSafeFirestoreDocId(businessId))
         .collection('whatsappPending')
 
       if (resolvedDocId) {
@@ -3689,7 +3703,7 @@ class WhatsAppBaileysManager {
     if (db && businessId !== ADMIN_WHATSAPP_SESSION_ID) {
       const colRef = db
         .collection('businesses')
-        .doc(businessId)
+        .doc(toSafeFirestoreDocId(businessId))
         .collection('whatsappPending')
 
       if (resolvedDocId) {
@@ -3814,7 +3828,7 @@ class WhatsAppBaileysManager {
     if (db && docId) {
       docRef = db
         .collection('businesses')
-        .doc(businessId)
+        .doc(toSafeFirestoreDocId(businessId))
         .collection('whatsappPending')
         .doc(docId)
       try {
@@ -3951,7 +3965,7 @@ class WhatsAppBaileysManager {
       const list = Array.from(session.knownContactJids).slice(0, 800)
       void db
         .collection('businesses')
-        .doc(session.businessId)
+        .doc(toSafeFirestoreDocId(session.businessId))
         .collection('whatsappConnection')
         .doc('contacts')
         .set(
@@ -3999,14 +4013,14 @@ class WhatsAppBaileysManager {
         const [pendingSnap, contactsSnap] = await Promise.all([
           db
             .collection('businesses')
-            .doc(session.businessId)
+            .doc(toSafeFirestoreDocId(session.businessId))
             .collection('whatsappPending')
             .limit(80)
             .get()
             .catch(() => null),
           db
             .collection('businesses')
-            .doc(session.businessId)
+            .doc(toSafeFirestoreDocId(session.businessId))
             .collection('whatsappConnection')
             .doc('contacts')
             .get()
@@ -4548,6 +4562,30 @@ class WhatsAppBaileysManager {
       return
     }
 
+    // Respetar la pausa del agente configurada desde /admin/messages (aiPaused en la conversación)
+    // o si el contacto fue excluido del buzón.
+    try {
+      const db = ensureAdminDb()
+      const pausedKey = normalizeEcuadorPhone(senderPhone || lidFallback)
+      if (db && pausedKey) {
+        if (session.excludedPhones.has(pausedKey)) return
+        const colRef = db
+          .collection('businesses')
+          .doc(toSafeFirestoreDocId(session.businessId))
+          .collection('whatsappPending')
+        const [colonSnap, underscoreSnap] = await Promise.all([
+          colRef.doc(`phone:${pausedKey}`).get(),
+          colRef.doc(`phone_${pausedKey}`).get(),
+        ])
+        if (colonSnap.data()?.aiPaused === true || underscoreSnap.data()?.aiPaused === true) {
+          console.log(`[Baileys Admin Assistant] Agente pausado para ${pausedKey}, no se responde`)
+          return
+        }
+      }
+    } catch {
+      // Ignorar errores transitorios: continuar con el asistente
+    }
+
     const result = await handleAdminWhatsAppStoreInquiry({
       senderPhone,
       senderIdFallback: lidFallback || undefined,
@@ -4600,7 +4638,7 @@ class WhatsAppBaileysManager {
 
     try {
       const [bizSnap, orderSnap] = await Promise.all([
-        db.collection('businesses').doc(businessId).get(),
+        db.collection('businesses').doc(toSafeFirestoreDocId(businessId)).get(),
         db.collection('orders').doc(orderId).get(),
       ])
 
@@ -4785,6 +4823,7 @@ export function getWhatsAppBaileysManager(): WhatsAppBaileysManager {
             } catch {}
             try {
               s.excludedUnsub?.()
+      s.adminOrdersUnsub?.()
         s.deliveredOrdersUnsub?.()
             } catch {}
             try {
