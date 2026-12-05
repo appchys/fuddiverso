@@ -365,7 +365,7 @@ function AdminLayoutContent({
       {/* Sidebar de Escritorio */}
       <aside className={`
         fixed inset-y-0 left-0 z-[70] w-72 bg-[#1A1A1A] text-white shadow-2xl transition-transform duration-300 ease-in-out transform
-        md:relative md:translate-x-0
+        md:relative md:translate-x-0 md:shrink-0
         ${isSidebarOpen ? 'translate-x-0' : '-translate-x-full'}
       `}>
         <div className="h-full flex flex-col p-6">

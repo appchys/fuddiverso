@@ -113,6 +113,8 @@ export interface PendingWhatsAppConversation {
 interface WhatsAppPendingModalProps {
   isOpen: boolean
   asPage?: boolean
+  embedded?: boolean
+  showActiveTab?: boolean
   businessId?: string
   conversations: PendingWhatsAppConversation[]
   excludedContacts?: ExcludedWhatsAppContact[]
@@ -232,6 +234,8 @@ function getPreviewMessages(conv: PendingWhatsAppConversation): Array<{ text: st
 
 export default function WhatsAppPendingModal({
   isOpen,
+  embedded = false,
+  showActiveTab = false,
   businessId,
   conversations,
   excludedContacts = [],
@@ -241,13 +245,16 @@ export default function WhatsAppPendingModal({
   onOpenChatView,
   renderOrderCard,
   onCompleteCheckout,
+  onCloseConversation,
   onExcludeConversation,
   onUnexcludeContact,
   onReopenConversation,
   onRemoveConversation,
   onInspectOrder,
 }: WhatsAppPendingModalProps) {
-  const [activeSection, setActiveSection] = useState<'archived' | 'excluded'>('archived')
+  const [activeSection, setActiveSection] = useState<'active' | 'archived' | 'excluded'>(
+    showActiveTab ? 'active' : 'archived'
+  )
   const [searchQuery, setSearchQuery] = useState('')
   const [openMenuDocId, setOpenMenuDocId] = useState<string | null>(null)
   const [labelPickerDocId, setLabelPickerDocId] = useState<string | null>(null)
@@ -381,7 +388,11 @@ export default function WhatsAppPendingModal({
     const items: HistoryItem[] = []
 
     for (const c of conversations) {
-      if (c.status !== 'closed' && c.status !== 'confirmed') continue
+      if (activeSection === 'active') {
+        if (c.status === 'closed' || c.status === 'confirmed') continue
+      } else {
+        if (c.status !== 'closed' && c.status !== 'confirmed') continue
+      }
       if (q) {
         const title = cleanConversationTitle(c).toLowerCase()
         const phone = String(c.phone || c.rawPhone || '').toLowerCase()
@@ -393,31 +404,36 @@ export default function WhatsAppPendingModal({
       items.push({
         kind: 'whatsapp',
         key: `wa:${c.docId || c.id}`,
-        sortAt: c.closedAtMillis || c.resolvedAtMillis || c.timestampMillis || 0,
+        sortAt:
+          activeSection === 'active'
+            ? c.timestampMillis || 0
+            : c.closedAtMillis || c.resolvedAtMillis || c.timestampMillis || 0,
         conv: c,
       })
     }
 
-    for (const session of historyCheckouts) {
-      if (q) {
-        const name = String(session.customerData?.name || '').toLowerCase()
-        const phone = String(session.customerData?.phone || '').toLowerCase()
-        const prodNames = Array.isArray(session.cartItems)
-          ? session.cartItems.map((i: any) => String(i.name || i.productName || '').toLowerCase()).join(' ')
-          : ''
-        if (!name.includes(q) && !phone.includes(q) && !prodNames.includes(q)) continue
+    if (activeSection !== 'active') {
+      for (const session of historyCheckouts) {
+        if (q) {
+          const name = String(session.customerData?.name || '').toLowerCase()
+          const phone = String(session.customerData?.phone || '').toLowerCase()
+          const prodNames = Array.isArray(session.cartItems)
+            ? session.cartItems.map((i: any) => String(i.name || i.productName || '').toLowerCase()).join(' ')
+            : ''
+          if (!name.includes(q) && !phone.includes(q) && !prodNames.includes(q)) continue
+        }
+        items.push({
+          kind: 'checkout',
+          key: `co:${session.id}`,
+          sortAt: getCheckoutActivityMillis(session),
+          session,
+        })
       }
-      items.push({
-        kind: 'checkout',
-        key: `co:${session.id}`,
-        sortAt: getCheckoutActivityMillis(session),
-        session,
-      })
     }
 
     items.sort((a, b) => b.sortAt - a.sortAt)
     return items
-  }, [conversations, historyCheckouts, searchQuery])
+  }, [conversations, historyCheckouts, searchQuery, activeSection])
 
   const filteredExcluded = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
@@ -436,36 +452,56 @@ export default function WhatsAppPendingModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 h-[100dvh] w-full flex flex-col bg-slate-50 overflow-hidden animate-in fade-in slide-in-from-right-3 duration-150"
+      className={
+        embedded
+          ? 'h-full w-full flex flex-col bg-slate-50 overflow-hidden'
+          : 'fixed inset-0 z-50 h-[100dvh] w-full flex flex-col bg-slate-50 overflow-hidden animate-in fade-in slide-in-from-right-3 duration-150'
+      }
       onClick={() => {
         if (openMenuDocId) setOpenMenuDocId(null)
       }}
     >
       {/* Top Header */}
       <div className="bg-white border-b border-slate-200 px-3 sm:px-6 py-2.5 shrink-0">
-        <div className="max-w-3xl mx-auto flex items-center justify-between gap-2">
+        <div className={`${embedded ? 'w-full' : 'max-w-3xl mx-auto'} flex items-center justify-between gap-2`}>
           <div className="flex items-center gap-2.5 min-w-0">
-            <button
-              type="button"
-              style={{ minHeight: 0 }}
-              onClick={onClose}
-              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-bold text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors shrink-0 cursor-pointer"
-              title="Volver"
-            >
-              <i className="bi bi-arrow-left text-base"></i>
-            </button>
-            <i className="bi bi-clock-history text-slate-700 text-base shrink-0"></i>
+            {!embedded && (
+              <button
+                type="button"
+                style={{ minHeight: 0 }}
+                onClick={onClose}
+                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-bold text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors shrink-0 cursor-pointer"
+                title="Volver"
+              >
+                <i className="bi bi-arrow-left text-base"></i>
+              </button>
+            )}
+            <i className={`bi ${showActiveTab ? 'bi-chat-dots' : 'bi-clock-history'} text-slate-700 text-base shrink-0`}></i>
             <h2 className="text-sm sm:text-base font-black text-gray-900 tracking-tight truncate">
-              Historial de mensajes
+              {showActiveTab ? 'Conversaciones' : 'Historial de mensajes'}
             </h2>
-            {unifiedHistoryItems.length > 0 && (
+            {unifiedHistoryItems.length > 0 && activeSection !== 'excluded' && (
               <span className="shrink-0 bg-slate-200 text-slate-700 text-xs font-black px-2 py-0.5 rounded-full">
                 {unifiedHistoryItems.length}
               </span>
             )}
           </div>
 
-          <div className="flex items-center gap-1.5 bg-slate-100 p-1 rounded-xl shrink-0">
+          <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl shrink-0">
+            {showActiveTab && (
+              <button
+                type="button"
+                style={{ minHeight: 0 }}
+                onClick={() => setActiveSection('active')}
+                className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                  activeSection === 'active'
+                    ? 'bg-white text-slate-900 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Activos
+              </button>
+            )}
             <button
               type="button"
               style={{ minHeight: 0 }}
@@ -478,20 +514,34 @@ export default function WhatsAppPendingModal({
             >
               Archivados
             </button>
+            {showActiveTab && (
+              <button
+                type="button"
+                style={{ minHeight: 0 }}
+                onClick={() => setActiveSection('excluded')}
+                className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                  activeSection === 'excluded'
+                    ? 'bg-white text-slate-900 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Excluidos
+              </button>
+            )}
           </div>
         </div>
       </div>
 
       {/* Search Bar */}
       <div className="bg-white/80 border-b border-slate-200/70 px-3 sm:px-6 py-2 shrink-0">
-        <div className="max-w-3xl mx-auto relative">
+        <div className={`${embedded ? 'w-full' : 'max-w-3xl mx-auto'} relative`}>
           <i className="bi bi-search absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 text-xs"></i>
           <input
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder={
-              activeSection === 'archived'
+              activeSection !== 'excluded'
                 ? 'Buscar por cliente, teléfono o mensaje...'
                 : 'Buscar número excluido...'
             }
@@ -513,20 +563,26 @@ export default function WhatsAppPendingModal({
 
       {/* Scrollable Content */}
       <div className="flex-1 overflow-y-auto">
-        <div className="max-w-3xl mx-auto w-full p-3 sm:p-5 space-y-3 pb-24">
-          {activeSection === 'archived' ? (
+        <div className={`${embedded ? 'w-full' : 'max-w-3xl mx-auto w-full'} p-3 sm:p-5 space-y-3 pb-24`}>
+          {activeSection !== 'excluded' ? (
             unifiedHistoryItems.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-16 px-4 text-center bg-white rounded-2xl border border-slate-200/80 shadow-2xs">
                 <div className="w-12 h-12 rounded-2xl bg-slate-100 text-slate-500 flex items-center justify-center mb-3">
-                  <i className="bi bi-archive text-xl"></i>
+                  <i className={`bi ${activeSection === 'active' ? 'bi-chat-dots' : 'bi-archive'} text-xl`}></i>
                 </div>
                 <p className="text-sm font-black text-gray-900 tracking-tight mb-1">
-                  {searchQuery ? 'Sin resultados' : 'No hay conversaciones archivadas'}
+                  {searchQuery
+                    ? 'Sin resultados'
+                    : activeSection === 'active'
+                      ? 'No hay conversaciones activas'
+                      : 'No hay conversaciones archivadas'}
                 </p>
                 <p className="text-xs font-medium text-gray-500 max-w-xs leading-relaxed">
                   {searchQuery
                     ? 'Intenta con otro nombre, número o palabra clave.'
-                    : 'Cuando archives un chat, entregues un pedido o cierre un checkout, aparecerá aquí.'}
+                    : activeSection === 'active'
+                      ? 'Cuando lleguen mensajes al WhatsApp Administrador aparecerán aquí.'
+                      : 'Cuando archives un chat, entregues un pedido o cierre un checkout, aparecerá aquí.'}
                 </p>
               </div>
             ) : (
@@ -852,20 +908,38 @@ export default function WhatsAppPendingModal({
                         </div>
 
                         <div className="shrink-0 flex items-center gap-1.5">
-                          {onReopenConversation && (
-                            <button
-                              type="button"
-                              style={{ minHeight: 0, minWidth: 0 }}
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                onReopenConversation(conv.docId)
-                              }}
-                              className="w-8 h-8 min-h-0 min-w-0 p-0 inline-flex items-center justify-center bg-gray-50 hover:bg-emerald-50 text-gray-500 hover:text-emerald-700 border border-gray-200/90 hover:border-emerald-200 rounded-full transition-all shrink-0 cursor-pointer"
-                              title="Mover a Clientes comprando ahora"
-                              aria-label="Reabrir conversación"
-                            >
-                              <i className="bi bi-arrow-counterclockwise text-xs"></i>
-                            </button>
+                          {activeSection === 'active' ? (
+                            onCloseConversation && (
+                              <button
+                                type="button"
+                                style={{ minHeight: 0, minWidth: 0 }}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  onCloseConversation(conv.docId)
+                                }}
+                                className="w-8 h-8 min-h-0 min-w-0 p-0 inline-flex items-center justify-center bg-gray-50 hover:bg-slate-200 text-gray-500 hover:text-slate-800 border border-gray-200/90 rounded-full transition-all shrink-0 cursor-pointer"
+                                title="Archivar conversación"
+                                aria-label="Archivar conversación"
+                              >
+                                <i className="bi bi-archive text-xs"></i>
+                              </button>
+                            )
+                          ) : (
+                            onReopenConversation && (
+                              <button
+                                type="button"
+                                style={{ minHeight: 0, minWidth: 0 }}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  onReopenConversation(conv.docId)
+                                }}
+                                className="w-8 h-8 min-h-0 min-w-0 p-0 inline-flex items-center justify-center bg-gray-50 hover:bg-emerald-50 text-gray-500 hover:text-emerald-700 border border-gray-200/90 hover:border-emerald-200 rounded-full transition-all shrink-0 cursor-pointer"
+                                title="Mover a Clientes comprando ahora"
+                                aria-label="Reabrir conversación"
+                              >
+                                <i className="bi bi-arrow-counterclockwise text-xs"></i>
+                              </button>
+                            )
                           )}
 
                           {activeOrder && (

@@ -556,6 +556,7 @@ function AdminWhatsAppHubContent() {
           {activeChat && liveActiveConv ? (
             <WhatsAppChatPreorderView
               key={activeChat.docId}
+              embedded={true}
               businessId={ADMIN_INBOX_ID}
               conversation={liveActiveConv}
               initialTab={activeChat.initialTab}
@@ -575,6 +576,8 @@ function AdminWhatsAppHubContent() {
             <WhatsAppPendingModal
               isOpen={true}
               asPage={true}
+              embedded={true}
+              showActiveTab={true}
               businessId={ADMIN_INBOX_ID}
               conversations={conversations}
               excludedContacts={excludedContacts}
