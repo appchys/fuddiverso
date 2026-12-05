@@ -1883,7 +1883,6 @@ class WhatsAppBaileysManager {
       // Capturar mensajes cuyo contenido llegó diferido tras retry de descifrado Signal
       // (muy frecuente en el PRIMER mensaje de un cliente nuevo)
       sock.ev.on('messages.update', async (updates) => {
-        if (session.businessId === ADMIN_WHATSAPP_SESSION_ID) return
         for (const item of updates) {
           try {
             const updatedMessage = item?.update?.message
@@ -1942,7 +1941,6 @@ class WhatsAppBaileysManager {
       })
 
       sock.ev.on('messages.reaction', async (reactions) => {
-        if (session.businessId === ADMIN_WHATSAPP_SESSION_ID) return
         for (const item of reactions) {
           try {
             const targetKey = item?.key
@@ -2070,7 +2068,6 @@ class WhatsAppBaileysManager {
   }
 
   private async markAllConversationsDirectReplyReady(businessId: string, ready: boolean) {
-    if (businessId === ADMIN_WHATSAPP_SESSION_ID) return
     const db = ensureAdminDb()
     if (!db) return
     try {
@@ -3398,7 +3395,7 @@ class WhatsAppBaileysManager {
     let existingDocExists = false
     let existingDocData: Record<string, any> = {}
 
-    if (db && businessId !== ADMIN_WHATSAPP_SESSION_ID) {
+    if (db) {
       const colRef = db
         .collection('businesses')
         .doc(toSafeFirestoreDocId(businessId))
@@ -3642,12 +3639,17 @@ class WhatsAppBaileysManager {
             timestampMillis: Math.max(Number(freshData.timestampMillis || 0), nowOut),
           }
           if (!freshSnap.exists) {
+            const isAutomatedOrderNotice = replyId.startsWith('store_order_')
             docPayload.id = resolvedDocId
             docPayload.phone = normPhoneForDoc || rawCandidatePhone
             docPayload.rawPhone = rawCandidatePhone
             docPayload.displayName = normPhoneForDoc || rawCandidatePhone || 'WhatsApp'
             docPayload.unreadCount = 0
-            docPayload.status = 'pending'
+            docPayload.status = isAutomatedOrderNotice ? 'closed' : 'pending'
+            if (isAutomatedOrderNotice) {
+              docPayload.closedAtMillis = nowOut
+              docPayload.resolvedAtMillis = nowOut
+            }
             docPayload.recentMessages = []
           }
 
@@ -3700,7 +3702,7 @@ class WhatsAppBaileysManager {
     let existingDocExists = false
     let existingDocData: Record<string, any> = {}
 
-    if (db && businessId !== ADMIN_WHATSAPP_SESSION_ID) {
+    if (db) {
       const colRef = db
         .collection('businesses')
         .doc(toSafeFirestoreDocId(businessId))
@@ -4601,7 +4603,16 @@ class WhatsAppBaileysManager {
 
     try {
       await sock.sendPresenceUpdate('composing', remoteJid).catch(() => {})
-      await sock.sendMessage(remoteJid, { text: result.reply })
+      const sendRes = await this.sendOutgoingMessage(
+        session.businessId,
+        '',
+        senderPhone || lidFallback,
+        result.reply,
+        `ai_admin_${Date.now()}`
+      )
+      if (!sendRes.ok) {
+        await sock.sendMessage(remoteJid, { text: result.reply })
+      }
       await sock.sendPresenceUpdate('paused', remoteJid).catch(() => {})
       console.log(
         `[Baileys Admin Assistant] Respondido a ${senderPhone || lidFallback} (tipo=${result.senderType || 'store'}, tiendas=${(result.matchedBusinesses || []).join(', ') || 'ninguna'}) vía ${result.provider || '-'}/${result.model || '-'}`
