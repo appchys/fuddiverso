@@ -11,6 +11,17 @@ export type AiAgentMode = 'suggest_only' | 'auto_reply'
 export type AiTriggerMode = 'always' | 'store_open' | 'store_closed' | 'schedule'
 export type AiTone = 'friendly' | 'professional' | 'concise'
 
+export type AiLearnedRuleSource = 'whatsapp_store' | 'whatsapp_admin' | 'web'
+
+export interface AiLearnedRule {
+  id: string
+  rule: string
+  source?: AiLearnedRuleSource
+  addedByPhone?: string
+  addedByName?: string
+  createdAtMillis: number
+}
+
 export interface AiAgentConfig {
   enabled: boolean
   mode: AiAgentMode
@@ -22,6 +33,8 @@ export interface AiAgentConfig {
   endTime: string
   includeCatalog: boolean
   customInstructions: string
+  learnedRules: AiLearnedRule[]
+  trainerPhones: string[]
   pauseOnHumanReplyMinutes: number
   cooldownSeconds: number
   replyDelaySeconds: number
@@ -44,6 +57,8 @@ export const DEFAULT_AI_AGENT_CONFIG: AiAgentConfig = {
   endTime: '22:00',
   includeCatalog: true,
   customInstructions: '',
+  learnedRules: [],
+  trainerPhones: [],
   pauseOnHumanReplyMinutes: 30,
   cooldownSeconds: 6,
   replyDelaySeconds: 0,
@@ -57,6 +72,8 @@ export const DEFAULT_AI_AGENT_CONFIG: AiAgentConfig = {
 export interface AiAgentGlobalConfig {
   baseRules: string
   extraGlobalInstructions: string
+  globalLearnedRules: AiLearnedRule[]
+  globalTrainerPhones: string[]
   updatedAtMillis?: number
 }
 
@@ -78,10 +95,66 @@ export const DEFAULT_GLOBAL_AI_RULES = [
 export const DEFAULT_GLOBAL_AI_CONFIG: AiAgentGlobalConfig = {
   baseRules: DEFAULT_GLOBAL_AI_RULES,
   extraGlobalInstructions: '',
+  globalLearnedRules: [],
+  globalTrainerPhones: [],
 }
 
 let cachedGlobalAiConfig: { config: AiAgentGlobalConfig; fetchedAt: number } | null = null
 const GLOBAL_CONFIG_CACHE_TTL_MS = 60_000
+
+const VALID_RULE_SOURCES: AiLearnedRuleSource[] = ['whatsapp_store', 'whatsapp_admin', 'web']
+
+export function sanitizeLearnedRules(raw: any, maxItems = 50): AiLearnedRule[] {
+  if (!Array.isArray(raw)) return []
+  const seenIds = new Set<string>()
+  const result: AiLearnedRule[] = []
+  for (let i = 0; i < raw.length && result.length < maxItems; i++) {
+    const item = raw[i]
+    if (!item || typeof item !== 'object') continue
+    const ruleText = String(item.rule || '').trim().slice(0, 500)
+    if (!ruleText) continue
+    let id = String(item.id || '').trim().slice(0, 64)
+    if (!id || seenIds.has(id)) {
+      id = `rule_${Date.now()}_${i}`
+    }
+    seenIds.add(id)
+    const source: AiLearnedRuleSource = VALID_RULE_SOURCES.includes(item.source)
+      ? item.source
+      : 'web'
+    const entry: AiLearnedRule = {
+      id,
+      rule: ruleText,
+      source,
+      createdAtMillis:
+        typeof item.createdAtMillis === 'number' && Number.isFinite(item.createdAtMillis)
+          ? item.createdAtMillis
+          : Date.now(),
+    }
+    const addedByPhone = String(item.addedByPhone || '').trim().slice(0, 30)
+    if (addedByPhone) entry.addedByPhone = addedByPhone
+    const addedByName = String(item.addedByName || '').trim().slice(0, 80)
+    if (addedByName) entry.addedByName = addedByName
+    result.push(entry)
+  }
+  return result
+}
+
+export function sanitizeTrainerPhones(raw: any, maxItems = 20): string[] {
+  if (!Array.isArray(raw)) return []
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    const clean = String(item || '').trim().slice(0, 30)
+    const digits = clean.replace(/\D/g, '')
+    if (digits.length < 7) continue
+    const key = digits.length >= 9 ? digits.slice(-9) : digits
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(clean)
+    if (out.length >= maxItems) break
+  }
+  return out
+}
 
 export function sanitizeGlobalAiAgentConfig(raw?: Record<string, any> | null): AiAgentGlobalConfig {
   const data = raw || {}
@@ -93,10 +166,14 @@ export function sanitizeGlobalAiAgentConfig(raw?: Record<string, any> | null): A
     typeof data.extraGlobalInstructions === 'string'
       ? data.extraGlobalInstructions.trim().slice(0, 4000)
       : ''
+  const globalLearnedRules = sanitizeLearnedRules(data.globalLearnedRules, 50)
+  const globalTrainerPhones = sanitizeTrainerPhones(data.globalTrainerPhones, 20)
 
   return {
     baseRules,
     extraGlobalInstructions,
+    globalLearnedRules,
+    globalTrainerPhones,
     updatedAtMillis: typeof data.updatedAtMillis === 'number' ? data.updatedAtMillis : undefined,
   }
 }
@@ -187,6 +264,22 @@ export interface ChatHistoryEntry {
     provider?: string
     model?: string
     transcribedAtMillis?: number
+  } | null
+  imageClassification?: {
+    category?: string
+    label?: string
+    summary?: string
+    analyzedAtMillis?: number
+    model?: string
+  } | null
+  receiptValidation?: {
+    status?: string
+    isReceipt?: boolean
+    amount?: number | null
+    bankName?: string | null
+    referenceNumber?: string | null
+    dateStr?: string | null
+    summary?: string
   } | null
 }
 
@@ -891,6 +984,9 @@ export function sanitizeAiAgentConfig(raw?: Record<string, any> | null): AiAgent
       ).slice(0, 30)
     : []
 
+  const learnedRules = sanitizeLearnedRules(data.learnedRules, 50)
+  const trainerPhones = sanitizeTrainerPhones(data.trainerPhones, 20)
+
   return {
     enabled: Boolean(data.enabled),
     mode,
@@ -902,6 +998,8 @@ export function sanitizeAiAgentConfig(raw?: Record<string, any> | null): AiAgent
     endTime: typeof data.endTime === 'string' && /^\d{1,2}:\d{2}$/.test(data.endTime) ? data.endTime : '22:00',
     includeCatalog: data.includeCatalog !== false,
     customInstructions: String(data.customInstructions || '').slice(0, 2000),
+    learnedRules,
+    trainerPhones,
     pauseOnHumanReplyMinutes,
     cooldownSeconds,
     replyDelaySeconds,
@@ -2140,6 +2238,17 @@ function buildSystemPrompt(params: {
     parts.push('', '=== INSTRUCCIONES GENERALES DE FUDDI ===', extraGlobal)
   }
 
+  const globalLearned = Array.isArray(globalConfig?.globalLearnedRules)
+    ? globalConfig.globalLearnedRules.filter((r) => r?.rule?.trim())
+    : []
+  if (globalLearned.length > 0) {
+    parts.push(
+      '',
+      '=== APRENDIZAJES Y CORRECCIONES GLOBALES DE FUDDI (OBLIGATORIO) ===',
+      ...globalLearned.map((r) => `- ${r.rule.trim()}`)
+    )
+  }
+
   if (customerContextText) {
     parts.push('', '=== INFORMACIÓN DEL CLIENTE ACTUAL ===', customerContextText)
   } else if (customerName) {
@@ -2154,8 +2263,33 @@ function buildSystemPrompt(params: {
     parts.push('', '=== INSTRUCCIONES PERSONALIZADAS DEL NEGOCIO ===', config.customInstructions.trim())
   }
 
+  const storeLearned = Array.isArray(config.learnedRules)
+    ? config.learnedRules.filter((r) => r?.rule?.trim())
+    : []
+  if (storeLearned.length > 0) {
+    parts.push(
+      '',
+      '=== APRENDIZAJES Y CORRECCIONES DEL NEGOCIO (PRIORIDAD MÁXIMA) ===',
+      'Aplica estrictamente estas correcciones y enseñanzas del dueño de la tienda:',
+      ...storeLearned.map((r) => `- ${r.rule.trim()}`)
+    )
+  }
+
   if (receiptValidationNote && receiptValidationNote.trim()) {
-    parts.push('', '=== AUDITORÍA AUTOMÁTICA DEL COMPROBANTE RECIÉN ENVIADO ===', receiptValidationNote.trim())
+    const trimmedNote = receiptValidationNote.trim()
+    const isActualReceiptAudit = trimmedNote.includes('RESULTADO DEL VALIDADOR DE COMPROBANTES')
+    parts.push(
+      '',
+      isActualReceiptAudit
+        ? '=== AUDITORÍA AUTOMÁTICA DEL COMPROBANTE RECIÉN ENVIADO ==='
+        : '=== ANÁLISIS DE LA IMAGEN RECIÉN ENVIADA (NO ES COMPROBANTE DE PAGO) ===',
+      trimmedNote,
+      ...(!isActualReceiptAudit
+        ? [
+            'IMPORTANTE: La imagen recién enviada NO es un comprobante de pago ni de transferencia. NUNCA confirmes recepción de pago ni de comprobante por esta imagen.',
+          ]
+        : [])
+    )
   }
 
   if (antiRepetitionNotes && antiRepetitionNotes.trim()) {
@@ -2369,9 +2503,23 @@ function formatConversationMessages(
 ): FormattedChatMessage[] {
   const messages: FormattedChatMessage[] = []
 
-  const recent = (Array.isArray(chatHistory) ? chatHistory : [])
+  const rawRecent = (Array.isArray(chatHistory) ? chatHistory : [])
     .filter((m) => String(m?.text || '').trim().length > 0 || (m?.mediaType === 'image' && Boolean(m?.mediaUrl)))
     .slice(-MAX_HISTORY_MESSAGES)
+
+  // Separar sesiones por brecha temporal (>= 12 horas) para no mezclar pedidos/comprobantes
+  // de días anteriores con la conversación actual.
+  const SESSION_GAP_MS = 12 * 60 * 60 * 1000
+  let sessionStartIdx = 0
+  for (let i = rawRecent.length - 1; i > 0; i--) {
+    const currTs = Number(rawRecent[i]?.timestampMillis || 0)
+    const prevTs = Number(rawRecent[i - 1]?.timestampMillis || 0)
+    if (currTs > 0 && prevTs > 0 && currTs - prevTs >= SESSION_GAP_MS) {
+      sessionStartIdx = i
+      break
+    }
+  }
+  const recent = rawRecent.slice(sessionStartIdx)
 
   // Identificar solo las últimas MAX_IMAGES_PER_REQUEST imágenes válidas de la conversación
   const allowedImageUrls = new Set<string>()
@@ -2419,8 +2567,31 @@ function formatConversationMessages(
       entry?.mediaType === 'image' && entry?.mediaUrl && allowedImageUrls.has(String(entry.mediaUrl).trim())
         ? String(entry.mediaUrl).trim()
         : undefined
+    const buildImageDescription = (): string => {
+      if (entry?.mediaType !== 'image') return ''
+      const cls = entry?.imageClassification
+      const rv = entry?.receiptValidation
+      const isReceiptImg = cls?.category === 'receipt' || rv?.isReceipt === true
+      if (isReceiptImg) {
+        const detail = String(rv?.summary || cls?.summary || '').trim()
+        return `[Imagen: Comprobante de transferencia${detail ? ` — ${detail}` : ''}]`
+      }
+      if (cls?.label || cls?.summary) {
+        const label = String(cls.label || 'Imagen').trim()
+        const summary = String(cls.summary || '').trim()
+        return `[Imagen: ${label} (NO es comprobante de pago)${summary ? ` — ${summary}` : ''}]`
+      }
+      return imgUrl ? '📷 Imagen enviada' : ''
+    }
+    const imageDesc = buildImageDescription()
+    const isGenericImagePlaceholder =
+      rawContent === '📷 Imagen enviada' || rawContent === 'Imagen enviada'
     const rawBaseContent = audioTranscript
       ? `[Nota de voz transcrita]: ${audioTranscript}`
+      : imageDesc
+      ? rawContent && !isGenericImagePlaceholder
+        ? `${imageDesc} ${rawContent}`
+        : imageDesc
       : rawContent || (imgUrl ? '📷 Imagen enviada' : '')
     const quotedClean = typeof entry?.quotedText === 'string' ? entry.quotedText.trim().slice(0, 300) : ''
     const replyContextPrefix = entry?.isStoryReply
@@ -3185,8 +3356,11 @@ export async function evaluateAndGenerateAutoAiReply(params: {
 
   if (!businessId || !incomingText.trim()) return null
   if (existingDocData?.aiPaused === true) {
-    console.log(`[AI Agent] Omitido (${channel}) phone=${customerPhone || '-'} motivo=aiPaused`)
-    return null
+    const pausedUntil = Number(existingDocData?.aiPausedUntilMillis || 0)
+    if (!pausedUntil || Date.now() < pausedUntil) {
+      console.log(`[AI Agent] Omitido (${channel}) phone=${customerPhone || '-'} motivo=aiPaused`)
+      return null
+    }
   }
 
   const config = await getAiAgentConfig(businessId)

@@ -67,7 +67,9 @@ export async function POST(req: NextRequest) {
     const hasGlobalPayload =
       (body?.config && typeof body.config === 'object') ||
       typeof body?.baseRules === 'string' ||
-      typeof body?.extraGlobalInstructions === 'string'
+      typeof body?.extraGlobalInstructions === 'string' ||
+      Array.isArray(body?.globalLearnedRules) ||
+      Array.isArray(body?.globalTrainerPhones)
 
     let savedGlobal = undefined
     if (hasGlobalPayload) {
@@ -78,6 +80,12 @@ export async function POST(req: NextRequest) {
           typeof payload?.extraGlobalInstructions === 'string'
             ? payload.extraGlobalInstructions
             : undefined,
+        globalLearnedRules: Array.isArray(payload?.globalLearnedRules)
+          ? payload.globalLearnedRules
+          : undefined,
+        globalTrainerPhones: Array.isArray(payload?.globalTrainerPhones)
+          ? payload.globalTrainerPhones
+          : undefined,
       })
     } else {
       savedGlobal = await getGlobalAiAgentConfig(true)

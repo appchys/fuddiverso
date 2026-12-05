@@ -99,7 +99,8 @@ const STORE_ASSISTANT_CAPABILITIES = [
   { icon: 'bi-bag-check', title: 'Pedidos de hoy y mañana', desc: 'Cantidad de pedidos válidos, cancelados, pendientes, en curso y agendados para mañana.' },
   { icon: 'bi-graph-up-arrow', title: 'Resumen de ventas', desc: 'Totales de hoy, ayer, esta semana (con desglose diario), semana pasada y este mes.' },
   { icon: 'bi-calculator', title: 'Cierre por Delivery', desc: 'Reporte por repartidor idéntico a /pedidos > Cierre: efectivo cobrado, tarifas, diferencia a entregar/recibir y desglose por cliente.' },
-  { icon: 'bi-shield-check', title: 'Identificación automática', desc: 'Solo responde a teléfonos registrados en la tienda (whatsappNotificationPhones, whatsapp o phone).' },
+  { icon: 'bi-mortarboard', title: 'Entrenar a Iris por WhatsApp', desc: 'Los dueños pueden escribirle en lenguaje natural para enseñar, corregir o borrar reglas del agente de pedidos (y super-admins pueden entrenar reglas globales).' },
+  { icon: 'bi-shield-check', title: 'Identificación automática', desc: 'Solo responde a teléfonos registrados en la tienda (whatsappNotificationPhones, whatsapp o phone) o super-admins globales.' },
 ]
 
 export default function AdminAiAgentPage() {
@@ -107,7 +108,11 @@ export default function AdminAiAgentPage() {
   const [config, setConfig] = useState<AiAgentGlobalConfig>({
     baseRules: '',
     extraGlobalInstructions: '',
+    globalLearnedRules: [],
+    globalTrainerPhones: [],
   })
+  const [newGlobalRule, setNewGlobalRule] = useState('')
+  const [newGlobalTrainerPhone, setNewGlobalTrainerPhone] = useState('')
   const [storeAssistantConfig, setStoreAssistantConfig] = useState<StoreAssistantConfig>({
     enabled: false,
     provider: 'auto',
@@ -455,6 +460,207 @@ export default function AdminAiAgentPage() {
               />
               <div className="text-right text-[11px] font-medium text-slate-400">
                 {config.extraGlobalInstructions.length} / 4000 caracteres
+              </div>
+            </div>
+
+            {/* Entrenamiento Global por WhatsApp */}
+            <div className="p-4 rounded-2xl border border-emerald-200/80 bg-emerald-50/40 space-y-4">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <i className="bi bi-whatsapp text-emerald-600 text-base"></i>
+                  <h3 className="text-sm font-black text-gray-900 tracking-tight">
+                    Entrenamiento Global por WhatsApp ({(config.globalLearnedRules || []).length})
+                  </h3>
+                </div>
+                <p className="text-xs font-medium text-gray-500 leading-relaxed">
+                  Los teléfonos autorizados aquí pueden entrenar reglas globales (que aplican a <span className="font-bold text-gray-700">todas las tiendas</span>) enviando{' '}
+                  <code className="px-1.5 py-0.5 rounded bg-white border border-emerald-200 text-emerald-800 font-bold">#global ...</code>,{' '}
+                  <code className="px-1.5 py-0.5 rounded bg-white border border-emerald-200 text-emerald-800 font-bold">#reglas-global</code> o{' '}
+                  <code className="px-1.5 py-0.5 rounded bg-white border border-emerald-200 text-emerald-800 font-bold">#borrar-global 1</code>{' '}
+                  desde WhatsApp, o pidiéndolo en lenguaje natural al Asistente de Fuddi (WhatsApp Admin).
+                </p>
+              </div>
+
+              {/* Teléfonos super-admin autorizados */}
+              <div className="space-y-1.5">
+                <label className="block text-xs font-black text-gray-900 tracking-tight">
+                  Teléfonos autorizados para entrenar reglas globales
+                </label>
+                {(config.globalTrainerPhones || []).length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {(config.globalTrainerPhones || []).map((phone) => (
+                      <span
+                        key={phone}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white border border-emerald-300 text-xs font-bold text-emerald-800"
+                      >
+                        <i className="bi bi-shield-lock text-[11px]"></i>
+                        <span>{phone}</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setConfig((prev) => ({
+                              ...prev,
+                              globalTrainerPhones: (prev.globalTrainerPhones || []).filter(
+                                (p) => p !== phone
+                              ),
+                            }))
+                          }
+                          className="text-emerald-600 hover:text-rose-600 cursor-pointer"
+                        >
+                          <i className="bi bi-x"></i>
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <div className="flex items-center gap-2 max-w-sm">
+                  <input
+                    type="text"
+                    value={newGlobalTrainerPhone}
+                    onChange={(e) => setNewGlobalTrainerPhone(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && newGlobalTrainerPhone.trim()) {
+                        e.preventDefault()
+                        const clean = newGlobalTrainerPhone.trim().slice(0, 30)
+                        if (clean.replace(/\D/g, '').length >= 7) {
+                          setConfig((prev) => ({
+                            ...prev,
+                            globalTrainerPhones: Array.from(
+                              new Set([...(prev.globalTrainerPhones || []), clean])
+                            ),
+                          }))
+                          setNewGlobalTrainerPhone('')
+                        }
+                      }
+                    }}
+                    placeholder="Ej. 0991234567"
+                    className="flex-1 px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
+                  />
+                  <button
+                    type="button"
+                    disabled={newGlobalTrainerPhone.replace(/\D/g, '').length < 7}
+                    onClick={() => {
+                      const clean = newGlobalTrainerPhone.trim().slice(0, 30)
+                      if (clean.replace(/\D/g, '').length < 7) return
+                      setConfig((prev) => ({
+                        ...prev,
+                        globalTrainerPhones: Array.from(
+                          new Set([...(prev.globalTrainerPhones || []), clean])
+                        ),
+                      }))
+                      setNewGlobalTrainerPhone('')
+                    }}
+                    className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white text-xs font-bold cursor-pointer"
+                  >
+                    Autorizar
+                  </button>
+                </div>
+              </div>
+
+              {/* Lista de reglas globales aprendidas */}
+              <div className="space-y-2 pt-2 border-t border-emerald-200/70">
+                <label className="block text-xs font-black text-gray-900 tracking-tight">
+                  Reglas globales aprendidas activas
+                </label>
+                {(config.globalLearnedRules || []).length > 0 ? (
+                  <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                    {(config.globalLearnedRules || []).map((item, idx) => (
+                      <div
+                        key={item.id}
+                        className="flex items-start justify-between gap-2 p-2.5 rounded-xl bg-white border border-emerald-200/70 text-xs"
+                      >
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <p className="text-gray-800 font-medium leading-relaxed">
+                            <span className="font-black text-emerald-700 mr-1.5">{idx + 1}.</span>
+                            {item.rule}
+                          </p>
+                          <div className="flex items-center gap-1.5 text-[10px] text-slate-400 font-medium">
+                            <span>
+                              {item.source === 'whatsapp_store'
+                                ? 'WhatsApp tienda'
+                                : item.source === 'whatsapp_admin'
+                                ? 'Asistente Admin'
+                                : 'Panel admin'}
+                            </span>
+                            {item.addedByPhone && <span>• {item.addedByPhone}</span>}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          title="Eliminar regla global"
+                          onClick={() =>
+                            setConfig((prev) => ({
+                              ...prev,
+                              globalLearnedRules: (prev.globalLearnedRules || []).filter(
+                                (r) => r.id !== item.id
+                              ),
+                            }))
+                          }
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer shrink-0"
+                        >
+                          <i className="bi bi-trash3 text-xs"></i>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-xs font-medium text-slate-500 italic bg-white/70 px-3 py-2.5 rounded-xl border border-dashed border-emerald-200">
+                    No hay reglas globales aprendidas todavía.
+                  </p>
+                )}
+
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={newGlobalRule}
+                    onChange={(e) => setNewGlobalRule(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && newGlobalRule.trim()) {
+                        e.preventDefault()
+                        const clean = newGlobalRule.trim().slice(0, 450)
+                        setConfig((prev) => ({
+                          ...prev,
+                          globalLearnedRules: [
+                            ...(prev.globalLearnedRules || []),
+                            {
+                              id: `grule_${Date.now()}`,
+                              rule: clean,
+                              source: 'web' as const,
+                              createdAtMillis: Date.now(),
+                            },
+                          ].slice(-50),
+                        }))
+                        setNewGlobalRule('')
+                      }
+                    }}
+                    placeholder="Agregar regla global manual (aplica a todas las tiendas)..."
+                    className="flex-1 px-3 py-2 rounded-xl border border-emerald-200 bg-white text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
+                  />
+                  <button
+                    type="button"
+                    disabled={!newGlobalRule.trim()}
+                    onClick={() => {
+                      const clean = newGlobalRule.trim().slice(0, 450)
+                      if (!clean) return
+                      setConfig((prev) => ({
+                        ...prev,
+                        globalLearnedRules: [
+                          ...(prev.globalLearnedRules || []),
+                          {
+                            id: `grule_${Date.now()}`,
+                            rule: clean,
+                            source: 'web' as const,
+                            createdAtMillis: Date.now(),
+                          },
+                        ].slice(-50),
+                      }))
+                      setNewGlobalRule('')
+                    }}
+                    className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white text-xs font-bold cursor-pointer shrink-0"
+                  >
+                    Agregar
+                  </button>
+                </div>
               </div>
             </div>
 

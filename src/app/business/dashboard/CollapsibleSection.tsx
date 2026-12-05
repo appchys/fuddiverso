@@ -7,13 +7,15 @@ export function CollapsibleSection({
     count,
     status,
     children,
-    defaultExpanded = true
+    defaultExpanded = true,
+    contentClassName = 'space-y-3'
 }: {
     title: string,
     count: number | string,
     status: string,
     children: React.ReactNode,
-    defaultExpanded?: boolean
+    defaultExpanded?: boolean,
+    contentClassName?: string
 }) {
     const [isExpanded, setIsExpanded] = useState(defaultExpanded)
 
@@ -46,7 +48,7 @@ export function CollapsibleSection({
             </button>
 
             {isExpanded && (
-                <div className="p-4 space-y-3 bg-gray-100 animate-in slide-in-from-top-2 duration-200">
+                <div className={`p-4 bg-gray-100 animate-in slide-in-from-top-2 duration-200 ${contentClassName}`}>
                     {children}
                 </div>
             )}

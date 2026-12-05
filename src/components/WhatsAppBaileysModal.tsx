@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useEffect, useState, useCallback } from 'react'
+import React, { useEffect, useState, useCallback, useRef } from 'react'
 import { doc, onSnapshot } from 'firebase/firestore'
 import { auth, db } from '@/lib/firebase'
 
@@ -21,6 +21,7 @@ interface WhatsAppBaileysModalProps {
   businessId?: string
   onClose: () => void
   onStatusChange?: (status: BaileysStatus) => void
+  onConnectionChange?: (info: BaileysConnectionInfo) => void
 }
 
 export function WhatsAppBaileysModal({
@@ -28,6 +29,7 @@ export function WhatsAppBaileysModal({
   businessId,
   onClose,
   onStatusChange,
+  onConnectionChange,
 }: WhatsAppBaileysModalProps) {
   const [info, setInfo] = useState<BaileysConnectionInfo>({
     status: 'disconnected',
@@ -38,6 +40,8 @@ export function WhatsAppBaileysModal({
     lastError: null,
   })
   const [loadingAction, setLoadingAction] = useState(false)
+  const [checkingStatus, setCheckingStatus] = useState(false)
+  const [confirmDisconnect, setConfirmDisconnect] = useState(false)
   const [linkMode, setLinkMode] = useState<'qr' | 'phone'>('qr')
   const [pairingPhoneInput, setPairingPhoneInput] = useState('')
   const [copiedCode, setCopiedCode] = useState(false)
@@ -45,6 +49,10 @@ export function WhatsAppBaileysModal({
   const [sendingTest, setSendingTest] = useState(false)
   const [testFeedback, setTestFeedback] = useState<{ ok: boolean; msg: string } | null>(null)
   const isAdminSession = businessId === '__fuddi_admin__'
+  const onStatusChangeRef = useRef(onStatusChange)
+  const onConnectionChangeRef = useRef(onConnectionChange)
+  onStatusChangeRef.current = onStatusChange
+  onConnectionChangeRef.current = onConnectionChange
 
   const buildBridgeHeaders = useCallback(
     async (withJson = false): Promise<Record<string, string>> => {
@@ -58,22 +66,60 @@ export function WhatsAppBaileysModal({
     [isAdminSession]
   )
 
-  const applyApiData = useCallback(
-    (data: any) => {
-      if (!data || !data.status) return
-      setInfo({
-        status: data.status,
-        qrDataUrl: data.qrDataUrl || null,
-        pairingCode: data.pairingCode || null,
-        connectedPhone: data.connectedPhone || null,
-        connectedName: data.connectedName || null,
-        lastError: data.lastError || null,
-        updatedAtMillis: data.updatedAtMillis,
-      })
-      onStatusChange?.(data.status)
-    },
-    [onStatusChange]
-  )
+  const applyApiData = useCallback((data: any) => {
+    if (!data || !data.status) return
+    const normalizedStatus: BaileysStatus =
+      data.status === 'connected' || data.status === 'qr' || data.status === 'connecting'
+        ? data.status
+        : 'disconnected'
+    const nextInfo: BaileysConnectionInfo = {
+      status: normalizedStatus,
+      qrDataUrl: data.qrDataUrl || null,
+      pairingCode: data.pairingCode || null,
+      connectedPhone: data.connectedPhone || null,
+      connectedName: data.connectedName || null,
+      lastError: data.lastError || null,
+      updatedAtMillis: data.updatedAtMillis,
+    }
+    setInfo(nextInfo)
+    onStatusChangeRef.current?.(normalizedStatus)
+    onConnectionChangeRef.current?.(nextInfo)
+  }, [])
+
+  // Consultar el estado real en vivo desde el bridge al abrir el modal
+  // (fundamental para /admin donde las reglas de Firestore restringen la lectura directa del doc status)
+  useEffect(() => {
+    if (!isOpen || !businessId) return
+    let cancelled = false
+    setConfirmDisconnect(false)
+    setCheckingStatus(true)
+
+    const fetchLiveStatus = async () => {
+      try {
+        const headers = await buildBridgeHeaders(false)
+        const res = await fetch(
+          `/api/whatsapp/bridge?businessId=${encodeURIComponent(businessId)}`,
+          {
+            cache: 'no-store',
+            headers,
+          }
+        )
+        const data = await res.json().catch(() => null)
+        if (!cancelled && res.ok && data?.status) {
+          applyApiData(data)
+        }
+      } catch {
+        // Ignorar errores transitorios; onSnapshot o acciones manuales siguen disponibles
+      } finally {
+        if (!cancelled) setCheckingStatus(false)
+      }
+    }
+
+    void fetchLiveStatus()
+    return () => {
+      cancelled = true
+    }
+  }, [isOpen, businessId, buildBridgeHeaders, applyApiData])
 
   // Escuchar cambios en tiempo real desde Firestore
   useEffect(() => {
@@ -89,7 +135,7 @@ export function WhatsAppBaileysModal({
           data.status === 'connected' || data.status === 'qr' || data.status === 'connecting'
             ? data.status
             : 'disconnected'
-        setInfo({
+        const nextInfo: BaileysConnectionInfo = {
           status,
           qrDataUrl: data.qrDataUrl || null,
           pairingCode: data.pairingCode || null,
@@ -97,13 +143,15 @@ export function WhatsAppBaileysModal({
           connectedName: data.connectedName || null,
           lastError: data.lastError || null,
           updatedAtMillis: data.updatedAtMillis,
-        })
-        onStatusChange?.(status)
+        }
+        setInfo(nextInfo)
+        onStatusChangeRef.current?.(status)
+        onConnectionChangeRef.current?.(nextInfo)
       },
       () => {}
     )
     return () => unsub()
-  }, [businessId, onStatusChange])
+  }, [businessId])
 
   // Mantener vivo el socket en Vercel únicamente mientras el modal está abierto esperando QR o código de vinculación
   useEffect(() => {
@@ -183,6 +231,7 @@ export function WhatsAppBaileysModal({
   const handleDisconnect = async () => {
     if (!businessId || loadingAction) return
     setLoadingAction(true)
+    setTestFeedback(null)
     try {
       const headers = await buildBridgeHeaders(true)
       const res = await fetch('/api/whatsapp/bridge', {
@@ -190,8 +239,29 @@ export function WhatsAppBaileysModal({
         headers,
         body: JSON.stringify({ action: 'disconnect', businessId, logout: true }),
       })
-      const data = await res.json()
-      applyApiData(data)
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || data?.error) {
+        setInfo((prev) => ({
+          ...prev,
+          lastError: data?.error || 'No se pudo desvincular el dispositivo de WhatsApp',
+        }))
+        return
+      }
+      setConfirmDisconnect(false)
+      applyApiData({
+        status: 'disconnected',
+        qrDataUrl: null,
+        pairingCode: null,
+        connectedPhone: null,
+        connectedName: null,
+        lastError: null,
+        ...data,
+      })
+    } catch (err: any) {
+      setInfo((prev) => ({
+        ...prev,
+        lastError: err?.message || 'Error de red al desvincular WhatsApp',
+      }))
     } finally {
       setLoadingAction(false)
     }
@@ -281,7 +351,14 @@ export function WhatsAppBaileysModal({
         </div>
 
         <div className="p-5 space-y-4">
-          {info.status === 'connected' ? (
+          {checkingStatus && info.status === 'disconnected' ? (
+            <div className="py-10 flex flex-col items-center justify-center text-center space-y-3">
+              <div className="w-8 h-8 border-3 border-green-600/30 border-t-green-600 rounded-full animate-spin"></div>
+              <p className="text-xs font-bold text-gray-600">
+                Verificando conexión de WhatsApp...
+              </p>
+            </div>
+          ) : info.status === 'connected' ? (
             <div className="bg-emerald-50/80 border border-emerald-200 rounded-xl p-4 space-y-3">
               <div className="flex items-center gap-3">
                 <div className="w-10 h-10 rounded-full bg-emerald-600 text-white flex items-center justify-center shrink-0">
@@ -347,17 +424,61 @@ export function WhatsAppBaileysModal({
                   )}
                 </div>
               )}
-              <div className="pt-1 flex justify-end">
-                <button
-                  type="button"
-                  style={{ minHeight: 0 }}
-                  disabled={loadingAction}
-                  onClick={() => void handleDisconnect()}
-                  className="h-8 px-3 rounded-lg bg-white hover:bg-red-50 text-red-600 border border-red-200 text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
-                >
-                  <i className="bi bi-box-arrow-right"></i>
-                  Desvincular dispositivo
-                </button>
+
+              {info.lastError && (
+                <p className="text-xs text-red-600 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                  {info.lastError}
+                </p>
+              )}
+
+              <div className="pt-1 border-t border-emerald-200/70">
+                {confirmDisconnect ? (
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 bg-red-50/90 border border-red-200 rounded-xl p-2.5">
+                    <p className="text-[11px] font-bold text-red-800">
+                      {isAdminSession
+                        ? '¿Desvincular el WhatsApp Admin?'
+                        : '¿Desvincular este dispositivo?'}
+                    </p>
+                    <div className="flex items-center gap-1.5 justify-end">
+                      <button
+                        type="button"
+                        style={{ minHeight: 0 }}
+                        disabled={loadingAction}
+                        onClick={() => setConfirmDisconnect(false)}
+                        className="h-7 px-2.5 rounded-lg bg-white hover:bg-gray-50 text-gray-700 border border-gray-200 text-xs font-bold transition-colors cursor-pointer"
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        type="button"
+                        style={{ minHeight: 0 }}
+                        disabled={loadingAction}
+                        onClick={() => void handleDisconnect()}
+                        className="h-7 px-3 rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                      >
+                        {loadingAction ? (
+                          <span className="w-3 h-3 border-2 border-white/40 border-t-white rounded-full animate-spin"></span>
+                        ) : (
+                          <i className="bi bi-box-arrow-right"></i>
+                        )}
+                        <span>{loadingAction ? 'Desvinculando...' : 'Sí, desvincular'}</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      style={{ minHeight: 0 }}
+                      disabled={loadingAction}
+                      onClick={() => setConfirmDisconnect(true)}
+                      className="h-8 px-3 rounded-lg bg-white hover:bg-red-50 text-red-600 border border-red-200 text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                    >
+                      <i className="bi bi-box-arrow-right"></i>
+                      {isAdminSession ? 'Desvincular WA Admin' : 'Desvincular dispositivo'}
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           ) : (
@@ -426,21 +547,33 @@ export function WhatsAppBaileysModal({
                       <p className="text-2xl font-black tracking-widest text-gray-900 font-mono">
                         {formattedPairingCode}
                       </p>
-                      <button
-                        type="button"
-                        style={{ minHeight: 0 }}
-                        onClick={() => {
-                          if (info.pairingCode) {
-                            void navigator.clipboard?.writeText(info.pairingCode)
-                            setCopiedCode(true)
-                            setTimeout(() => setCopiedCode(false), 2000)
-                          }
-                        }}
-                        className="h-7 px-3 rounded-lg bg-white hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <i className={`bi ${copiedCode ? 'bi-check2' : 'bi-clipboard'}`}></i>
-                        <span>{copiedCode ? 'Copiado' : 'Copiar código'}</span>
-                      </button>
+                      <div className="flex items-center justify-center gap-2">
+                        <button
+                          type="button"
+                          style={{ minHeight: 0 }}
+                          onClick={() => {
+                            if (info.pairingCode) {
+                              void navigator.clipboard?.writeText(info.pairingCode)
+                              setCopiedCode(true)
+                              setTimeout(() => setCopiedCode(false), 2000)
+                            }
+                          }}
+                          className="h-7 px-3 rounded-lg bg-white hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <i className={`bi ${copiedCode ? 'bi-check2' : 'bi-clipboard'}`}></i>
+                          <span>{copiedCode ? 'Copiado' : 'Copiar código'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          style={{ minHeight: 0 }}
+                          disabled={loadingAction}
+                          onClick={() => void handleDisconnect()}
+                          className="h-7 px-3 rounded-lg bg-white hover:bg-red-50 text-red-600 border border-red-200 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <i className="bi bi-x-circle"></i>
+                          <span>Cancelar</span>
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -462,6 +595,16 @@ export function WhatsAppBaileysModal({
                       Abre WhatsApp Business en tu teléfono → <strong>Dispositivos vinculados</strong> → <strong>Vincular un dispositivo</strong>.
                     </p>
                   </div>
+                  <button
+                    type="button"
+                    style={{ minHeight: 0 }}
+                    disabled={loadingAction}
+                    onClick={() => void handleDisconnect()}
+                    className="h-8 px-3 rounded-lg bg-white hover:bg-red-50 text-red-600 border border-red-200 text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <i className="bi bi-x-circle"></i>
+                    <span>{loadingAction ? 'Cancelando...' : 'Cancelar vinculación'}</span>
+                  </button>
                 </div>
               ) : info.status === 'connecting' || loadingAction ? (
                 <div className="py-8 flex flex-col items-center justify-center text-center space-y-3">
@@ -502,6 +645,21 @@ export function WhatsAppBaileysModal({
                     <i className="bi bi-qr-code-scan text-sm"></i>
                     <span>Generar código QR para vincular</span>
                   </button>
+
+                  {isAdminSession && (
+                    <div className="flex justify-center pt-1">
+                      <button
+                        type="button"
+                        style={{ minHeight: 0 }}
+                        disabled={loadingAction}
+                        onClick={() => void handleDisconnect()}
+                        className="text-[11px] font-semibold text-gray-500 hover:text-red-600 inline-flex items-center gap-1 transition-colors cursor-pointer"
+                      >
+                        <i className="bi bi-trash3"></i>
+                        <span>Limpiar / desvincular sesión anterior</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 

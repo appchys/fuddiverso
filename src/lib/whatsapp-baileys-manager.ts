@@ -10,6 +10,11 @@ import QRCode from 'qrcode'
 import { ensureAdminDb, uploadWhatsAppMediaToStorage } from '@/lib/firebase-admin'
 import { getEcuadorDate, isStoreOpen } from '@/lib/store-utils'
 import { createOrderFromAiPreorder, evaluateAndGenerateAutoAiReply, getAiAgentConfig } from '@/lib/ai-chat-agent'
+import {
+  looksLikeTrainingCommand,
+  trainerPhoneMatchKey,
+  tryHandleStoreWhatsAppTrainingCommand,
+} from '@/lib/ai-agent-trainer'
 import { handleAdminWhatsAppStoreInquiry } from '@/lib/store-assistant-agent'
 import { processChatImageReceiptForBusiness } from '@/lib/ai-receipt-validator'
 import { processChatAudioTranscriptionForBusiness } from '@/lib/ai-audio-transcriber'
@@ -1709,6 +1714,9 @@ class WhatsAppBaileysManager {
         printQRInTerminal: false,
         browser: ['Ubuntu', 'Chrome', '20.0.04'],
         syncFullHistory: false,
+        ...(businessId === ADMIN_WHATSAPP_SESSION_ID
+          ? { shouldSyncHistoryMessage: () => false }
+          : {}),
         fireInitQueries: false,
         markOnlineOnConnect: false,
         msgRetryCounterCache: createSimpleRetryCache() as any,
@@ -2006,6 +2014,13 @@ class WhatsAppBaileysManager {
     }
 
     try {
+      if (session.socket) {
+        session.socket.ev?.removeAllListeners?.('connection.update')
+        session.socket.ev?.removeAllListeners?.('messages.upsert')
+        session.socket.ev?.removeAllListeners?.('messages.update')
+        session.socket.ev?.removeAllListeners?.('creds.update')
+        session.socket.ev?.removeAllListeners?.('messaging-history.set')
+      }
       if (logout && session.socket) {
         await session.socket.logout()
       } else if (session.socket) {
@@ -2017,6 +2032,17 @@ class WhatsAppBaileysManager {
 
     session.socket = null
     if (logout) {
+      const cachePrefix = `${businessId}:`
+      for (const key of this.phoneToLidCache.keys()) {
+        if (key.startsWith(cachePrefix)) this.phoneToLidCache.delete(key)
+      }
+      for (const key of this.lidToPhoneCache.keys()) {
+        if (key.startsWith(cachePrefix)) this.lidToPhoneCache.delete(key)
+      }
+      session.baileysHistoryByDoc.clear()
+      session.knownContactJids.clear()
+      session.processedReplyIds.clear()
+      session.sentByBridgeMsgIds.clear()
       try {
         const { clearState } = await useFirestoreAuthState(businessId)
         await clearState()
@@ -2284,6 +2310,50 @@ class WhatsAppBaileysManager {
     const msgMillis = rawTs > 0 ? (rawTs < 10_000_000_000 ? rawTs * 1000 : rawTs) : Date.now()
     const fromMe = Boolean(msg.key?.fromMe)
 
+    // Interceptar comandos de entrenamiento por WhatsApp (#aprender, #corregir, #reglas, #borrar, #global)
+    // Solo en mensajes recientes (tiempo real) y enviados por un teléfono autorizado o en el chat consigo mismo (Tú).
+    if (
+      upsertType === 'notify' &&
+      Date.now() - msgMillis < 2 * 60 * 1000 &&
+      looksLikeTrainingCommand(text)
+    ) {
+      const connectedPhone = session.state.connectedPhone || ''
+      const isSelfChat =
+        fromMe &&
+        Boolean(connectedPhone) &&
+        trainerPhoneMatchKey(normPhone) === trainerPhoneMatchKey(connectedPhone)
+
+      if (!fromMe || isSelfChat) {
+        try {
+          const trainResult = await tryHandleStoreWhatsAppTrainingCommand({
+            businessId: session.businessId,
+            senderPhone: normPhone,
+            senderName: String(msg.pushName || '').trim() || undefined,
+            text,
+            isSelfChat,
+          })
+          if (trainResult.handled) {
+            if (trainResult.reply && session.socket && session.state.status === 'connected') {
+              const sent = await session.socket.sendMessage(remoteJid, {
+                text: trainResult.reply,
+              })
+              const sentId = sent?.key?.id
+              if (sentId) {
+                session.sentByBridgeMsgIds.add(sentId)
+                setTimeout(() => session.sentByBridgeMsgIds.delete(sentId), 60_000)
+              }
+            }
+            console.log(
+              `[Baileys] Comando de entrenamiento IA procesado business=${session.businessId} phone=${normPhone} self=${isSelfChat}`
+            )
+            return
+          }
+        } catch (trainErr) {
+          console.warn('[Baileys] Error procesando comando de entrenamiento IA:', trainErr)
+        }
+      }
+    }
+
     const db = ensureAdminDb()
     if (!db) return
 
@@ -2390,7 +2460,45 @@ class WhatsAppBaileysManager {
     }
 
     if (fromMe) {
-      if (!existing) return
+      if (!existing) {
+        // Conversación iniciada por la tienda desde el celular: registrar el mensaje humano
+        // (en estado 'closed' para no ensuciar la bandeja) para que la pausa automática de Iris
+        // (pauseOnHumanReplyMinutes) funcione cuando el contacto responda.
+        if (upsertType !== 'notify' || Date.now() - msgMillis > 15 * 60 * 1000) return
+        const firstOutgoingEntry = {
+          id: msgId,
+          text,
+          timestampMillis: msgMillis,
+          fromMe: true,
+          source: 'whatsapp',
+          ...(mediaUrl ? { mediaUrl } : {}),
+          ...(mediaType ? { mediaType } : {}),
+          ...(fileName ? { fileName } : {}),
+        }
+        recordBaileysHistoryEntry(session, docId, firstOutgoingEntry)
+        await docRef
+          .set(
+            {
+              id: convId,
+              whatsappJid: remoteJid,
+              phone: normPhone,
+              rawPhone: normPhone,
+              displayName: '',
+              effectiveName: `Cliente (${normPhone})`,
+              status: 'closed',
+              closedAtMillis: msgMillis,
+              chatHistory: [firstOutgoingEntry],
+              sentReplies: [{ id: msgId, text, timestampMillis: msgMillis, source: 'whatsapp' }],
+              lastMessage: text,
+              timestampMillis: msgMillis,
+              canReplyDirectly: true,
+              unreadCount: 0,
+            },
+            { merge: true }
+          )
+          .catch((err) => console.warn('[Baileys] No se pudo registrar mensaje saliente inicial:', err))
+        return
+      }
       const outgoingFromPhoneEntry = {
         id: msgId,
         text,
@@ -4432,13 +4540,17 @@ class WhatsAppBaileysManager {
       }
     }
 
+    const lidFallback = remoteJid.endsWith('@lid')
+      ? remoteJid.split('@')[0]?.split(':')[0]?.replace(/\D/g, '') || ''
+      : ''
     const senderPhone = normalizeEcuadorPhone(rawPhone) || rawPhone.replace(/\D/g, '')
-    if (!senderPhone || senderPhone.length < 9) {
+    if ((!senderPhone || senderPhone.length < 9) && (!lidFallback || lidFallback.length < 6)) {
       return
     }
 
     const result = await handleAdminWhatsAppStoreInquiry({
       senderPhone,
+      senderIdFallback: lidFallback || undefined,
       senderName: typeof msg.pushName === 'string' ? msg.pushName.trim() : undefined,
       incomingText,
     })
@@ -4454,7 +4566,7 @@ class WhatsAppBaileysManager {
       await sock.sendMessage(remoteJid, { text: result.reply })
       await sock.sendPresenceUpdate('paused', remoteJid).catch(() => {})
       console.log(
-        `[Baileys Admin Assistant] Respondido a ${senderPhone} (tiendas=${(result.matchedBusinesses || []).join(', ')}) vía ${result.provider || '-'}/${result.model || '-'}`
+        `[Baileys Admin Assistant] Respondido a ${senderPhone || lidFallback} (tipo=${result.senderType || 'store'}, tiendas=${(result.matchedBusinesses || []).join(', ') || 'ninguna'}) vía ${result.provider || '-'}/${result.model || '-'}`
       )
     } catch (sendErr) {
       console.warn('[Baileys Admin Assistant] Error enviando respuesta por WhatsApp:', sendErr)

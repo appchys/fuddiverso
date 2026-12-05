@@ -389,6 +389,10 @@ function AdminLayoutContent({
         businessId={ADMIN_WHATSAPP_ID}
         onClose={() => setShowAdminWaModal(false)}
         onStatusChange={setAdminWaStatus}
+        onConnectionChange={(connInfo) => {
+          setAdminWaStatus(connInfo.status)
+          setAdminWaPhone(connInfo.connectedPhone || null)
+        }}
       />
 
       {/* Bottom Sheet Móvil: Más Opciones */}

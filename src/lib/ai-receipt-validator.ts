@@ -568,11 +568,23 @@ export async function processChatImageReceiptForBusiness(params: {
         ? roundMoney(expectedAmount)
         : 0
 
-  const buildInitialReceipts = (sourcePayment: any, sourceAttachment: any): PaymentReceiptItem[] => {
+  const buildInitialReceipts = (
+    sourcePayment: any,
+    sourceAttachment: any,
+    targetOrderId?: string
+  ): PaymentReceiptItem[] => {
+    const attReceivedAt = Number(sourceAttachment?.receivedAtMillis || 0)
+    const isAttachmentFresh = !attReceivedAt || Date.now() - attReceivedAt < 24 * 60 * 60 * 1000
+    const attLinkedOrderId = String(sourceAttachment?.linkedOrderId || '').trim()
+    const isAttachmentForSameOrder =
+      !attLinkedOrderId || (Boolean(targetOrderId) && attLinkedOrderId === targetOrderId)
+    const eligibleAttachment =
+      sourceAttachment && isAttachmentFresh && isAttachmentForSameOrder ? sourceAttachment : null
+
     const rawList: any[] = Array.isArray(sourcePayment?.receipts) && sourcePayment.receipts.length > 0
       ? sourcePayment.receipts
-      : Array.isArray(sourceAttachment?.receipts) && sourceAttachment.receipts.length > 0
-        ? sourceAttachment.receipts
+      : Array.isArray(eligibleAttachment?.receipts) && eligibleAttachment.receipts.length > 0
+        ? eligibleAttachment.receipts
         : []
 
     if (rawList.length > 0) {
@@ -592,8 +604,8 @@ export async function processChatImageReceiptForBusiness(params: {
         }))
     }
 
-    const fallbackUrl = String(sourcePayment?.receiptImageUrl || sourceAttachment?.imageUrl || '').trim()
-    const fallbackVal = sourcePayment?.aiValidation || sourceAttachment?.validation
+    const fallbackUrl = String(sourcePayment?.receiptImageUrl || eligibleAttachment?.imageUrl || '').trim()
+    const fallbackVal = sourcePayment?.aiValidation || eligibleAttachment?.validation
     if (fallbackUrl) {
       return [
         {
@@ -621,7 +633,11 @@ export async function processChatImageReceiptForBusiness(params: {
   let paymentAdjustmentNote = ''
 
   if (isReceipt && validation) {
-    const prevReceipts = buildInitialReceipts(matchedOrderData?.payment, convData?.receiptAttachment)
+    const prevReceipts = buildInitialReceipts(
+      matchedOrderData?.payment,
+      convData?.receiptAttachment,
+      matchedOrderDoc?.id
+    )
     const newEntry: PaymentReceiptItem = {
       imageUrl: params.imageUrl,
       amount: typeof validation.amount === 'number' && !isNaN(validation.amount) ? roundMoney(validation.amount) : null,

@@ -1,6 +1,10 @@
-# Fuddiverso - Aplicación de Delivery de Comida
+# Fuddiverso (Fuddi) - Aplicación de Delivery de Comida
 
-Una plataforma completa de delivery de comida desarrollada con Next.js, TypeScript, Tailwind CSS y Firebase.
+Fuddi está compuesto por una **app web** (Next.js, TypeScript, Tailwind CSS y Firebase) y una **app Android** para tiendas (Kotlin / Jetpack Compose) que comparten backend y Firebase.
+
+## 📂 Repositorios / Carpetas Locales
+- **App Web y Backend**: `c:\Users\Lenovo\fuddiverso`
+- **App Android (Tienda)**: `c:\Users\Lenovo\AndroidStudioProjects\fuddi-tienda`
 
 ## 🍔 Características Principales
 

@@ -75,6 +75,7 @@ export function OrderStatusColumn({
                         count={sectionCount}
                         status={sectionStatusColor}
                         defaultExpanded={sectionDefaultExpanded}
+                        contentClassName="space-y-3 lg:space-y-0 lg:grid lg:grid-cols-[repeat(auto-fill,minmax(300px,1fr))] lg:gap-3 lg:items-start"
                     >
                         {statusOrders.map((order: any) => (
                             <OrderCard

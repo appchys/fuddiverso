@@ -37,7 +37,6 @@ import {
     getNextStatus
 } from '@/components/WhatsAppUtils'
 import { isStoreOpen, calculateManualStatusExpiry } from '@/lib/store-utils'
-import { resolveItemIngredients } from '@/lib/stock-utils'
 import { useConnectionStatus } from '@/hooks/useConnectionStatus'
 import { getOfflineQueue } from '@/lib/offline-queue'
 import NotificationsBell from '@/components/NotificationsBell'
@@ -641,102 +640,6 @@ export default function TodayOrdersPage() {
 
         return () => { cancelled = true }
     }, [businessId, productsLoaded, sharedProductIdsKey])
-
-    // Sold units per day calculation state & memo
-    const [currentUnitsIndex, setCurrentUnitsIndex] = useState(0)
-
-    const todaySoldUnitsSummary = useMemo(() => {
-        const activeOrders = todayOrders.filter(o => o.status !== 'cancelled')
-
-        const ingredientMap = new Map<string, { name: string; quantity: number; unit?: string; isIngredient: boolean }>()
-        let totalUnitsCount = 0
-
-        activeOrders.forEach(order => {
-            if (!order.items || !Array.isArray(order.items)) return
-
-            order.items.forEach(item => {
-                const itemQty = Number(item.quantity) || 1
-
-                const rawId = item.productId || item.product?.id || item.id || ''
-                const prodId = (typeof rawId === 'string' && rawId.includes('-combo-'))
-                    ? rawId.split('-combo-')[0]
-                    : rawId
-
-                const productName = item.name || item.product?.name
-                const product = products.find(p => p.id === prodId) || (productName ? products.find(p => p.name === productName) : undefined) || item.product
-
-                const ingredientsToUse = resolveItemIngredients(item, product, business?.rewardSettings)
-
-                if (ingredientsToUse.length > 0) {
-                    ingredientsToUse.forEach(ing => {
-                        const ingQty = (Number(ing.quantity) || 1) * itemQty
-                        const ingName = (ing.name || 'Ingrediente').trim()
-                        const normKey = ingName.toLowerCase()
-
-                        totalUnitsCount += ingQty
-
-                        const existing = ingredientMap.get(normKey)
-                        if (existing) {
-                            existing.quantity += ingQty
-                        } else {
-                            ingredientMap.set(normKey, {
-                                name: ingName,
-                                quantity: ingQty,
-                                unit: ing.unit || 'uds',
-                                isIngredient: true
-                            })
-                        }
-                    })
-                } else {
-                    totalUnitsCount += itemQty
-                    const prodName = item.name || item.product?.name || 'Producto'
-                    const normKey = prodName.toLowerCase()
-                    const existing = ingredientMap.get(normKey)
-                    if (existing) {
-                        existing.quantity += itemQty
-                    } else {
-                        ingredientMap.set(normKey, {
-                            name: prodName,
-                            quantity: itemQty,
-                            unit: 'uds',
-                            isIngredient: false
-                        })
-                    }
-                }
-            })
-        })
-
-        const ingredientsList = Array.from(ingredientMap.values()).sort((a, b) => b.quantity - a.quantity)
-
-        const slides = ingredientsList.map(ing => ({
-            value: ing.quantity,
-            label: ing.name,
-            unit: ing.unit || 'uds',
-            isIngredient: ing.isIngredient
-        }))
-
-        return {
-            totalUnitsCount,
-            ingredientsList,
-            slides
-        }
-    }, [todayOrders, products, business?.rewardSettings])
-
-    const activeUnitsSlide = todaySoldUnitsSummary.slides.length > 0
-        ? todaySoldUnitsSummary.slides[currentUnitsIndex % todaySoldUnitsSummary.slides.length]
-        : null
-
-    const nextUnitsSlide = (e: React.MouseEvent) => {
-        e.stopPropagation()
-        if (todaySoldUnitsSummary.slides.length === 0) return
-        setCurrentUnitsIndex(prev => (prev + 1) % todaySoldUnitsSummary.slides.length)
-    }
-
-    const prevUnitsSlide = (e: React.MouseEvent) => {
-        e.stopPropagation()
-        if (todaySoldUnitsSummary.slides.length === 0) return
-        setCurrentUnitsIndex(prev => (prev - 1 + todaySoldUnitsSummary.slides.length) % todaySoldUnitsSummary.slides.length)
-    }
 
     useEffect(() => {
         if (business?.categories) {
@@ -3760,7 +3663,7 @@ export default function TodayOrdersPage() {
                                                     onClick={() => setSummaryExpanded(!summaryExpanded)}
                                                     className="lg:hidden bg-white rounded-xl border border-gray-100 p-4 mb-4 shadow-sm cursor-pointer hover:bg-gray-50 transition-all relative"
                                                 >
-                                                    <div className="grid grid-cols-3 gap-2">
+                                                    <div className="grid grid-cols-2 gap-2">
                                                         <div
                                                             className="text-left group cursor-pointer hover:bg-gray-50 rounded-lg px-1 -mx-1 transition-colors"
                                                             onClick={(e) => {
@@ -3778,40 +3681,6 @@ export default function TodayOrdersPage() {
                                                             </p>
                                                         </div>
 
-                                                        <div 
-                                                            className="text-center px-1 border-x border-gray-100 flex flex-col justify-center overflow-hidden group cursor-pointer hover:bg-gray-50 transition-colors"
-                                                            onClick={(e) => {
-                                                                e.stopPropagation()
-                                                                setActiveTab('stats')
-                                                            }}
-                                                        >
-                                                            <p className="text-[10px] text-gray-500 font-bold uppercase tracking-wider mb-1 group-hover:text-blue-500 transition-colors">
-                                                                {activeUnitsSlide ? (activeUnitsSlide.isIngredient ? 'Ingrediente' : 'Producto') : 'Ingredientes'}
-                                                            </p>
-                                                            <div className="flex items-center justify-between gap-1">
-                                                                {todaySoldUnitsSummary.slides.length > 1 && (
-                                                                    <button onClick={prevUnitsSlide} className="p-1 hover:bg-gray-100 rounded-full shrink-0"><i className="bi bi-chevron-left text-[8px]"></i></button>
-                                                                )}
-                                                                <div className="min-w-0 text-center flex-1">
-                                                                    {activeUnitsSlide ? (
-                                                                        <>
-                                                                            <p className="text-lg font-black leading-none mb-0.5 text-gray-900">
-                                                                                {Math.round(activeUnitsSlide.value)}
-                                                                            </p>
-                                                                            <p className="text-[8px] font-bold text-gray-500 truncate leading-tight">
-                                                                                {activeUnitsSlide.label}
-                                                                            </p>
-                                                                        </>
-                                                                    ) : (
-                                                                        <p className="text-lg font-black leading-none mb-0.5 text-gray-900">0</p>
-                                                                    )}
-                                                                </div>
-                                                                {todaySoldUnitsSummary.slides.length > 1 && (
-                                                                    <button onClick={nextUnitsSlide} className="p-1 hover:bg-gray-100 rounded-full shrink-0"><i className="bi bi-chevron-right text-[8px]"></i></button>
-                                                                )}
-                                                            </div>
-                                                        </div>
-
                                                         <div className="text-right">
                                                             <div className="flex flex-col items-end">
                                                                 <p className="text-lg font-bold text-emerald-600">
@@ -3825,7 +3694,7 @@ export default function TodayOrdersPage() {
                                                             </div>
                                                         </div>
                                                         {summaryExpanded && (
-                                                            <div className="col-span-3 mt-2 pt-2 border-t border-gray-100 animate-in fade-in slide-in-from-top-2 flex justify-end">
+                                                            <div className="col-span-2 mt-2 pt-2 border-t border-gray-100 animate-in fade-in slide-in-from-top-2 flex justify-end">
                                                                 <div className="flex flex-col items-end gap-1">
                                                                     <div 
                                                                         className="group cursor-pointer"
@@ -3867,7 +3736,7 @@ export default function TodayOrdersPage() {
                                                 {/* Columna Izquierda en PC: Vista de mensajes o chat embebido */}
                                                 {businessId && (
                                                     <div
-                                                        className="hidden lg:flex lg:flex-col lg:w-[380px] xl:w-[420px] lg:shrink-0 lg:sticky lg:top-16"
+                                                        className="hidden lg:flex lg:flex-col lg:w-[380px] xl:w-[420px] lg:shrink-0 lg:sticky lg:top-16 lg:[&:empty]:hidden"
                                                         style={{ height: 'calc(100dvh - 5.25rem)' }}
                                                     >
                                                         {showChatEmbeddedInDesktop ? (
@@ -3936,7 +3805,7 @@ export default function TodayOrdersPage() {
                                                 ) : (
                                                     <>
                                                         {/* Columna 1: Borrador y Pendiente */}
-                                                        <div className={`${showCol1 ? 'block' : 'hidden lg:block'} w-full lg:flex-1 lg:min-w-0 space-y-6`}>
+                                                        <div className={`${showCol1 ? 'block' : 'hidden'} w-full lg:flex-1 lg:min-w-0 space-y-6`}>
                                                             <OrderStatusColumn
                                                                 statuses={['borrador', 'pending']}
                                                                 orders={todayOrders}
@@ -3961,7 +3830,7 @@ export default function TodayOrdersPage() {
                                                         </div>
 
                                                         {/* Columna 2: Confirmados */}
-                                                        <div className={`${showCol2 ? 'block' : 'hidden lg:block'} w-full lg:flex-1 lg:min-w-0 space-y-6`}>
+                                                        <div className={`${showCol2 ? 'block' : 'hidden'} w-full lg:flex-1 lg:min-w-0 space-y-6`}>
                                                             <OrderStatusColumn
                                                                 statuses={['confirmed']}
                                                                 orders={todayOrders}
@@ -3988,15 +3857,15 @@ export default function TodayOrdersPage() {
                                                 )}
 
                                                 {/* Columna 3: El resto */}
-                                                <div className={`${showCol3 || todayOrders.length > 0 ? 'block' : 'hidden lg:block'} w-full lg:flex-1 lg:min-w-0 space-y-6`}>
+                                                <div className={`${showCol3 || todayOrders.length > 0 ? 'block' : 'hidden'} w-full lg:flex-1 lg:min-w-0 space-y-6`}>
                                                     {/* Totals Summary for Desktop ONLY */}
                                                     <div 
                                                         onClick={() => setSummaryExpanded(!summaryExpanded)}
                                                         className="hidden lg:block bg-white rounded-xl border border-gray-100 p-4 shadow-sm cursor-pointer hover:bg-gray-50 transition-all relative"
                                                     >
-                                                        <div className="grid grid-cols-3 gap-4">
+                                                        <div className="grid grid-cols-2 gap-4">
                                                             <div
-                                                                className="text-left group cursor-pointer hover:bg-gray-50 rounded-lg px-1.5 -mx-1.5 transition-colors"
+                                                                className="min-w-0 text-left group cursor-pointer hover:bg-gray-50 rounded-lg px-1.5 -mx-1.5 transition-colors"
                                                                 onClick={(e) => {
                                                                     e.stopPropagation()
                                                                     setLiveCheckoutsFullScreenOpen(true)
@@ -4004,47 +3873,12 @@ export default function TodayOrdersPage() {
                                                                 title="Abrir Clientes comprando ahora"
                                                             >
                                                                 <div className="flex items-center gap-1.5 mb-1">
-                                                                    <p className="text-[10px] text-gray-500 font-bold uppercase tracking-wider group-hover:text-blue-500 transition-colors">Visitas Hoy</p>
+                                                                    <p className="text-[10px] text-gray-500 font-bold uppercase tracking-wider truncate group-hover:text-blue-500 transition-colors">Visitas Hoy</p>
                                                                 </div>
                                                                 <p className="text-xl font-bold text-gray-900 flex items-center gap-2">
                                                                     <i className="bi bi-people text-gray-400 text-sm"></i>
                                                                     {visitsCount}
                                                                 </p>
-                                                            </div>
-
-                                                            <div 
-                                                                className="text-center px-4 border-x border-gray-100 flex flex-col justify-center group cursor-pointer hover:bg-gray-50 transition-colors"
-                                                                onClick={(e) => {
-                                                                    e.stopPropagation()
-                                                                    setActiveTab('stats')
-                                                                }}
-                                                            >
-                                                                <p className="text-[10px] text-gray-500 font-bold uppercase tracking-wider mb-1 group-hover:text-blue-500 transition-colors">
-                                                                    {activeUnitsSlide ? (activeUnitsSlide.isIngredient ? 'Ingredientes Vendidos Hoy' : 'Productos Vendidos Hoy') : 'Ingredientes Vendidos Hoy'}
-                                                                </p>
-                                                                <div className="flex items-center justify-center gap-4">
-                                                                    {todaySoldUnitsSummary.slides.length > 1 && (
-                                                                        <button onClick={prevUnitsSlide} className="p-1.5 hover:bg-gray-100 rounded-full transition-colors"><i className="bi bi-chevron-left text-xs"></i></button>
-                                                                    )}
-                                                                    <div className="min-w-0 text-center">
-                                                                        {activeUnitsSlide ? (
-                                                                            <>
-                                                                                <p className="text-xl font-black leading-none mb-1 text-gray-900">
-                                                                                    {Math.round(activeUnitsSlide.value)}
-                                                                                    <span className="text-[10px] ml-1 uppercase font-bold text-gray-400">{activeUnitsSlide.unit}</span>
-                                                                                </p>
-                                                                                <p className="text-xs font-bold text-gray-500 truncate leading-tight">{activeUnitsSlide.label}</p>
-                                                                            </>
-                                                                        ) : (
-                                                                            <p className="text-xl font-black leading-none mb-1 text-gray-900">
-                                                                                0 <span className="text-[10px] ml-1 uppercase font-bold text-gray-400">uds</span>
-                                                                            </p>
-                                                                        )}
-                                                                    </div>
-                                                                    {todaySoldUnitsSummary.slides.length > 1 && (
-                                                                        <button onClick={nextUnitsSlide} className="p-1.5 hover:bg-gray-100 rounded-full transition-colors"><i className="bi bi-chevron-right text-xs"></i></button>
-                                                                    )}
-                                                                </div>
                                                             </div>
 
                                                             <div className="text-right">
@@ -4060,7 +3894,7 @@ export default function TodayOrdersPage() {
                                                                 </div>
                                                             </div>
                                                             {summaryExpanded && (
-                                                                <div className="col-span-3 mt-2 pt-2 border-t border-gray-100 animate-in fade-in slide-in-from-top-2 flex justify-end px-2">
+                                                                <div className="col-span-2 mt-2 pt-2 border-t border-gray-100 animate-in fade-in slide-in-from-top-2 flex justify-end px-2">
                                                                     <div className="flex flex-col items-end gap-2">
                                                                         <div 
                                                                             className="group cursor-pointer"

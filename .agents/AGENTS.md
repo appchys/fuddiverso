@@ -2,6 +2,28 @@
 
 Este archivo define las reglas de comportamiento, diseño y estructura del proyecto.
 
+## Arquitectura y Rutas del Proyecto (Fuddi)
+
+Fuddi está compuesto por dos aplicaciones que comparten backend (Next.js API Routes / Firebase):
+
+- **App Web y Backend (Next.js / TypeScript / Firebase)**: `c:\Users\Lenovo\fuddiverso`
+- **App Android (Tienda — Kotlin / Jetpack Compose)**: `c:\Users\Lenovo\AndroidStudioProjects\fuddi-tienda`
+
+### Publicación de OTA (App Android)
+
+Para compilar y publicar una nueva versión OTA de la app Android:
+
+1. Ejecutar desde `c:\Users\Lenovo\AndroidStudioProjects\fuddi-tienda`:
+   ```powershell
+   node publish_tienda_update.js "Descripción de los cambios de la versión" --bump
+   ```
+2. El script `publish_tienda_update.js` realiza todo el flujo automáticamente:
+   - Incrementa `versionCode` y `versionName` en `app/build.gradle.kts` (cuando se pasa `--bump`).
+   - Compila el APK optimizado (`:app:assembleRelease`) usando el JBR de Android Studio (`C:\Program Files\Android\Android Studio\jbr`).
+   - Sube el APK a Firebase Storage (`fuddi-tienda-v<versionCode>.apk`), actualiza los metadatos OTA en Firestore (`appConfig/tienda_android`) y conserva solo las últimas 3 versiones en Storage.
+   - Requiere sesión activa de Firebase CLI (`firebase login`).
+3. Si solo se necesita compilar/verificar con Gradle sin publicar, definir `$env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"` antes de ejecutar `.\gradlew.bat`.
+
 ## Reglas de Comunicación e Idioma
 
 - **Idioma Obligatorio**: Todas las respuestas y explicaciones del asistente deben ser en **español**.

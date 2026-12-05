@@ -2,6 +2,7 @@ import http from 'node:http'
 import crypto from 'node:crypto'
 import { URL } from 'node:url'
 import { getWhatsAppBaileysManager } from '@/lib/whatsapp-baileys-manager'
+import { processDueScheduledWhatsAppMessages } from '@/lib/scheduled-whatsapp-messages'
 
 const PORT = Number(process.env.PORT || 3005)
 const HOST = process.env.HOST || '127.0.0.1'
@@ -67,10 +68,16 @@ const server = http.createServer(async (req, res) => {
       if (!isAuthorized(req)) {
         return sendJson(res, 200, { ok: true })
       }
+      const mem = process.memoryUsage()
       return sendJson(res, 200, {
         ok: true,
         uptimeSec: Math.round(process.uptime()),
         version: manager.version,
+        memoryMB: {
+          rss: Math.round(mem.rss / 1024 / 1024),
+          heapUsed: Math.round(mem.heapUsed / 1024 / 1024),
+          heapTotal: Math.round(mem.heapTotal / 1024 / 1024),
+        },
         sessions: manager.getActiveSessionsSummary(),
       })
     }
@@ -223,16 +230,45 @@ server.listen(PORT, HOST, async () => {
   console.log(
     `[Baileys Worker] Negocios auto-conectados al iniciar (${autoConnected.length}): ${autoConnected.join(', ') || 'ninguno'}`
   )
+  // Revisar mensajes programados pendientes poco después de iniciar
+  setTimeout(() => {
+    void processDueScheduledWhatsAppMessages()
+  }, 15_000).unref()
 })
 
+// Despachador de mensajes programados de WhatsApp cada 30 segundos
+const scheduledDispatcher = setInterval(() => {
+  void processDueScheduledWhatsAppMessages()
+}, 30_000)
+
+const MAX_RSS_MB = Number(process.env.WORKER_MAX_RSS_MB || 520)
+
 // Watchdog cada 60s para recuperar sesiones caídas por errores de red transitorios
+// y reiniciar limpiamente el worker si el consumo de RAM supera el umbral seguro (evita swap thrashing en e2-micro)
 const watchdog = setInterval(() => {
+  const rssMB = Math.round(process.memoryUsage().rss / 1024 / 1024)
+  if (rssMB >= MAX_RSS_MB) {
+    console.warn(
+      `[Baileys Worker] Uso de memoria alto (${rssMB} MB >= ${MAX_RSS_MB} MB). Reiniciando limpiamente...`
+    )
+    clearInterval(watchdog)
+    clearInterval(scheduledDispatcher)
+    try {
+      manager.shutdownForUpgrade()
+    } catch {
+      // Ignorar
+    }
+    server.close(() => process.exit(1))
+    setTimeout(() => process.exit(1), 5000).unref()
+    return
+  }
   void manager.reconnectIdleSessions()
 }, 60_000)
 
 function shutdown(signal: string) {
   console.log(`[Baileys Worker] Recibido ${signal}, cerrando limpiamente...`)
   clearInterval(watchdog)
+  clearInterval(scheduledDispatcher)
   try {
     manager.shutdownForUpgrade()
   } catch {

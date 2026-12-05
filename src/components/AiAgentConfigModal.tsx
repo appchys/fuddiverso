@@ -29,6 +29,8 @@ const DEFAULT_CONFIG: AiAgentConfig = {
   endTime: '22:00',
   includeCatalog: true,
   customInstructions: '',
+  learnedRules: [],
+  trainerPhones: [],
   pauseOnHumanReplyMinutes: 30,
   cooldownSeconds: 6,
   replyDelaySeconds: 0,
@@ -110,9 +112,11 @@ export function AiAgentConfigModal({
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [successMsg, setSuccessMsg] = useState<string | null>(null)
 
-  // Simulador de prueba
+  // Simulador de prueba y entrenamiento
   const [testInput, setTestInput] = useState('')
   const [customIgnoredLabel, setCustomIgnoredLabel] = useState('')
+  const [newRuleInput, setNewRuleInput] = useState('')
+  const [newTrainerPhone, setNewTrainerPhone] = useState('')
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState<{ reply: string; provider?: string } | null>(null)
   const [testError, setTestError] = useState<string | null>(null)
@@ -743,6 +747,206 @@ export function AiAgentConfigModal({
                   placeholder="Ej. Envíos gratis en pedidos mayores a $15. Tiempo de entrega promedio 25-35 min. Si piden factura, solicitar RUC y correo."
                   className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-violet-500/30 focus:border-violet-400 resize-none leading-relaxed"
                 />
+              </div>
+
+              {/* Entrenamiento por WhatsApp (Reglas aprendidas) */}
+              <div className="p-3.5 rounded-xl border border-emerald-200/80 bg-emerald-50/40 space-y-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <span className="text-xs font-black text-gray-900 tracking-tight flex items-center gap-1.5">
+                      <i className="bi bi-whatsapp text-emerald-600"></i>
+                      Entrenamiento por WhatsApp ({(config.learnedRules || []).length})
+                    </span>
+                    <p className="text-[11px] font-medium text-gray-500 leading-relaxed mt-0.5">
+                      Enséñale o corrígele directamente desde WhatsApp enviando{' '}
+                      <code className="px-1 py-0.5 rounded bg-white border border-emerald-200 text-emerald-800 font-bold">
+                        #aprender ...
+                      </code>
+                      ,{' '}
+                      <code className="px-1 py-0.5 rounded bg-white border border-emerald-200 text-emerald-800 font-bold">
+                        #reglas
+                      </code>{' '}
+                      o{' '}
+                      <code className="px-1 py-0.5 rounded bg-white border border-emerald-200 text-emerald-800 font-bold">
+                        #borrar 1
+                      </code>{' '}
+                      al número de tu tienda (o hablándole natural al Asistente de Fuddi).
+                    </p>
+                  </div>
+                </div>
+
+                {/* Lista de reglas aprendidas */}
+                {(config.learnedRules || []).length > 0 ? (
+                  <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                    {(config.learnedRules || []).map((item, idx) => (
+                      <div
+                        key={item.id}
+                        className="flex items-start justify-between gap-2 p-2 rounded-lg bg-white border border-emerald-200/70 text-xs"
+                      >
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <p className="text-gray-800 font-medium leading-snug">
+                            <span className="font-black text-emerald-700 mr-1">{idx + 1}.</span>
+                            {item.rule}
+                          </p>
+                          <div className="flex items-center gap-1.5 text-[10px] text-slate-400 font-medium">
+                            <span>
+                              {item.source === 'whatsapp_store'
+                                ? 'WhatsApp tienda'
+                                : item.source === 'whatsapp_admin'
+                                ? 'Asistente Fuddi'
+                                : 'Panel web'}
+                            </span>
+                            {item.addedByPhone && <span>• {item.addedByPhone}</span>}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          title="Eliminar regla"
+                          onClick={() =>
+                            setConfig((prev) => ({
+                              ...prev,
+                              learnedRules: (prev.learnedRules || []).filter((r) => r.id !== item.id),
+                            }))
+                          }
+                          className="p-1 rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer shrink-0"
+                        >
+                          <i className="bi bi-trash3 text-xs"></i>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-[11px] font-medium text-slate-500 italic bg-white/70 px-2.5 py-2 rounded-lg border border-dashed border-emerald-200">
+                    Aún no hay aprendizajes guardados. Envía #aprender desde WhatsApp o agrega uno aquí abajo.
+                  </p>
+                )}
+
+                {/* Agregar aprendizaje manual */}
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={newRuleInput}
+                    onChange={(e) => setNewRuleInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && newRuleInput.trim()) {
+                        e.preventDefault()
+                        const clean = newRuleInput.trim().slice(0, 450)
+                        setConfig((prev) => ({
+                          ...prev,
+                          learnedRules: [
+                            ...(prev.learnedRules || []),
+                            {
+                              id: `rule_${Date.now()}`,
+                              rule: clean,
+                              source: 'web' as const,
+                              createdAtMillis: Date.now(),
+                            },
+                          ].slice(-50),
+                        }))
+                        setNewRuleInput('')
+                      }
+                    }}
+                    placeholder="Agregar enseñanza rápida (ej. Los domingos solo hasta las 6pm)..."
+                    className="flex-1 px-2.5 py-1.5 rounded-lg border border-emerald-200 bg-white text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
+                  />
+                  <button
+                    type="button"
+                    disabled={!newRuleInput.trim()}
+                    onClick={() => {
+                      const clean = newRuleInput.trim().slice(0, 450)
+                      if (!clean) return
+                      setConfig((prev) => ({
+                        ...prev,
+                        learnedRules: [
+                          ...(prev.learnedRules || []),
+                          {
+                            id: `rule_${Date.now()}`,
+                            rule: clean,
+                            source: 'web' as const,
+                            createdAtMillis: Date.now(),
+                          },
+                        ].slice(-50),
+                      }))
+                      setNewRuleInput('')
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white text-xs font-bold cursor-pointer shrink-0"
+                  >
+                    Agregar
+                  </button>
+                </div>
+
+                {/* Teléfonos extra autorizados */}
+                <div className="pt-2 border-t border-emerald-200/60 space-y-1.5">
+                  <label className="block text-[11px] font-bold text-slate-700">
+                    Teléfonos adicionales autorizados para entrenar (opcional)
+                  </label>
+                  <p className="text-[10px] font-medium text-slate-500 leading-relaxed">
+                    Los números de WhatsApp y notificación de tu tienda ya están autorizados automáticamente (también tu chat &ldquo;Tú&rdquo;).
+                  </p>
+                  {(config.trainerPhones || []).length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {(config.trainerPhones || []).map((phone) => (
+                        <span
+                          key={phone}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white border border-emerald-300 text-[11px] font-bold text-emerald-800"
+                        >
+                          <i className="bi bi-phone text-[10px]"></i>
+                          <span>{phone}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setConfig((prev) => ({
+                                ...prev,
+                                trainerPhones: (prev.trainerPhones || []).filter((p) => p !== phone),
+                              }))
+                            }
+                            className="ml-0.5 text-emerald-600 hover:text-rose-600 cursor-pointer"
+                          >
+                            <i className="bi bi-x"></i>
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <div className="flex items-center gap-1.5 max-w-xs">
+                    <input
+                      type="text"
+                      value={newTrainerPhone}
+                      onChange={(e) => setNewTrainerPhone(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && newTrainerPhone.trim()) {
+                          e.preventDefault()
+                          const clean = newTrainerPhone.trim().slice(0, 30)
+                          if (clean.replace(/\D/g, '').length >= 7) {
+                            setConfig((prev) => ({
+                              ...prev,
+                              trainerPhones: Array.from(new Set([...(prev.trainerPhones || []), clean])),
+                            }))
+                            setNewTrainerPhone('')
+                          }
+                        }
+                      }}
+                      placeholder="Ej. 0991234567"
+                      className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
+                    />
+                    <button
+                      type="button"
+                      disabled={newTrainerPhone.replace(/\D/g, '').length < 7}
+                      onClick={() => {
+                        const clean = newTrainerPhone.trim().slice(0, 30)
+                        if (clean.replace(/\D/g, '').length < 7) return
+                        setConfig((prev) => ({
+                          ...prev,
+                          trainerPhones: Array.from(new Set([...(prev.trainerPhones || []), clean])),
+                        }))
+                        setNewTrainerPhone('')
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-900 disabled:opacity-40 text-white text-xs font-bold cursor-pointer"
+                    >
+                      Añadir
+                    </button>
+                  </div>
+                </div>
               </div>
 
               {/* Simulador de prueba */}
