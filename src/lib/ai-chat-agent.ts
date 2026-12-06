@@ -3386,6 +3386,16 @@ export async function evaluateAndGenerateAutoAiReply(params: {
   const now = new Date()
   const nowMs = now.getTime()
 
+  // Evitar doble respuesta si el último mensaje de la conversación ya es nuestro (humano o IA)
+  const historyList = Array.isArray(chatHistory) ? chatHistory : []
+  const lastHistoryEntry = historyList.length > 0 ? historyList[historyList.length - 1] : null
+  if (lastHistoryEntry?.fromMe === true) {
+    console.log(
+      `[AI Agent] Omitido (${channel}) phone=${customerPhone || '-'} motivo=last_message_is_from_me (id=${lastHistoryEntry.id || '-'}, source=${lastHistoryEntry.source || '-'})`
+    )
+    return null
+  }
+
   // Cooldown anti-ráfaga para no responder dos veces en segundos
   const lastAiReplyMs = Number(existingDocData?.aiLastRepliedAtMillis || 0)
   if (config.cooldownSeconds > 0 && nowMs - lastAiReplyMs < config.cooldownSeconds * 1000) {

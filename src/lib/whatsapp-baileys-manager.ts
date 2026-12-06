@@ -85,6 +85,9 @@ interface ManagedSession {
   outgoingSendTimestamps: number[]
   autoReplyCooldowns: Map<string, number>
   aiDebounceTimers: Map<string, ReturnType<typeof setTimeout>>
+  aiDelayTimers: Map<string, { timer: ReturnType<typeof setTimeout>; resolve: () => void }>
+  aiLatestGeneration: Map<string, number>
+  aiInFlightPromises: Map<string, Promise<void>>
   aiPendingReceiptNotes: Map<string, string>
   isConnecting: boolean
   manualDisconnect: boolean
@@ -1275,6 +1278,14 @@ class WhatsAppBaileysManager {
         if (s.reconnectTimer) clearTimeout(s.reconnectTimer)
       } catch {}
       try {
+        for (const docId of Array.from(s.aiDebounceTimers.keys())) {
+          this.cancelPendingAiDebounce(s, docId)
+        }
+        for (const docId of Array.from(s.aiDelayTimers.keys())) {
+          this.cancelPendingAiDebounce(s, docId)
+        }
+      } catch {}
+      try {
         s.firestoreUnsub?.()
       } catch {}
       try {
@@ -1399,6 +1410,9 @@ class WhatsAppBaileysManager {
         outgoingSendTimestamps: [],
         autoReplyCooldowns: new Map(),
         aiDebounceTimers: new Map(),
+        aiDelayTimers: new Map(),
+        aiLatestGeneration: new Map(),
+        aiInFlightPromises: new Map(),
         aiPendingReceiptNotes: new Map(),
         isConnecting: false,
         manualDisconnect: false,
@@ -2467,6 +2481,7 @@ class WhatsAppBaileysManager {
     }
 
     if (fromMe) {
+      this.cancelPendingAiDebounce(session, docId)
       if (!existing) {
         // Conversación iniciada por la tienda desde el celular: registrar el mensaje humano
         // (en estado 'closed' para no ensuciar la bandeja) para que la pausa automática de Iris
@@ -2773,12 +2788,45 @@ class WhatsAppBaileysManager {
   }
 
   private cancelPendingAiDebounce(session: ManagedSession, docId: string) {
+    const nextGen = (session.aiLatestGeneration.get(docId) || 0) + 1
+    session.aiLatestGeneration.set(docId, nextGen)
     const existingTimer = session.aiDebounceTimers.get(docId)
     if (existingTimer) {
       clearTimeout(existingTimer)
       session.aiDebounceTimers.delete(docId)
     }
+    const existingDelay = session.aiDelayTimers.get(docId)
+    if (existingDelay) {
+      clearTimeout(existingDelay.timer)
+      session.aiDelayTimers.delete(docId)
+      existingDelay.resolve()
+    }
     session.aiPendingReceiptNotes.delete(docId)
+  }
+
+  private waitCancellableAiDelay(
+    session: ManagedSession,
+    docId: string,
+    delayMs: number
+  ): Promise<void> {
+    if (delayMs <= 0) return Promise.resolve()
+    const prevDelay = session.aiDelayTimers.get(docId)
+    if (prevDelay) {
+      clearTimeout(prevDelay.timer)
+      session.aiDelayTimers.delete(docId)
+      prevDelay.resolve()
+    }
+    return new Promise((resolve) => {
+      let settled = false
+      const done = () => {
+        if (settled) return
+        settled = true
+        session.aiDelayTimers.delete(docId)
+        resolve()
+      }
+      const timer = setTimeout(done, delayMs)
+      session.aiDelayTimers.set(docId, { timer, resolve: done })
+    })
   }
 
   private scheduleAiAutoReplyWithDebounce(params: {
@@ -2816,9 +2864,20 @@ class WhatsAppBaileysManager {
       )
     }
 
+    // Invalidar cualquier espera (debounce o replyDelaySeconds) o generación en vuelo anterior
+    // para que un nuevo mensaje del cliente reinicie el conteo y nunca se envíen 2 respuestas paralelas.
+    const generation = (session.aiLatestGeneration.get(docId) || 0) + 1
+    session.aiLatestGeneration.set(docId, generation)
+
     const prevTimer = session.aiDebounceTimers.get(docId)
     if (prevTimer) {
       clearTimeout(prevTimer)
+    }
+    const prevDelay = session.aiDelayTimers.get(docId)
+    if (prevDelay) {
+      clearTimeout(prevDelay.timer)
+      session.aiDelayTimers.delete(docId)
+      prevDelay.resolve()
     }
 
     const timer = setTimeout(() => {
@@ -2828,6 +2887,15 @@ class WhatsAppBaileysManager {
 
       void (async () => {
         try {
+          if (session.aiLatestGeneration.get(docId) !== generation) return
+
+          // Si hay una generación previa aún llamando a la IA, esperar a que termine antes de evaluar
+          const prevInFlight = session.aiInFlightPromises.get(docId)
+          if (prevInFlight) {
+            await prevInFlight.catch(() => {})
+            if (session.aiLatestGeneration.get(docId) !== generation) return
+          }
+
           const freshSnap = await docRef.get().catch(() => null)
           const freshData = freshSnap?.exists ? freshSnap.data() || {} : fallbackExisting
           const freshHistory = Array.isArray(freshData.chatHistory)
@@ -2835,10 +2903,11 @@ class WhatsAppBaileysManager {
             : fallbackHistory
 
           if (freshData?.aiPaused === true) {
-            return
+            const pausedUntil = Number(freshData?.aiPausedUntilMillis || 0)
+            if (!pausedUntil || Date.now() < pausedUntil) return
           }
 
-          // Si un humano respondió durante la ventana de espera, no responder con IA
+          // Si ya respondimos (humano o IA) al último mensaje, no responder otra vez
           const lastEntry = freshHistory.length > 0 ? freshHistory[freshHistory.length - 1] : null
           if (lastEntry?.fromMe) {
             return
@@ -2870,6 +2939,7 @@ class WhatsAppBaileysManager {
             freshData,
             freshHistory,
             combinedIncomingText,
+            generation,
             customerName,
             customerClientId,
             pendingReceiptNote
@@ -3210,6 +3280,7 @@ class WhatsAppBaileysManager {
     existingDocData: Record<string, any>,
     chatHistory: any[],
     incomingText: string,
+    generation: number,
     customerName?: string,
     customerClientId?: string,
     receiptValidationNote?: string
@@ -3217,23 +3288,26 @@ class WhatsAppBaileysManager {
     if (!session.businessId || session.businessId === ADMIN_WHATSAPP_SESSION_ID) return
     if (!remoteJid || remoteJid.endsWith('@g.us') || remoteJid === 'status@broadcast') return
     if (session.state.status !== 'connected' || !session.socket) return
+    if (session.aiLatestGeneration.get(docId) !== generation) return
 
     const memKey = `${docId}::__ai_agent__`
     const nowMs = Date.now()
     const lastMemMs = Number(session.autoReplyCooldowns.get(memKey) || 0)
-    if (nowMs - lastMemMs < 5000) return
-
-    session.autoReplyCooldowns.set(memKey, nowMs)
 
     let effectiveDocData = existingDocData
     let effectiveChatHistory = chatHistory
 
     const aiConfig = await getAiAgentConfig(session.businessId).catch(() => null)
+    if (session.aiLatestGeneration.get(docId) !== generation) return
+
     const replyDelaySec = Number(aiConfig?.replyDelaySeconds || 0)
     if (aiConfig?.enabled && aiConfig.mode === 'auto_reply' && replyDelaySec > 0) {
-      await new Promise((resolve) => setTimeout(resolve, replyDelaySec * 1000))
+      await this.waitCancellableAiDelay(session, docId, replyDelaySec * 1000)
+      if (session.aiLatestGeneration.get(docId) !== generation) {
+        console.log(`[Baileys] Agente IA cancelado/reemplazado durante espera en ${docId}`)
+        return
+      }
       if (session.state.status !== 'connected' || !session.socket) {
-        session.autoReplyCooldowns.delete(memKey)
         return
       }
       const freshSnap = await docRef.get().catch(() => null)
@@ -3243,90 +3317,132 @@ class WhatsAppBaileysManager {
           effectiveChatHistory = effectiveDocData.chatHistory
         }
       }
-      const humanRepliedDuringWait = effectiveChatHistory.some(
-        (m: any) =>
-          m?.fromMe === true &&
-          m?.source !== 'ai_agent' &&
-          m?.source !== 'auto_reply' &&
-          !String(m?.id || '').startsWith('ai_') &&
-          !String(m?.id || '').startsWith('auto_') &&
-          Number(m?.timestampMillis || 0) >= nowMs
-      )
-      if (humanRepliedDuringWait) {
-        console.log(`[Baileys] Agente IA omitido tras espera (${replyDelaySec}s): humano respondió en ${docId}`)
-        session.autoReplyCooldowns.delete(memKey)
+      const lastEntryAfterWait =
+        effectiveChatHistory.length > 0
+          ? effectiveChatHistory[effectiveChatHistory.length - 1]
+          : null
+      const repliedDuringWait =
+        Boolean(lastEntryAfterWait?.fromMe) ||
+        effectiveChatHistory.some(
+          (m: any) => m?.fromMe === true && Number(m?.timestampMillis || 0) >= nowMs
+        )
+      if (repliedDuringWait) {
+        console.log(
+          `[Baileys] Agente IA omitido tras espera (${replyDelaySec}s): ya hubo respuesta en ${docId}`
+        )
         return
       }
     }
 
-    const aiResult = await evaluateAndGenerateAutoAiReply({
-      businessId: session.businessId,
-      channel: 'whatsapp',
-      existingDocData: effectiveDocData,
-      chatHistory: effectiveChatHistory,
-      incomingText,
-      customerName,
-      customerPhone: normPhone,
-      customerClientId,
-      receiptValidationNote,
-    })
+    if (session.aiLatestGeneration.get(docId) !== generation) return
+    if (Date.now() - lastMemMs < 5000) return
 
-    if (!aiResult?.ok || !aiResult.reply) {
-      if (lastMemMs > 0) {
+    const runPromise = (async () => {
+      if (session.aiLatestGeneration.get(docId) !== generation) return
+      session.autoReplyCooldowns.set(memKey, Date.now())
+
+      const aiResult = await evaluateAndGenerateAutoAiReply({
+        businessId: session.businessId,
+        channel: 'whatsapp',
+        existingDocData: effectiveDocData,
+        chatHistory: effectiveChatHistory,
+        incomingText,
+        customerName,
+        customerPhone: normPhone,
+        customerClientId,
+        receiptValidationNote,
+      })
+
+      if (!aiResult?.ok || !aiResult.reply) {
+        if (lastMemMs > 0) {
+          session.autoReplyCooldowns.set(memKey, lastMemMs)
+        } else {
+          session.autoReplyCooldowns.delete(memKey)
+        }
+        return
+      }
+
+      // Verificar antes de enviar que no haya llegado otro mensaje del cliente ni otra respuesta mientras la IA pensaba
+      if (session.aiLatestGeneration.get(docId) !== generation) {
+        console.log(
+          `[Baileys] Envío IA descartado en ${docId}: llegó un mensaje nuevo o intervención humana mientras se generaba`
+        )
+        return
+      }
+
+      const preSendSnap = await docRef.get().catch(() => null)
+      if (preSendSnap?.exists) {
+        const preSendData = (preSendSnap.data() || {}) as Record<string, any>
+        const preSendHistory: any[] = Array.isArray(preSendData.chatHistory)
+          ? preSendData.chatHistory
+          : []
+        const preSendLast =
+          preSendHistory.length > 0 ? preSendHistory[preSendHistory.length - 1] : null
+        if (preSendLast?.fromMe === true) {
+          console.log(
+            `[Baileys] Envío IA omitido antes de enviar en ${docId}: último mensaje ya es nuestro (${preSendLast.id || '-'})`
+          )
+          return
+        }
+      }
+
+      const sendRes = await this.sendOutgoingMessage(
+        session.businessId,
+        docId,
+        normPhone,
+        aiResult.reply,
+        `ai_${Date.now()}`
+      )
+
+      if (sendRes.ok) {
+        await docRef
+          .set(
+            {
+              aiLastRepliedAtMillis: Date.now(),
+              aiLastProvider: aiResult.provider || null,
+              ...(aiResult.preorderState !== undefined
+                ? { preorderState: aiResult.preorderState }
+                : {}),
+              ...(aiResult.createdClient
+                ? {
+                    fuddiClientId: aiResult.createdClient.id,
+                    fuddiClientName: aiResult.createdClient.nombres,
+                    effectiveName: aiResult.createdClient.nombres,
+                    isUnregistered: false,
+                  }
+                : {}),
+            },
+            { merge: true }
+          )
+          .catch(() => {})
+        if (aiResult.preorderState) {
+          await createOrderFromAiPreorder({
+            businessId: session.businessId,
+            conversationId: docId,
+            channel: 'whatsapp',
+            preorderState: aiResult.preorderState,
+            customerName: aiResult.createdClient?.nombres || customerName,
+            customerPhone: aiResult.createdClient?.celular || normPhone,
+            customerClientId: aiResult.createdClient?.id || customerClientId,
+          }).catch((err) => console.warn('[Baileys] No se pudo crear orden por IA:', err))
+        }
+        console.log(
+          `[Baileys] Agente IA respondió business=${session.businessId} doc=${docId} provider=${aiResult.provider}`
+        )
+      } else if (lastMemMs > 0) {
         session.autoReplyCooldowns.set(memKey, lastMemMs)
       } else {
         session.autoReplyCooldowns.delete(memKey)
       }
-      return
-    }
+    })()
 
-    const sendRes = await this.sendOutgoingMessage(
-      session.businessId,
-      docId,
-      normPhone,
-      aiResult.reply,
-      `ai_${Date.now()}`
-    )
-
-    if (sendRes.ok) {
-      await docRef
-        .set(
-          {
-            aiLastRepliedAtMillis: Date.now(),
-            aiLastProvider: aiResult.provider || null,
-            ...(aiResult.preorderState !== undefined
-              ? { preorderState: aiResult.preorderState }
-              : {}),
-            ...(aiResult.createdClient
-              ? {
-                  fuddiClientId: aiResult.createdClient.id,
-                  fuddiClientName: aiResult.createdClient.nombres,
-                  effectiveName: aiResult.createdClient.nombres,
-                  isUnregistered: false,
-                }
-              : {}),
-          },
-          { merge: true }
-        )
-        .catch(() => {})
-      if (aiResult.preorderState) {
-        await createOrderFromAiPreorder({
-          businessId: session.businessId,
-          conversationId: docId,
-          channel: 'whatsapp',
-          preorderState: aiResult.preorderState,
-          customerName: aiResult.createdClient?.nombres || customerName,
-          customerPhone: aiResult.createdClient?.celular || normPhone,
-          customerClientId: aiResult.createdClient?.id || customerClientId,
-        }).catch((err) => console.warn('[Baileys] No se pudo crear orden por IA:', err))
+    session.aiInFlightPromises.set(docId, runPromise)
+    try {
+      await runPromise
+    } finally {
+      if (session.aiInFlightPromises.get(docId) === runPromise) {
+        session.aiInFlightPromises.delete(docId)
       }
-      console.log(
-        `[Baileys] Agente IA respondió business=${session.businessId} doc=${docId} provider=${aiResult.provider}`
-      )
-    } else if (lastMemMs > 0) {
-      session.autoReplyCooldowns.set(memKey, lastMemMs)
-    } else {
-      session.autoReplyCooldowns.delete(memKey)
     }
   }
 
@@ -3637,6 +3753,7 @@ class WhatsAppBaileysManager {
             canReplyDirectly: true,
             lastMessage: cleanText || (cleanMediaUrl ? '📷 Imagen' : ''),
             timestampMillis: Math.max(Number(freshData.timestampMillis || 0), nowOut),
+            ...(resolvedSource === 'ai_agent' ? { aiLastRepliedAtMillis: nowOut } : {}),
           }
           if (!freshSnap.exists) {
             const isAutomatedOrderNotice = replyId.startsWith('store_order_')
