@@ -17,7 +17,7 @@ export default function LayoutWrapper({
   // Rutas reservadas que NO son perfiles de tienda
   const reservedRoutes = [
     'checkout', 'profile', 'my-orders', 'my-locations',
-    'collection', 'restaurants', 'restaurant', 'scan', 'delivery', 'admin', 'o', 'business', 'tiendas', 'pedidos', 'tma', 'fuddies', 'fuddiverso'
+    'collection', 'restaurants', 'restaurant', 'scan', 'delivery', 'admin', 'o', 'business', 'tiendas', 'pedidos', 'tma', 'fuddies', 'fuddiverso', 'download'
   ]
 
   const pathSegments = pathname.split('/').filter(Boolean)
@@ -29,13 +29,14 @@ export default function LayoutWrapper({
   const isBusinessRoute = pathname.startsWith('/business')
   const isDeliveryRoute = pathname.startsWith('/delivery')
   const isCheckoutRoute = pathname === '/checkout'
+  const isDownloadRoute = pathname === '/download'
   const isAdminRoute = pathname.startsWith('/admin')
   const isPedidosRoute = pathname.startsWith('/pedidos')
   const isTmaRoute = pathname.startsWith('/tma')
 
-  const showHeader = !isBusinessRoute && !isDeliveryRoute && !isCheckoutRoute && !isAdminRoute && !isPedidosRoute && !isTmaRoute
+  const showHeader = !isBusinessRoute && !isDeliveryRoute && !isCheckoutRoute && !isDownloadRoute && !isAdminRoute && !isPedidosRoute && !isTmaRoute
 
-  const isFullViewportRoute = isBusinessRoute || isAdminRoute || isDeliveryRoute || isPedidosRoute || isTmaRoute
+  const isFullViewportRoute = isBusinessRoute || isAdminRoute || isDeliveryRoute || isPedidosRoute || isTmaRoute || isDownloadRoute
 
   useEffect(() => {
     // Prevent pinch-to-zoom gestures on mobile devices

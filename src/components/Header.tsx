@@ -86,7 +86,7 @@ export default function Header({ initialShowLoginModal = false }: HeaderProps) {
 
   const reservedRoutes = [
     'checkout', 'profile', 'my-orders', 'my-locations',
-    'collection', 'restaurants', 'restaurant', 'scan', 'delivery', 'admin', 'o', 'business', 'tiendas', 'pedidos', 'tma', 'fuddies', 'fuddiverso'
+    'collection', 'restaurants', 'restaurant', 'scan', 'delivery', 'admin', 'o', 'business', 'tiendas', 'pedidos', 'tma', 'fuddies', 'fuddiverso', 'download'
   ]
   const pathSegments = pathname.split('/').filter(Boolean)
   const isStorePage = pathSegments.length === 1 && !reservedRoutes.includes(pathSegments[0])

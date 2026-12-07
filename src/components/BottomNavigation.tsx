@@ -55,6 +55,7 @@ export default function BottomNavigation() {
   const isBusinessRoute = pathname.startsWith('/business')
   const isDeliveryRoute = pathname.startsWith('/delivery')
   const isCheckoutRoute = pathname === '/checkout'
+  const isDownloadRoute = pathname === '/download'
   const isAdminRoute = pathname.startsWith('/admin')
   const isOrderRoute = pathname.startsWith('/o/')
   const isPedidosRoute = pathname.startsWith('/pedidos')
@@ -63,12 +64,12 @@ export default function BottomNavigation() {
   // Rutas reservadas que NO son perfiles de tienda
   const reservedRoutes = [
     'checkout', 'profile', 'my-orders', 'my-locations',
-    'collection', 'restaurants', 'restaurant', 'scan', 'delivery', 'admin', 'o', 'business', 'tiendas', 'pedidos', 'tma', 'fuddies', 'fuddiverso'
+    'collection', 'restaurants', 'restaurant', 'scan', 'delivery', 'admin', 'o', 'business', 'tiendas', 'pedidos', 'tma', 'fuddies', 'fuddiverso', 'download'
   ]
   const pathSegments = pathname.split('/').filter(Boolean)
   const isStorePage = pathSegments.length === 1 && !reservedRoutes.includes(pathSegments[0])
 
-  const showNav = !isBusinessRoute && !isDeliveryRoute && !isCheckoutRoute && !isAdminRoute && !isOrderRoute && !isPedidosRoute && !isTmaRoute
+  const showNav = !isBusinessRoute && !isDeliveryRoute && !isCheckoutRoute && !isDownloadRoute && !isAdminRoute && !isOrderRoute && !isPedidosRoute && !isTmaRoute
 
   const [activeUrl, setActiveUrl] = useState('')
   const [showOrdersSheet, setShowOrdersSheet] = useState(false)
