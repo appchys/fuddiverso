@@ -1443,6 +1443,11 @@ type StoreAssistantAction =
       type: 'set_product_availability'
       businessId: string
       productId: string
+      /**
+       * Nombre visible que acompaña al ID. Se usa únicamente como respaldo para
+       * catálogos antiguos o si el modelo transcribe un ID de Firestore mal.
+       */
+      productName?: string
       isAvailable: boolean
     }
   | {
@@ -1939,12 +1944,43 @@ async function executeStoreAssistantActions(
           results.push({ action, ok: false, summary: 'productId y isAvailable requeridos' })
           continue
         }
-        const prodRef = db.collection('products').doc(productId)
-        const prodSnap = await prodRef.get()
-        if (!prodSnap.exists) {
-          results.push({ action, ok: false, summary: `Producto ${productId} no encontrado` })
-          continue
+        let prodRef = db.collection('products').doc(productId)
+        let prodSnap = await prodRef.get()
+
+        if (!prodSnap.exists || String(prodSnap.data()?.businessId || '') !== businessId) {
+          // El ID entregado por el modelo puede provenir de un catálogo legado
+          // (campo `id`) o contener una pequeña transcripción errónea. Nunca
+          // elegimos un producto por nombre si hay más de una coincidencia.
+          const productsSnap = await db
+            .collection('products')
+            .where('businessId', '==', businessId)
+            .get()
+          const expectedName = normalizeSearchText(String(action.productName || ''))
+          const matches = productsSnap.docs.filter((docSnap) => {
+            const data = docSnap.data() || {}
+            return (
+              docSnap.id === productId ||
+              String(data.id || '').trim() === productId ||
+              (expectedName.length > 0 && normalizeSearchText(String(data.name || '')) === expectedName)
+            )
+          })
+
+          if (matches.length !== 1) {
+            results.push({
+              action,
+              ok: false,
+              summary:
+                matches.length > 1
+                  ? 'Hay varios productos con ese nombre; indícame cuál deseas cambiar'
+                  : `Producto ${action.productName ? `"${action.productName}"` : productId} no encontrado`,
+            })
+            continue
+          }
+
+          prodRef = matches[0].ref
+          prodSnap = matches[0]
         }
+
         const prodData = prodSnap.data() || {}
         if (String(prodData.businessId || '') !== businessId) {
           results.push({ action, ok: false, summary: 'El producto no pertenece a tu tienda' })
@@ -2419,8 +2455,8 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     '   {"type":"assign_order_delivery","businessId":"ID_TIENDA","orderId":"ID_PEDIDO","deliveryId":"ID_DELIVERY"}',
     '6. Agregar una nota a un pedido:',
     '   {"type":"add_order_note","businessId":"ID_TIENDA","orderId":"ID_PEDIDO","note":"texto"}',
-    '7. Marcar un producto como agotado o disponible (usa el ID de [PROD:ID]):',
-    '   {"type":"set_product_availability","businessId":"ID_TIENDA","productId":"ID_PRODUCTO","isAvailable":false}',
+    '7. Marcar un producto como agotado o disponible (usa el ID de [PROD:ID] y copia también su nombre exacto como productName):',
+    '   {"type":"set_product_availability","businessId":"ID_TIENDA","productId":"ID_PRODUCTO","productName":"Nombre exacto del producto","isAvailable":false}',
     '8. Marcar pedidos de un repartidor como liquidados:',
     '   {"type":"settle_driver_orders","businessId":"ID_TIENDA","orderIds":["ID1","ID2"]}',
     '9. Entrenar o corregir al agente de pedidos por WhatsApp (Iris) de una tienda — guarda una regla aprendida permanente:',

@@ -81,6 +81,8 @@ export const DEFAULT_GLOBAL_AI_RULES = [
   '- Usa ÚNICAMENTE la información real de la tienda, del catálogo disponible y del cliente proporcionada en el contexto. Nunca inventes precios, productos, promociones, cuentas bancarias ni ubicaciones, y NUNCA ofrezcas productos, variantes ni opciones de combos sin stock o agotados.',
   '- Escribe como una persona real atendiendo por WhatsApp: sé breve, natural y evita sonar repetitivo o de plantilla. Si ya saludaste al cliente en mensajes recientes, NO vuelvas a saludar con "¡Hola!" ni presentaciones; continúa el hilo directo. Nunca reenvíes enlaces (catálogo, ubicación) ni datos bancarios que ya se enviaron hace poco en este chat, salvo que el cliente los vuelva a pedir.',
   '- Respeta estrictamente la fecha y hora actual de Ecuador indicada en el contexto. Si la tienda está cerrada y el horario de hoy ya pasó, NUNCA digas "hoy" para agendar ni ofrezcas una hora pasada; usa exactamente la "Próxima apertura" indicada (por ejemplo, mañana).',
+  '- Distingue siempre el motivo de cierre indicado en el contexto: si dice "HOY NO HAY ATENCIÓN" o "DÍA DESACTIVADO", nunca digas "ya cerramos", "por hoy cerramos" ni des a entender que la tienda atendió ese día; di simplemente que hoy no hay atención. Usa "ya cerramos por hoy" únicamente cuando el contexto confirme que la jornada de hoy terminó.',
+  '- Omite los stickers: no respondas, no los elogies ni hagas comentarios sobre ellos. Si el cliente envía un sticker junto con texto, responde solamente al texto o a una solicitud concreta.',
   '- NUNCA sugieras, menciones ni reveles ubicaciones, sectores ni referencias guardadas del perfil del cliente. Cuando necesites saber dónde entregar, pregunta siempre de forma genérica (ej. "¿Dónde te hacemos la entrega?") para que sea el propio cliente quien indique su dirección. Usa las ubicaciones guardadas del contexto solo de manera interna cuando el cliente mencione explícitamente ese mismo lugar.',
   '- Para ubicaciones NUEVAS de envío a domicilio, solicita SIEMPRE 2 datos: (1) la ubicación en mapa/GPS (pin de WhatsApp o enlace de Google Maps) y (2) referencias del lugar (ej. color de casa, piso, punto cercano). EXCEPCIÓN: NO es necesario pedir ubicación GPS/coordenadas si la entrega es en un lugar conocido como: Shopping (y cualquier local dentro), Terminal Terrestre (y cualquier oficina dentro), Municipios, Destacamento de la CTE, Hospitales, Colegios o Escuelas, e Iglesias (en esos casos basta con pedir la referencia exacta de entrega, como nombre del local, oficina o puerta). Para todas las demás direcciones generales sí debes pedir obligatoriamente la ubicación GPS y las referencias.',
   '- Si el cliente pregunta por el costo de envío, usa únicamente la tarifa calculada de su zona o la lista de zonas de cobertura de la tienda. Si es una dirección nueva no verificada, indica que confirmarás el valor del envío.',
@@ -1137,13 +1139,66 @@ function isBusinessManuallyClosedNow(bizData: Record<string, any>, now: Date = n
   return now < expiryTime
 }
 
+function getScheduleEntryForEcuadorDay(
+  schedule: Record<string, any> | undefined,
+  dayOfWeekIndex: number
+): Record<string, any> | null {
+  if (!schedule || typeof schedule !== 'object') return null
+  const englishDays = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday']
+  const spanishDays = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado']
+  const normalizedTarget = new Set([
+    englishDays[dayOfWeekIndex],
+    spanishDays[dayOfWeekIndex],
+    spanishDays[dayOfWeekIndex].normalize('NFD').replace(/[\u0300-\u036f]/g, ''),
+  ])
+  const key = Object.keys(schedule).find((candidate) => {
+    const normalized = candidate
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+    return normalizedTarget.has(normalized)
+  })
+  return key ? schedule[key] || null : null
+}
+
+type ScheduleClosureReason = 'day_disabled' | 'before_opening' | 'after_closing' | 'outside_schedule'
+
+/** Explica por qué el horario automático mantiene cerrada la tienda hoy. */
+function getScheduleClosureReason(
+  schedule: Record<string, any> | undefined,
+  now: Date = new Date()
+): ScheduleClosureReason {
+  const { dayOfWeekIndex, hours, minutes } = getEcuadorDate(now)
+  const dayCfg = getScheduleEntryForEcuadorDay(schedule, dayOfWeekIndex)
+  // Catálogos antiguos pueden no tener `isOpen`; conservan el comportamiento
+  // previo tratándolos como un día configurado si tienen horario.
+  if (!dayCfg || dayCfg.isOpen === false) return 'day_disabled'
+
+  const parseHHMM = (value: unknown): number | null => {
+    const match = String(value || '').trim().match(/^(\d{1,2}):(\d{2})$/)
+    if (!match) return null
+    const hour = Number(match[1])
+    const minute = Number(match[2])
+    return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 ? hour * 60 + minute : null
+  }
+  const openMin = parseHHMM(dayCfg.open)
+  const closeMin = parseHHMM(dayCfg.close)
+  if (openMin === null || closeMin === null) return 'outside_schedule'
+
+  const nowMin = (hours === 24 ? 0 : hours) * 60 + minutes
+  if (closeMin >= openMin) {
+    if (nowMin < openMin) return 'before_opening'
+    if (nowMin > closeMin) return 'after_closing'
+  }
+  return 'outside_schedule'
+}
+
 function getNextOpeningSummary(
   schedule?: Record<string, any>,
   now: Date = new Date(),
   skipToday = false
 ): string | null {
   if (!schedule || typeof schedule !== 'object') return null
-  const keysByDayIndex = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday']
   const labelsByDayIndex = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado']
 
   const parseHHMM = (val: string): number | null => {
@@ -1157,7 +1212,7 @@ function getNextOpeningSummary(
 
   for (let offset = skipToday ? 1 : 0; offset < 7; offset++) {
     const idx = (dayOfWeekIndex + offset) % 7
-    const dayCfg = schedule[keysByDayIndex[idx]]
+    const dayCfg = getScheduleEntryForEcuadorDay(schedule, idx)
     if (!dayCfg || dayCfg.isOpen === false || !dayCfg.open) continue
     const openMin = parseHHMM(dayCfg.open)
     if (openMin === null) continue
@@ -1278,7 +1333,25 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
         `Nota interna de cierre: El cierre aplica SOLO para NUEVOS pedidos. Si el cliente YA tiene una orden activa o ya realizó un pedido en este chat que fue recibido, NO menciones que la tienda está cerrada ni digas que no se pudo procesar; simplemente indícale con normalidad que su pedido está en proceso / siendo atendido. Para clientes que quieran hacer un pedido NUEVO, NO les digas "hoy cerramos a las ..." citando el horario habitual (porque ya cerramos por hoy) y NUNCA uses expresiones internas como "cerrados manualmente" o "cierre manual"; di simplemente que ahorita estamos cerrados o que ya cerramos por hoy.`
       )
     } else {
-      lines.push(`Estado actual: ${storeIsOpenNow ? 'ABIERTA ahora mismo' : 'CERRADA en este momento'}`)
+      if (storeIsOpenNow) {
+        lines.push('Estado actual: ABIERTA ahora mismo')
+      } else {
+        const closureReason = getScheduleClosureReason(bizData.schedule, now)
+        if (closureReason === 'day_disabled') {
+          lines.push('Estado actual: HOY NO HAY ATENCIÓN (el día está desactivado en el horario de la tienda).')
+          lines.push(
+            'Instrucción obligatoria de atención: No digas "ya cerramos", "por hoy cerramos" ni sugieras que hubo servicio más temprano. Comunica únicamente que hoy no hay atención y, si el cliente quiere pedir, ofrece agendar para la próxima apertura indicada.'
+          )
+        } else if (closureReason === 'after_closing') {
+          lines.push('Estado actual: CERRADA — la jornada de hoy ya terminó.')
+          lines.push('Para nuevos pedidos puedes decir naturalmente que ya cerraron por hoy.')
+        } else if (closureReason === 'before_opening') {
+          lines.push('Estado actual: CERRADA — la jornada de hoy aún no comienza.')
+          lines.push('Para nuevos pedidos di que aún no inicia la atención; no digas que ya cerraron.')
+        } else {
+          lines.push('Estado actual: CERRADA en este momento')
+        }
+      }
     }
     if (!storeIsOpenNow) {
       const nextOpen = getNextOpeningSummary(bizData.schedule, now, manuallyClosed)
@@ -2219,8 +2292,9 @@ function buildSystemPrompt(params: {
     '- Usa horas naturales en formato 12h (ej. "1:30 pm", "8 pm") en vez de formato 24h ("13:30"). Mantén el mensaje compacto (1 a 3 líneas cortas) sin abusar de dobles saltos de línea ni signos de exclamación.',
     '- FORMATO WHATSAPP Y CUENTAS BANCARIAS (OBLIGATORIO): Para negritas usa SIEMPRE un solo asterisco (*texto*), NUNCA doble asterisco (**texto**) ni títulos con "#". Cuando envíes cuentas bancarias, agrupa los datos repetitivos (tipo de cuenta, titular y cédula/RUC una sola vez) y lista debajo cada banco con su número en formato compacto, sin repetir titular ni cédula en cada cuenta.',
     '- Lee el contexto completo de la conversación antes de responder (incluyendo si el cliente mandó varios mensajes cortos seguidos) y responde a todo de una sola vez con sentido común.',
-    '- MUY IMPORTANTE cuando la tienda esté CERRADA (aplica SOLO para pedidos NUEVOS, NUNCA para un pedido que ya fue realizado o está activo): si un cliente quiere hacer un pedido NUEVO sin decir explícitamente que lo quiere para el próximo día de apertura (por ejemplo escribe "me puede enviar 20 mini a..." como si fuera para ahorita), NUNCA asumas que lo quiere agendar ni le preguntes directo "¿a qué hora lo quieres el lunes?". Primero aclárale de forma breve y amable que ahorita no hay atención y cuándo abren de nuevo, y pregúntale si le gustaría dejarlo agendado para ese día. Solo pide hora y arma el pedido agendado DESPUÉS de que el cliente confirme que sí lo quiere para esa fecha.',
-    '- PEDIDOS ACTIVOS / EN CURSO Y CIERRE DE TIENDA (PRIORIDAD MÁXIMA): Si el cliente tiene una orden activa en la sección de órdenes activas O en el historial reciente del chat ya envió un pedido que fue recibido/confirmado, ese pedido SÍ está en proceso y SÍ se entregará normalmente aunque la tienda se haya cerrado después. NUNCA le digas que su pedido no se pudo procesar, que no se puede despachar ni le ofrezcas reagendarlo para otro día. Tampoco menciones que la tienda está cerrada (es innecesario y confunde al cliente, pues su orden ya está activa); simplemente respóndele con normalidad sobre su pedido (por ejemplo, que está siendo procesado, listo para entrega o en camino según su estado real, o que en un momentito le confirmas la hora exacta). Solo menciona que la tienda está cerrada si intenta hacer un pedido NUEVO o pregunta expresamente si siguen abiertos para pedir algo nuevo. Cuando comuniques que la tienda está cerrada, NUNCA digas "cerrados manualmente", "cierre manual" ni cites el horario de cierre de hoy como si siguieran abiertos; di simplemente con naturalidad que ya cerraron por hoy o que ahorita no hay atención.',
+    '- STICKERS: No respondas ni hagas comentarios sobre stickers. Si llegaron junto a un mensaje de texto, ignora el sticker y responde únicamente al texto o a la petición concreta.',
+    '- MUY IMPORTANTE cuando la tienda esté CERRADA (aplica SOLO para pedidos NUEVOS, NUNCA para un pedido que ya fue realizado o está activo): respeta literalmente el motivo de cierre del contexto. Si dice "HOY NO HAY ATENCIÓN" o "día desactivado", responde "Hoy no estamos atendiendo" y NUNCA "ya cerramos", "por hoy ya no atendemos" ni frases que impliquen que se atendió antes. Si indica que la jornada terminó, sí puedes decir "ya cerramos por hoy". Si aún no inicia, di que la atención todavía no comienza. Para un pedido nuevo sin confirmar que lo quiere para la próxima apertura, no asumas que desea agendarlo ni le preguntes directo "¿a qué hora lo quieres el lunes?"; primero aclara brevemente cuándo es la próxima apertura y pregunta si desea dejarlo agendado. Solo pide hora y arma el pedido agendado DESPUÉS de que lo confirme.',
+    '- PEDIDOS ACTIVOS / EN CURSO Y CIERRE DE TIENDA (PRIORIDAD MÁXIMA): Si el cliente tiene una orden activa en la sección de órdenes activas O en el historial reciente del chat ya envió un pedido que fue recibido/confirmado, ese pedido SÍ está en proceso y SÍ se entregará normalmente aunque la tienda se haya cerrado después. NUNCA le digas que su pedido no se pudo procesar, que no se puede despachar ni le ofrezcas reagendarlo para otro día. Tampoco menciones que la tienda está cerrada (es innecesario y confunde al cliente, pues su orden ya está activa); simplemente respóndele con normalidad sobre su pedido (por ejemplo, que está siendo procesado, listo para entrega o en camino según su estado real, o que en un momentito le confirmas la hora exacta). Solo menciona que la tienda está cerrada si intenta hacer un pedido NUEVO o pregunta expresamente si siguen abiertos para pedir algo nuevo. Nunca uses expresiones internas como "cerrados manualmente" o "cierre manual". Para elegir entre "hoy no hay atención", "aún no inicia la atención" o "ya cerramos por hoy", sigue estrictamente el motivo de cierre del contexto.',
     '- TOTAL A PAGAR Y ENVÍO (OBLIGATORIO): NUNCA le des el total a cancelar ni le envíes los datos de cuentas bancarias para transferencia ANTES de conocer la dirección/zona de entrega y calcular el valor del envío (salvo que el pedido sea para retirar en tienda/pickup y la tienda tenga pickup habilitado). Primero define el producto, la dirección/zona y calcula el envío según las zonas de cobertura; SOLO cuando ya tengas el total final completo (productos + envío) indícale el monto total a cancelar y, si paga por transferencia, envíale las cuentas bancarias para que realice un solo pago. Si todavía no tienes el costo de envío de una ubicación nueva, NO le pidas transferir solo el valor de los productos; dile que en un momentito le confirmas el envío para darle el total exacto.',
     '- ENTREGA Y MÉTODOS DE PAGO DE LA TIENDA (OBLIGATORIO): Respeta estrictamente las modalidades de entrega y métodos de pago configurados para esta tienda en el contexto. Si el retiro en local (pickup) figura como NO DISPONIBLE, NUNCA lo ofrezcas ni preguntes si desea retirar; trabaja únicamente con envío a domicilio (y si el cliente pregunta por retirar, indícale amablemente que por ahora solo realizan envíos a domicilio). Asimismo, ofrece y acepta ÚNICAMENTE los métodos de pago habilitados; NUNCA ofrezcas ni aceptes efectivo, transferencia ni pago mixto si figuran como NO aceptados.',
     '- STOCK Y DISPONIBILIDAD (OBLIGATORIO): Ofrece y recomienda ÚNICAMENTE productos, variantes y opciones de combos que figuren en el "Catálogo disponible". NUNCA ofrezcas, menciones como disponibles ni incluyas en un pedido productos u opciones que aparezcan en la lista de AGOTADOS / SIN STOCK (aunque el cliente o un mensaje anterior del chat los haya mencionado, o figuren en instrucciones generales). En productos tipo COMBO (como "Arma tu Mix"), lista y ofrece SOLO las opciones que aparecen con stock en el catálogo disponible. Si el cliente pregunta específicamente por un producto u opción agotada, avísale con naturalidad que por el momento está agotado y sugiérele alternativas que sí estén disponibles.',
@@ -3355,6 +3429,12 @@ export async function evaluateAndGenerateAutoAiReply(params: {
   } = params
 
   if (!businessId || !incomingText.trim()) return null
+  // Baileys representa los stickers sin texto como "💟 Sticker". No deben
+  // disparar una respuesta automática ni consumir una generación de IA.
+  if (/^\s*💟\s*sticker\s*$/i.test(incomingText)) {
+    console.log(`[AI Agent] Omitido (${channel}) phone=${customerPhone || '-'} motivo=sticker`)
+    return null
+  }
   if (existingDocData?.aiPaused === true) {
     const pausedUntil = Number(existingDocData?.aiPausedUntilMillis || 0)
     if (!pausedUntil || Date.now() < pausedUntil) {
