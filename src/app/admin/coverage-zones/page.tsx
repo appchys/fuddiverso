@@ -2,8 +2,8 @@
 
 import { useState, useEffect, useCallback, useMemo } from 'react'
 import { GoogleMap, useJsApiLoader, Polygon, Marker } from '@react-google-maps/api'
-import { getCoverageZones, createCoverageZone, updateCoverageZone, deleteCoverageZone, getAllDeliveries, getActiveOrdersWithLocations, getBusiness, updateOrder, getCoverageGroups, createCoverageGroup } from '@/lib/database'
-import { CoverageZone, Delivery, Order, Business, CoverageGroup } from '@/types'
+import { getCoverageZones, createCoverageZone, updateCoverageZone, deleteCoverageZone, getAllDeliveries, getCoverageGroups, createCoverageGroup } from '@/lib/database'
+import { CoverageZone, Delivery, CoverageGroup } from '@/types'
 import { isDeliveryAvailable } from '@/lib/store-utils'
 
 // Define libraries as a constant outside the component to prevent reloading
@@ -32,11 +32,6 @@ export default function CoverageZonesPage() {
   })
   const [coverageGroups, setCoverageGroups] = useState<CoverageGroup[]>([])
   const [deliveries, setDeliveries] = useState<Delivery[]>([])
-  const [activeOrders, setActiveOrders] = useState<Order[]>([])
-  const [selectedOrder, setSelectedOrder] = useState<Order | null>(null)
-  const [mapCenter, setMapCenter] = useState(defaultCenter)
-  const [businesses, setBusinesses] = useState<Map<string, Business>>(new Map())
-  const [dateFilter, setDateFilter] = useState<'today' | 'yesterday' | 'upcoming'>('today')
   const [currentPolygon, setCurrentPolygon] = useState<{ lat: number; lng: number }[]>([])
   const [markers, setMarkers] = useState<{ lat: number; lng: number }[]>([])
   const [isDrawingMode, setIsDrawingMode] = useState(false)
@@ -100,15 +95,7 @@ export default function CoverageZonesPage() {
   useEffect(() => {
     loadZones()
     loadDeliveries()
-    loadActiveOrders()
     loadGroups()
-
-    // Recargar órdenes cada 30 segundos
-    const interval = setInterval(() => {
-      loadActiveOrders()
-    }, 30000)
-
-    return () => clearInterval(interval)
   }, [])
 
   const loadGroups = async () => {
@@ -141,258 +128,6 @@ export default function CoverageZonesPage() {
       console.error('Error loading deliveries:', error)
     }
   }
-
-  const loadActiveOrders = async () => {
-    try {
-      const orders = await getActiveOrdersWithLocations()
-      setActiveOrders(orders)
-
-      // Cargar información de negocios para los pedidos
-      const businessIds = Array.from(new Set(orders.map(o => o.businessId)))
-      const businessMap = new Map<string, Business>()
-
-      await Promise.all(
-        businessIds.map(async (id) => {
-          try {
-            const business = await getBusiness(id)
-            if (business) businessMap.set(id, business)
-          } catch (e) {
-            console.error(`Error loading business ${id}:`, e)
-          }
-        })
-      )
-
-      setBusinesses(businessMap)
-      console.log(`[CoverageZones] Loaded ${orders.length} active orders and ${businessMap.size} businesses`)
-    } catch (error) {
-      console.error('Error loading active orders:', error)
-    }
-  }
-
-  // Helper: Obtener emoji según estado del pedido
-  const getStatusEmoji = (status: string): string => {
-    const emojiMap: Record<string, string> = {
-      'pending': '⏳',
-      'confirmed': '✅',
-      'preparing': '👨‍🍳',
-      'ready': '📦',
-      'on_way': '🛵',
-      'delivered': '✔️'
-    }
-    return emojiMap[status] || '📍'
-  }
-
-  // Helper: Formatear hora de entrega
-  const formatDeliveryTime = (order: Order): string => {
-    if (order.timing.type === 'scheduled' && order.timing.scheduledTime) {
-      return order.timing.scheduledTime
-    }
-    return 'Inmediato'
-  }
-
-  // Helper: Obtener nombre del delivery
-  const getDeliveryName = (order: Order): string => {
-    if (!order.delivery.assignedDelivery) return 'Sin asignar'
-    const delivery = deliveries.find(d => d.id === order.delivery.assignedDelivery)
-    return delivery?.nombres || 'Delivery'
-  }
-
-  // Helper: Obtener nombre del negocio
-  const getBusinessName = (order: Order): string => {
-    const business = businesses.get(order.businessId)
-    return business?.name || 'Tienda'
-  }
-
-  // Manejar cambio de delivery
-  const handleDeliveryChange = async (orderId: string, newDeliveryId: string) => {
-    try {
-      await updateOrder(orderId, {
-        delivery: {
-          ...activeOrders.find(o => o.id === orderId)?.delivery,
-          assignedDelivery: newDeliveryId
-        }
-      } as any)
-
-      // Actualizar el estado local
-      setActiveOrders(prev => prev.map(order =>
-        order.id === orderId
-          ? { ...order, delivery: { ...order.delivery, assignedDelivery: newDeliveryId } }
-          : order
-      ))
-
-      // Actualizar selectedOrder si es el que se modificó
-      if (selectedOrder?.id === orderId) {
-        setSelectedOrder(prev => prev ? {
-          ...prev,
-          delivery: { ...prev.delivery, assignedDelivery: newDeliveryId }
-        } : null)
-      }
-
-      showNotification('Delivery asignado correctamente', 'success')
-    } catch (error) {
-      console.error('Error updating delivery:', error)
-      showNotification('Error al asignar delivery', 'error')
-    }
-  }
-
-  // Manejar cambio de estado
-  const handleStatusChange = async (orderId: string, newStatus: 'delivered' | 'cancelled') => {
-    try {
-      await updateOrder(orderId, {
-        status: newStatus,
-        deliveredAt: newStatus === 'delivered' ? new Date() : undefined
-      } as any)
-
-      // Remover del estado local ya que no es más un pedido activo
-      setActiveOrders(prev => prev.filter(order => order.id !== orderId))
-      setSelectedOrder(null)
-
-      showNotification(
-        newStatus === 'delivered' ? 'Pedido marcado como entregado' : 'Pedido cancelado',
-        'success'
-      )
-    } catch (error) {
-      console.error('Error updating status:', error)
-      showNotification('Error al actualizar estado', 'error')
-    }
-  }
-
-  // Helper: Formatear fecha del pedido (prioriza timing)
-  const formatOrderDate = (order: Order): string => {
-    const timing = order.timing
-    const scheduledDate = timing?.scheduledDate
-
-    if (scheduledDate) {
-      let scheduledDateStr = ''
-
-      if (typeof scheduledDate === 'string') {
-        scheduledDateStr = scheduledDate
-      } else if (scheduledDate instanceof Date) {
-        scheduledDateStr = scheduledDate.toLocaleDateString('es-EC', { day: '2-digit', month: '2-digit', year: 'numeric' })
-      } else if (scheduledDate && typeof scheduledDate === 'object') {
-        if ('toDate' in (scheduledDate as any)) {
-          scheduledDateStr = (scheduledDate as any).toDate().toLocaleDateString('es-EC', { day: '2-digit', month: '2-digit', year: 'numeric' })
-        } else if ('seconds' in (scheduledDate as any)) {
-          const d = new Date((scheduledDate as any).seconds * 1000)
-          scheduledDateStr = d.toLocaleDateString('es-EC', { day: '2-digit', month: '2-digit', year: 'numeric' })
-        }
-      }
-
-      if (scheduledDateStr) {
-        const todayStr = new Date().toLocaleDateString('es-EC', { day: '2-digit', month: '2-digit', year: 'numeric' })
-        const timeStr = timing.scheduledTime || ''
-
-        if (scheduledDateStr === todayStr) {
-          return `Hoy ${timeStr}`.trim()
-        }
-        return `${scheduledDateStr} ${timeStr}`.trim()
-      }
-    }
-
-    // Si es inmediato, mostrar la fecha de creación
-    const date = order.createdAt
-    if (!date) return 'Sin fecha'
-
-    const dateObj = date instanceof Date ? date : new Date(date)
-    const today = new Date()
-    const isToday = dateObj.toDateString() === today.toDateString()
-
-    if (isToday) {
-      return `Hoy ${dateObj.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit' })}`
-    }
-
-    return dateObj.toLocaleDateString('es-EC', {
-      day: '2-digit',
-      month: 'short',
-      hour: '2-digit',
-      minute: '2-digit'
-    })
-  }
-
-  // Filtrar pedidos según la fecha seleccionada
-  const filteredOrders = useMemo(() => {
-    const now = new Date();
-    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-
-    const yesterday = new Date(today);
-    yesterday.setDate(yesterday.getDate() - 1);
-
-    const tomorrow = new Date(today);
-    tomorrow.setDate(tomorrow.getDate() + 1);
-
-    return activeOrders.filter(order => {
-      let orderDate: Date | null = null;
-      const timing = order.timing;
-      const scheduledDate = timing?.scheduledDate;
-
-      if (scheduledDate) {
-        if (scheduledDate instanceof Date) {
-          orderDate = scheduledDate;
-        } else if (scheduledDate && typeof scheduledDate === 'object') {
-          if ('toDate' in (scheduledDate as any)) {
-            orderDate = (scheduledDate as any).toDate();
-          } else if ('seconds' in (scheduledDate as any)) {
-            orderDate = new Date((scheduledDate as any).seconds * 1000);
-          }
-        } else if (typeof scheduledDate === 'string') {
-          const dateStr = scheduledDate as string;
-          const parts = dateStr.split('/');
-          if (parts.length === 3) {
-            orderDate = new Date(parseInt(parts[2]), parseInt(parts[1]) - 1, parseInt(parts[0]));
-          }
-        }
-      }
-
-      if (!orderDate) {
-        orderDate = order.createdAt instanceof Date ? order.createdAt : new Date(order.createdAt);
-      }
-
-      if (!orderDate) return false;
-
-      const d = new Date(orderDate.getFullYear(), orderDate.getMonth(), orderDate.getDate());
-
-      if (dateFilter === 'today') {
-        return d.getTime() === today.getTime();
-      } else if (dateFilter === 'yesterday') {
-        return d.getTime() === yesterday.getTime();
-      } else if (dateFilter === 'upcoming') {
-        return d.getTime() >= tomorrow.getTime();
-      }
-      return true;
-    });
-  }, [activeOrders, dateFilter]);
-
-  // Auto-centrar mapa en pedidos filtrados
-  useEffect(() => {
-    if (!map || filteredOrders.length === 0) return;
-
-    const bounds = new window.google.maps.LatLngBounds();
-    let hasValidCoordinates = false;
-
-    filteredOrders.forEach(order => {
-      if (order.delivery.latlong && !order.delivery.latlong.startsWith('pluscode:')) {
-        const [lat, lng] = order.delivery.latlong.split(',').map(Number);
-        if (!isNaN(lat) && !isNaN(lng)) {
-          bounds.extend({ lat, lng });
-          hasValidCoordinates = true;
-        }
-      }
-    });
-
-    if (hasValidCoordinates) {
-      map.fitBounds(bounds);
-
-      // Ajustar zoom si solo hay un pedido
-      if (filteredOrders.length === 1) {
-        const listener = window.google.maps.event.addListenerOnce(map, 'bounds_changed', () => {
-          const currentZoom = map.getZoom();
-          if (currentZoom && currentZoom > 15) {
-            map.setZoom(15);
-          }
-        });
-      }
-    }
-  }, [map, filteredOrders]);
 
   const showNotification = (message: string, type: 'success' | 'error' = 'success') => {
     setNotification({ show: true, message, type })
@@ -677,7 +412,7 @@ export default function CoverageZonesPage() {
 
   if (loading) {
     return (
-      <div className="h-screen bg-gray-900 flex items-center justify-center">
+      <div className="h-full min-h-0 w-full bg-gray-900 flex items-center justify-center">
         <div className="text-center">
           <div className="animate-spin rounded-full h-16 w-16 border-b-2 border-red-500 mx-auto"></div>
           <p className="mt-4 text-gray-300">Cargando zonas de cobertura...</p>
@@ -687,7 +422,7 @@ export default function CoverageZonesPage() {
   }
 
   return (
-    <div className="h-screen flex flex-col bg-gray-900 overflow-hidden">
+    <div className="h-full min-h-0 w-full flex flex-col bg-gray-900 overflow-hidden">
       {/* Header */}
       <header className="h-16 bg-gray-800 border-b border-gray-700 flex items-center justify-between px-4 shrink-0 z-20">
         <div className="flex items-center gap-3">
@@ -704,35 +439,6 @@ export default function CoverageZonesPage() {
           </div>
         </div>
         <div className="flex items-center gap-2">
-          <div className="flex bg-gray-700 p-1 rounded-lg mr-2">
-            <button
-              onClick={() => setDateFilter('yesterday')}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${dateFilter === 'yesterday'
-                ? 'bg-gray-600 text-white shadow-sm'
-                : 'text-gray-400 hover:text-gray-200'
-                }`}
-            >
-              Ayer
-            </button>
-            <button
-              onClick={() => setDateFilter('today')}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${dateFilter === 'today'
-                ? 'bg-blue-600 text-white shadow-sm'
-                : 'text-gray-400 hover:text-gray-200'
-                }`}
-            >
-              Hoy
-            </button>
-            <button
-              onClick={() => setDateFilter('upcoming')}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${dateFilter === 'upcoming'
-                ? 'bg-gray-600 text-white shadow-sm'
-                : 'text-gray-400 hover:text-gray-200'
-                }`}
-            >
-              Próximos
-            </button>
-          </div>
           <button
             onClick={startCreating}
             className="bg-red-500 text-white px-4 py-2 rounded-lg hover:bg-red-600 flex items-center gap-2 transition-colors"
@@ -763,7 +469,7 @@ export default function CoverageZonesPage() {
             </div>
 
             {/* Zones list */}
-            <div className="flex-1 overflow-y-auto">
+            <div className="flex-1 overflow-y-auto scrollbar-hide">
               {zones.length === 0 ? (
                 <div className="text-center py-12 px-4">
                   <div className="w-16 h-16 mx-auto mb-4 rounded-full bg-gray-700 flex items-center justify-center">
@@ -932,14 +638,6 @@ export default function CoverageZonesPage() {
                 </div>
               )}
             </div>
-
-            {/* Sidebar footer with help */}
-            <div className="p-4 border-t border-gray-700 bg-gray-800/50">
-              <div className="text-xs text-gray-500 space-y-1">
-                <p><i className="bi bi-info-circle mr-1"></i> Haz clic en una zona para editarla</p>
-                <p><i className="bi bi-hand-index mr-1"></i> Arrastra los puntos para ajustar</p>
-              </div>
-            </div>
           </div>
         </aside>
 
@@ -948,7 +646,7 @@ export default function CoverageZonesPage() {
           {isLoaded ? (
             <GoogleMap
               mapContainerStyle={{ width: '100%', height: '100%' }}
-              center={mapCenter}
+              center={defaultCenter}
               zoom={12}
               onLoad={onLoad}
               onUnmount={onUnmount}
@@ -1029,136 +727,6 @@ export default function CoverageZonesPage() {
                 />
               )}
 
-              {/* Marcadores de pedidos activos */}
-              {filteredOrders.map((order) => {
-                if (!order.delivery.latlong) return null;
-                const [lat, lng] = order.delivery.latlong.split(',').map(Number);
-                if (isNaN(lat) || isNaN(lng)) return null;
-
-                const statusEmoji = getStatusEmoji(order.status);
-                const isSelected = selectedOrder?.id === order.id;
-
-                return (
-                  <Marker
-                    key={`order-${order.id}`}
-                    position={{ lat, lng }}
-                    onClick={() => setSelectedOrder(order)}
-                    icon={{
-                      url: 'data:image/svg+xml;charset=UTF-8,' + encodeURIComponent(`
-                      <svg width="40" height="50" viewBox="0 0 40 50" xmlns="http://www.w3.org/2000/svg">
-                        <path d="M20 0 C9 0 0 9 0 20 C0 28 8 38 20 50 C32 38 40 28 40 20 C40 9 31 0 20 0 Z" 
-                          fill="${isSelected ? '#ef4444' : '#3b82f6'}" stroke="#ffffff" stroke-width="2"/>
-                        <text x="20" y="26" text-anchor="middle" font-size="20">${statusEmoji}</text>
-                      </svg>
-                    `),
-                      scaledSize: new window.google.maps.Size(40, 50),
-                      anchor: new window.google.maps.Point(20, 50)
-                    }}
-                  />
-                );
-              })}
-
-              {/* InfoWindow para pedido seleccionado */}
-              {selectedOrder && selectedOrder.delivery.latlong && (() => {
-                const [lat, lng] = selectedOrder.delivery.latlong.split(',').map(Number);
-                if (isNaN(lat) || isNaN(lng)) return null;
-
-                return (
-                  <div
-                    style={{
-                      position: 'absolute',
-                      transform: `translate(-50%, -100%)`,
-                      left: '50%',
-                      top: '50%',
-                      zIndex: 1000
-                    }}
-                  >
-                    <div className="bg-gray-800 rounded-lg shadow-2xl border border-gray-700 p-4 min-w-[280px] max-w-sm">
-                      <div className="flex items-start justify-between mb-3">
-                        <div className="flex items-center gap-2">
-                          <span className="text-2xl">{getStatusEmoji(selectedOrder.status)}</span>
-                          <div>
-                            <h3 className="font-semibold text-white text-sm">
-                              {getBusinessName(selectedOrder)}
-                            </h3>
-                            <div className="flex items-center gap-2">
-                              <select
-                                value={selectedOrder.status}
-                                onChange={(e) => {
-                                  const newStatus = e.target.value as 'delivered' | 'cancelled'
-                                  if (newStatus === 'delivered' || newStatus === 'cancelled') {
-                                    if (confirm(`¿Marcar pedido como ${newStatus === 'delivered' ? 'entregado' : 'cancelado'}?`)) {
-                                      handleStatusChange(selectedOrder.id, newStatus)
-                                    }
-                                  }
-                                }}
-                                className="text-xs text-gray-300 bg-gray-700 rounded px-2 py-0.5 border border-gray-600 focus:border-blue-400 focus:outline-none capitalize"
-                              >
-                                <option value={selectedOrder.status} disabled>
-                                  {selectedOrder.status.replace('_', ' ')}
-                                </option>
-                                <option value="delivered">✔️ Entregado</option>
-                                <option value="cancelled">❌ Cancelado</option>
-                              </select>
-                            </div>
-                          </div>
-                        </div>
-                        <button
-                          onClick={() => setSelectedOrder(null)}
-                          className="text-gray-400 hover:text-white transition-colors"
-                        >
-                          <i className="bi bi-x-lg"></i>
-                        </button>
-                      </div>
-
-                      <div className="space-y-2 text-sm">
-                        <div className="flex items-center gap-2 text-gray-300">
-                          <i className="bi bi-calendar text-orange-400"></i>
-                          <span className="font-medium">Fecha:</span>
-                          <span>{formatOrderDate(selectedOrder)}</span>
-                        </div>
-
-                        <div className="flex items-center gap-2 text-gray-300">
-                          <i className="bi bi-clock text-blue-400"></i>
-                          <span className="font-medium">Hora:</span>
-                          <span>{formatDeliveryTime(selectedOrder)}</span>
-                        </div>
-
-                        <div className="flex items-start gap-2 text-gray-300">
-                          <i className="bi bi-scooter text-green-400 mt-1"></i>
-                          <div className="flex-1">
-                            <span className="font-medium block mb-1">Delivery:</span>
-                            <select
-                              value={selectedOrder.delivery.assignedDelivery || ''}
-                              onChange={(e) => handleDeliveryChange(selectedOrder.id, e.target.value)}
-                              className="w-full bg-gray-700 text-white text-xs rounded px-2 py-1.5 border border-gray-600 focus:border-green-400 focus:outline-none"
-                            >
-                              <option value="">Sin asignar</option>
-                              {deliveries.map(d => (
-                                <option key={d.id} value={d.id}>
-                                  {d.nombres}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-2 text-gray-300">
-                          <i className="bi bi-person text-purple-400"></i>
-                          <span className="font-medium">Cliente:</span>
-                          <span className="truncate">{selectedOrder.customer.name}</span>
-                        </div>
-
-                        <div className="flex items-center gap-2 text-gray-300">
-                          <i className="bi bi-cash text-yellow-400"></i>
-                          <span className="font-medium">Total:</span>
-                          <span className="font-semibold">${selectedOrder.total.toFixed(2)}</span>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })()}
             </GoogleMap>
           ) : loadError ? (
             <div className="w-full h-full bg-gray-800 flex items-center justify-center">
@@ -1562,7 +1130,7 @@ export default function CoverageZonesPage() {
                         </span>
                         {formData.assignedDeliveryIds.length > 1 && (
                           <span className="text-blue-400 text-xs">
-                            Los pedidos se asignarán por turnos
+                            Rotación entre deliveries seleccionados
                           </span>
                         )}
                       </div>

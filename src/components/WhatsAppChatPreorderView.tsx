@@ -533,6 +533,7 @@ interface WhatsAppChatPreorderViewProps {
   onAssignDelivery?: (order: any) => void
   onPrintOrder?: (order: any) => void
   embedded?: boolean
+  flushEmbedded?: boolean
 }
 
 export function WhatsAppChatPreorderView({
@@ -551,6 +552,7 @@ export function WhatsAppChatPreorderView({
   onAssignDelivery,
   onPrintOrder,
   embedded = false,
+  flushEmbedded = false,
 }: WhatsAppChatPreorderViewProps) {
   const [swipeOffsetX, setSwipeOffsetX] = useState(0)
   const swipeStartRef = useRef<{ x: number; y: number; active: boolean } | null>(null)
@@ -616,6 +618,7 @@ export function WhatsAppChatPreorderView({
   const [resolvedProfile, setResolvedProfile] = useState<ResolvedWhatsAppClientProfile | undefined>(initialProfile)
   const [showLocationsModal, setShowLocationsModal] = useState(false)
   const [expandOrderCardTrigger, setExpandOrderCardTrigger] = useState<{ orderId: string; count: number } | null>(null)
+  const [showPreorderIndicators, setShowPreorderIndicators] = useState(true)
   const [creatingQuickOrder, setCreatingQuickOrder] = useState(false)
 
   // Estado de preorden
@@ -1441,6 +1444,8 @@ export function WhatsAppChatPreorderView({
       }
     >
   >({})
+  const [imageAnalysisErrors, setImageAnalysisErrors] = useState<Record<string, string>>({})
+  const [imageAnalysisRetryVersion, setImageAnalysisRetryVersion] = useState(0)
   const analyzedImageUrlsRef = useRef<Set<string>>(new Set())
 
   // Analizar automáticamente imágenes entrantes del cliente que aún no tengan clasificación,
@@ -1465,15 +1470,19 @@ export function WhatsAppChatPreorderView({
 
     if (pendingImages.length === 0) return
 
-    let cancelled = false
     const run = async () => {
       const idToken = await auth.currentUser?.getIdToken().catch(() => null)
-      if (!idToken || cancelled) return
+      if (!idToken) return
 
       for (const imgMsg of pendingImages.slice(-4)) {
         const url = String(imgMsg.mediaUrl || '').trim()
         if (!url || analyzedImageUrlsRef.current.has(url)) continue
         analyzedImageUrlsRef.current.add(url)
+        setImageAnalysisErrors((prev) => {
+          const next = { ...prev }
+          delete next[url]
+          return next
+        })
         setAnalyzingImageUrls((prev) => ({ ...prev, [url]: true }))
 
         try {
@@ -1494,30 +1503,31 @@ export function WhatsAppChatPreorderView({
           })
 
           const data = await res.json().catch(() => ({}))
-          if (!cancelled && res.ok && data?.ok && (data.classification || data.validation)) {
-            setLocalImageAnalysis((prev) => ({
-              ...prev,
-              [url]: {
-                classification: data.classification || undefined,
-                validation: data.validation || undefined,
-                linkedOrderId: data.linkedOrderId ?? null,
-              },
-            }))
+          if (!res.ok || !data?.ok || (!data.classification && !data.validation)) {
+            throw new Error(data?.error || `Error del servidor (${res.status})`)
           }
-        } catch {
-          // Ignorar fallo transitorio de red
+
+          setLocalImageAnalysis((prev) => ({
+            ...prev,
+            [url]: {
+              classification: data.classification || undefined,
+              validation: data.validation || undefined,
+              linkedOrderId: data.linkedOrderId ?? null,
+            },
+          }))
+        } catch (err) {
+          analyzedImageUrlsRef.current.delete(url)
+          setImageAnalysisErrors((prev) => ({
+            ...prev,
+            [url]: String(err instanceof Error ? err.message : err || 'Error desconocido').slice(0, 160),
+          }))
         } finally {
-          if (!cancelled) {
-            setAnalyzingImageUrls((prev) => ({ ...prev, [url]: false }))
-          }
+          setAnalyzingImageUrls((prev) => ({ ...prev, [url]: false }))
         }
       }
     }
 
     void run()
-    return () => {
-      cancelled = true
-    }
   }, [
     businessId,
     conversation.docId,
@@ -1527,6 +1537,7 @@ export function WhatsAppChatPreorderView({
     conversation.phone,
     conversation.rawPhone,
     conversation.fuddiClientId,
+    imageAnalysisRetryVersion,
   ])
 
   const handleTranscribeAudio = async (msgKey: string, msg: any) => {
@@ -2152,6 +2163,12 @@ export function WhatsAppChatPreorderView({
         return st !== 'delivered' && st !== 'cancelled'
       })
   }, [sentOrderBubbles])
+
+  useEffect(() => {
+    if (headerActiveOrders.length > 0) {
+      setShowPreorderIndicators(false)
+    }
+  }, [headerActiveOrders.length])
 
   const timelineEntries = useMemo(() => {
     type TimelineEntry =
@@ -3039,7 +3056,9 @@ export function WhatsAppChatPreorderView({
       }
       className={
         embedded
-          ? 'h-full w-full flex flex-col bg-slate-50 rounded-xl border border-blue-100/80 shadow-sm overflow-hidden animate-in fade-in duration-150'
+          ? `h-full w-full flex flex-col bg-slate-50 overflow-hidden animate-in fade-in duration-150 ${
+              flushEmbedded ? '' : 'rounded-xl border border-blue-100/80 shadow-sm'
+            }`
           : 'fixed inset-0 z-30 h-[100dvh] w-full flex flex-col bg-slate-50 overflow-hidden animate-in fade-in slide-in-from-right-3 duration-150'
       }
     >
@@ -3056,7 +3075,9 @@ export function WhatsAppChatPreorderView({
               type="button"
               style={{ minHeight: 0 }}
               onClick={onBack}
-              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-bold text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors shrink-0"
+              className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-bold text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors shrink-0 ${
+                embedded ? 'lg:hidden' : ''
+              }`}
               title="Volver"
             >
               <i className="bi bi-arrow-left text-base"></i>
@@ -3428,16 +3449,42 @@ export function WhatsAppChatPreorderView({
 
                 if (!isDetectedReceipt) {
                   if (!cls) {
-                    if (!isAnalyzing) return null
+                    if (isAnalyzing) {
+                      return (
+                        <div
+                          onClick={(e) => e.stopPropagation()}
+                          className="px-2.5 py-1.5 bg-slate-50/90 border-t border-slate-100 flex items-center gap-1.5"
+                        >
+                          <i className="bi bi-arrow-repeat animate-spin text-[10px] text-slate-400"></i>
+                          <span className="text-[10px] font-medium text-slate-500">
+                            Identificando imagen...
+                          </span>
+                        </div>
+                      )
+                    }
+
+                    const analysisError = imageAnalysisErrors[msg.mediaUrl]
+                    if (!analysisError) return null
                     return (
                       <div
                         onClick={(e) => e.stopPropagation()}
-                        className="px-2.5 py-1.5 bg-slate-50/90 border-t border-slate-100 flex items-center gap-1.5"
+                        className="px-2.5 py-1.5 bg-rose-50/90 border-t border-rose-100 flex items-center gap-2"
                       >
-                        <i className="bi bi-arrow-repeat animate-spin text-[10px] text-slate-400"></i>
-                        <span className="text-[10px] font-medium text-slate-500">
-                          Identificando imagen...
+                        <i className="bi bi-exclamation-circle-fill text-[10px] text-rose-500 shrink-0"></i>
+                        <span className="text-[10px] font-medium text-rose-700 truncate" title={analysisError}>
+                          No se pudo identificar la imagen: {analysisError}
                         </span>
+                        <button
+                          type="button"
+                          aria-label="Reintentar análisis de imagen"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setImageAnalysisRetryVersion((version) => version + 1)
+                          }}
+                          className="shrink-0 text-[10px] font-bold text-rose-700 hover:text-rose-900 underline cursor-pointer"
+                        >
+                          Reintentar
+                        </button>
                       </div>
                     )
                   }
@@ -5046,53 +5093,58 @@ export function WhatsAppChatPreorderView({
         <div className="max-w-3xl mx-auto px-3 sm:px-6 py-2.5 space-y-2.5">
           {/* Barra compacta de pasos de preorden (arriba de la barra de mensajes) */}
           <div className="flex items-center justify-end gap-1.5">
-            <button
-              type="button"
-              style={{ minHeight: 0, minWidth: 0 }}
-              onClick={() => {
-                if (isUnregisteredClient) {
-                  setIsEditingClientName(true)
-                  setTimeout(() => clientNameInputRef.current?.focus(), 30)
-                }
-              }}
-              title={
-                !isUnregisteredClient
-                  ? `Cliente registrado: ${displayName}`
-                  : 'Cliente no registrado · Clic para agregar nombre'
-              }
-              className={`w-7 h-7 min-h-0 min-w-0 p-0 shrink-0 rounded-full inline-flex items-center justify-center text-xs leading-none transition-all ${
-                !isUnregisteredClient
-                  ? 'bg-emerald-100 text-emerald-600 cursor-default'
-                  : 'bg-gray-100 text-gray-400 hover:bg-gray-200/80 hover:ring-2 hover:ring-gray-300 cursor-pointer'
-              }`}
-            >
-              <i className="bi bi-person-fill"></i>
-            </button>
-            {stepIndicators.map(step => {
-              const isActive = activeTab === step.key
-              return (
+            {showPreorderIndicators && (
+              <>
                 <button
-                  key={step.key}
                   type="button"
                   style={{ minHeight: 0, minWidth: 0 }}
-                  onClick={() => setActiveTab(prev => (prev === step.key ? null : step.key))}
-                  title={step.title}
-                  className={`w-7 h-7 min-h-0 min-w-0 p-0 shrink-0 rounded-full inline-flex items-center justify-center text-xs leading-none transition-all cursor-pointer ${
-                    step.completed
-                      ? step.completedClass
-                      : 'bg-gray-100 text-gray-400 hover:bg-gray-200/80'
-                  } ${isActive ? 'ring-2 ring-blue-500/80 ring-offset-1' : 'hover:ring-2 hover:ring-gray-300'}`}
+                  onClick={() => {
+                    if (isUnregisteredClient) {
+                      setIsEditingClientName(true)
+                      setTimeout(() => clientNameInputRef.current?.focus(), 30)
+                    }
+                  }}
+                  title={
+                    !isUnregisteredClient
+                      ? `Cliente registrado: ${displayName}`
+                      : 'Cliente no registrado · Clic para agregar nombre'
+                  }
+                  className={`w-7 h-7 min-h-0 min-w-0 p-0 shrink-0 rounded-full inline-flex items-center justify-center text-xs leading-none transition-all ${
+                    !isUnregisteredClient
+                      ? 'bg-emerald-100 text-emerald-600 cursor-default'
+                      : 'bg-gray-100 text-gray-400 hover:bg-gray-200/80 hover:ring-2 hover:ring-gray-300 cursor-pointer'
+                  }`}
                 >
-                  {step.icon}
+                  <i className="bi bi-person-fill"></i>
                 </button>
-              )
-            })}
+                {stepIndicators.map(step => {
+                  const isActive = activeTab === step.key
+                  return (
+                    <button
+                      key={step.key}
+                      type="button"
+                      style={{ minHeight: 0, minWidth: 0 }}
+                      onClick={() => setActiveTab(prev => (prev === step.key ? null : step.key))}
+                      title={step.title}
+                      className={`w-7 h-7 min-h-0 min-w-0 p-0 shrink-0 rounded-full inline-flex items-center justify-center text-xs leading-none transition-all cursor-pointer ${
+                        step.completed
+                          ? step.completedClass
+                          : 'bg-gray-100 text-gray-400 hover:bg-gray-200/80'
+                      } ${isActive ? 'ring-2 ring-blue-500/80 ring-offset-1' : 'hover:ring-2 hover:ring-gray-300'}`}
+                    >
+                      {step.icon}
+                    </button>
+                  )
+                })}
+              </>
+            )}
             {headerActiveOrders.length > 0 && (
               <button
                 type="button"
                 style={{ minHeight: 0, minWidth: 0 }}
                 onClick={() => {
                   if (activeTab) setActiveTab(null)
+                  setShowPreorderIndicators((visible) => !visible)
                   const latestActiveOrder = headerActiveOrders[headerActiveOrders.length - 1]
                   if (!latestActiveOrder?.id) return
                   const targetOrderId = String(latestActiveOrder.id)
@@ -5105,10 +5157,12 @@ export function WhatsAppChatPreorderView({
                     el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
                   }, 30)
                 }}
-                title="Ver pedido activo"
-                className="w-7 h-7 min-h-0 min-w-0 p-0 shrink-0 rounded-full inline-flex items-center justify-center text-xs leading-none transition-all cursor-pointer bg-blue-50 border border-blue-200 text-blue-600 hover:bg-blue-100 hover:ring-2 hover:ring-blue-300"
+                title={showPreorderIndicators ? 'Ver pedido activo y contraer opciones' : 'Ver pedido activo y mostrar opciones'}
+                aria-label={showPreorderIndicators ? 'Contraer opciones y ver pedido activo' : 'Mostrar opciones y ver pedido activo'}
+                className="relative w-7 h-7 min-h-0 min-w-0 p-0 shrink-0 rounded-full inline-flex items-center justify-center text-xs leading-none transition-all cursor-pointer bg-blue-50 border border-blue-200 text-blue-600 hover:bg-blue-100 hover:ring-2 hover:ring-blue-300"
               >
                 <i className="bi bi-receipt"></i>
+                <i className={`bi ${showPreorderIndicators ? 'bi-chevron-right' : 'bi-chevron-left'} absolute -right-1 -top-1 w-3 h-3 rounded-full bg-white border border-blue-200 text-[7px] leading-[11px] text-blue-500`}></i>
               </button>
             )}
           </div>

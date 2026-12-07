@@ -115,6 +115,8 @@ interface WhatsAppPendingModalProps {
   asPage?: boolean
   embedded?: boolean
   showActiveTab?: boolean
+  showCloseButton?: boolean
+  headerAction?: React.ReactNode
   businessId?: string
   conversations: PendingWhatsAppConversation[]
   excludedContacts?: ExcludedWhatsAppContact[]
@@ -191,21 +193,23 @@ function formatWhatsAppTime(timestampMillis?: number | null): string {
   const d = new Date(timestampMillis)
   if (Number.isNaN(d.getTime())) return ''
   const now = new Date()
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
-  const startOfTarget = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
-  const diffDays = Math.round((startOfToday - startOfTarget) / (24 * 60 * 60 * 1000))
-  if (diffDays <= 0) {
+  const isToday =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
+  if (isToday) {
     let hours = d.getHours()
     const minutes = String(d.getMinutes()).padStart(2, '0')
     const period = hours >= 12 ? 'pm' : 'am'
     hours = hours % 12 || 12
     return `${hours}:${minutes} ${period}`
   }
-  if (diffDays === 1) return 'Ayer'
-  if (diffDays < 7) {
-    const days = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado']
-    return days[d.getDay()]
-  }
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)
+  if (
+    d.getFullYear() === yesterday.getFullYear() &&
+    d.getMonth() === yesterday.getMonth() &&
+    d.getDate() === yesterday.getDate()
+  ) return 'Ayer'
   const dd = String(d.getDate()).padStart(2, '0')
   const mm = String(d.getMonth() + 1).padStart(2, '0')
   const yy = String(d.getFullYear()).slice(-2)
@@ -236,6 +240,8 @@ export default function WhatsAppPendingModal({
   isOpen,
   embedded = false,
   showActiveTab = false,
+  showCloseButton = true,
+  headerAction,
   businessId,
   conversations,
   excludedContacts = [],
@@ -465,15 +471,16 @@ export default function WhatsAppPendingModal({
       <div className="bg-white border-b border-slate-200 px-3 sm:px-6 py-2.5 shrink-0">
         <div className={`${embedded ? 'w-full' : 'max-w-3xl mx-auto'} flex items-center justify-between gap-2`}>
           <div className="flex items-center gap-2.5 min-w-0">
-            {!embedded && (
+            {showCloseButton && (
               <button
                 type="button"
                 style={{ minHeight: 0 }}
                 onClick={onClose}
                 className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-bold text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors shrink-0 cursor-pointer"
-                title="Volver"
+                title={embedded ? 'Cerrar historial de mensajes' : 'Volver'}
+                aria-label={embedded ? 'Cerrar historial de mensajes' : 'Volver'}
               >
-                <i className="bi bi-arrow-left text-base"></i>
+                <i className={`bi ${embedded ? 'bi-x-lg' : 'bi-arrow-left'} text-base`}></i>
               </button>
             )}
             <i className={`bi ${showActiveTab ? 'bi-chat-dots' : 'bi-clock-history'} text-slate-700 text-base shrink-0`}></i>
@@ -487,47 +494,26 @@ export default function WhatsAppPendingModal({
             )}
           </div>
 
-          <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl shrink-0">
-            {showActiveTab && (
-              <button
-                type="button"
-                style={{ minHeight: 0 }}
-                onClick={() => setActiveSection('active')}
-                className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
-                  activeSection === 'active'
-                    ? 'bg-white text-slate-900 shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
+          <div className="flex items-center gap-1.5 shrink-0">
+            <div className="relative">
+              <select
+                aria-label="Filtrar conversaciones"
+                value={activeSection}
+                onChange={(event) => {
+                  const section = event.target.value
+                  if (section === 'active' || section === 'archived' || section === 'excluded') {
+                    setActiveSection(section)
+                  }
+                }}
+                className="h-9 appearance-none cursor-pointer rounded-xl border border-slate-200 bg-white pl-3 pr-8 text-xs font-bold text-slate-700 outline-none transition-colors hover:bg-slate-50 focus:border-slate-300 focus:ring-2 focus:ring-slate-200"
               >
-                Activos
-              </button>
-            )}
-            <button
-              type="button"
-              style={{ minHeight: 0 }}
-              onClick={() => setActiveSection('archived')}
-              className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
-                activeSection === 'archived'
-                  ? 'bg-white text-slate-900 shadow-2xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Archivados
-            </button>
-            {showActiveTab && (
-              <button
-                type="button"
-                style={{ minHeight: 0 }}
-                onClick={() => setActiveSection('excluded')}
-                className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
-                  activeSection === 'excluded'
-                    ? 'bg-white text-slate-900 shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Excluidos
-              </button>
-            )}
+                {showActiveTab && <option value="active">Activos</option>}
+                <option value="archived">Archivados</option>
+                {showActiveTab && <option value="excluded">Excluidos</option>}
+              </select>
+              <i className="bi bi-chevron-down pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[10px] text-slate-500"></i>
+            </div>
+            {headerAction}
           </div>
         </div>
       </div>
@@ -715,9 +701,7 @@ export default function WhatsAppPendingModal({
                 const previewMessages = getPreviewMessages(conv)
                 const activeOrder = findOrderForConv(conv)
                 const isOrderExpanded = Boolean(expandedOrderDocIds[docKey])
-                const timeLabel = formatWhatsAppTime(
-                  conv.closedAtMillis || conv.resolvedAtMillis || conv.timestampMillis
-                )
+                const timeLabel = formatWhatsAppTime(conv.timestampMillis)
                 const isMenuOpen = openMenuDocId === docKey
 
                 return (

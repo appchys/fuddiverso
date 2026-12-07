@@ -127,6 +127,9 @@ function AdminLayoutContent({
   const [isMoreMenuOpen, setIsMoreMenuOpen] = useState(false)
   const [adminWaStatus, setAdminWaStatus] = useState<BaileysStatus>('disconnected')
   const [adminWaPhone, setAdminWaPhone] = useState<string | null>(null)
+  const isCoverageZonesPage = pathname === '/admin/coverage-zones'
+  const isMessagesPage = pathname === '/admin/messages' && searchParams?.get('tab') !== 'iris'
+  const isFullHeightPage = isCoverageZonesPage || isMessagesPage
 
   useEffect(() => {
     if (!isAuthenticated) return
@@ -306,7 +309,7 @@ function AdminLayoutContent({
   }
 
   return (
-    <div className="min-h-screen bg-gray-50 flex flex-col md:flex-row">
+    <div className={`${isFullHeightPage ? 'h-[100dvh] overflow-hidden' : 'min-h-screen md:h-screen md:overflow-hidden'} bg-gray-50 flex flex-col md:flex-row`}>
       {/* Barra Superior Móvil */}
       <header className="md:hidden bg-white/95 backdrop-blur-md border-b border-gray-200/80 px-4 py-3 flex items-center justify-between sticky top-0 z-40 shadow-sm">
         <div className="flex items-center gap-2.5">
@@ -365,7 +368,7 @@ function AdminLayoutContent({
       {/* Sidebar de Escritorio */}
       <aside className={`
         fixed inset-y-0 left-0 z-[70] w-72 bg-[#1A1A1A] text-white shadow-2xl transition-transform duration-300 ease-in-out transform
-        md:relative md:translate-x-0 md:shrink-0
+        md:relative md:translate-x-0 md:shrink-0 md:h-screen
         ${isSidebarOpen ? 'translate-x-0' : '-translate-x-full'}
       `}>
         <div className="h-full flex flex-col p-6">
@@ -389,7 +392,7 @@ function AdminLayoutContent({
           </div>
 
           {/* Navigation */}
-          <nav className="flex-1 space-y-1.5 overflow-y-auto pr-1 mt-2">
+          <nav className="flex-1 min-h-0 space-y-1.5 overflow-y-auto scrollbar-hide pr-1 mt-2">
             {navLinks.map((link) => {
               const currentPath = pathname ?? ''
               const currentTab = searchParams?.get('tab')
@@ -456,8 +459,8 @@ function AdminLayoutContent({
       </aside>
 
       {/* Main Content */}
-      <main className="flex-1 min-w-0 overflow-y-auto bg-gray-50 pb-28 md:pb-8">
-        <div className="max-w-7xl mx-auto p-3.5 md:p-8">
+      <main className={`flex-1 min-w-0 ${isCoverageZonesPage ? 'min-h-0 overflow-hidden bg-gray-900 pb-28 md:pb-0' : isMessagesPage ? 'min-h-0 overflow-hidden bg-gray-50 pb-20 md:pb-0' : 'overflow-y-auto bg-gray-50 pb-28 md:pb-8'}`}>
+        <div className={isCoverageZonesPage ? 'w-full h-full' : isMessagesPage ? 'w-full h-full min-h-0 p-3 md:p-5' : 'max-w-7xl mx-auto p-3.5 md:p-8'}>
           {children}
         </div>
       </main>

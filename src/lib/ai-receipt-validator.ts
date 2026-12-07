@@ -13,6 +13,13 @@ const IMAGE_CATEGORY_LABELS: Record<ChatImageCategory, string> = {
 
 const MAX_RECEIPT_IMAGE_BYTES = 4 * 1024 * 1024
 
+export class ChatImageAnalysisError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ChatImageAnalysisError'
+  }
+}
+
 const FUDDI_OFFICIAL_ACCOUNTS = [
   {
     bankName: 'Banco Pichincha',
@@ -43,18 +50,30 @@ const FUDDI_OFFICIAL_ACCOUNTS = [
 async function downloadImageAsBase64(
   url: string
 ): Promise<{ mimeType: string; base64: string } | null> {
-  if (!/^https?:\/\//i.test(url)) return null
+  if (!/^https?:\/\//i.test(url)) {
+    console.warn('[AI Receipt Validator] URL de imagen inválida.')
+    return null
+  }
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), 10_000)
   try {
     const res = await fetch(url, { signal: controller.signal, cache: 'no-store' })
-    if (!res.ok) return null
+    if (!res.ok) {
+      console.warn(`[AI Receipt Validator] No se pudo descargar la imagen (HTTP ${res.status}).`)
+      return null
+    }
     const rawMime = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase()
     const mimeType = rawMime.startsWith('image/') ? rawMime : 'image/jpeg'
     const len = Number(res.headers.get('content-length') || 0)
-    if (len > MAX_RECEIPT_IMAGE_BYTES) return null
+    if (len > MAX_RECEIPT_IMAGE_BYTES) {
+      console.warn(`[AI Receipt Validator] Imagen excede el límite de ${MAX_RECEIPT_IMAGE_BYTES} bytes.`)
+      return null
+    }
     const buf = await res.arrayBuffer()
-    if (buf.byteLength === 0 || buf.byteLength > MAX_RECEIPT_IMAGE_BYTES) return null
+    if (buf.byteLength === 0 || buf.byteLength > MAX_RECEIPT_IMAGE_BYTES) {
+      console.warn(`[AI Receipt Validator] Imagen vacía o excede el límite (${buf.byteLength} bytes).`)
+      return null
+    }
     return { mimeType, base64: Buffer.from(buf).toString('base64') }
   } catch (err) {
     console.warn('[AI Receipt Validator] Error descargando imagen:', err)
@@ -115,10 +134,21 @@ export async function analyzeChatImage(params: {
   excludeOrderId?: string
 }): Promise<AnalyzedChatImageResult | null> {
   const apiKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_AI_API_KEY || '').trim()
-  if (!apiKey || !params.imageUrl) return null
+  if (!apiKey) {
+    console.error('[AI Receipt Validator] Falta configurar GEMINI_API_KEY o GOOGLE_AI_API_KEY.')
+    throw new ChatImageAnalysisError(
+      'El análisis de imágenes no está configurado: falta la clave de Gemini.'
+    )
+  }
+  if (!params.imageUrl) return null
 
   const img = await downloadImageAsBase64(params.imageUrl)
-  if (!img) return null
+  if (!img) {
+    console.error('[AI Receipt Validator] Se omitió el análisis porque no se pudo descargar la imagen.')
+    throw new ChatImageAnalysisError(
+      'No se pudo descargar la imagen. Verifica que siga disponible y que pese menos de 4 MB.'
+    )
+  }
 
   const db = ensureAdminDb()
   let bizData: Record<string, any> = {}
@@ -232,6 +262,10 @@ export async function analyzeChatImage(params: {
 
       const data = await res.json().catch(() => ({}))
       if (!res.ok) {
+        const apiError = String(data?.error?.message || '').slice(0, 300)
+        console.warn(
+          `[AI Receipt Validator] Gemini ${model} respondió HTTP ${res.status}${apiError ? `: ${apiError}` : '.'}`
+        )
         if (res.status === 404 || res.status === 429 || res.status === 503) continue
         break
       }
@@ -240,7 +274,10 @@ export async function analyzeChatImage(params: {
         .map((p: any) => String(p?.text || ''))
         .join('')
         .trim()
-      if (!rawText) continue
+      if (!rawText) {
+        console.warn(`[AI Receipt Validator] Gemini ${model} devolvió una respuesta vacía.`)
+        continue
+      }
 
       const cleanJson = rawText.replace(/^```json\s*/i, '').replace(/```$/i, '').trim()
       parsed = JSON.parse(cleanJson)
@@ -253,7 +290,14 @@ export async function analyzeChatImage(params: {
     }
   }
 
-  if (!parsed) return null
+  if (!parsed) {
+    console.error(
+      `[AI Receipt Validator] Ningún modelo Gemini produjo una clasificación válida (${candidateModels.join(', ')}).`
+    )
+    throw new ChatImageAnalysisError(
+      'Gemini no pudo clasificar la imagen. Revisa la clave, la cuota y los logs del servidor.'
+    )
+  }
 
   const rawCat = String(parsed.imageCategory || '').trim()
   const validCategories: ChatImageCategory[] = [

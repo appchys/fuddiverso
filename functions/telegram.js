@@ -2809,7 +2809,11 @@ async function sendBusinessTelegramNotification(businessData, orderData, orderId
     const appUrl = await getAppUrl();
     const cleanAppUrl = appUrl.endsWith('/') ? appUrl.slice(0, -1) : appUrl;
 
-    const businessName = businessData.name || await resolveBusinessName(orderData, 'Tienda');
+    const businessName = businessData.name || (
+        templateKey === 'admin_to_store'
+            ? 'Negocio'
+            : await resolveBusinessName(orderData, 'Tienda')
+    );
     const { text: telegramText } = await formatTelegramMessage({ ...orderData, id: orderId }, businessName, templateKey, businessData);
     const linkPreviewOptions = { is_disabled: true };
     const whatsappText = await buildWhatsAppClipboardTextForOrder(orderData, businessData);

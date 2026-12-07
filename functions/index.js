@@ -361,7 +361,7 @@ async function notifyBusinessTelegramOnOrderCreation(orderData, orderId) {
 
     console.log(`📨 [Telegram] Enviando notificación a tienda ${businessData.name || 'desconocida'}...`);
     // Enviar notificación de Telegram a la tienda
-    await telegramServices.sendBusinessTelegramNotification(businessData, orderData, orderId);
+    await telegramServices.sendBusinessTelegramNotification(businessData, orderData, orderId, 'admin_to_store');
   } catch (error) {
     console.error(`❌ Error enviando notificación de Telegram a la tienda para orden ${orderId}:`, error);
   }

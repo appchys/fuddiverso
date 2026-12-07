@@ -148,8 +148,10 @@ function AdminWhatsAppHubContent() {
   const [storeNamesByPhone, setStoreNamesByPhone] = useState<Map<string, string[]>>(new Map())
   const [activeChat, setActiveChat] = useState<ActiveChat | null>(null)
   const [showWaModal, setShowWaModal] = useState(false)
+  const [showSettingsMenu, setShowSettingsMenu] = useState(false)
   const [waStatus, setWaStatus] = useState<BaileysStatus>('disconnected')
   const [waPhone, setWaPhone] = useState<string | null>(null)
+  const settingsMenuRef = useRef<HTMLDivElement>(null)
   const revivedIdsRef = useRef<Set<string>>(new Set())
 
   // Sincronizar pestaña si cambia ?tab=... en la URL
@@ -159,8 +161,29 @@ function AdminWhatsAppHubContent() {
     else if (t === 'messages') setPanelTab('messages')
   }, [searchParams])
 
+  useEffect(() => {
+    if (!showSettingsMenu) return
+
+    const handlePointerDown = (event: MouseEvent) => {
+      if (!settingsMenuRef.current?.contains(event.target as Node)) {
+        setShowSettingsMenu(false)
+      }
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setShowSettingsMenu(false)
+    }
+
+    document.addEventListener('mousedown', handlePointerDown)
+    document.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown)
+      document.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [showSettingsMenu])
+
   const handleSelectTab = (next: PanelTab) => {
     setPanelTab(next)
+    setShowSettingsMenu(false)
     router.replace(next === 'iris' ? '/admin/messages?tab=iris' : '/admin/messages', { scroll: false })
   }
 
@@ -542,137 +565,132 @@ function AdminWhatsAppHubContent() {
   const waConnected = waStatus === 'connected'
   const waConnecting = waStatus === 'qr' || waStatus === 'connecting'
 
-  return (
-    <div className="space-y-4">
-      {/* Cabecera unificada: WA Admin + Tabs (Mensajes / Iris) */}
-      <div className="bg-white rounded-3xl border border-gray-200/80 shadow-xs p-3.5 sm:p-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3.5">
-        {/* Bloque de estado y gestión de WA Admin */}
-        <div className="flex items-center justify-between sm:justify-start gap-3 min-w-0">
-          <div className="flex items-center gap-3 min-w-0">
-            <div
-              className={`w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 border ${
+  const settingsControl = (
+    <div className="relative shrink-0" ref={settingsMenuRef}>
+      <button
+        type="button"
+        aria-label="Configuración"
+        aria-haspopup="true"
+        aria-expanded={showSettingsMenu}
+        aria-controls="admin-messages-settings"
+        title="Configuración"
+        onClick={() => setShowSettingsMenu((open) => !open)}
+        className={`w-10 h-10 rounded-xl border inline-flex items-center justify-center transition-colors cursor-pointer ${
+          showSettingsMenu
+            ? 'bg-slate-100 border-slate-300 text-slate-900'
+            : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50 hover:text-gray-900'
+        }`}
+      >
+        <i className="bi bi-gear-fill text-base"></i>
+      </button>
+
+      {showSettingsMenu && (
+        <div
+          id="admin-messages-settings"
+          className="absolute right-0 top-full z-50 mt-2 w-64 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xl"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              setShowSettingsMenu(false)
+              setShowWaModal(true)
+            }}
+            className="w-full flex items-center gap-3 rounded-xl px-3 py-2.5 text-left hover:bg-slate-50 transition-colors cursor-pointer"
+          >
+            <span
+              className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
                 waConnected
-                  ? 'bg-emerald-50 border-emerald-200 text-emerald-600'
-                  : waConnecting
-                    ? 'bg-amber-50 border-amber-200 text-amber-600'
-                    : 'bg-slate-100 border-slate-200 text-slate-500'
+                  ? 'bg-emerald-50 text-emerald-700'
+                  : 'bg-slate-100 text-slate-600'
               }`}
             >
-              <i className="bi bi-whatsapp text-xl"></i>
-            </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <h1 className="text-base sm:text-lg font-black text-gray-900 tracking-tight leading-tight truncate">
-                  WhatsApp Admin e Iris
-                </h1>
-                <span
-                  className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-bold border shrink-0 ${
-                    waConnected
-                      ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                      : waConnecting
-                        ? 'bg-amber-50 border-amber-200 text-amber-700'
-                        : 'bg-slate-100 border-slate-200 text-slate-600'
-                  }`}
-                >
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full ${
-                      waConnected
-                        ? 'bg-emerald-500'
-                        : waConnecting
-                          ? 'bg-amber-500 animate-pulse'
-                          : 'bg-slate-400'
-                    }`}
-                  />
-                  {waConnected ? 'Conectado' : waConnecting ? 'Conectando' : 'Desconectado'}
-                </span>
-              </div>
-              <p className="text-xs font-medium text-gray-500 truncate mt-0.5">
+              <i className={`bi ${waConnected ? 'bi-sliders' : 'bi-qr-code-scan'} text-base`}></i>
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-xs font-bold text-slate-800">
+                {waPhone || (waConnected ? 'WhatsApp Admin' : 'Sin número vinculado')}
+              </span>
+              <span
+                className={`block text-[10px] font-semibold ${
+                  waConnected
+                    ? 'text-emerald-700'
+                    : waConnecting
+                      ? 'text-amber-700'
+                      : 'text-slate-500'
+                }`}
+              >
                 {waConnected
-                  ? waPhone
-                    ? `Número vinculado: ${waPhone}`
-                    : 'Sesión activa para notificaciones y soporte'
-                  : 'Vincula el WhatsApp Administrador para recibir chats y activar Iris'}
-              </p>
-            </div>
-          </div>
+                  ? 'Conectado'
+                  : waConnecting
+                    ? waStatus === 'qr'
+                      ? 'Esperando escaneo'
+                      : 'Conectando'
+                    : 'Desconectado'}
+              </span>
+            </span>
+            <i className="bi bi-chevron-right text-[10px] text-slate-400"></i>
+          </button>
 
           <button
             type="button"
-            onClick={() => setShowWaModal(true)}
-            className={`px-3 py-2 rounded-xl text-xs font-bold border transition-all active:scale-95 shrink-0 inline-flex items-center gap-1.5 cursor-pointer ${
-              waConnected
-                ? 'bg-white hover:bg-gray-50 text-gray-700 border-gray-200'
-                : 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600 shadow-xs'
+            onClick={() => handleSelectTab('iris')}
+            className={`w-full flex items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors cursor-pointer ${
+              panelTab === 'iris' ? 'bg-violet-50' : 'hover:bg-slate-50'
             }`}
           >
-            <i className={`bi ${waConnected ? 'bi-sliders' : 'bi-qr-code-scan'} text-sm`}></i>
-            <span className="hidden sm:inline">{waConnected ? 'Gestionar WA' : 'Vincular WA'}</span>
+            <span className="w-9 h-9 rounded-xl bg-violet-50 text-violet-700 flex items-center justify-center shrink-0">
+              <i className="bi bi-stars text-base"></i>
+            </span>
+            <span className="text-xs font-bold text-slate-800">Iris (Agente IA)</span>
           </button>
-        </div>
 
-        {/* Selector de pestañas: Mensajes | Iris (Agente IA) */}
-        <div className="flex items-center bg-gray-100/90 p-1 rounded-2xl border border-gray-200/70 shrink-0">
+          <div className="my-1 border-t border-slate-100"></div>
+
           <button
             type="button"
             onClick={() => handleSelectTab('messages')}
-            className={`flex-1 lg:flex-initial px-4 py-2 rounded-xl text-xs font-bold transition-all inline-flex items-center justify-center gap-2 cursor-pointer ${
-              panelTab === 'messages'
-                ? 'bg-white text-gray-900 shadow-xs'
-                : 'text-gray-500 hover:text-gray-800'
+            className={`w-full flex items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors cursor-pointer ${
+              panelTab === 'messages' ? 'bg-emerald-50' : 'hover:bg-slate-50'
             }`}
           >
-            <i className={`bi bi-chat-dots-fill ${panelTab === 'messages' ? 'text-emerald-600' : ''}`}></i>
-            <span>Mensajes</span>
+            <span className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
+              <i className="bi bi-chat-dots-fill text-base"></i>
+            </span>
+            <span className="min-w-0 flex-1 text-xs font-bold text-slate-800">Mensajes</span>
             {pendingCount > 0 && (
               <span className="px-1.5 py-0.5 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-700 leading-none">
                 {pendingCount}
               </span>
             )}
           </button>
-
-          <button
-            type="button"
-            onClick={() => handleSelectTab('iris')}
-            className={`flex-1 lg:flex-initial px-4 py-2 rounded-xl text-xs font-bold transition-all inline-flex items-center justify-center gap-2 cursor-pointer ${
-              panelTab === 'iris'
-                ? 'bg-white text-gray-900 shadow-xs'
-                : 'text-gray-500 hover:text-gray-800'
-            }`}
-          >
-            <i className={`bi bi-stars ${panelTab === 'iris' ? 'text-violet-600' : ''}`}></i>
-            <span>Iris (Agente IA)</span>
-          </button>
         </div>
-      </div>
+      )}
+    </div>
+  )
 
+  return (
+    <div
+      className={
+        panelTab === 'messages'
+          ? 'h-full min-h-0 flex flex-col overflow-hidden'
+          : 'space-y-4'
+      }
+    >
       {/* Contenido de la pestaña activa */}
       {panelTab === 'messages' ? (
-        <div className="h-[calc(100dvh-14.5rem)] md:h-[calc(100dvh-10.5rem)] min-h-[520px] flex flex-col bg-white rounded-3xl border border-gray-200/80 shadow-xs overflow-hidden">
-          {activeChat && liveActiveConv ? (
-            <WhatsAppChatPreorderView
-              key={activeChat.docId}
-              embedded={true}
-              businessId={ADMIN_INBOX_ID}
-              conversation={liveActiveConv}
-              initialTab={activeChat.initialTab}
-              initialProfile={activeChat.resolvedProfile}
-              activeOrder={activeChat.activeOrder}
-              clientOrders={[]}
-              products={[]}
-              onBack={() => setActiveChat(null)}
-              onCreateOrder={() => {}}
-              onCloseConversation={(docId) => {
-                void handleClose(docId)
-                setActiveChat(null)
-              }}
-              onExcludeConversation={handleExclude}
-            />
-          ) : (
+        <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[minmax(300px,360px)_minmax(0,1fr)] bg-white rounded-2xl border border-gray-200/80 shadow-xs overflow-hidden">
+          <div
+            className={`min-h-0 min-w-0 flex-col lg:flex border-r border-gray-200 ${
+              activeChat ? 'hidden' : 'flex'
+            }`}
+          >
             <WhatsAppPendingModal
               isOpen={true}
               asPage={true}
               embedded={true}
               showActiveTab={true}
+              showCloseButton={false}
+              headerAction={settingsControl}
               businessId={ADMIN_INBOX_ID}
               conversations={enrichedConversations}
               excludedContacts={enrichedExcludedContacts}
@@ -687,10 +705,51 @@ function AdminWhatsAppHubContent() {
               onRemoveConversation={handleRemove}
               onClearAll={handleClearAll}
             />
-          )}
+          </div>
+
+          <div
+            className={`min-h-0 min-w-0 flex-col ${
+              activeChat ? 'flex' : 'hidden'
+            } lg:flex`}
+          >
+            {activeChat && liveActiveConv ? (
+              <WhatsAppChatPreorderView
+                key={activeChat.docId}
+                embedded={true}
+                flushEmbedded={true}
+                businessId={ADMIN_INBOX_ID}
+                conversation={liveActiveConv}
+                initialTab={activeChat.initialTab}
+                initialProfile={activeChat.resolvedProfile}
+                activeOrder={activeChat.activeOrder}
+                clientOrders={[]}
+                products={[]}
+                onBack={() => setActiveChat(null)}
+                onCreateOrder={() => {}}
+                onCloseConversation={(docId) => {
+                  void handleClose(docId)
+                  setActiveChat(null)
+                }}
+                onExcludeConversation={handleExclude}
+              />
+            ) : activeChat ? (
+              <div className="flex flex-1 items-center justify-center bg-slate-50">
+                <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-emerald-600"></div>
+              </div>
+            ) : (
+              <div className="hidden lg:flex flex-1 flex-col items-center justify-center bg-slate-50 text-center px-6">
+                <div className="w-16 h-16 rounded-2xl bg-white border border-slate-200 text-emerald-600 flex items-center justify-center shadow-sm">
+                  <i className="bi bi-chat-dots text-3xl"></i>
+                </div>
+                <p className="mt-4 text-sm font-bold text-slate-700">Selecciona una conversación</p>
+                <p className="mt-1 text-xs text-slate-500">Tus mensajes aparecerán aquí</p>
+              </div>
+            )}
+          </div>
         </div>
       ) : (
         <div className="pt-1">
+          <div className="mb-3 flex justify-end">{settingsControl}</div>
           <AdminAiAgentPanel embedded />
         </div>
       )}

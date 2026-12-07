@@ -410,6 +410,7 @@ export default function TodayOrdersPage() {
         initialTab?: PreorderTabKey
         resolvedProfile?: ResolvedWhatsAppClientProfile
         activeOrder?: any
+        openedFromEmbeddedHistory?: boolean
     } | null>(null)
 
     useEffect(() => {
@@ -2962,10 +2963,22 @@ export default function TodayOrdersPage() {
 
     const showChatEmbeddedInDesktop = Boolean(
         activeWhatsAppChatView &&
+        (
+            activeWhatsAppChatView.openedFromEmbeddedHistory ||
+            (
+                isDesktopLg &&
+                activeTab === 'orders' &&
+                ordersSubTab === 'today' &&
+                !liveCheckoutsFullScreenOpen
+            )
+        )
+    )
+    const showWhatsAppHistoryEmbeddedInDesktop = Boolean(
+        whatsappModalOpen &&
         isDesktopLg &&
         activeTab === 'orders' &&
         ordersSubTab === 'today' &&
-        !whatsappModalOpen &&
+        !activeWhatsAppChatView &&
         !liveCheckoutsFullScreenOpen
     )
 
@@ -3019,6 +3032,66 @@ export default function TodayOrdersPage() {
             />
         )
     }
+
+    const renderWhatsAppHistory = (embedded: boolean) => (
+        <WhatsAppPendingModal
+            isOpen={true}
+            asPage={!embedded}
+            embedded={embedded}
+            businessId={business?.id}
+            conversations={whatsappPendingConversations}
+            excludedContacts={whatsappExcludedContacts}
+            orders={[...todayOrders, ...orders, ...allUpcomingOrders, ...historicalOrders]}
+            onClose={() => setWhatsappModalOpen(false)}
+            onOpenChatView={(conv, initialTab, resolvedProfile, activeOrder) => {
+                setActiveWhatsAppChatView({
+                    docId: conv.docId || conv.id,
+                    conversation: conv,
+                    initialTab,
+                    resolvedProfile,
+                    activeOrder,
+                    openedFromEmbeddedHistory: embedded
+                })
+            }}
+            renderOrderCard={(order) => (
+                <WhatsAppOrderNoticeCard
+                    key={order.id}
+                    order={order}
+                    defaultExpanded={true}
+                    collapsible={false}
+                    onAssignDelivery={handleDeliveryStatusClick}
+                    onPrintOrder={handlePrint}
+                    onEditOrder={handleEditOrder}
+                />
+            )}
+            onSelectConversation={(conv) => {
+                setSelectedWhatsAppConversation(conv)
+                setSelectedWhatsAppDraft(null)
+                setSelectedOrderForEdit(null)
+                setManualSidebarMode('create')
+                setManualOrderSidebarOpen(true)
+            }}
+            onCompleteCheckout={(session) => handleOpenManualOrderFromCheckout(session)}
+            onCloseConversation={handleCloseWhatsAppConversation}
+            onExcludeConversation={handleExcludeWhatsAppConversation}
+            onUnexcludeContact={handleUnexcludeWhatsAppContact}
+            onReopenConversation={handleReopenWhatsAppConversation}
+            onRemoveConversation={handleRemoveWhatsAppConversation}
+            onClearAll={handleClearAllWhatsAppConversations}
+            onInspectOrder={(orderId, orderObj) => {
+                const found =
+                    orderObj ||
+                    orders.find((o) => o.id === orderId) ||
+                    todayOrders.find((o) => o.id === orderId) ||
+                    historicalOrders.find((o) => o.id === orderId)
+                if (found) {
+                    setSelectedOrderForEdit(found as Order)
+                    setManualSidebarMode('edit')
+                    setManualOrderSidebarOpen(true)
+                }
+            }}
+        />
+    )
 
     return (
         <div className="h-[100dvh] overflow-hidden bg-gray-100 flex flex-col">
@@ -3341,64 +3414,8 @@ export default function TodayOrdersPage() {
                     {/* Main Content Area: Conditional Rendering */}
                     {activeWhatsAppChatView && !showChatEmbeddedInDesktop ? (
                         renderActiveWhatsAppChat(false)
-                    ) : whatsappModalOpen ? (
-                        <WhatsAppPendingModal
-                            isOpen={true}
-                            asPage={true}
-                            businessId={business?.id}
-                            conversations={whatsappPendingConversations}
-                            excludedContacts={whatsappExcludedContacts}
-                            orders={[...todayOrders, ...orders, ...allUpcomingOrders, ...historicalOrders]}
-                            onClose={() => setWhatsappModalOpen(false)}
-                            onOpenChatView={(conv, initialTab, resolvedProfile, activeOrder) => {
-                                setActiveWhatsAppChatView({
-                                    docId: conv.docId || conv.id,
-                                    conversation: conv,
-                                    initialTab,
-                                    resolvedProfile,
-                                    activeOrder
-                                })
-                            }}
-                            renderOrderCard={(order) => (
-                                <WhatsAppOrderNoticeCard
-                                    key={order.id}
-                                    order={order}
-                                    defaultExpanded={true}
-                                    collapsible={false}
-                                    onAssignDelivery={handleDeliveryStatusClick}
-                                    onPrintOrder={handlePrint}
-                                    onEditOrder={handleEditOrder}
-                                />
-                            )}
-                            onSelectConversation={(conv) => {
-                                setSelectedWhatsAppConversation(conv)
-                                setSelectedWhatsAppDraft(null)
-                                setSelectedOrderForEdit(null)
-                                setManualSidebarMode('create')
-                                setManualOrderSidebarOpen(true)
-                            }}
-                            onCompleteCheckout={(session) => {
-                                handleOpenManualOrderFromCheckout(session)
-                            }}
-                            onCloseConversation={handleCloseWhatsAppConversation}
-                            onExcludeConversation={handleExcludeWhatsAppConversation}
-                            onUnexcludeContact={handleUnexcludeWhatsAppContact}
-                            onReopenConversation={handleReopenWhatsAppConversation}
-                            onRemoveConversation={handleRemoveWhatsAppConversation}
-                            onClearAll={handleClearAllWhatsAppConversations}
-                            onInspectOrder={(orderId, orderObj) => {
-                                const found =
-                                    orderObj ||
-                                    orders.find((o) => o.id === orderId) ||
-                                    todayOrders.find((o) => o.id === orderId) ||
-                                    historicalOrders.find((o) => o.id === orderId)
-                                if (found) {
-                                    setSelectedOrderForEdit(found as Order)
-                                    setManualSidebarMode('edit')
-                                    setManualOrderSidebarOpen(true)
-                                }
-                            }}
-                        />
+                    ) : whatsappModalOpen && !showWhatsAppHistoryEmbeddedInDesktop ? (
+                        renderWhatsAppHistory(false)
                     ) : liveCheckoutsFullScreenOpen && businessId ? (
                         <LiveCheckoutsPanel
                             fullScreen={true}
@@ -3736,12 +3753,37 @@ export default function TodayOrdersPage() {
                                                 {/* Columna Izquierda en PC: Vista de mensajes o chat embebido */}
                                                 {businessId && (
                                                     <div
-                                                        className="hidden lg:flex lg:flex-col lg:w-[380px] xl:w-[420px] lg:shrink-0 lg:sticky lg:top-16 lg:[&:empty]:hidden"
-                                                        style={{ height: 'calc(100dvh - 5.25rem)' }}
+                                                        className="hidden lg:block relative lg:w-[380px] xl:w-[420px] lg:shrink-0 lg:sticky lg:top-16 overflow-hidden"
+                                                        style={{ height: 'calc(100dvh - 6rem)' }}
                                                     >
-                                                        {showChatEmbeddedInDesktop ? (
-                                                            renderActiveWhatsAppChat(true)
-                                                        ) : (
+                                                        <div
+                                                            className={`absolute inset-0 transition-all duration-200 ease-out ${
+                                                                showChatEmbeddedInDesktop
+                                                                    ? 'opacity-100 translate-x-0 z-30 pointer-events-auto'
+                                                                    : 'opacity-0 translate-x-3 z-0 pointer-events-none'
+                                                            }`}
+                                                            aria-hidden={!showChatEmbeddedInDesktop}
+                                                        >
+                                                            {activeWhatsAppChatView && renderActiveWhatsAppChat(true)}
+                                                        </div>
+                                                        <div
+                                                            className={`absolute inset-0 transition-all duration-200 ease-out ${
+                                                                showWhatsAppHistoryEmbeddedInDesktop
+                                                                    ? 'opacity-100 translate-x-0 z-20 pointer-events-auto'
+                                                                    : 'opacity-0 translate-x-3 z-0 pointer-events-none'
+                                                            }`}
+                                                            aria-hidden={!showWhatsAppHistoryEmbeddedInDesktop}
+                                                        >
+                                                            {renderWhatsAppHistory(true)}
+                                                        </div>
+                                                        <div
+                                                            className={`absolute inset-0 transition-all duration-200 ease-out ${
+                                                                !showChatEmbeddedInDesktop && !showWhatsAppHistoryEmbeddedInDesktop
+                                                                    ? 'opacity-100 translate-x-0 z-10 pointer-events-auto'
+                                                                    : 'opacity-0 -translate-x-3 z-0 pointer-events-none'
+                                                            }`}
+                                                            aria-hidden={showChatEmbeddedInDesktop || showWhatsAppHistoryEmbeddedInDesktop}
+                                                        >
                                                             <LiveCheckoutsPanel
                                                             fullScreen={false}
                                                             businessId={businessId}
@@ -3787,7 +3829,7 @@ export default function TodayOrdersPage() {
                                                             onCloseWhatsAppConversation={handleCloseWhatsAppConversation}
                             onExcludeWhatsAppConversation={handleExcludeWhatsAppConversation}
                                                         />
-                                                        )}
+                                                        </div>
                                                     </div>
                                                 )}
 
@@ -3943,52 +3985,50 @@ export default function TodayOrdersPage() {
                                                         autoPrintOnConfirm={business?.notificationSettings?.autoPrintOnConfirm ?? true}
                                                         clientsWithNotes={clientsWithNotes}
                                                     />
+                                                    {previousActiveOrders.length > 0 && (
+                                                        <div className="border-t-2 border-dashed border-amber-200/80 pt-4">
+                                                            <CollapsibleSection
+                                                                title="Órdenes anteriores pendientes"
+                                                                count={previousActiveOrders.length}
+                                                                status="borrador"
+                                                                defaultExpanded={false}
+                                                            >
+                                                                <div className="mb-3 px-1">
+                                                                    <p className="text-xs text-amber-800 bg-amber-50/80 border border-amber-200 rounded-lg p-2.5 flex items-center gap-2">
+                                                                        <i className="bi bi-info-circle-fill text-amber-600 text-sm shrink-0"></i>
+                                                                        <span>Estos pedidos fueron creados o programados en días anteriores y continúan activos sin haberse marcado como entregados o cancelados.</span>
+                                                                    </p>
+                                                                </div>
+                                                                <div className="grid grid-cols-1 gap-4">
+                                                                    {previousActiveOrders.map(order => (
+                                                                        <OrderCard
+                                                                            key={order.id}
+                                                                            order={order}
+                                                                            availableDeliveries={availableDeliveries}
+                                                                            onStatusChange={handleStatusChange}
+                                                                            onDeliveryAssign={handleDeliveryAssignment}
+                                                                            onPaymentEdit={handlePaymentClick}
+                                                                            onWhatsAppDelivery={handleSendWhatsAppToDelivery}
+                                                                            onPrint={handlePrint}
+                                                                            onDeliveryStatusClick={handleDeliveryStatusClick}
+                                                                            onEdit={handleEditOrder}
+                                                                            onDelete={handleDeleteOrder}
+                                                                            onCustomerClick={handleCustomerClick}
+                                                                            onPreparationTimeChange={handleUpdatePreparationTime}
+                                                                            businessPhone={business?.phone}
+                                                                            canChangeDelivery={canChangeDelivery}
+                                                                            canDeleteOrders={canDeleteOrders}
+                                                                            deliveryTimeMinutes={currentDeliveryTime}
+                                                                            autoPrintOnConfirm={business?.notificationSettings?.autoPrintOnConfirm ?? true}
+                                                                            customerNote={clientsWithNotes[order.customer?.phone || '']}
+                                                                        />
+                                                                    ))}
+                                                                </div>
+                                                            </CollapsibleSection>
+                                                        </div>
+                                                    )}
                                                 </div>
                                             </div>
-
-                                            {/* Sección inferior para órdenes pendientes de días anteriores */}
-                                            {previousActiveOrders.length > 0 && (
-                                                <div className="mt-10 border-t-2 border-dashed border-amber-200/80 pt-6">
-                                                    <CollapsibleSection
-                                                        title="Órdenes anteriores pendientes"
-                                                        count={previousActiveOrders.length}
-                                                        status="borrador"
-                                                        defaultExpanded={false}
-                                                    >
-                                                        <div className="mb-3 px-1">
-                                                            <p className="text-xs text-amber-800 bg-amber-50/80 border border-amber-200 rounded-lg p-2.5 flex items-center gap-2">
-                                                                <i className="bi bi-info-circle-fill text-amber-600 text-sm shrink-0"></i>
-                                                                <span>Estos pedidos fueron creados o programados en días anteriores y continúan activos sin haberse marcado como entregados o cancelados.</span>
-                                                            </p>
-                                                        </div>
-                                                        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                                                            {previousActiveOrders.map(order => (
-                                                                <OrderCard
-                                                                    key={order.id}
-                                                                    order={order}
-                                                                    availableDeliveries={availableDeliveries}
-                                                                    onStatusChange={handleStatusChange}
-                                                                    onDeliveryAssign={handleDeliveryAssignment}
-                                                                    onPaymentEdit={handlePaymentClick}
-                                                                    onWhatsAppDelivery={handleSendWhatsAppToDelivery}
-                                                                    onPrint={handlePrint}
-                                                                    onDeliveryStatusClick={handleDeliveryStatusClick}
-                                                                    onEdit={handleEditOrder}
-                                                                    onDelete={handleDeleteOrder}
-                                                                    onCustomerClick={handleCustomerClick}
-                                                                    onPreparationTimeChange={handleUpdatePreparationTime}
-                                                                    businessPhone={business?.phone}
-                                                                    canChangeDelivery={canChangeDelivery}
-                                                                    canDeleteOrders={canDeleteOrders}
-                                                                    deliveryTimeMinutes={currentDeliveryTime}
-                                                                    autoPrintOnConfirm={business?.notificationSettings?.autoPrintOnConfirm ?? true}
-                                                                    customerNote={clientsWithNotes[order.customer?.phone || '']}
-                                                                />
-                                                            ))}
-                                                        </div>
-                                                    </CollapsibleSection>
-                                                </div>
-                                            )}
                                         </>
                                     )}
                                     </div>

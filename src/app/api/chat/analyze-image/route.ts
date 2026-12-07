@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { ensureAdminAuth, ensureAdminDb } from '@/lib/firebase-admin'
-import { processChatImageReceiptForBusiness } from '@/lib/ai-receipt-validator'
+import {
+  ChatImageAnalysisError,
+  processChatImageReceiptForBusiness,
+} from '@/lib/ai-receipt-validator'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -168,6 +171,9 @@ export async function POST(req: NextRequest) {
     })
   } catch (err: any) {
     console.error('[API /api/chat/analyze-image] Error:', err)
+    if (err instanceof ChatImageAnalysisError) {
+      return NextResponse.json({ error: err.message }, { status: 502 })
+    }
     return NextResponse.json(
       { error: err?.message || 'Error interno analizando la imagen' },
       { status: 500 }
