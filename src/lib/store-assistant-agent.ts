@@ -1246,7 +1246,10 @@ async function buildBusinessMetricsContext(
       const p = d.data() || {}
       const pName = String(p.name || '').trim()
       if (!pName) return null
-      const avail = p.isAvailable === false ? 'Agotado' : 'Disponible'
+      const avail =
+        p.isAvailable === false || p.isAvailable === 'false'
+          ? 'No disponible (oculto/agotado)'
+          : 'Visible/disponible'
       const priceNum = Number(p.price)
       const priceLabel = Number.isFinite(priceNum) && priceNum > 0 ? ` ${formatMoney(priceNum)}` : ''
       return `- [PROD:${d.id}] ${pName}${priceLabel} (${avail})`
@@ -1494,6 +1497,7 @@ interface ActionExecutionResult {
   action: StoreAssistantAction
   ok: boolean
   summary: string
+  assistantReply?: string
 }
 
 const VALID_ORDER_STATUSES = new Set([
@@ -1601,6 +1605,7 @@ async function executeStoreAssistantActions(
     isSuperAdmin?: boolean
     senderPhone: string
     senderName?: string
+    incomingText: string
   }
 ): Promise<ActionExecutionResult[]> {
   const db = ensureAdminDb()
@@ -1944,6 +1949,21 @@ async function executeStoreAssistantActions(
           results.push({ action, ok: false, summary: 'productId y isAvailable requeridos' })
           continue
         }
+        const productsSnap = await db
+          .collection('products')
+          .where('businessId', '==', businessId)
+          .get()
+        const requestedText = normalizeSearchText(meta.incomingText)
+        const mentionedNames = productsSnap.docs
+          .map((docSnap) => String(docSnap.data()?.name || '').trim())
+          .filter((name) => {
+            const normalizedName = normalizeSearchText(name)
+            return normalizedName && requestedText.includes(normalizedName)
+          })
+          .sort((a, b) => normalizeSearchText(b).length - normalizeSearchText(a).length)
+        const requestedName = mentionedNames[0] || String(action.productName || '').trim()
+        const normalizedRequestedName = normalizeSearchText(requestedName)
+
         let prodRef = db.collection('products').doc(productId)
         let prodSnap = await prodRef.get()
 
@@ -1951,10 +1971,6 @@ async function executeStoreAssistantActions(
           // El ID entregado por el modelo puede provenir de un catálogo legado
           // (campo `id`) o contener una pequeña transcripción errónea. Nunca
           // elegimos un producto por nombre si hay más de una coincidencia.
-          const productsSnap = await db
-            .collection('products')
-            .where('businessId', '==', businessId)
-            .get()
           const expectedName = normalizeSearchText(String(action.productName || ''))
           const matches = productsSnap.docs.filter((docSnap) => {
             const data = docSnap.data() || {}
@@ -1981,11 +1997,101 @@ async function executeStoreAssistantActions(
           prodSnap = matches[0]
         }
 
-        const prodData = prodSnap.data() || {}
+        let prodData = prodSnap.data() || {}
         if (String(prodData.businessId || '') !== businessId) {
           results.push({ action, ok: false, summary: 'El producto no pertenece a tu tienda' })
           continue
         }
+
+        const exactRequestedMatches = productsSnap.docs.filter(
+          (docSnap) =>
+            normalizeSearchText(String(docSnap.data()?.name || '')) === normalizedRequestedName
+        )
+        if (
+          exactRequestedMatches.length === 1 &&
+          exactRequestedMatches[0].id !== prodSnap.id
+        ) {
+          prodSnap = exactRequestedMatches[0]
+          prodRef = prodSnap.ref
+          prodData = prodSnap.data() || {}
+        }
+
+        const normalizedProductName = normalizeSearchText(String(prodData.name || ''))
+        const relatedProducts = productsSnap.docs.filter((docSnap) => {
+          const name = normalizeSearchText(String(docSnap.data()?.name || ''))
+          return (
+            name === normalizedRequestedName ||
+            name.startsWith(`${normalizedRequestedName} `)
+          )
+        })
+        const selectedProductMatchesRequest =
+          normalizedProductName === normalizedRequestedName
+        const selectedNameIsLessSpecific =
+          normalizedProductName &&
+          normalizedRequestedName.startsWith(`${normalizedProductName} `)
+        const hasUnmentionedSimilarProducts = relatedProducts.some((docSnap) => {
+          const name = normalizeSearchText(String(docSnap.data()?.name || ''))
+          return name !== normalizedRequestedName && !requestedText.includes(name)
+        })
+
+        if (
+          relatedProducts.length > 1 &&
+          ((!selectedProductMatchesRequest && selectedNameIsLessSpecific) ||
+            hasUnmentionedSimilarProducts)
+        ) {
+          const choices = relatedProducts
+            .slice(0, 6)
+            .map((docSnap) => {
+              const data = docSnap.data() || {}
+              const isAvailable = data.isAvailable !== false && data.isAvailable !== 'false'
+              return `• ${String(data.name || '').trim()} (${isAvailable ? 'visible' : 'ya oculto/no disponible'})`
+            })
+          const clarification =
+            `Encontré varios productos con nombres similares:\n${choices.join('\n')}\n` +
+            '¿Cuál quieres ocultar o volver a mostrar? No hice ningún cambio todavía.'
+          results.push({
+            action,
+            ok: false,
+            summary: 'Se requiere aclarar cuál producto cambiar',
+            assistantReply: clarification,
+          })
+          continue
+        }
+
+        const isCurrentlyAvailable =
+          prodData.isAvailable !== false && prodData.isAvailable !== 'false'
+        if (isCurrentlyAvailable === action.isAvailable) {
+          const currentState = isCurrentlyAvailable ? 'visible/disponible' : 'oculto/no disponible'
+          const similarProduct = productsSnap.docs.find((docSnap) => {
+            if (docSnap.id === prodSnap.id) return false
+            const name = normalizeSearchText(String(docSnap.data()?.name || ''))
+            const isAvailable =
+              docSnap.data()?.isAvailable !== false && docSnap.data()?.isAvailable !== 'false'
+            return (
+              name.startsWith(`${normalizedProductName} `) &&
+              isAvailable !== action.isAvailable
+            )
+          })
+          const similarNote = similarProduct
+            ? ` "${String(similarProduct.data()?.name || '').trim()}" sí está ${
+                similarProduct.data()?.isAvailable === false ||
+                similarProduct.data()?.isAvailable === 'false'
+                  ? 'oculto/no disponible'
+                  : 'visible'
+              }. ¿Te referías a ese?`
+            : ''
+          const message =
+            `${String(prodData.name || productId).trim()} ya estaba ${currentState}.` +
+            `${similarNote || ' No hice ningún cambio.'}`
+          results.push({
+            action,
+            ok: true,
+            summary: `El producto ya estaba ${currentState}`,
+            assistantReply: message,
+          })
+          continue
+        }
+
         await prodRef.update({
           isAvailable: action.isAvailable,
           updatedAt: FieldValue.serverTimestamp(),
@@ -2457,6 +2563,7 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     '   {"type":"add_order_note","businessId":"ID_TIENDA","orderId":"ID_PEDIDO","note":"texto"}',
     '7. Marcar un producto como agotado o disponible (usa el ID de [PROD:ID] y copia también su nombre exacto como productName):',
     '   {"type":"set_product_availability","businessId":"ID_TIENDA","productId":"ID_PRODUCTO","productName":"Nombre exacto del producto","isAvailable":false}',
+    '   Si el usuario pide ocultar/mostrar un producto y hay varios nombres similares o un nombre es el inicio de otro (por ejemplo, "Salsa de queso" y "Salsa de queso Spezia"), pregunta cuál quiere antes de emitir la acción, salvo que haya especificado el nombre completo. Revisa el estado actual: nunca afirmes que lo cambiaste si ya estaba en ese estado.',
     '8. Marcar pedidos de un repartidor como liquidados:',
     '   {"type":"settle_driver_orders","businessId":"ID_TIENDA","orderIds":["ID1","ID2"]}',
     '9. Entrenar o corregir al agente de pedidos por WhatsApp (Iris) de una tienda — guarda una regla aprendida permanente:',
@@ -2573,6 +2680,7 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
       isSuperAdmin,
       senderPhone: params.senderPhone,
       senderName: params.senderName,
+      incomingText,
     })
     console.log(
       '[Store Assistant] Acciones ejecutadas:',
@@ -2580,7 +2688,16 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     )
     const failed = execResults.filter((r) => !r.ok)
     const succeeded = execResults.filter((r) => r.ok)
-    if (!finalReply) {
+    const explicitActionReplies = execResults
+      .map((r) => r.assistantReply)
+      .filter((reply): reply is string => Boolean(reply))
+    if (explicitActionReplies.length > 0) {
+      finalReply = explicitActionReplies.join('\n\n')
+      const otherSuccesses = succeeded.filter((r) => !r.assistantReply)
+      if (otherSuccesses.length > 0) {
+        finalReply += `\n\n✅ ${otherSuccesses.map((r) => r.summary).join('. ')}.`
+      }
+    } else if (!finalReply) {
       finalReply =
         succeeded.length > 0
           ? `✅ Listo: ${succeeded.map((r) => r.summary).join('. ')}.`
