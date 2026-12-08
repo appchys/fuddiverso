@@ -98,31 +98,13 @@ function BusinessStructuredData({ business }: { business: Business }) {
       "@context": "https://schema.org",
       "@type": "Restaurant",
       "name": business.name,
-      "description": business.description,
-      "image": business.image,
       "url": `https://fuddi.shop/${business.username}`,
-      "telephone": business.phone,
-      "email": business.email,
-      "address": {
-        "@type": "PostalAddress",
-        "streetAddress": business.pickupSettings?.references || '',
-        "addressCountry": "EC"
-      },
-      "servesCuisine": business.categories || [],
-      "priceRange": "$$",
-      "acceptsReservations": "False",
-      "hasDeliveryService": "True",
-      "hasOnlineOrdering": "True",
-      "paymentAccepted": ["Cash", "Credit Card", "Bank Transfer"],
       "currenciesAccepted": "USD",
-      "openingHours": business.schedule ? Object.entries(business.schedule).map(([day, hours]: [string, any]) =>
-        hours?.isOpen ? `${day.substring(0, 2).toUpperCase()} ${hours.open}-${hours.close}` : null
-      ).filter(Boolean) : [],
-      "aggregateRating": {
-        "@type": "AggregateRating",
-        "ratingValue": (business.ratingAverage || 5.0).toString(),
-        "reviewCount": (business.ratingCount || 10).toString()
-      },
+      ...(business.description ? { "description": business.description } : {}),
+      ...(business.image ? { "image": business.image } : {}),
+      ...(business.phone ? { "telephone": business.phone } : {}),
+      ...(business.categories?.length ? { "servesCuisine": business.categories } : {}),
+      "menu": `https://fuddi.shop/${business.username}`,
       "potentialAction": {
         "@type": "OrderAction",
         "target": {
@@ -132,15 +114,8 @@ function BusinessStructuredData({ business }: { business: Business }) {
             "http://schema.org/DesktopWebPlatform",
             "http://schema.org/MobileWebPlatform"
           ]
-        },
-        "deliveryMethod": [
-          "http://purl.org/goodrelations/v1#DeliveryModePickup",
-          "http://purl.org/goodrelations/v1#DeliveryModeDirectDownload"
-        ]
-      },
-      "sameAs": [
-        `https://fuddi.shop/${business.username}`
-      ]
+          }
+      }
     }
   }, [business])
 

@@ -1,2 +1,17 @@
 User-agent: *
 Allow: /
+Disallow: /admin/
+Disallow: /api/
+Disallow: /business/
+Disallow: /delivery/
+Disallow: /favorites/
+Disallow: /my-locations/
+Disallow: /my-orders/
+Disallow: /o/
+Disallow: /pedidos/
+Disallow: /profile/
+Disallow: /scan/
+Disallow: /tma/
+Disallow: /wa/
+
+Sitemap: https://fuddi.shop/sitemap.xml

@@ -82,9 +82,23 @@ const ProgressiveImage: React.FC<{
 
 export default function HomePage() {
   return (
-    <Suspense fallback={<HomePageLoading />}>
-      <HomePageContent />
-    </Suspense>
+    <>
+      <section className="border-b border-gray-100 bg-white">
+        <div className="mx-auto flex max-w-6xl flex-col items-start gap-4 px-4 py-8 sm:flex-row sm:items-center sm:justify-between sm:px-6">
+          <div>
+            <h1 className="text-2xl font-black tracking-tight text-gray-900 sm:text-3xl">
+              Encuentra qué comer y pide en restaurantes locales
+            </h1>
+            <p className="mt-2 max-w-2xl text-sm leading-6 text-gray-600 sm:text-base">
+              Explora menús, descubre platos y encuentra opciones de delivery o retiro en Fuddi.
+            </p>
+          </div>
+        </div>
+      </section>
+      <Suspense fallback={<HomePageLoading />}>
+        <HomePageContent />
+      </Suspense>
+    </>
   )
 }
 
