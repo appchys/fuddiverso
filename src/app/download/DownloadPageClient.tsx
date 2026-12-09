@@ -225,7 +225,29 @@ export default function DownloadPageClient() {
                         <span className="rounded-full bg-emerald-300/15 px-2.5 py-1 text-xs font-bold text-emerald-100 ring-1 ring-emerald-100/20">Disponible</span>
                       </div>
                       <p className="mt-1 text-xs text-red-100/80">Versión {release.versionCode}{updatedDate ? ` · Publicada el ${updatedDate}` : ''}</p>
-                      {release.releaseNotes && <p className="mt-3 border-t border-white/15 pt-3 text-sm leading-5 text-red-50">{release.releaseNotes}</p>}
+                      {release.releaseNotes && (() => {
+                        const items = release.releaseNotes
+                          .split(/\r?\n/)
+                          .map((line) => line.replace(/^\s*[-•*]\s*/, '').trim())
+                          .filter(Boolean)
+                        if (items.length > 1) {
+                          return (
+                            <ul className="mt-3 space-y-1.5 border-t border-white/15 pt-3 text-sm leading-5 text-red-50">
+                              {items.map((item, idx) => (
+                                <li key={idx} className="flex items-start gap-2">
+                                  <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-red-200/90" aria-hidden="true" />
+                                  <span>{item}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          )
+                        }
+                        return (
+                          <p className="mt-3 border-t border-white/15 pt-3 text-sm leading-5 text-red-50 whitespace-pre-line">
+                            {items[0] || release.releaseNotes}
+                          </p>
+                        )
+                      })()}
                     </>
                   ) : null}
                 </div>

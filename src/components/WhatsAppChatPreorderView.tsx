@@ -248,14 +248,26 @@ function cleanWhatsAppDisplayName(
   return formatEcuadorPhoneDisplay((fallbackPhone || '').trim()) || 'WhatsApp'
 }
 
+const PRESET_CHAT_LABELS = ['Delivery', 'Proveedor', 'Personal', 'VIP', 'Pendiente'] as const
+
+function getChatLabelBadgeClass(label: string): string {
+  const key = label.trim().toLowerCase()
+  if (key === 'delivery') return 'bg-sky-50 text-sky-700 border-sky-200'
+  if (key === 'proveedor') return 'bg-violet-50 text-violet-700 border-violet-200'
+  if (key === 'personal') return 'bg-slate-100 text-slate-700 border-slate-200'
+  if (key === 'vip') return 'bg-amber-50 text-amber-800 border-amber-200'
+  if (key === 'pendiente') return 'bg-rose-50 text-rose-700 border-rose-200'
+  return 'bg-indigo-50 text-indigo-700 border-indigo-200'
+}
+
 function formatWhatsAppBubbleTime(dateInput: Date | number | undefined | null): string {
   if (!dateInput) return ''
   const date = typeof dateInput === 'number' ? new Date(dateInput) : dateInput
   if (Number.isNaN(date.getTime())) return ''
   return date.toLocaleTimeString('es-EC', {
-    hour: 'numeric',
+    hour: '2-digit',
     minute: '2-digit',
-    hour12: true,
+    hour12: false,
   })
 }
 
@@ -876,6 +888,11 @@ export function WhatsAppChatPreorderView({
   const [dismissedPreviewUrl, setDismissedPreviewUrl] = useState<string | null>(null)
   const [previewImageModal, setPreviewImageModal] = useState<{ url: string; caption?: string } | null>(null)
   const [showHeaderMenu, setShowHeaderMenu] = useState<boolean>(false)
+  const [showHeaderLabelPicker, setShowHeaderLabelPicker] = useState<boolean>(false)
+  const [customHeaderLabelInput, setCustomHeaderLabelInput] = useState<string>('')
+  const [localLabels, setLocalLabels] = useState<string[]>(
+    Array.isArray(conversation.labels) ? conversation.labels : []
+  )
   const [showAttachMenu, setShowAttachMenu] = useState<boolean>(false)
   const [attachMenuView, setAttachMenuView] = useState<'main' | 'products'>('main')
   const [attachProductSearch, setAttachProductSearch] = useState<string>('')
@@ -1657,6 +1674,32 @@ export function WhatsAppChatPreorderView({
       setAiPausedInChat(false)
     } finally {
       setTogglingAiPause(false)
+    }
+  }
+
+  useEffect(() => {
+    setLocalLabels(Array.isArray(conversation.labels) ? conversation.labels : [])
+  }, [conversation.labels])
+
+  const allHeaderLabelChoices = Array.from(new Set([...PRESET_CHAT_LABELS, ...localLabels]))
+
+  const handleToggleHeaderLabel = async (rawLabel: string) => {
+    const clean = rawLabel.trim().slice(0, 40)
+    if (!clean) return
+    const exists = localLabels.some((l) => l.toLowerCase() === clean.toLowerCase())
+    const nextLabels = exists
+      ? localLabels.filter((l) => l.toLowerCase() !== clean.toLowerCase())
+      : [...localLabels, clean]
+    setLocalLabels(nextLabels)
+    if (businessId && conversation.docId) {
+      try {
+        await updateDoc(
+          doc(db, 'businesses', businessId, 'whatsappPending', conversation.docId),
+          { labels: nextLabels }
+        )
+      } catch (err) {
+        console.error('[WhatsAppChatPreorderView] Error guardando etiquetas del chat:', err)
+      }
     }
   }
 
@@ -3213,19 +3256,113 @@ export function WhatsAppChatPreorderView({
                   )}
                 </button>
               )}
-              {(cleanPhone || onCloseConversation || onExcludeConversation) && (
+              {(cleanPhone || onCloseConversation || onExcludeConversation || (businessId && conversation.docId) || (activeOrder && onInspectOrder)) && (
                 <div ref={headerMenuRef} className="relative">
                   <button
                     type="button"
                     style={{ minHeight: 0, minWidth: 0 }}
-                    onClick={() => setShowHeaderMenu((prev) => !prev)}
+                    onClick={() =>
+                      setShowHeaderMenu((prev) => {
+                        const next = !prev
+                        if (!next) setShowHeaderLabelPicker(false)
+                        return next
+                      })
+                    }
                     title="Más opciones"
                     className="w-7 h-7 min-h-0 min-w-0 p-0 shrink-0 rounded-full inline-flex items-center justify-center text-xs text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors cursor-pointer"
                   >
                     <i className="bi bi-three-dots-vertical"></i>
                   </button>
                   {showHeaderMenu && (
-                    <div className="absolute right-0 mt-1.5 w-44 bg-white border border-slate-200 rounded-xl shadow-lg py-1.5 px-1.5 z-40 animate-in fade-in zoom-in-95 duration-100 space-y-1">
+                    <div className="absolute right-0 mt-1.5 w-56 bg-white border border-slate-200 rounded-xl shadow-lg py-1.5 px-1.5 z-40 animate-in fade-in zoom-in-95 duration-100 space-y-1">
+                      {businessId && conversation.docId && (
+                        <div>
+                          <button
+                            type="button"
+                            style={{ minHeight: 0 }}
+                            onClick={() => setShowHeaderLabelPicker((prev) => !prev)}
+                            className="w-full h-8 px-2.5 bg-white hover:bg-slate-100 text-slate-700 text-xs font-bold rounded-lg transition-colors flex items-center justify-between gap-2 cursor-pointer"
+                          >
+                            <span className="inline-flex items-center gap-2">
+                              <i className="bi bi-tag text-sm text-slate-500"></i>
+                              <span>Añadir etiqueta</span>
+                            </span>
+                            <i className={`bi bi-chevron-${showHeaderLabelPicker ? 'up' : 'down'} text-[10px] text-slate-400`}></i>
+                          </button>
+                          {showHeaderLabelPicker && (
+                            <div className="mt-1 pt-1.5 pb-1 border-y border-slate-100 space-y-1.5 px-1">
+                              <div className="flex flex-wrap gap-1">
+                                {allHeaderLabelChoices.map((lbl) => {
+                                  const active = localLabels.some(
+                                    (x) => x.toLowerCase() === lbl.toLowerCase()
+                                  )
+                                  return (
+                                    <button
+                                      key={lbl}
+                                      type="button"
+                                      style={{ minHeight: 0 }}
+                                      onClick={() => void handleToggleHeaderLabel(lbl)}
+                                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold transition-all cursor-pointer ${
+                                        active
+                                          ? `${getChatLabelBadgeClass(lbl)} ring-1 ring-offset-0 ring-current/30`
+                                          : 'bg-white text-slate-500 border-slate-200 hover:bg-slate-50'
+                                      }`}
+                                    >
+                                      {active && <i className="bi bi-check2 text-[10px]"></i>}
+                                      <span>{lbl}</span>
+                                    </button>
+                                  )
+                                })}
+                              </div>
+                              <div className="flex items-center gap-1">
+                                <input
+                                  type="text"
+                                  value={customHeaderLabelInput}
+                                  onChange={(e) => setCustomHeaderLabelInput(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter' && customHeaderLabelInput.trim()) {
+                                      e.preventDefault()
+                                      void handleToggleHeaderLabel(customHeaderLabelInput)
+                                      setCustomHeaderLabelInput('')
+                                    }
+                                  }}
+                                  placeholder="Nueva etiqueta..."
+                                  className="flex-1 min-w-0 h-7 px-2 text-[11px] text-slate-800 bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:ring-1 focus:ring-blue-400"
+                                />
+                                <button
+                                  type="button"
+                                  style={{ minHeight: 0, minWidth: 0 }}
+                                  disabled={!customHeaderLabelInput.trim()}
+                                  onClick={() => {
+                                    if (!customHeaderLabelInput.trim()) return
+                                    void handleToggleHeaderLabel(customHeaderLabelInput)
+                                    setCustomHeaderLabelInput('')
+                                  }}
+                                  className="w-7 h-7 shrink-0 rounded-md bg-slate-800 hover:bg-slate-900 disabled:opacity-40 text-white inline-flex items-center justify-center cursor-pointer"
+                                  title="Agregar etiqueta"
+                                >
+                                  <i className="bi bi-plus text-sm"></i>
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      {activeOrder && onInspectOrder && (
+                        <button
+                          type="button"
+                          style={{ minHeight: 0 }}
+                          onClick={() => {
+                            setShowHeaderMenu(false)
+                            setShowHeaderLabelPicker(false)
+                            onInspectOrder(activeOrder)
+                          }}
+                          className="w-full h-8 px-2.5 bg-white hover:bg-slate-100 text-slate-700 text-xs font-bold rounded-lg transition-colors inline-flex items-center gap-2 cursor-pointer"
+                        >
+                          <i className="bi bi-pencil-square text-sm text-slate-500"></i>
+                          Editar pedido
+                        </button>
+                      )}
                       {cleanPhone && (
                         <a
                           href={`https://wa.me/${cleanPhone}`}
@@ -3265,7 +3402,7 @@ export function WhatsAppChatPreorderView({
                           className="w-full h-8 px-2.5 bg-white hover:bg-slate-100 text-slate-700 text-xs font-bold rounded-lg transition-colors inline-flex items-center gap-2 cursor-pointer"
                         >
                           <i className="bi bi-archive text-sm"></i>
-                          Archivar
+                          Archivar conversación
                         </button>
                       )}
                       {onExcludeConversation && (

@@ -1289,8 +1289,6 @@ function getTodayDateString(): string {
     return `${yyyy}-${mm}-${dd}`;
 }
 
-const PRESET_CHAT_LABELS = ['Delivery', 'Proveedor', 'Personal', 'VIP', 'Pendiente'] as const;
-
 function getChatLabelBadgeClass(label: string): string {
     const key = label.trim().toLowerCase();
     if (key === 'delivery') return 'bg-sky-50 text-sky-700 border-sky-200';
@@ -1340,15 +1338,11 @@ function WhatsAppConversationCard({
     renderOrderCard?: (order: any) => React.ReactNode;
 }) {
     const [isExpanded, setIsExpanded] = useState(false);
-    const [showCardMenu, setShowCardMenu] = useState(false);
-    const [showLabelPicker, setShowLabelPicker] = useState(false);
-    const [customLabelInput, setCustomLabelInput] = useState('');
     const [localLabels, setLocalLabels] = useState<string[]>(
         Array.isArray(conversation.labels) ? conversation.labels : []
     );
     const [localAiPaused, setLocalAiPaused] = useState<boolean>(Boolean(conversation.aiPaused));
     const [togglingAiPause, setTogglingAiPause] = useState(false);
-    const cardMenuRef = useRef<HTMLDivElement | null>(null);
 
     useEffect(() => {
         setLocalLabels(Array.isArray(conversation.labels) ? conversation.labels : []);
@@ -1374,38 +1368,6 @@ function WhatsAppConversationCard({
             setLocalAiPaused(!nextPaused);
         } finally {
             setTogglingAiPause(false);
-        }
-    };
-
-    useEffect(() => {
-        if (!showCardMenu) return;
-        const handleOutside = (e: MouseEvent) => {
-            if (cardMenuRef.current && !cardMenuRef.current.contains(e.target as Node)) {
-                setShowCardMenu(false);
-                setShowLabelPicker(false);
-            }
-        };
-        document.addEventListener('mousedown', handleOutside);
-        return () => document.removeEventListener('mousedown', handleOutside);
-    }, [showCardMenu]);
-
-    const handleToggleLabel = async (rawLabel: string) => {
-        const clean = rawLabel.trim().slice(0, 40);
-        if (!clean) return;
-        const exists = localLabels.some((l) => l.toLowerCase() === clean.toLowerCase());
-        const nextLabels = exists
-            ? localLabels.filter((l) => l.toLowerCase() !== clean.toLowerCase())
-            : [...localLabels, clean];
-        setLocalLabels(nextLabels);
-        if (businessId && conversation.docId) {
-            try {
-                await updateDoc(
-                    doc(db, 'businesses', businessId, 'whatsappPending', conversation.docId),
-                    { labels: nextLabels }
-                );
-            } catch (err) {
-                console.error('[LiveCheckoutsPanel] Error guardando etiquetas del chat:', err);
-            }
         }
     };
     const [isOrderExpanded, setIsOrderExpanded] = useState(false);
@@ -1751,8 +1713,6 @@ function WhatsAppConversationCard({
     const ringStrokeDashoffset = ringCircumference * (1 - progressRatio);
     const completedStepsTooltip = `Crear pedido (${completedStepsCount}/4 pasos completados)`;
 
-    const allLabelChoices = Array.from(new Set([...PRESET_CHAT_LABELS, ...localLabels]));
-
     const labelBadgesNode =
         localLabels.length > 0 ? (
             <>
@@ -1796,143 +1756,6 @@ function WhatsAppConversationCard({
             )}
         </button>
     ) : null;
-
-    const renderThreeDotsMenu = (isYellowCard = false) => (
-        <div
-            ref={showCardMenu ? cardMenuRef : undefined}
-            className="relative shrink-0"
-            onClick={(e) => e.stopPropagation()}
-        >
-            <button
-                type="button"
-                style={{ minHeight: 0, minWidth: 0 }}
-                onClick={(e) => {
-                    e.stopPropagation();
-                    setShowCardMenu((prev) => {
-                        const next = !prev;
-                        if (!next) setShowLabelPicker(false);
-                        return next;
-                    });
-                }}
-                title="Opciones del chat"
-                aria-label="Opciones del chat"
-                className={`w-6 h-6 min-h-0 min-w-0 p-0 inline-flex items-center justify-center rounded-full bg-transparent transition-colors cursor-pointer ${
-                    isYellowCard
-                        ? 'text-amber-900/70 hover:text-amber-950 hover:bg-amber-200/60'
-                        : 'text-gray-400 hover:text-gray-700 hover:bg-gray-100'
-                }`}
-            >
-                <i className="bi bi-three-dots-vertical text-xs"></i>
-            </button>
-
-            {showCardMenu && (
-                <div className="absolute right-0 top-7 z-30 w-52 rounded-xl bg-white border border-slate-200 shadow-lg p-1.5 text-left">
-                    <button
-                        type="button"
-                        style={{ minHeight: 0 }}
-                        onClick={() => setShowLabelPicker((prev) => !prev)}
-                        className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                    >
-                        <span className="inline-flex items-center gap-2">
-                            <i className="bi bi-tag text-slate-500"></i>
-                            <span>Añadir etiqueta</span>
-                        </span>
-                        <i className={`bi bi-chevron-${showLabelPicker ? 'up' : 'down'} text-[10px] text-slate-400`}></i>
-                    </button>
-
-                    {showLabelPicker && (
-                        <div className="mt-1 pt-1.5 border-t border-slate-100 space-y-1.5 px-1">
-                            <div className="flex flex-wrap gap-1">
-                                {allLabelChoices.map((lbl) => {
-                                    const active = localLabels.some(
-                                        (x) => x.toLowerCase() === lbl.toLowerCase()
-                                    );
-                                    return (
-                                        <button
-                                            key={lbl}
-                                            type="button"
-                                            style={{ minHeight: 0 }}
-                                            onClick={() => void handleToggleLabel(lbl)}
-                                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold transition-all cursor-pointer ${
-                                                active
-                                                    ? `${getChatLabelBadgeClass(lbl)} ring-1 ring-offset-0 ring-current/30`
-                                                    : 'bg-white text-slate-500 border-slate-200 hover:bg-slate-50'
-                                            }`}
-                                        >
-                                            {active && <i className="bi bi-check2 text-[10px]"></i>}
-                                            <span>{lbl}</span>
-                                        </button>
-                                    );
-                                })}
-                            </div>
-                            <div className="flex items-center gap-1">
-                                <input
-                                    type="text"
-                                    value={customLabelInput}
-                                    onChange={(e) => setCustomLabelInput(e.target.value)}
-                                    onKeyDown={(e) => {
-                                        if (e.key === 'Enter' && customLabelInput.trim()) {
-                                            e.preventDefault();
-                                            void handleToggleLabel(customLabelInput);
-                                            setCustomLabelInput('');
-                                        }
-                                    }}
-                                    placeholder="Nueva etiqueta..."
-                                    className="flex-1 min-w-0 h-7 px-2 text-[11px] text-slate-800 bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:ring-1 focus:ring-blue-400"
-                                />
-                                <button
-                                    type="button"
-                                    style={{ minHeight: 0, minWidth: 0 }}
-                                    disabled={!customLabelInput.trim()}
-                                    onClick={() => {
-                                        if (!customLabelInput.trim()) return;
-                                        void handleToggleLabel(customLabelInput);
-                                        setCustomLabelInput('');
-                                    }}
-                                    className="w-7 h-7 shrink-0 rounded-md bg-slate-800 hover:bg-slate-900 disabled:opacity-40 text-white inline-flex items-center justify-center cursor-pointer"
-                                    title="Agregar etiqueta"
-                                >
-                                    <i className="bi bi-plus text-sm"></i>
-                                </button>
-                            </div>
-                        </div>
-                    )}
-
-                    {activeOrder && onInspectOrder && (
-                        <button
-                            type="button"
-                            style={{ minHeight: 0 }}
-                            onClick={() => {
-                                setShowCardMenu(false);
-                                setShowLabelPicker(false);
-                                onInspectOrder(activeOrder);
-                            }}
-                            className="w-full mt-0.5 px-2.5 py-1.5 rounded-lg text-left hover:bg-slate-50 flex items-center gap-2 text-xs font-semibold text-slate-700 transition-colors cursor-pointer"
-                        >
-                            <i className="bi bi-pencil-square text-slate-500 text-xs"></i>
-                            <span>Editar pedido</span>
-                        </button>
-                    )}
-
-                    {onClose && (
-                        <button
-                            type="button"
-                            style={{ minHeight: 0 }}
-                            onClick={() => {
-                                setShowCardMenu(false);
-                                setShowLabelPicker(false);
-                                onClose(conversation.docId);
-                            }}
-                            className="w-full mt-0.5 px-2.5 py-1.5 rounded-lg text-left hover:bg-slate-50 flex items-center gap-2 text-xs font-semibold text-slate-700 transition-colors cursor-pointer"
-                        >
-                            <i className="bi bi-archive text-slate-500 text-xs"></i>
-                            <span>Archivar conversación</span>
-                        </button>
-                    )}
-                </div>
-            )}
-        </div>
-    );
 
     const effectiveCreatedOrder =
         activeOrder ||
@@ -2118,7 +1941,6 @@ function WhatsAppConversationCard({
                                 {formatWhatsAppTime(conversation.timestampMillis)}
                             </span>
                         )}
-                        {renderThreeDotsMenu(true)}
                     </div>
                 </div>
 
@@ -2291,7 +2113,6 @@ function WhatsAppConversationCard({
                                     )}
                                 </span>
                             )}
-                            {renderThreeDotsMenu(false)}
                         </div>
                     )}
                 </div>

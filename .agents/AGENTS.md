@@ -22,7 +22,7 @@ Para compilar y publicar una nueva versión OTA de la app Android:
    - Compila el APK optimizado (`:app:assembleRelease`) usando el JBR de Android Studio (`C:\Program Files\Android\Android Studio\jbr`).
    - Sube el APK a Firebase Storage (`fuddi-tienda-v<versionCode>.apk`), actualiza los metadatos OTA en Firestore (`appConfig/tienda_android`) y conserva solo las últimas 3 versiones en Storage.
    - Requiere sesión activa de Firebase CLI (`firebase login`).
-   - **Redacción de notas de versión**: La descripción que se pasa al script se muestra públicamente en la web (`/downloads`). Debe redactarse siempre en **lenguaje natural, claro y cercano para todo público**, explicando las novedades desde el beneficio para el dueño de la tienda y evitando términos técnicos (como OTA, Firestore, endpoints, Baileys, etc.).
+   - **Redacción de notas de versión**: La descripción que se pasa al script se muestra públicamente en la web (`/download`) y en el aviso de actualización de la app. Debe redactarse siempre en **lenguaje natural, claro y cercano para todo público** (evitando términos técnicos como OTA, Firestore, endpoints, Baileys, etc.) y **estructurada como lista de ítems** (un ítem por cada novedad o tema separado por `\n`, por ejemplo `"- Tema 1\n- Tema 2"`), nunca como un solo párrafo extenso.
 3. Si solo se necesita compilar/verificar con Gradle sin publicar, definir `$env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"` antes de ejecutar `.\gradlew.bat`.
 
 ## Reglas de Comunicación e Idioma

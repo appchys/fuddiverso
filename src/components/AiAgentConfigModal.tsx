@@ -249,13 +249,17 @@ export function AiAgentConfigModal({
 
   return (
     <div
-      className="fixed inset-0 z-[120] bg-slate-900/50 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-4"
+      className={`fixed inset-0 z-[120] bg-slate-900/50 backdrop-blur-[2px] flex items-center justify-center ${
+        modalTab === 'diary' ? 'p-0' : 'p-3 sm:p-4'
+      }`}
       onClick={onClose}
     >
       <div
-        className={`w-full ${
-          modalTab === 'diary' ? 'max-w-3xl' : 'max-w-xl'
-        } bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[90vh] transition-all`}
+        className={`w-full bg-white overflow-hidden flex flex-col transition-all ${
+          modalTab === 'diary'
+            ? 'h-full max-w-none max-h-none rounded-none border-0 shadow-none'
+            : 'max-w-xl max-h-[90vh] rounded-2xl shadow-2xl border border-slate-200'
+        }`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -314,8 +318,10 @@ export function AiAgentConfigModal({
 
         {/* Body */}
         {modalTab === 'diary' ? (
-          <div className="flex-1 overflow-y-auto p-4 sm:p-5">
-            <AiAgentDiaryPanel businessId={businessId} />
+          <div className="flex-1 overflow-y-auto p-4 sm:p-6 bg-slate-50/40">
+            <div className="max-w-6xl mx-auto w-full">
+              <AiAgentDiaryPanel businessId={businessId} />
+            </div>
           </div>
         ) : (
         <form onSubmit={handleSave} className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
