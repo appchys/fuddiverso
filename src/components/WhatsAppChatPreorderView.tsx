@@ -2586,24 +2586,47 @@ export function WhatsAppChatPreorderView({
       : {}),
   })
 
-  const handleCreateQuickOrder = async () => {
+  const handleCreateQuickOrder = () => {
     if (creatingQuickOrder || !businessId) return
     const draft = buildDraft()
     const rawItems = draft.items ?? []
     if (rawItems.length === 0) return
 
-    setCreatingQuickOrder(true)
+    // Capturar snapshots antes de limpiar la UI al instante
+    const capturedProfile = resolvedProfile
+    const capturedConversation = conversation
+    const capturedCleanPhone = cleanPhone
+
+    // Liberar y limpiar la interfaz inmediatamente sin congelar la pantalla
+    setDraftItems([])
+    setTimingType('')
+    setScheduledTime('')
+    setDeliveryType('')
+    setSelectedLocationId(null)
+    setCustomLocationInput('')
+    setCustomLocationReference('')
+    setOrderNotas('')
+    setRecipientType('')
+    setRecipientName('')
+    setRecipientPhone('')
+    setPaymentMethod('')
+    setPaymentStatus('')
+    setCashAmountInput('')
+    setTransferAmountInput('')
+    setActiveTab(null)
+
+    void (async () => {
     try {
       // 1. Resolver cliente registrado (nombre real + id + teléfono)
       const candidatePhone = (
-        resolvedProfile?.clientPhone ||
-        conversation.phone ||
-        conversation.rawPhone ||
-        cleanPhone ||
+        capturedProfile?.clientPhone ||
+        capturedConversation.phone ||
+        capturedConversation.rawPhone ||
+        capturedCleanPhone ||
         ''
       ).trim()
-      let customerId = extractClientIdString(resolvedProfile?.clientId) || extractClientIdString(conversation.fuddiClientId)
-      let customerName = (resolvedProfile?.clientName || conversation.fuddiClientName || '').trim()
+      let customerId = extractClientIdString(capturedProfile?.clientId) || extractClientIdString(capturedConversation.fuddiClientId)
+      let customerName = (capturedProfile?.clientName || capturedConversation.fuddiClientName || '').trim()
       let customerPhone = candidatePhone
       let customerTelegramChatId = ''
 
@@ -2615,17 +2638,19 @@ export function WhatsAppChatPreorderView({
             customerName = (found.nombres || '').trim() || customerName
             customerPhone = (found.celular || '').trim() || customerPhone
             customerTelegramChatId = ((found as any).telegramChatId || '').trim()
-            if (!resolvedProfile?.isRegistered) {
-              const foundLocations = await getClientLocations(found.id).catch(() => resolvedProfile?.locations || [])
-              setResolvedProfile({
-                clientId: found.id,
-                clientName: (found.nombres || '').trim() || undefined,
-                clientPhone: (found.celular || '').trim() || undefined,
-                clientEmail: (found.email || '').trim() || undefined,
-                clientNotes: (found.notas || '').trim() || undefined,
-                isRegistered: true,
-                locations: foundLocations,
-              })
+            if (!capturedProfile?.isRegistered && isMountedRef.current) {
+              const foundLocations = await getClientLocations(found.id).catch(() => capturedProfile?.locations || [])
+              if (isMountedRef.current) {
+                setResolvedProfile({
+                  clientId: found.id,
+                  clientName: (found.nombres || '').trim() || undefined,
+                  clientPhone: (found.celular || '').trim() || undefined,
+                  clientEmail: (found.email || '').trim() || undefined,
+                  clientNotes: (found.notas || '').trim() || undefined,
+                  isRegistered: true,
+                  locations: foundLocations,
+                })
+              }
             }
           }
         } catch (err) {
@@ -2823,17 +2848,19 @@ export function WhatsAppChatPreorderView({
                 sector,
                 createdBy: 'admin',
               }
-              setResolvedProfile((prev) =>
-                prev
-                  ? { ...prev, locations: [newLoc, ...(prev.locations || [])] }
-                  : {
-                      clientId: customerId || undefined,
-                      clientName: finalCustomerName,
-                      clientPhone: finalCustomerPhone,
-                      isRegistered: Boolean(customerId),
-                      locations: [newLoc],
-                    }
-              )
+              if (isMountedRef.current) {
+                setResolvedProfile((prev) =>
+                  prev
+                    ? { ...prev, locations: [newLoc, ...(prev.locations || [])] }
+                    : {
+                        clientId: customerId || undefined,
+                        clientName: finalCustomerName,
+                        clientPhone: finalCustomerPhone,
+                        isRegistered: Boolean(customerId),
+                        locations: [newLoc],
+                      }
+                )
+              }
             } catch (locErr) {
               console.warn('[WhatsAppChatPreorder] No se pudo guardar ubicación nueva del cliente:', locErr)
             }
@@ -3007,29 +3034,10 @@ export function WhatsAppChatPreorderView({
       }
 
       await createOrder(orderData)
-
-      // Limpiar estado de preorden tras crear el pedido
-      setDraftItems([])
-      setTimingType('')
-      setScheduledTime('')
-      setDeliveryType('')
-      setSelectedLocationId(null)
-      setCustomLocationInput('')
-      setCustomLocationReference('')
-      setOrderNotas('')
-      setRecipientType('')
-      setRecipientName('')
-      setRecipientPhone('')
-      setPaymentMethod('')
-      setPaymentStatus('')
-      setCashAmountInput('')
-      setTransferAmountInput('')
-      setActiveTab(null)
     } catch (err) {
       console.error('Error creando pedido rápido desde chat:', err)
-    } finally {
-      setCreatingQuickOrder(false)
     }
+    })()
   }
 
   const stepIndicators: Array<{
