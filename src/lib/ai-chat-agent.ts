@@ -3,6 +3,7 @@ import { ensureAdminDb } from '@/lib/firebase-admin'
 import { getEcuadorDate, isStoreOpen } from '@/lib/store-utils'
 import { checkVariantStockAvailability, evaluateProductStock } from '@/lib/stock-utils'
 import { normalizeBankName, resolveMatchingBankAccount } from '@/lib/bank-utils'
+import { validateCheckoutOrderReceipt } from '@/lib/ai-receipt-validator'
 import { recordAiAgentLog, type AiAgentLogSource } from '@/lib/ai-agent-logs'
 import type { IngredientStockSummary } from '@/lib/database'
 import type { Product, ProductVariant } from '@/types'
@@ -2140,18 +2141,70 @@ async function buildCustomerContext(params: {
             : `Delivery${o.delivery?.references ? ` (${String(o.delivery.references).slice(0, 60)})` : ''}`
 
         const totalVal = typeof o.total === 'number' ? `$${o.total.toFixed(2)}` : ''
+        const hasReceiptImage = Boolean(
+          typeof o.payment?.receiptImageUrl === 'string' && o.payment.receiptImageUrl.trim()
+        )
+        let effectivePaymentMethod = o.payment?.method
+        let effectivePaymentStatus = o.payment?.paymentStatus
+        let effectiveAiValidation = o.payment?.aiValidation
+
+        // Respaldo automático: si el pedido vino con comprobante adjunto (ej. desde checkout)
+        // y todavía no fue analizado por IA, Iris lo analiza y pre-valida en este momento.
+        if (
+          hasReceiptImage &&
+          effectivePaymentStatus !== 'paid' &&
+          !effectiveAiValidation?.validatedByAi
+        ) {
+          try {
+            const valRes = await validateCheckoutOrderReceipt({ orderId: docItem.id })
+            if (valRes.ok && valRes.validation) {
+              effectiveAiValidation = valRes.validation
+              if (valRes.paymentStatus) effectivePaymentStatus = valRes.paymentStatus
+              if (
+                valRes.validation.status !== 'rejected' &&
+                typeof valRes.validation.amount === 'number' &&
+                typeof o.total === 'number' &&
+                o.total > 0 &&
+                valRes.validation.amount + 0.05 < o.total
+              ) {
+                effectivePaymentMethod = 'mixed'
+              }
+            }
+          } catch (valErr) {
+            console.warn('[AI Agent] Error pre-validando comprobante de orden activa:', valErr)
+          }
+        }
+
         const paymentMethod =
-          o.payment?.method === 'transfer'
+          effectivePaymentMethod === 'transfer'
             ? 'Transferencia'
-            : o.payment?.method === 'mixed'
+            : effectivePaymentMethod === 'mixed'
             ? 'Pago mixto'
             : 'Efectivo'
         const paymentStatus =
-          o.payment?.paymentStatus === 'paid'
+          effectivePaymentStatus === 'paid'
             ? 'Pagado'
-            : o.payment?.paymentStatus === 'pre_validated'
-            ? 'Comprobante pre-validado'
+            : effectivePaymentStatus === 'pre_validated'
+            ? 'Comprobante pre-validado por IA'
+            : effectivePaymentStatus === 'validating'
+            ? 'Comprobante adjunto en validación'
+            : effectivePaymentStatus === 'rejected'
+            ? 'Comprobante con observaciones'
+            : hasReceiptImage
+            ? 'Comprobante adjunto (en revisión)'
             : 'Pendiente de pago'
+
+        const validationDetailParts: string[] = []
+        if (effectiveAiValidation?.summary) {
+          validationDetailParts.push(String(effectiveAiValidation.summary))
+        }
+        if (
+          effectivePaymentStatus === 'rejected' &&
+          Array.isArray(effectiveAiValidation?.reasons) &&
+          effectiveAiValidation.reasons.length > 0
+        ) {
+          validationDetailParts.push(`Obs: ${effectiveAiValidation.reasons.join('; ')}`)
+        }
 
         const orderParts = [
           `Pedido #${docItem.id.slice(-6).toUpperCase()}`,
@@ -2161,6 +2214,8 @@ async function buildCustomerContext(params: {
           itemsSummary ? `Productos: ${itemsSummary}` : '',
           totalVal ? `Total: ${totalVal}` : '',
           `Pago: ${paymentMethod} (${paymentStatus})`,
+          hasReceiptImage ? 'Comprobante adjunto: SÍ' : '',
+          validationDetailParts.length > 0 ? `Validación IA: ${validationDetailParts.join(' | ')}` : '',
         ].filter(Boolean)
 
         activeClientOrders.push(`- ${orderParts.join(' | ')}`)

@@ -32,16 +32,21 @@ const USER_SIDEBAR_PANEL_BASE_CLASS = 'absolute left-0 top-0 h-full w-full sm:w-
 const getUserSidebarPanelStateClass = (isOpen: boolean) =>
     isOpen ? 'translate-x-0 shadow-2xl' : '-translate-x-[calc(100%+3rem)] shadow-none'
 
-function getPaymentBadgeConfig(paymentStatus?: string) {
+function getPaymentBadgeConfig(paymentStatus?: string, hasReceipt?: boolean) {
     switch (paymentStatus) {
         case 'paid':
             return { label: 'Pagado', className: 'bg-emerald-50 text-emerald-700 border-emerald-200/80', icon: CheckCircle2 }
+        case 'pre_validated':
+            return { label: 'Pago pre-validado', className: 'bg-teal-50 text-teal-700 border-teal-200/80', icon: CheckCircle2 }
         case 'validating':
             return { label: 'Validando pago', className: 'bg-amber-50 text-amber-700 border-amber-200/80', icon: Clock }
         case 'rejected':
             return { label: 'Pago rechazado', className: 'bg-red-50 text-red-700 border-red-200/80', icon: XCircle }
         case 'pending':
         default:
+            if (hasReceipt) {
+                return { label: 'Validando pago', className: 'bg-amber-50 text-amber-700 border-amber-200/80', icon: Clock }
+            }
             return { label: 'Pago pendiente', className: 'bg-orange-50 text-orange-700 border-orange-200/80', icon: AlertCircle }
     }
 }
@@ -2619,7 +2624,7 @@ export default function UserSidebar({ isOpen, onClose, onLogin }: UserSidebarPro
                                                     ? order.items.map((i: any) => `${i.quantity || 1}x ${i.name || i.producto || 'Producto'}`).join(', ')
                                                     : 'Detalle del pedido no disponible'
 
-                                                const paymentBadge = getPaymentBadgeConfig(order.payment?.paymentStatus)
+                                                const paymentBadge = getPaymentBadgeConfig(order.payment?.paymentStatus, Boolean(order.payment?.receiptImageUrl))
                                                 const statusBadge = getOrderStatusBadgeConfig(order.status)
                                                 const PaymentIcon = paymentBadge.icon
                                                 const StatusIcon = statusBadge.icon

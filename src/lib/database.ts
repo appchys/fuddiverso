@@ -1925,6 +1925,22 @@ export async function createOrder(orderData: Omit<Order, 'id' | 'createdAt'>) {
           }).catch(() => {})
         }
       } catch (_pushErr) {}
+
+      // Disparar pre-validación automática por IA (Iris) si la orden trae comprobante adjunto sin validar
+      if (
+        standardizedOrder.payment?.receiptImageUrl &&
+        !standardizedOrder.payment?.aiValidation &&
+        standardizedOrder.payment?.paymentStatus !== 'paid'
+      ) {
+        try {
+          fetch('/api/order/validate-receipt', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ orderId: shortId }),
+            keepalive: true
+          }).catch(() => {})
+        } catch (_valErr) {}
+      }
     }
 
     // Registrar log persistente en debug_logs

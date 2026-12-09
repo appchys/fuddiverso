@@ -968,3 +968,252 @@ export async function processChatImageReceiptForBusiness(params: {
     chatContextNote: noteParts.join('\n'),
   }
 }
+
+export interface CheckoutOrderValidationResult {
+  ok: boolean
+  orderId: string
+  alreadyValidated?: boolean
+  paymentStatus?: 'pending' | 'validating' | 'pre_validated' | 'paid' | 'rejected'
+  classification?: ChatImageClassification
+  validation?: PaymentAiValidation
+  reason?: string
+}
+
+/**
+ * Analiza y pre-valida automáticamente el comprobante adjunto a una orden creada desde checkout
+ * (o cualquier orden con `payment.receiptImageUrl` aún sin `payment.aiValidation`).
+ * Es idempotente: si la orden ya fue validada por IA o ya está pagada, no vuelve a llamar a Gemini
+ * salvo que `force` sea true.
+ */
+export async function validateCheckoutOrderReceipt(params: {
+  orderId: string
+  force?: boolean
+}): Promise<CheckoutOrderValidationResult> {
+  const orderId = String(params.orderId || '').trim()
+  const db = ensureAdminDb()
+  if (!db || !orderId) {
+    return { ok: false, orderId, reason: 'missing_db_or_order_id' }
+  }
+
+  const orderRef = db.collection('orders').doc(orderId)
+  const orderSnap = await orderRef.get().catch(() => null)
+  if (!orderSnap?.exists) {
+    return { ok: false, orderId, reason: 'order_not_found' }
+  }
+
+  const o = orderSnap.data() || {}
+  if (o.status === 'cancelled') {
+    return { ok: false, orderId, reason: 'order_cancelled' }
+  }
+
+  const currentPaymentStatus = o.payment?.paymentStatus as
+    | 'pending'
+    | 'validating'
+    | 'pre_validated'
+    | 'paid'
+    | 'rejected'
+    | undefined
+
+  if (currentPaymentStatus === 'paid') {
+    return {
+      ok: true,
+      orderId,
+      alreadyValidated: true,
+      paymentStatus: 'paid',
+      validation: o.payment?.aiValidation,
+    }
+  }
+
+  const receiptImageUrl = String(o.payment?.receiptImageUrl || '').trim()
+  if (!receiptImageUrl || !/^https?:\/\//i.test(receiptImageUrl)) {
+    return { ok: false, orderId, reason: 'no_receipt_image' }
+  }
+
+  if (!params.force && o.payment?.aiValidation?.validatedByAi) {
+    return {
+      ok: true,
+      orderId,
+      alreadyValidated: true,
+      paymentStatus: currentPaymentStatus || o.payment.aiValidation.status,
+      validation: o.payment.aiValidation,
+    }
+  }
+
+  const businessId = String(o.businessId || '').trim()
+  const orderTotal = Number(o.total) > 0 ? roundMoney(Number(o.total)) : 0
+  const expectedAmount =
+    o.payment?.method === 'mixed' && Number(o.payment?.transferAmount) > 0
+      ? roundMoney(Number(o.payment.transferAmount))
+      : orderTotal > 0
+        ? orderTotal
+        : null
+
+  const analyzed = await analyzeChatImage({
+    businessId,
+    imageUrl: receiptImageUrl,
+    expectedAmount,
+    source: 'checkout',
+    excludeOrderId: orderId,
+  })
+
+  if (!analyzed) {
+    return { ok: false, orderId, reason: 'analysis_empty' }
+  }
+
+  const { classification, receiptValidation: rawValidation } = analyzed
+
+  if (!rawValidation?.isReceipt) {
+    const nonReceiptReason = classification.summary
+      ? `La imagen adjunta fue identificada como "${classification.label}" (${classification.summary}) y no como comprobante de transferencia.`
+      : `La imagen adjunta fue identificada como "${classification.label}" y no como comprobante de transferencia.`
+    const nonReceiptValidation: PaymentAiValidation = {
+      status: 'rejected',
+      isReceipt: false,
+      amount: null,
+      bankName: null,
+      destinationAccount: null,
+      destinationHolder: null,
+      referenceNumber: null,
+      dateStr: null,
+      summary: 'Observación de IA: La imagen adjunta no parece un comprobante de transferencia',
+      reasons: [nonReceiptReason],
+      isDuplicate: false,
+      validatedByAi: true,
+      validatedAtMillis: Date.now(),
+      model: classification.model,
+      source: 'checkout',
+    }
+
+    await orderRef.update({
+      'payment.paymentStatus': 'rejected',
+      'payment.aiValidation': nonReceiptValidation,
+      updatedAt: FieldValue.serverTimestamp(),
+    })
+
+    return {
+      ok: true,
+      orderId,
+      alreadyValidated: false,
+      paymentStatus: 'rejected',
+      classification,
+      validation: nonReceiptValidation,
+    }
+  }
+
+  const validation: PaymentAiValidation = { ...rawValidation }
+  const resolvedBankName = validation.bankName ? normalizeBankName(validation.bankName) : ''
+
+  const prevReceipts: PaymentReceiptItem[] = Array.isArray(o.payment?.receipts)
+    ? o.payment.receipts
+        .filter((r: any) => r && typeof r.imageUrl === 'string' && r.imageUrl.trim())
+        .map((r: any) => ({
+          imageUrl: String(r.imageUrl).trim(),
+          amount: typeof r.amount === 'number' && !isNaN(r.amount) ? roundMoney(r.amount) : null,
+          bankName: r.bankName || null,
+          referenceNumber: r.referenceNumber || null,
+          dateStr: r.dateStr || null,
+          status:
+            r.status === 'pre_validated' || r.status === 'rejected' || r.status === 'validating'
+              ? r.status
+              : 'validating',
+          validatedAtMillis: Number(r.validatedAtMillis || Date.now()),
+        }))
+    : []
+
+  const newEntry: PaymentReceiptItem = {
+    imageUrl: receiptImageUrl,
+    amount:
+      typeof validation.amount === 'number' && !isNaN(validation.amount)
+        ? roundMoney(validation.amount)
+        : null,
+    bankName: validation.bankName || null,
+    referenceNumber: validation.referenceNumber || null,
+    dateStr: validation.dateStr || null,
+    status: validation.status,
+    validatedAtMillis: validation.validatedAtMillis || Date.now(),
+  }
+
+  const existingIndex = prevReceipts.findIndex(
+    (r) =>
+      r.imageUrl === newEntry.imageUrl ||
+      (newEntry.referenceNumber && r.referenceNumber && r.referenceNumber === newEntry.referenceNumber)
+  )
+  const updatedReceipts =
+    existingIndex >= 0
+      ? prevReceipts.map((r, idx) => (idx === existingIndex ? newEntry : r))
+      : [...prevReceipts, newEntry]
+
+  const validReceipts = updatedReceipts.filter(
+    (r) => r.status !== 'rejected' && typeof r.amount === 'number' && r.amount > 0
+  )
+  const totalTransferred = roundMoney(
+    validReceipts.reduce((sum, r) => sum + Number(r.amount || 0), 0)
+  )
+
+  let resolvedMethod: 'transfer' | 'mixed' | null = null
+  let resolvedTransferAmount = 0
+  let resolvedCashAmount = 0
+
+  if (validation.status !== 'rejected' && totalTransferred > 0) {
+    if (orderTotal > 0 && totalTransferred + 0.05 < orderTotal) {
+      resolvedMethod = 'mixed'
+      resolvedTransferAmount = totalTransferred
+      resolvedCashAmount = roundMoney(orderTotal - totalTransferred)
+      validation.summary = `Abono parcial ($${resolvedTransferAmount.toFixed(2)} transf. · saldo $${resolvedCashAmount.toFixed(2)} efectivo)`
+    } else if (orderTotal > 0 && totalTransferred + 0.05 >= orderTotal) {
+      resolvedMethod = 'transfer'
+      resolvedTransferAmount = totalTransferred
+      resolvedCashAmount = 0
+    } else {
+      resolvedMethod = o.payment?.method === 'mixed' ? 'mixed' : 'transfer'
+      resolvedTransferAmount = totalTransferred
+    }
+  }
+
+  const updatePayload: Record<string, any> = {
+    'payment.receipts': updatedReceipts,
+    'payment.paymentStatus': validation.status,
+    'payment.aiValidation': validation,
+    updatedAt: FieldValue.serverTimestamp(),
+  }
+
+  if (resolvedMethod) {
+    updatePayload['payment.method'] = resolvedMethod
+    if (resolvedMethod === 'mixed') {
+      updatePayload['payment.transferAmount'] = resolvedTransferAmount
+      updatePayload['payment.cashAmount'] = resolvedCashAmount
+    } else {
+      updatePayload['payment.transferAmount'] = resolvedTransferAmount
+      updatePayload['payment.cashAmount'] = 0
+    }
+  }
+
+  if (resolvedBankName) {
+    if (!o.payment?.selectedBank) {
+      updatePayload['payment.selectedBank'] = resolvedBankName
+    }
+    if (!o.payment?.bankAccount && businessId) {
+      const bizSnap = await db.collection('businesses').doc(businessId).get().catch(() => null)
+      const bizDataForBank = bizSnap?.exists ? bizSnap.data() || {} : null
+      const matchedBankAccount = resolveMatchingBankAccount(
+        bizDataForBank,
+        resolvedBankName,
+        validation.destinationAccount
+      )
+      if (matchedBankAccount) {
+        updatePayload['payment.bankAccount'] = matchedBankAccount
+      }
+    }
+  }
+
+  await orderRef.update(updatePayload)
+
+  return {
+    ok: true,
+    orderId,
+    alreadyValidated: false,
+    paymentStatus: validation.status,
+    classification,
+    validation,
+  }
+}

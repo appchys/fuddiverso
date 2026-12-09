@@ -2580,7 +2580,9 @@ export function CheckoutContent({
         },
         payment: {
           method: (paymentData.method || 'cash') as 'cash' | 'transfer' | 'mixed',
-          paymentStatus: (paymentData.method === 'transfer' ? 'pending' : undefined) as 'pending' | 'validating' | 'paid' | undefined,
+          paymentStatus: (paymentData.method === 'transfer'
+            ? (paymentData.receiptImageUrl ? 'validating' : 'pending')
+            : undefined) as 'pending' | 'validating' | 'pre_validated' | 'paid' | undefined,
           selectedBank: paymentData.method === 'transfer' 
             ? (selectedStoreAccount?.bankName || paymentData.selectedBank || '') 
             : '',

@@ -1588,9 +1588,11 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
                                     className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-sm font-medium transition-colors ${
                                       order.payment?.paymentStatus === 'paid'
                                         ? 'bg-green-100 text-green-700'
-                                        : order.payment?.paymentStatus === 'validating'
-                                          ? 'bg-yellow-100 text-yellow-700'
-                                          : 'bg-red-100 text-red-700'
+                                        : order.payment?.paymentStatus === 'pre_validated'
+                                          ? 'bg-teal-100 text-teal-700'
+                                          : order.payment?.paymentStatus === 'validating'
+                                            ? 'bg-yellow-100 text-yellow-700'
+                                            : 'bg-red-100 text-red-700'
                                     } ${isStoreAdmin ? 'cursor-pointer hover:brightness-95' : 'cursor-default'}`}
                                     title={isStoreAdmin ? 'Haga clic para gestionar el pago' : ''}
                                   >
