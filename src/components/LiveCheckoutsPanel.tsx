@@ -515,54 +515,56 @@ export function LiveCheckoutsPanel({
                 key: string;
                 activityAt: number;
                 session: CheckoutSession;
-                linkedWhatsApp?: PendingWhatsAppConversation;
             }
             | {
                 kind: 'whatsapp';
                 key: string;
                 activityAt: number;
                 conversation: PendingWhatsAppConversation;
+                linkedCheckout?: CheckoutSession;
             };
 
         const entries: UnifiedEntry[] = [];
-        const matchedConvIds = new Set<string>();
+        const matchedCheckoutIds = new Set<string>();
 
-        for (const session of checkouts) {
-            const sessionPhoneKey = normalizePhoneKey(session.customerData?.phone);
-            const match = activeWhatsAppConversations.find(conv => {
-                const convKey = conv.docId || conv.id;
-                if (matchedConvIds.has(convKey)) return false;
+        // 1. Mensajes de WhatsApp como entrada principal; si el cliente también está en Checkout,
+        //    su sesión de Checkout se muestra como subsección dentro de la tarjeta de mensajes.
+        for (const conv of activeWhatsAppConversations) {
+            const convKey = conv.docId || conv.id;
+            const convPhoneKey = normalizePhoneKey(conv.rawPhone || conv.phone);
+            const matchedCheckout = checkouts.find(session => {
+                if (matchedCheckoutIds.has(session.id)) return false;
                 if (session.clientId && conv.fuddiClientId && session.clientId === conv.fuddiClientId) {
                     return true;
                 }
-                const convPhoneKey = normalizePhoneKey(conv.rawPhone || conv.phone);
+                const sessionPhoneKey = normalizePhoneKey(session.customerData?.phone);
                 return Boolean(sessionPhoneKey && convPhoneKey && sessionPhoneKey === convPhoneKey);
             });
 
-            if (match) {
-                matchedConvIds.add(match.docId || match.id);
+            if (matchedCheckout) {
+                matchedCheckoutIds.add(matchedCheckout.id);
             }
 
-            const checkoutActivityAt = getSessionUpdatedDate(session).getTime();
-            const waActivityAt = match?.timestampMillis || 0;
+            const waActivityAt = conv.timestampMillis || 0;
+            const checkoutActivityAt = matchedCheckout ? getSessionUpdatedDate(matchedCheckout).getTime() : 0;
 
-            entries.push({
-                kind: 'checkout',
-                key: `checkout:${session.id}`,
-                activityAt: Math.max(checkoutActivityAt, waActivityAt),
-                session,
-                linkedWhatsApp: match,
-            });
-        }
-
-        for (const conv of activeWhatsAppConversations) {
-            const convKey = conv.docId || conv.id;
-            if (matchedConvIds.has(convKey)) continue;
             entries.push({
                 kind: 'whatsapp',
                 key: `wa:${convKey}`,
-                activityAt: conv.timestampMillis || 0,
+                activityAt: Math.max(waActivityAt, checkoutActivityAt),
                 conversation: conv,
+                linkedCheckout: matchedCheckout,
+            });
+        }
+
+        // 2. Checkouts sin conversación de WhatsApp asociada siguen apareciendo como tarjeta propia.
+        for (const session of checkouts) {
+            if (matchedCheckoutIds.has(session.id)) continue;
+            entries.push({
+                kind: 'checkout',
+                key: `checkout:${session.id}`,
+                activityAt: getSessionUpdatedDate(session).getTime(),
+                session,
             });
         }
 
@@ -572,7 +574,10 @@ export function LiveCheckoutsPanel({
 
     // Notify parent of count changes (only unread WhatsApp chats + active checkouts)
     const unreadOrCheckoutCount = unifiedEntries.filter(
-        (entry) => entry.kind === 'checkout' || (entry.conversation.unreadCount || 0) > 0
+        (entry) =>
+            entry.kind === 'checkout' ||
+            Boolean(entry.linkedCheckout) ||
+            (entry.conversation.unreadCount || 0) > 0
     ).length;
     useEffect(() => {
         onCountChange?.(unreadOrCheckoutCount);
@@ -584,6 +589,9 @@ export function LiveCheckoutsPanel({
                 key={entry.key}
                 businessId={businessId}
                 conversation={entry.conversation}
+                linkedCheckout={entry.linkedCheckout}
+                onOpenManualOrderFromCheckout={onOpenManualOrder}
+                onDismissLinkedCheckout={(session) => handleCloseCheckout(session)}
                 resolvedProfile={resolvedClientsByConvKey[entry.conversation.docId || entry.conversation.id]}
                 activeOrder={findActiveOrderForClient(
                     resolvedClientsByConvKey[entry.conversation.docId || entry.conversation.id]?.clientPhone ||
@@ -617,9 +625,8 @@ export function LiveCheckoutsPanel({
                 key={entry.key}
                 session={entry.session}
                 onOpenManualOrder={onOpenManualOrder}
-                linkedWhatsApp={entry.linkedWhatsApp}
                 onCloseWhatsApp={onCloseWhatsAppConversation}
-                onCloseCheckout={() => handleCloseCheckout(entry.session, entry.linkedWhatsApp)}
+                onCloseCheckout={() => handleCloseCheckout(entry.session)}
             />
         )
     );
@@ -1302,6 +1309,9 @@ function getChatLabelBadgeClass(label: string): string {
 function WhatsAppConversationCard({
     businessId,
     conversation,
+    linkedCheckout,
+    onOpenManualOrderFromCheckout,
+    onDismissLinkedCheckout,
     resolvedProfile,
     activeOrder,
     onInspectOrder,
@@ -1318,6 +1328,9 @@ function WhatsAppConversationCard({
 }: {
     businessId?: string;
     conversation: PendingWhatsAppConversation;
+    linkedCheckout?: CheckoutSession;
+    onOpenManualOrderFromCheckout?: (session: CheckoutSession) => void;
+    onDismissLinkedCheckout?: (session: CheckoutSession) => void;
     resolvedProfile?: ResolvedWhatsAppClientProfile;
     activeOrder?: any;
     onInspectOrder?: (order: any) => void;
@@ -2234,6 +2247,81 @@ function WhatsAppConversationCard({
                         {aiRobotBadgeNode}
                     </div>
                 </div>
+
+                {/* Subsección compacta si el cliente también tiene un Checkout web activo */}
+                {linkedCheckout && !activeOrder && (() => {
+                    const checkoutItems = Array.isArray(linkedCheckout.cartItems) ? linkedCheckout.cartItems : [];
+                    const checkoutItemsSummary = checkoutItems
+                        .map((it) => `${it.quantity || 1}x ${it.name || 'Producto'}`)
+                        .join(', ');
+                    const checkoutSubtotal = checkoutItems.reduce(
+                        (sum, it) => sum + Number(it.price || 0) * Number(it.quantity || 1),
+                        0
+                    );
+                    const checkoutDelivery =
+                        linkedCheckout.deliveryData?.type === 'pickup'
+                            ? 0
+                            : Number(parseFloat(linkedCheckout.deliveryData?.tarifa || '0') || 0);
+                    const checkoutTotal = checkoutSubtotal + checkoutDelivery;
+                    const stepLabel =
+                        linkedCheckout.currentStep >= 4
+                            ? 'Confirmando pago'
+                            : linkedCheckout.currentStep === 3
+                              ? 'Eligiendo pago'
+                              : linkedCheckout.currentStep === 2
+                                ? 'Eligiendo entrega'
+                                : 'En Checkout web';
+                    return (
+                        <div
+                            onClick={(e) => e.stopPropagation()}
+                            className="mt-2 rounded-xl bg-rose-50/70 border border-rose-200/80 px-2.5 py-2 space-y-1"
+                        >
+                            <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                    <span className="w-4 h-4 rounded-full bg-rose-600 text-white inline-flex items-center justify-center shrink-0">
+                                        <i className="bi bi-cart-fill text-[9px]"></i>
+                                    </span>
+                                    <span className="text-[11px] font-black text-rose-800 tracking-tight truncate">
+                                        {stepLabel}
+                                    </span>
+                                    {checkoutTotal > 0 && (
+                                        <span className="text-[11px] font-black text-emerald-700 shrink-0">
+                                            ${checkoutTotal.toFixed(2)}
+                                        </span>
+                                    )}
+                                </div>
+                                <div className="flex items-center gap-1 shrink-0">
+                                    {onOpenManualOrderFromCheckout && (
+                                        <button
+                                            type="button"
+                                            style={{ minHeight: 0 }}
+                                            onClick={() => onOpenManualOrderFromCheckout(linkedCheckout)}
+                                            className="px-2 py-0.5 rounded-md bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-bold transition-colors cursor-pointer"
+                                        >
+                                            Pasar a pedido
+                                        </button>
+                                    )}
+                                    {onDismissLinkedCheckout && (
+                                        <button
+                                            type="button"
+                                            style={{ minHeight: 0, minWidth: 0 }}
+                                            onClick={() => onDismissLinkedCheckout(linkedCheckout)}
+                                            title="Ocultar aviso de checkout"
+                                            className="w-5 h-5 rounded-full text-rose-400 hover:text-rose-700 hover:bg-rose-100 inline-flex items-center justify-center transition-colors cursor-pointer"
+                                        >
+                                            <i className="bi bi-x text-xs"></i>
+                                        </button>
+                                    )}
+                                </div>
+                            </div>
+                            {checkoutItemsSummary && (
+                                <p className="text-[11px] font-medium text-rose-950/80 truncate">
+                                    {checkoutItemsSummary}
+                                </p>
+                            )}
+                        </div>
+                    );
+                })()}
             </div>
 
             {/* Expanded Details */}
