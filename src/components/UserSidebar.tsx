@@ -128,7 +128,7 @@ function formatTimelineStepTime(timestamp: any) {
     return date.toLocaleTimeString('es-EC', {
       hour: '2-digit',
       minute: '2-digit',
-      hour12: true
+      hour12: false
     })
   } catch (e) {
     return ''

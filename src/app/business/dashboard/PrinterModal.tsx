@@ -86,7 +86,7 @@ export function PrinterModal({
     const formatJobTime = (timestamp: any) => {
         try {
             const date = toSafeDate(timestamp)
-            return date.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit' })
+            return date.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit', hour12: false })
         } catch {
             return '--:--'
         }

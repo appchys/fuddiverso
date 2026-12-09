@@ -41,14 +41,30 @@ export const toLocalDateInputValue = (date: Date) => {
 
 // ── Order Helpers ──────────────────────────────────────────────────────
 
-/** Get the display time string for an order (scheduled time or creation time). */
+/** Normalize a time string ("3:30 pm", "15:30") to 24-hour HH:mm format. */
+export const formatTime24h = (raw?: string | null): string => {
+    const str = String(raw || '').trim().toLowerCase()
+    if (!str) return ''
+    const match = str.match(/^(\d{1,2}):(\d{2})(?:\s*(a\.?\s*m\.?|p\.?\s*m\.?))?$/)
+    if (!match) return String(raw || '').trim()
+    let hours = Number(match[1])
+    const minutes = Number(match[2])
+    const meridiem = match[3] ? match[3].replace(/[\s.]/g, '') : ''
+    if (meridiem) {
+        if (meridiem === 'pm' && hours < 12) hours += 12
+        if (meridiem === 'am' && hours === 12) hours = 0
+    }
+    return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`
+}
+
+/** Get the display time string for an order (scheduled time or creation time) in 24h HH:mm format. */
 export const getOrderDisplayTime = (order: Order) => {
     try {
         if (order.timing?.scheduledTime) {
-            return order.timing.scheduledTime; // Already formatted as HH:MM
+            return formatTime24h(order.timing.scheduledTime);
         }
         const date = toSafeDate(order.createdAt);
-        return date.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit' });
+        return date.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit', hour12: false });
     } catch (e) {
         return '--:--';
     }

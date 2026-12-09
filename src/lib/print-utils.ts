@@ -177,14 +177,14 @@ export async function printOrder({ order, businessName, businessLogo, groupItems
                         schedDate = createdAtDate;
                     }
                     const dateStr = schedDate.toLocaleDateString('es-EC', { day: 'numeric', month: 'short' });
-                    const timeStr = order.timing?.scheduledTime || schedDate.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit' });
+                    const timeStr = order.timing?.scheduledTime || schedDate.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit', hour12: false });
                     return `${dateStr} - ${timeStr}`;
                   })()}
                 </div>
               ` : `
                 <div class="text-bold">INMEDIATO</div>
                 <div class="text-xl text-bold">
-                  ${order.timing?.scheduledTime || createdAtDate.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit' })}
+                  ${order.timing?.scheduledTime || createdAtDate.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit', hour12: false })}
                 </div>
               `}
             </div>

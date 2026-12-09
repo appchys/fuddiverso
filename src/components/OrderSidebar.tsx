@@ -611,7 +611,7 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
         deliveryTime: deliveryTime.toLocaleTimeString('es-EC', {
           hour: '2-digit',
           minute: '2-digit',
-          hour12: true
+          hour12: false
         })
       };
     } catch (error) {
@@ -693,7 +693,7 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
       return date.toLocaleTimeString('es-EC', {
         hour: '2-digit',
         minute: '2-digit',
-        hour12: true
+        hour12: false
       })
     } catch (e) {
       return ''

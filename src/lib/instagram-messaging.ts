@@ -2,6 +2,7 @@ import crypto from 'crypto'
 import { ensureAdminDb } from '@/lib/firebase-admin'
 import { getEcuadorDate, isStoreOpen } from '@/lib/store-utils'
 import { createOrderFromAiPreorder, evaluateAndGenerateAutoAiReply } from '@/lib/ai-chat-agent'
+import { updateAiAgentLogOutcome } from '@/lib/ai-agent-logs'
 import { processChatImageReceiptForBusiness } from '@/lib/ai-receipt-validator'
 import { processChatAudioTranscriptionForBusiness } from '@/lib/ai-audio-transcriber'
 
@@ -519,6 +520,7 @@ export async function processIncomingInstagramWebhook(body: any): Promise<{ proc
           const aiResult = await evaluateAndGenerateAutoAiReply({
             businessId,
             channel: 'instagram',
+            conversationId: docId,
             existingDocData: existing,
             chatHistory: effectiveHistory,
             incomingText: effectiveIncomingText,
@@ -555,16 +557,36 @@ export async function processIncomingInstagramWebhook(body: any): Promise<{ proc
                 { merge: true }
               )
               .catch(() => {})
+            let createdOrderId: string | null = null
             if (aiResult.preorderState) {
-              await createOrderFromAiPreorder({
+              const orderRes = await createOrderFromAiPreorder({
                 businessId,
                 conversationId: docId,
                 channel: 'instagram',
                 preorderState: aiResult.preorderState,
                 customerName: aiResult.createdClient?.nombres || effectiveName,
                 customerClientId: aiResult.createdClient?.id,
-              }).catch((err) => console.warn('[Instagram] No se pudo crear orden por IA:', err))
+              }).catch((err) => {
+                console.warn('[Instagram] No se pudo crear orden por IA:', err)
+                return null
+              })
+              if (orderRes && (orderRes as any).orderId) {
+                createdOrderId = String((orderRes as any).orderId)
+              }
             }
+            void updateAiAgentLogOutcome({
+              businessId,
+              logId: aiResult.logId,
+              status: 'sent',
+              createdOrderId,
+            })
+          } else {
+            void updateAiAgentLogOutcome({
+              businessId,
+              logId: aiResult.logId,
+              status: 'error',
+              statusDetail: sendRes.error || 'Error enviando mensaje por Instagram',
+            })
           }
         })()
       }

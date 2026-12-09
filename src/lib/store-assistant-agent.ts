@@ -18,6 +18,11 @@ import {
   removeStoreLearnedRule,
 } from '@/lib/ai-agent-trainer'
 import {
+  formatAiDiaryForAssistant,
+  listAiAgentLogs,
+  updateAiAgentLogReview,
+} from '@/lib/ai-agent-logs'
+import {
   SUPERADMIN_READ_TYPES,
   SUPERADMIN_WRITE_TYPES,
   buildSuperAdminToolsPrompt,
@@ -1378,8 +1383,11 @@ async function buildBusinessMetricsContext(
     lines.push(...driverLines)
   }
 
-  const learnedRules = await listStoreLearnedRules(biz.id).catch(() => [])
-  const aiCfg = await getAiAgentConfig(biz.id).catch(() => null)
+  const [learnedRules, aiCfg, diaryData] = await Promise.all([
+    listStoreLearnedRules(biz.id).catch(() => []),
+    getAiAgentConfig(biz.id).catch(() => null),
+    listAiAgentLogs({ businessId: biz.id, limit: 15 }).catch(() => null),
+  ])
   lines.push('')
   lines.push(
     `[ESTADO DEL AGENTE DE PEDIDOS (IRIS)]: ${
@@ -1396,6 +1404,11 @@ async function buildBusinessMetricsContext(
     learnedRules.forEach((r, idx) => {
       lines.push(`${idx + 1}. [RULE:${r.id}] ${r.rule}`)
     })
+  }
+
+  if (diaryData) {
+    lines.push('')
+    lines.push(...formatAiDiaryForAssistant(diaryData.logs, diaryData.summary, 15))
   }
 
   return lines.join('\n')
@@ -1462,6 +1475,15 @@ type StoreAssistantAction =
       type: 'teach_ai_agent'
       businessId: string
       rule: string
+      logId?: string
+      feedback?: string
+    }
+  | {
+      type: 'mark_ai_log_review'
+      businessId: string
+      logId: string
+      status: 'ok' | 'error'
+      feedback?: string
     }
   | {
       type: 'remove_ai_agent_rule'
@@ -2200,12 +2222,44 @@ async function executeStoreAssistantActions(
           addedByPhone: meta.senderPhone,
           addedByName: meta.senderName,
         })
+        if (res.ok && action.logId) {
+          await updateAiAgentLogReview({
+            businessId,
+            logId: String(action.logId).trim(),
+            status: 'corrected',
+            feedback: action.feedback || `Corregido vía WhatsApp: ${ruleText}`,
+            correctionRuleId: res.rule?.id || null,
+            correctionRuleText: res.rule?.rule || ruleText,
+            correctionScope: 'store',
+            reviewedBy: meta.senderName || meta.senderPhone || 'whatsapp_admin',
+          }).catch(() => {})
+        }
         results.push({
           action,
           ok: res.ok,
           summary: res.ok
-            ? `Regla guardada para Iris: "${res.rule?.rule}"`
+            ? `Regla guardada para Iris: "${res.rule?.rule}"${action.logId ? ' (registro del diario marcado como corregido)' : ''}`
             : res.error || 'No se pudo guardar la enseñanza',
+        })
+        continue
+      }
+
+      if (action.type === 'mark_ai_log_review') {
+        const logId = String(action.logId || '').trim()
+        const status = action.status === 'ok' ? 'ok' : 'error'
+        const res = await updateAiAgentLogReview({
+          businessId,
+          logId,
+          status,
+          feedback: action.feedback,
+          reviewedBy: meta.senderName || meta.senderPhone || 'whatsapp_admin',
+        })
+        results.push({
+          action,
+          ok: res.ok,
+          summary: res.ok
+            ? `Registro del diario marcado como ${status === 'ok' ? 'correcto' : 'con error'}`
+            : res.error || 'No se pudo actualizar el registro del diario',
         })
         continue
       }
@@ -2566,9 +2620,12 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     '   Si el usuario pide ocultar/mostrar un producto y hay varios nombres similares o un nombre es el inicio de otro (por ejemplo, "Salsa de queso" y "Salsa de queso Spezia"), pregunta cuál quiere antes de emitir la acción, salvo que haya especificado el nombre completo. Revisa el estado actual: nunca afirmes que lo cambiaste si ya estaba en ese estado.',
     '8. Marcar pedidos de un repartidor como liquidados:',
     '   {"type":"settle_driver_orders","businessId":"ID_TIENDA","orderIds":["ID1","ID2"]}',
-    '9. Entrenar o corregir al agente de pedidos por WhatsApp (Iris) de una tienda — guarda una regla aprendida permanente:',
-    '   {"type":"teach_ai_agent","businessId":"ID_TIENDA","rule":"Regla clara y concisa en español"}',
-    '   Ejemplo: si el dueño dice "enséñale a Iris que los domingos no entregamos al norte" o "corrige al agente: cuando pregunten por combos que diga que incluyen bebida", redacta la regla clara y emite teach_ai_agent.',
+    '9. Entrenar o corregir al agente de pedidos por WhatsApp (Iris) de una tienda — guarda una regla aprendida permanente (si corriges una interacción específica del [DIARIO DE IRIS], incluye también su "logId" de [LOG:ID] y "feedback" con el error cometido):',
+    '   {"type":"teach_ai_agent","businessId":"ID_TIENDA","rule":"Regla clara y concisa en español","logId":"OPCIONAL_ID_LOG","feedback":"OPCIONAL_ERROR_DETECTADO"}',
+    '   Ejemplo: si el dueño revisa el diario y dice "con Juan cometiste un error porque le pediste la dirección cuando ya la tenía, corrígelo así: ...", redacta la regla clara, coloca el logId de Juan y emite teach_ai_agent.',
+    '   Si el usuario pide "revisa tu día", "¿qué respondiste hoy?" o "¿por qué respondiste eso a X?", consulta la sección [DIARIO DE IRIS] de abajo y resúmele a quiénes atendió Iris, qué modelo IA respondió, qué dijo y por qué dio esa respuesta.',
+    '9b. Marcar una entrada del [DIARIO DE IRIS] como correcta o con error (sin crear regla aún):',
+    '   {"type":"mark_ai_log_review","businessId":"ID_TIENDA","logId":"ID_LOG","status":"error","feedback":"Motivo del error"}',
     '10. Eliminar una regla aprendida del agente de pedidos (Iris) de una tienda (usa el ID de [RULE:ID] o el número):',
     '   {"type":"remove_ai_agent_rule","businessId":"ID_TIENDA","ruleId":"ID_REGLA"}',
     '11. Pausar a Iris SOLO en el chat de WhatsApp con un contacto específico (por teléfono, nombre del chat o nombre de otra tienda). Sin "hours" queda pausada hasta reactivarla:',

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { ensureAdminAuth, ensureAdminDb } from '@/lib/firebase-admin'
 import { createOrderFromAiPreorder, generateAiChatReply, type ChatHistoryEntry } from '@/lib/ai-chat-agent'
+import { updateAiAgentLogOutcome } from '@/lib/ai-agent-logs'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -142,7 +143,9 @@ export async function POST(req: NextRequest) {
       customerPhone: customerPhone || undefined,
       customerClientId: customerClientId || undefined,
       confirmedOrderId: confirmedOrderId || undefined,
+      conversationId: docId || undefined,
       channel,
+      source: testMessage ? 'test' : 'manual_suggest',
       configOverride: body?.configOverride && typeof body.configOverride === 'object' ? body.configOverride : undefined,
       testMessage: testMessage || undefined,
       extractPreorder: Boolean(docId && !testMessage),
@@ -180,7 +183,7 @@ export async function POST(req: NextRequest) {
         // Cuando la IA ya reunió todos los datos, crear la orden sin requerir el check manual.
         // La función valida integridad y evita duplicados por conversación.
         if (result.preorderState) {
-          await createOrderFromAiPreorder({
+          const orderRes = await createOrderFromAiPreorder({
             businessId,
             conversationId: docId,
             channel,
@@ -188,7 +191,17 @@ export async function POST(req: NextRequest) {
             customerName: result.createdClient?.nombres || customerName,
             customerPhone: result.createdClient?.celular || customerPhone,
             customerClientId: result.createdClient?.id || customerClientId,
-          }).catch((err) => console.warn('[AI Agent] No se pudo crear orden automática:', err))
+          }).catch((err) => {
+            console.warn('[AI Agent] No se pudo crear orden automática:', err)
+            return null
+          })
+          if (orderRes && (orderRes as any).orderId && result.logId) {
+            void updateAiAgentLogOutcome({
+              businessId,
+              logId: result.logId,
+              createdOrderId: String((orderRes as any).orderId),
+            })
+          }
         }
       }
     }

@@ -56,7 +56,7 @@ const getOrderDisplayTime = (order: Order) => {
       return time;
     }
     const date = toSafeDate(order.createdAt);
-    return date.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit' });
+    return date.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit', hour12: false });
   } catch (e) {
     return '--:--';
   }
@@ -601,7 +601,7 @@ export default function OrderHistory({
   getStatusColor = (status: string) => 'bg-gray-100 text-gray-800',
   getStatusText = (status: string) => status,
   formatDate = (date) => new Date(date).toLocaleDateString('es-EC'),
-  formatTime = (date) => new Date(date).toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit' }),
+  formatTime = (date) => new Date(date).toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit', hour12: false }),
   getOrderDateTime = (order) => {
     if (order.timing?.type === 'scheduled' && order.timing.scheduledDate) {
       const date = new Date(order.timing.scheduledDate as any);

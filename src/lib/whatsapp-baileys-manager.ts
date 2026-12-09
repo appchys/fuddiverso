@@ -10,6 +10,7 @@ import QRCode from 'qrcode'
 import { ensureAdminDb, uploadWhatsAppMediaToStorage } from '@/lib/firebase-admin'
 import { getEcuadorDate, isStoreOpen } from '@/lib/store-utils'
 import { createOrderFromAiPreorder, evaluateAndGenerateAutoAiReply, getAiAgentConfig } from '@/lib/ai-chat-agent'
+import { updateAiAgentLogOutcome } from '@/lib/ai-agent-logs'
 import {
   looksLikeTrainingCommand,
   trainerPhoneMatchKey,
@@ -3344,6 +3345,7 @@ class WhatsAppBaileysManager {
       const aiResult = await evaluateAndGenerateAutoAiReply({
         businessId: session.businessId,
         channel: 'whatsapp',
+        conversationId: docId,
         existingDocData: effectiveDocData,
         chatHistory: effectiveChatHistory,
         incomingText,
@@ -3367,6 +3369,12 @@ class WhatsAppBaileysManager {
         console.log(
           `[Baileys] Envío IA descartado en ${docId}: llegó un mensaje nuevo o intervención humana mientras se generaba`
         )
+        void updateAiAgentLogOutcome({
+          businessId: session.businessId,
+          logId: aiResult.logId,
+          status: 'discarded',
+          statusDetail: 'Llegó un mensaje nuevo o intervención humana mientras se generaba la respuesta',
+        })
         return
       }
 
@@ -3382,6 +3390,12 @@ class WhatsAppBaileysManager {
           console.log(
             `[Baileys] Envío IA omitido antes de enviar en ${docId}: último mensaje ya es nuestro (${preSendLast.id || '-'})`
           )
+          void updateAiAgentLogOutcome({
+            businessId: session.businessId,
+            logId: aiResult.logId,
+            status: 'discarded',
+            statusDetail: 'El último mensaje del chat ya era nuestro antes de enviar',
+          })
           return
         }
       }
@@ -3415,8 +3429,9 @@ class WhatsAppBaileysManager {
             { merge: true }
           )
           .catch(() => {})
+        let createdOrderId: string | null = null
         if (aiResult.preorderState) {
-          await createOrderFromAiPreorder({
+          const orderRes = await createOrderFromAiPreorder({
             businessId: session.businessId,
             conversationId: docId,
             channel: 'whatsapp',
@@ -3424,15 +3439,35 @@ class WhatsAppBaileysManager {
             customerName: aiResult.createdClient?.nombres || customerName,
             customerPhone: aiResult.createdClient?.celular || normPhone,
             customerClientId: aiResult.createdClient?.id || customerClientId,
-          }).catch((err) => console.warn('[Baileys] No se pudo crear orden por IA:', err))
+          }).catch((err) => {
+            console.warn('[Baileys] No se pudo crear orden por IA:', err)
+            return null
+          })
+          if (orderRes && (orderRes as any).orderId) {
+            createdOrderId = String((orderRes as any).orderId)
+          }
         }
+        void updateAiAgentLogOutcome({
+          businessId: session.businessId,
+          logId: aiResult.logId,
+          status: 'sent',
+          createdOrderId,
+        })
         console.log(
           `[Baileys] Agente IA respondió business=${session.businessId} doc=${docId} provider=${aiResult.provider}`
         )
-      } else if (lastMemMs > 0) {
-        session.autoReplyCooldowns.set(memKey, lastMemMs)
       } else {
-        session.autoReplyCooldowns.delete(memKey)
+        void updateAiAgentLogOutcome({
+          businessId: session.businessId,
+          logId: aiResult.logId,
+          status: 'error',
+          statusDetail: sendRes.error || 'Error enviando mensaje por WhatsApp',
+        })
+        if (lastMemMs > 0) {
+          session.autoReplyCooldowns.set(memKey, lastMemMs)
+        } else {
+          session.autoReplyCooldowns.delete(memKey)
+        }
       }
     })()
 

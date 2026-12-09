@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState } from 'react'
 import { auth } from '@/lib/firebase'
+import { AiAgentDiaryPanel } from '@/components/AiAgentDiaryPanel'
 import type {
   AiAgentConfig,
   AiAgentMode,
@@ -108,6 +109,7 @@ export function AiAgentConfigModal({
     moonshot: false,
   })
   const [loading, setLoading] = useState(true)
+  const [modalTab, setModalTab] = useState<'config' | 'diary'>('config')
   const [saving, setSaving] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [successMsg, setSuccessMsg] = useState<string | null>(null)
@@ -251,35 +253,71 @@ export function AiAgentConfigModal({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-xl bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[90vh]"
+        className={`w-full ${
+          modalTab === 'diary' ? 'max-w-3xl' : 'max-w-xl'
+        } bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[90vh] transition-all`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3 bg-gradient-to-r from-violet-50/80 via-indigo-50/50 to-slate-50">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-violet-600 text-white flex items-center justify-center shrink-0 shadow-xs">
-              <i className="bi bi-stars text-base"></i>
+        <div className="px-4 sm:px-5 pt-3.5 pb-2.5 border-b border-slate-200 bg-gradient-to-r from-violet-50/80 via-indigo-50/50 to-slate-50 space-y-2.5">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-9 h-9 rounded-xl bg-violet-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+                <i className="bi bi-stars text-base"></i>
+              </div>
+              <div className="min-w-0">
+                <h2 className="text-sm sm:text-base font-black text-gray-900 tracking-tight leading-tight truncate">
+                  Iris · Agente de IA para Mensajes
+                </h2>
+                <p className="text-[11px] font-medium text-gray-500 leading-relaxed truncate">
+                  Sugiere o responde automáticamente usando el catálogo de tu tienda
+                </p>
+              </div>
             </div>
-            <div className="min-w-0">
-              <h2 className="text-sm sm:text-base font-black text-gray-900 tracking-tight leading-tight truncate">
-                Iris · Agente de IA para Mensajes
-              </h2>
-              <p className="text-[11px] font-medium text-gray-500 leading-relaxed truncate">
-                Sugiere o responde automáticamente usando el catálogo de tu tienda
-              </p>
-            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="w-8 h-8 rounded-xl text-slate-500 hover:text-slate-800 hover:bg-slate-200/70 inline-flex items-center justify-center transition-colors cursor-pointer shrink-0"
+              aria-label="Cerrar"
+            >
+              <i className="bi bi-x-lg text-sm"></i>
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="w-8 h-8 rounded-xl text-slate-500 hover:text-slate-800 hover:bg-slate-200/70 inline-flex items-center justify-center transition-colors cursor-pointer shrink-0"
-            aria-label="Cerrar"
-          >
-            <i className="bi bi-x-lg text-sm"></i>
-          </button>
+
+          <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-white/80 border border-slate-200/80">
+            <button
+              type="button"
+              onClick={() => setModalTab('config')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-black tracking-tight transition-all cursor-pointer inline-flex items-center justify-center gap-1.5 ${
+                modalTab === 'config'
+                  ? 'bg-violet-600 text-white shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <i className="bi bi-sliders" />
+              <span>Configuración</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setModalTab('diary')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-black tracking-tight transition-all cursor-pointer inline-flex items-center justify-center gap-1.5 ${
+                modalTab === 'diary'
+                  ? 'bg-violet-600 text-white shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <i className="bi bi-journal-text" />
+              <span>Diario de Iris</span>
+            </button>
+          </div>
         </div>
 
         {/* Body */}
+        {modalTab === 'diary' ? (
+          <div className="flex-1 overflow-y-auto p-4 sm:p-5">
+            <AiAgentDiaryPanel businessId={businessId} />
+          </div>
+        ) : (
         <form onSubmit={handleSave} className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
           {loading ? (
             <div className="py-12 text-center text-xs font-medium text-gray-500">
@@ -1010,6 +1048,7 @@ export function AiAgentConfigModal({
             </button>
           </div>
         </form>
+        )}
       </div>
     </div>
   )

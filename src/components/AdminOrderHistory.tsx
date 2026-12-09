@@ -188,7 +188,7 @@ export default function AdminOrderHistory({
                                                             </span>
                                                             <span className="w-1 h-1 rounded-full bg-gray-200"></span>
                                                             <span className="text-[10px] text-gray-400 font-bold">
-                                                                {orderDate.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit', hour12: true })}
+                                                                {orderDate.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit', hour12: false })}
                                                             </span>
                                                         </div>
                                                     </div>

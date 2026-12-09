@@ -595,7 +595,7 @@ export default function TransferenciasSidebarView({
                                                 const isPaid = order.payment?.paymentStatus === 'paid'
                                                 const isValidatingThis = validatingOrderId === order.id
                                                 const refDate = getOrderReferenceDate(order)
-                                                const timeFormatted = refDate.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit' })
+                                                const timeFormatted = refDate.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit', hour12: false })
                                                 const isMixed = order.payment?.method === 'mixed'
                                                 const businessName = order.businessSnapshot?.name || businesses.find(b => b.id === order.businessId)?.name
 

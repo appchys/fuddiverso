@@ -104,14 +104,14 @@ const WhatsAppPendingModal = dynamic(() => import('@/components/WhatsAppPendingM
 import type { PendingWhatsAppConversation, ExcludedWhatsAppContact } from '@/components/WhatsAppPendingModal'
 const LiveCheckoutsPanel = dynamic(() => import('@/components/LiveCheckoutsPanel').then(m => m.LiveCheckoutsPanel), { ssr: false })
 
-// Helper to get the display time for an order
+// Helper to get the display time for an order (24h HH:mm)
 const getOrderDisplayTime = (order: Order) => {
     try {
         if (order.timing?.scheduledTime) {
             return order.timing.scheduledTime;
         }
         const date = toSafeDate(order.createdAt);
-        return date.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit' });
+        return date.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit', hour12: false });
     } catch (e) {
         return '--:--';
     }

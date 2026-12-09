@@ -506,7 +506,7 @@ export async function printOrderBluetooth({ order, businessName, businessLogo, g
             }
             
             const dateStr = schedDate.toLocaleDateString('es-EC', { day: 'numeric', month: 'long' });
-            const timeStr = order.timing.scheduledTime || schedDate.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit' });
+            const timeStr = order.timing.scheduledTime || schedDate.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit', hour12: false });
             
             commands.push(...ESC_POS.ALIGN_RIGHT);
             addLine(`PROGRAMADO`);
@@ -520,7 +520,7 @@ export async function printOrderBluetooth({ order, businessName, businessLogo, g
         } else {
             // Para pedidos inmediatos, usar la hora programada si existe
             const timeStr = order.timing?.scheduledTime || 
-                           createdAtDate.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit' });
+                           createdAtDate.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit', hour12: false });
             
             commands.push(...ESC_POS.ALIGN_RIGHT);
             addLine(`INMEDIATO`);

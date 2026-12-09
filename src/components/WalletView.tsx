@@ -53,7 +53,7 @@ const getOrderDisplayTime = (order: Order) => {
             return order.timing.scheduledTime;
         }
         const date = toSafeDate(order.createdAt);
-        return date.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit' });
+        return date.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit', hour12: false });
     } catch (e) {
         return '--:--';
     }

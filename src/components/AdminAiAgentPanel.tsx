@@ -10,6 +10,7 @@ import type {
   AvailableAiProviders,
 } from '@/lib/ai-chat-agent'
 import type { StoreAssistantConfig } from '@/lib/store-assistant-agent'
+import { AiAgentDiaryPanel } from '@/components/AiAgentDiaryPanel'
 
 function CircularQuotaRing({ item }: { item: AiProviderUsageItem }) {
   const size = 78
@@ -104,7 +105,7 @@ const STORE_ASSISTANT_CAPABILITIES = [
 ]
 
 export function AdminAiAgentPanel({ embedded = false }: { embedded?: boolean }) {
-  const [activeTab, setActiveTab] = useState<'clients' | 'stores'>('clients')
+  const [activeTab, setActiveTab] = useState<'clients' | 'stores' | 'diary'>('clients')
   const [config, setConfig] = useState<AiAgentGlobalConfig>({
     baseRules: '',
     extraGlobalInstructions: '',
@@ -326,7 +327,7 @@ export function AdminAiAgentPanel({ embedded = false }: { embedded?: boolean }) 
       )}
 
       {/* Selector de pestañas */}
-      <div className="bg-slate-100/90 p-1 rounded-2xl border border-slate-200/80 grid grid-cols-2 gap-1">
+      <div className="bg-slate-100/90 p-1 rounded-2xl border border-slate-200/80 grid grid-cols-1 sm:grid-cols-3 gap-1">
         <button
           type="button"
           onClick={() => setActiveTab('clients')}
@@ -360,9 +361,23 @@ export function AdminAiAgentPanel({ embedded = false }: { embedded?: boolean }) 
             {storeAssistantConfig.enabled ? 'Activo' : 'Inactivo'}
           </span>
         </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('diary')}
+          className={`px-4 py-2.5 rounded-xl text-xs sm:text-sm font-black tracking-tight transition-all cursor-pointer inline-flex items-center justify-center gap-2 ${
+            activeTab === 'diary'
+              ? 'bg-white text-gray-900 shadow-xs'
+              : 'text-gray-500 hover:text-gray-800'
+          }`}
+        >
+          <i className="bi bi-journal-text text-amber-600"></i>
+          <span>Diario / Logs de Iris</span>
+        </button>
       </div>
 
-      {activeTab === 'clients' ? (
+      {activeTab === 'diary' ? (
+        <AiAgentDiaryPanel isAdmin onRuleCreated={() => void loadAll()} />
+      ) : activeTab === 'clients' ? (
         <>
       {/* Resumen de datos automáticos */}
       <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-2xs space-y-3">

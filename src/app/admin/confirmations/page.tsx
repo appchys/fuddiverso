@@ -685,7 +685,7 @@ export default function OrderConfirmationsAdminPage() {
                               {confirmedDate.toLocaleDateString('es-EC', { day: '2-digit', month: 'short', year: 'numeric' })}
                             </div>
                             <div className="text-[11px] text-gray-400">
-                              {confirmedDate.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit' })}
+                              {confirmedDate.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit', hour12: false })}
                             </div>
                           </>
                         ) : (

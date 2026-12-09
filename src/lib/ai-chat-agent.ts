@@ -3,6 +3,7 @@ import { ensureAdminDb } from '@/lib/firebase-admin'
 import { getEcuadorDate, isStoreOpen } from '@/lib/store-utils'
 import { checkVariantStockAvailability, evaluateProductStock } from '@/lib/stock-utils'
 import { normalizeBankName, resolveMatchingBankAccount } from '@/lib/bank-utils'
+import { recordAiAgentLog, type AiAgentLogSource } from '@/lib/ai-agent-logs'
 import type { IngredientStockSummary } from '@/lib/database'
 import type { Product, ProductVariant } from '@/types'
 
@@ -341,6 +342,8 @@ export interface GenerateAiReplyResult {
   reply?: string
   provider?: Exclude<AiProviderId, 'auto'>
   model?: string
+  reasoning?: string
+  logId?: string
   preorderState?: AiPreorderState | null
   createdClient?: { id: string; nombres: string; celular: string }
   error?: string
@@ -579,10 +582,17 @@ export async function createOrderFromAiPreorder(params: {
   )
   const orderRef = db.collection('orders').doc()
   const now = FieldValue.serverTimestamp()
+  const nowDate = new Date()
+  const baseDeliveryMinutes = Math.max(5, Number(business.deliveryTime) || 30)
+  const resolvedScheduledTime =
+    state.timingType === 'scheduled'
+      ? normalizeScheduledTime24h(state.scheduledTime) ||
+        getEcuadorTime24h(new Date(nowDate.getTime() + (baseDeliveryMinutes + 1) * 60 * 1000))
+      : getEcuadorTime24h(new Date(nowDate.getTime() + (baseDeliveryMinutes + 1) * 60 * 1000))
   const scheduledDate =
     state.timingType === 'scheduled'
-      ? new Date(`${state.scheduledDate}T${state.scheduledTime}:00-05:00`)
-      : new Date()
+      ? new Date(`${state.scheduledDate}T${resolvedScheduledTime}:00-05:00`)
+      : nowDate
 
   const isTransferOrMixed = state.paymentMethod === 'transfer' || state.paymentMethod === 'mixed'
 
@@ -672,7 +682,7 @@ export async function createOrderFromAiPreorder(params: {
       deliveryCost,
       ...(selectedLocation ? { selectedLocation } : {}),
     },
-    timing: { type: state.timingType, scheduledDate, scheduledTime: state.scheduledTime || '' },
+    timing: { type: state.timingType, scheduledDate, scheduledTime: resolvedScheduledTime },
     subtotal,
     total: subtotal + deliveryCost,
     creditUsed: 0,
@@ -2390,7 +2400,61 @@ function buildSystemPrompt(params: {
     )
   }
 
+  parts.push(
+    '',
+    '=== DIARIO INTERNO / RAZONAMIENTO (OCULTO AL CLIENTE) ===',
+    'AL FINAL de tu respuesta (después del mensaje para el cliente y separado de <PREORDER_JSON>), agrega SIEMPRE un bloque breve exacto:',
+    '<REASONING>Explica en 1 o 2 frases cortas (máx 240 caracteres) por qué diste esta respuesta: qué entendiste del cliente, qué datos ya tenías del contexto y qué dato decidiste pedir o qué regla aplicaste.</REASONING>',
+    '- Nunca menciones este bloque en el texto visible para el cliente.'
+  )
+
   return parts.join('\n')
+}
+
+function extractReasoningFromReply(rawText: string): {
+  textWithoutReasoning: string
+  reasoning?: string
+} {
+  const regex = /<REASONING>([\s\S]*?)(?:<\/REASONING>|$)/i
+  const match = rawText.match(regex)
+  if (!match) {
+    return { textWithoutReasoning: rawText }
+  }
+  const reasoning = String(match[1] || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 500)
+  const textWithoutReasoning = rawText.replace(regex, '').trim()
+  return {
+    textWithoutReasoning,
+    ...(reasoning ? { reasoning } : {}),
+  }
+}
+
+function summarizePreorderForLog(preorder?: AiPreorderState | null): string | null {
+  if (!preorder) return null
+  const parts: string[] = []
+  if (Array.isArray(preorder.items) && preorder.items.length > 0) {
+    const itemsStr = preorder.items
+      .map((i) => `${i.quantity}x ${i.name}${i.variantName ? ` (${i.variantName})` : ''}`)
+      .join(', ')
+    parts.push(itemsStr)
+  }
+  if (preorder.deliveryType) {
+    parts.push(preorder.deliveryType === 'pickup' ? 'Retiro en tienda' : 'Domicilio')
+  }
+  if (preorder.selectedLocationId) {
+    parts.push(`ubic:${preorder.selectedLocationId}`)
+  } else if (preorder.customLocationInput) {
+    parts.push(`dir nueva: ${preorder.customLocationInput.slice(0, 60)}`)
+  }
+  if (preorder.paymentMethod) {
+    parts.push(`pago: ${preorder.paymentMethod}`)
+  }
+  if (preorder.timingType === 'scheduled') {
+    parts.push(`agendado ${preorder.scheduledDate || ''} ${preorder.scheduledTime || ''}`.trim())
+  }
+  return parts.length > 0 ? parts.join(' | ') : null
 }
 
 function getTodayEcuadorDateKey(now: Date = new Date()): string {
@@ -2401,6 +2465,37 @@ function getTodayEcuadorDateKey(now: Date = new Date()): string {
     day: '2-digit',
   })
   return formatter.format(now)
+}
+
+function getEcuadorTime24h(date: Date = new Date()): string {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'America/Guayaquil',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(date)
+  const hh = (parts.find((p) => p.type === 'hour')?.value || '00').replace(/^24$/, '00').padStart(2, '0')
+  const mm = (parts.find((p) => p.type === 'minute')?.value || '00').padStart(2, '0')
+  return `${hh}:${mm}`
+}
+
+function normalizeScheduledTime24h(raw: unknown): string {
+  const str = String(raw || '').trim().toLowerCase()
+  if (!str) return ''
+  const match = str.match(/^(\d{1,2}):(\d{2})(?:\s*(a\.?\s*m\.?|p\.?\s*m\.?))?$/)
+  if (!match) return ''
+  let hours = Number(match[1])
+  const minutes = Number(match[2])
+  const meridiem = match[3] ? match[3].replace(/[\s.]/g, '') : ''
+  if (!Number.isFinite(hours) || !Number.isFinite(minutes) || minutes < 0 || minutes > 59) return ''
+  if (meridiem) {
+    if (hours < 1 || hours > 12) return ''
+    if (meridiem === 'pm' && hours < 12) hours += 12
+    if (meridiem === 'am' && hours === 12) hours = 0
+  } else if (hours < 0 || hours > 23) {
+    return ''
+  }
+  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`
 }
 
 function parseAndResolvePreorderFromReply(
@@ -2479,10 +2574,7 @@ function parseAndResolvePreorderFromReply(
       typeof parsed.scheduledDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.scheduledDate.trim())
         ? parsed.scheduledDate.trim()
         : getTodayEcuadorDateKey(now)
-    const scheduledTime =
-      typeof parsed.scheduledTime === 'string' && /^\d{1,2}:\d{2}$/.test(parsed.scheduledTime.trim())
-        ? parsed.scheduledTime.trim().padStart(5, '0')
-        : ''
+    const scheduledTime = normalizeScheduledTime24h(parsed.scheduledTime)
 
     const deliveryType: '' | 'delivery' | 'pickup' =
       parsed.deliveryType === 'delivery' || parsed.deliveryType === 'pickup' ? parsed.deliveryType : ''
@@ -3059,12 +3151,18 @@ export async function generateAiChatReply(params: {
   customerPhone?: string
   customerClientId?: string
   confirmedOrderId?: string
+  conversationId?: string
   channel?: 'whatsapp' | 'instagram'
+  source?: AiAgentLogSource
   configOverride?: Partial<AiAgentConfig>
   testMessage?: string
   extractPreorder?: boolean
   receiptValidationNote?: string
 }): Promise<GenerateAiReplyResult> {
+  const startedAt = Date.now()
+  const effectiveChannel: 'whatsapp' | 'instagram' = params.channel === 'instagram' ? 'instagram' : 'whatsapp'
+  const effectiveSource: AiAgentLogSource =
+    params.source || (params.testMessage ? 'test' : 'manual_suggest')
   const baseConfig = await getAiAgentConfig(params.businessId)
   const config = params.configOverride
     ? sanitizeAiAgentConfig({ ...baseConfig, ...params.configOverride })
@@ -3170,14 +3268,16 @@ export async function generateAiChatReply(params: {
         })
       }
 
+      const { textWithoutReasoning, reasoning } = extractReasoningFromReply(result.text)
       const parsedOut: {
         cleanReply: string
         preorderState?: AiPreorderState | null
         extractedCustomerName?: string
       } = shouldExtractPreorder
-        ? parseAndResolvePreorderFromReply(result.text, catalogProducts, customerLocations)
-        : { cleanReply: result.text }
+        ? parseAndResolvePreorderFromReply(textWithoutReasoning, catalogProducts, customerLocations)
+        : { cleanReply: textWithoutReasoning.replace(/<PREORDER_JSON>[\s\S]*?(?:<\/PREORDER_JSON>|$)/gi, '').trim() }
       const cleanedReply = parsedOut.cleanReply
+        .replace(/<\/?(?:REASONING|PREORDER_JSON)>/gi, '')
         .replace(/^["']|["']$/g, '')
         // Convertir negritas Markdown (**texto**) a formato nativo de WhatsApp (*texto*)
         .replace(/\*\*([^*\n]+?)\*\*/g, '*$1*')
@@ -3381,11 +3481,64 @@ export async function generateAiChatReply(params: {
 
       void recordAiProviderUsage({ provider, model: result.model })
 
+      // Construir datos para el Diario / Log de Iris
+      const historyArr = Array.isArray(params.chatHistory) ? params.chatHistory : []
+      const lastIncomingMsg =
+        params.testMessage ||
+        [...historyArr].reverse().find((m) => !m?.fromMe && typeof m?.text === 'string' && m.text.trim())?.text ||
+        ''
+      const recentHistorySnippet = historyArr.slice(-6).map((m) => ({
+        fromMe: Boolean(m?.fromMe),
+        text: String(m?.text || (m?.mediaType ? `[${m.mediaType}]` : '')).trim().slice(0, 280),
+        ...(m?.source ? { source: String(m.source) } : {}),
+      }))
+      const hadActiveOrders =
+        typeof customerContextText === 'string' &&
+        (customerContextText.includes('Órdenes activas') || customerContextText.includes('Orden activa'))
+
+      const logId = await recordAiAgentLog({
+        businessId: params.businessId,
+        storeName,
+        channel: effectiveChannel,
+        source: effectiveSource,
+        conversationId: params.conversationId,
+        customerName: createdClient?.nombres || resolvedName || params.customerName || 'Cliente sin nombre',
+        customerPhone: createdClient?.celular || params.customerPhone,
+        customerClientId: createdClient?.id || resolvedClientId || params.customerClientId,
+        incomingText: lastIncomingMsg || '(sin texto)',
+        recentHistory: recentHistorySnippet,
+        provider,
+        model: result.model,
+        failedProviders: errors,
+        durationMs: Date.now() - startedAt,
+        reply: cleanedReply,
+        reasoning,
+        status: effectiveSource === 'auto_reply' ? 'generated' : 'suggested',
+        contextSnapshot: {
+          isRegisteredClient,
+          savedLocationsCount: Array.isArray(customerLocations) ? customerLocations.length : 0,
+          hadActiveOrders,
+          antiRepetitionNotes: antiRepetitionNotes || undefined,
+          receiptValidationApplied: Boolean(params.receiptValidationNote && params.receiptValidationNote.trim()),
+          customerContextSnippet: customerContextText || undefined,
+          learnedRulesCount: Array.isArray(config.learnedRules) ? config.learnedRules.length : 0,
+          globalLearnedRulesCount: Array.isArray(globalConfig?.globalLearnedRules)
+            ? globalConfig.globalLearnedRules.length
+            : 0,
+        },
+        actionsTaken: {
+          preorderSummary: summarizePreorderForLog(parsedOut.preorderState),
+          createdClient: createdClient ? { id: createdClient.id, nombres: createdClient.nombres } : null,
+        },
+      }).catch(() => null)
+
       return {
         ok: true,
         reply: cleanedReply,
         provider,
         model: result.model,
+        ...(reasoning ? { reasoning } : {}),
+        ...(logId ? { logId } : {}),
         ...(parsedOut.preorderState !== undefined ? { preorderState: parsedOut.preorderState } : {}),
         ...(createdClient ? { createdClient } : {}),
       }
@@ -3399,15 +3552,56 @@ export async function generateAiChatReply(params: {
     }
   }
 
+  const errorMessage = `No se pudo generar respuesta con IA (${errors.join(' | ') || 'sin proveedores disponibles'}).`
+
+  const historyArrErr = Array.isArray(params.chatHistory) ? params.chatHistory : []
+  const lastIncomingErr =
+    params.testMessage ||
+    [...historyArrErr].reverse().find((m) => !m?.fromMe && typeof m?.text === 'string' && m.text.trim())?.text ||
+    ''
+  const errorLogId = await recordAiAgentLog({
+    businessId: params.businessId,
+    storeName,
+    channel: effectiveChannel,
+    source: effectiveSource,
+    conversationId: params.conversationId,
+    customerName: resolvedName || params.customerName || 'Cliente sin nombre',
+    customerPhone: params.customerPhone,
+    customerClientId: resolvedClientId || params.customerClientId,
+    incomingText: lastIncomingErr || '(sin texto)',
+    recentHistory: historyArrErr.slice(-6).map((m) => ({
+      fromMe: Boolean(m?.fromMe),
+      text: String(m?.text || '').trim().slice(0, 280),
+      ...(m?.source ? { source: String(m.source) } : {}),
+    })),
+    failedProviders: errors,
+    durationMs: Date.now() - startedAt,
+    reply: '',
+    status: 'error',
+    statusDetail: errorMessage,
+    contextSnapshot: {
+      isRegisteredClient,
+      savedLocationsCount: Array.isArray(customerLocations) ? customerLocations.length : 0,
+      hadActiveOrders: false,
+      receiptValidationApplied: Boolean(params.receiptValidationNote && params.receiptValidationNote.trim()),
+      learnedRulesCount: Array.isArray(config.learnedRules) ? config.learnedRules.length : 0,
+      globalLearnedRulesCount: Array.isArray(globalConfig?.globalLearnedRules)
+        ? globalConfig.globalLearnedRules.length
+        : 0,
+    },
+  }).catch(() => null)
+
   return {
     ok: false,
-    error: `No se pudo generar respuesta con IA (${errors.join(' | ') || 'sin proveedores disponibles'}).`,
+    ...(errorLogId ? { logId: errorLogId } : {}),
+    error: errorMessage,
   }
 }
 
 export async function evaluateAndGenerateAutoAiReply(params: {
   businessId: string
   channel: 'whatsapp' | 'instagram'
+  conversationId?: string
   existingDocData: Record<string, any>
   chatHistory: ChatHistoryEntry[]
   incomingText: string
@@ -3419,6 +3613,7 @@ export async function evaluateAndGenerateAutoAiReply(params: {
   const {
     businessId,
     channel,
+    conversationId,
     existingDocData,
     chatHistory,
     incomingText,
@@ -3535,7 +3730,9 @@ export async function evaluateAndGenerateAutoAiReply(params: {
     customerPhone: customerPhone || String(existingDocData?.phone || existingDocData?.rawPhone || '').trim() || undefined,
     customerClientId: customerClientId || String(existingDocData?.fuddiClientId || '').trim() || undefined,
     confirmedOrderId: String(existingDocData?.confirmedOrderId || '').trim() || undefined,
+    conversationId,
     channel,
+    source: 'auto_reply',
     configOverride: config,
     extractPreorder: true,
     receiptValidationNote,
