@@ -2,6 +2,7 @@ import type { Metadata } from 'next'
 import Link from 'next/link'
 import { cache } from 'react'
 import { getBusinessByUsername, getProductsByBusiness } from '@/lib/database'
+import { buildBusinessMetadata } from '@/lib/seo-metadata'
 import type { Product } from '@/types'
 
 const getBusinessByUsernameCached = cache(getBusinessByUsername)
@@ -23,56 +24,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
       }
     }
 
-    const title = `${business.name} | Menú y pedidos online`
-    const businessDescription = business.description?.trim()
-    const description = (
-      businessDescription
-        ? `${businessDescription} Explora el menú y pide online en Fuddi.`
-        : `Explora el menú de ${business.name}, descubre sus platos y pide comida online en Fuddi.`
-    ).slice(0, 160)
-    const imageUrl =
-      business.coverImage ||
-      business.image ||
-      'https://fuddi.shop/default-restaurant-og.svg'
-    const url = `https://fuddi.shop/${encodeURIComponent(business.username)}`
-    const canIndex = business.isActive !== false && !business.isHidden
-
-    return {
-      title,
-      description,
-      openGraph: {
-        title,
-        description,
-        type: 'website',
-        url,
-        siteName: 'Fuddi',
-        images: [
-          {
-            url: imageUrl,
-            alt: `Menú de ${business.name} en Fuddi`,
-          }
-        ],
-        locale: 'es_EC',
-      },
-      twitter: {
-        card: 'summary_large_image',
-        title,
-        description,
-        images: [imageUrl],
-      },
-      robots: {
-        index: canIndex,
-        follow: true,
-      },
-      alternates: {
-        canonical: url,
-      },
-      other: {
-        'application-name': 'Fuddi',
-        'apple-mobile-web-app-title': title,
-        'theme-color': '#ef4444',
-      }
-    }
+    return buildBusinessMetadata(business)
   } catch (error) {
     console.error('Error generating metadata for business:', error)
     return {
@@ -140,7 +92,7 @@ export default async function BusinessLayout({
                 {availableProducts.map((product) => (
                   <li key={product.id}>
                     <Link
-                      href={`${businessUrl}?open=${encodeURIComponent(product.slug || product.id)}`}
+                      href={`${businessUrl}/${encodeURIComponent(product.slug || product.id)}`}
                       className="inline-flex rounded-full border border-gray-200 bg-gray-50 px-3 py-1.5 text-sm text-gray-700 hover:border-[#aa1918] hover:text-[#aa1918]"
                     >
                       {product.name}
