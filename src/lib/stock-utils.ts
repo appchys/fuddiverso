@@ -115,6 +115,97 @@ export function checkVariantStockAvailability(
   }
 }
 
+function readDirectNumericStock(entity: Record<string, any> | undefined | null): number | null {
+  if (!entity || typeof entity !== 'object') return null
+  const candidateKeys = ['stock', 'stockUnits', 'availableStock', 'currentStock', 'stockQuantity']
+  for (const key of candidateKeys) {
+    const raw = entity[key]
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return Math.max(0, Math.floor(raw))
+    }
+    if (typeof raw === 'string' && raw.trim() !== '' && Number.isFinite(Number(raw))) {
+      return Math.max(0, Math.floor(Number(raw)))
+    }
+  }
+  return null
+}
+
+/**
+ * Calcula cuántas unidades vendibles quedan disponibles de un producto o variante.
+ * Combina cualquier campo numérico directo de stock en el producto/variante con los
+ * ingredientes de stock limitado de `stockMap`.
+ * Devuelve `availableUnits: null` cuando el producto/variante no tiene límite de stock.
+ */
+export function getAvailableStockUnits(
+  product: Product,
+  variant: ProductVariant | undefined,
+  stockMap: Map<string, IngredientStockSummary>
+): {
+  availableUnits: number | null
+  limitingIngredients: Array<{
+    name: string
+    requiredQty: number
+    currentStock: number
+    minStock: number
+    maxUnits: number
+  }>
+} {
+  let availableUnits: number | null = null
+
+  const directStock = variant
+    ? readDirectNumericStock(variant as Record<string, any>)
+    : readDirectNumericStock(product as Record<string, any>)
+
+  if (directStock !== null) {
+    availableUnits = directStock
+  }
+
+  const limitingIngredients: Array<{
+    name: string
+    requiredQty: number
+    currentStock: number
+    minStock: number
+    maxUnits: number
+  }> = []
+
+  if (stockMap.size > 0) {
+    const vCheck = checkVariantStockAvailability(product, variant, stockMap)
+    for (const ing of vCheck.limitedIngredients) {
+      const current = Number(ing.currentStock) || 0
+      const min = Number(ing.minStock) || 0
+      const required = Math.max(0.0001, Number(ing.requiredQty) || 1)
+
+      let maxUnits = 0
+      if (current > min && current >= required) {
+        if (min > 0) {
+          maxUnits = Math.max(0, Math.floor((current - min) / required))
+        } else if (required > 1) {
+          // Consistente con checkVariantStockAvailability: con min === 0 y required > 1
+          // se exige dejar remaining > 0.
+          maxUnits = Math.max(0, Math.floor((current - 1) / required))
+        } else {
+          maxUnits = Math.max(0, Math.floor(current / required))
+        }
+      }
+
+      limitingIngredients.push({
+        name: ing.name,
+        requiredQty: required,
+        currentStock: current,
+        minStock: min,
+        maxUnits,
+      })
+
+      availableUnits = availableUnits === null ? maxUnits : Math.min(availableUnits, maxUnits)
+    }
+  }
+
+  return {
+    availableUnits,
+    limitingIngredients,
+  }
+}
+
 export interface ProductStockEvaluation {
   isAvailableByStock: boolean
   hasLimitedIngredients: boolean

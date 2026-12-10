@@ -1,7 +1,7 @@
 import { FieldValue } from 'firebase-admin/firestore'
 import { ensureAdminDb } from '@/lib/firebase-admin'
 import { getEcuadorDate, isStoreOpen } from '@/lib/store-utils'
-import { checkVariantStockAvailability, evaluateProductStock } from '@/lib/stock-utils'
+import { checkVariantStockAvailability, evaluateProductStock, getAvailableStockUnits } from '@/lib/stock-utils'
 import { normalizeBankName, resolveMatchingBankAccount } from '@/lib/bank-utils'
 import { validateCheckoutOrderReceipt } from '@/lib/ai-receipt-validator'
 import { recordAiAgentLog, type AiAgentLogSource } from '@/lib/ai-agent-logs'
@@ -328,7 +328,8 @@ interface CatalogProductSummary {
   name: string
   price: number
   image?: string
-  variants: Array<{ name: string; price: number }>
+  availableUnits?: number | null
+  variants: Array<{ name: string; price: number; availableUnits?: number | null }>
 }
 
 interface CustomerLocationSummary {
@@ -1612,7 +1613,7 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
         const hasDefinedVariants = rawVariants.length > 0
 
         if (hasDefinedVariants) {
-          const availableVariants: Array<{ name: string; price: number }> = []
+          const availableVariants: Array<{ name: string; price: number; availableUnits?: number | null }> = []
           const outOfStockVariantNames: string[] = []
 
           for (const v of rawVariants) {
@@ -1620,6 +1621,7 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
             const vName = String(v.name || '').trim()
 
             let isVariantInStock = true
+            let variantAvailableUnits: number | null = null
             if (stockMap.size > 0) {
               const vCheck = checkVariantStockAvailability(
                 productForStock,
@@ -1635,6 +1637,12 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
               isVariantInStock = false
             }
 
+            const unitsInfo = getAvailableStockUnits(productForStock, v as ProductVariant, stockMap)
+            variantAvailableUnits = unitsInfo.availableUnits
+            if (variantAvailableUnits !== null && variantAvailableUnits <= 0) {
+              isVariantInStock = false
+            }
+
             if (!isVariantInStock) {
               if (vName) outOfStockVariantNames.push(vName)
               continue
@@ -1643,6 +1651,7 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
             availableVariants.push({
               name: vName,
               price: Number(v.price ?? p.price ?? 0),
+              availableUnits: variantAvailableUnits,
             })
           }
 
@@ -1680,7 +1689,15 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
           const maxVariantsInPrompt = isCombo ? 20 : 12
           const variantStr = normalizedVariants
             .slice(0, maxVariantsInPrompt)
-            .map((v) => (v.name ? `${v.name} ($${v.price.toFixed(2)})` : `$${v.price.toFixed(2)}`))
+            .map((v) => {
+              const stockSuffix =
+                typeof v.availableUnits === 'number'
+                  ? ` · Stock: ${v.availableUnits} ${v.availableUnits === 1 ? 'ud' : 'uds'}`
+                  : ''
+              return v.name
+                ? `${v.name} ($${v.price.toFixed(2)}${stockSuffix})`
+                : `$${v.price.toFixed(2)}${stockSuffix}`
+            })
             .join(', ')
 
           if (isCombo) {
@@ -1705,6 +1722,12 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
             isProductInStock = false
           }
 
+          const unitsInfo = getAvailableStockUnits(productForStock, undefined, stockMap)
+          const productAvailableUnits = unitsInfo.availableUnits
+          if (productAvailableUnits !== null && productAvailableUnits <= 0) {
+            isProductInStock = false
+          }
+
           if (!isProductInStock) {
             outOfStockLines.push(`- ${name}`)
             continue
@@ -1716,11 +1739,16 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
             name,
             price: basePrice,
             image: typeof p.image === 'string' ? p.image : Array.isArray(p.images) ? p.images[0] : undefined,
+            availableUnits: productAvailableUnits,
             variants: [],
           })
 
+          const stockBadge =
+            typeof productAvailableUnits === 'number'
+              ? ` [Stock: ${productAvailableUnits} ${productAvailableUnits === 1 ? 'unidad disponible' : 'unidades disponibles'}]`
+              : ''
           const desc = p.description ? ` — ${String(p.description).trim().slice(0, 75)}` : ''
-          catalogLines.push(`- [id:${docSnap.id}] ${name} ($${basePrice.toFixed(2)})${desc}`)
+          catalogLines.push(`- [id:${docSnap.id}] ${name} ($${basePrice.toFixed(2)})${stockBadge}${desc}`)
         }
       }
 
@@ -2147,6 +2175,12 @@ async function buildCustomerContext(params: {
         let effectivePaymentMethod = o.payment?.method
         let effectivePaymentStatus = o.payment?.paymentStatus
         let effectiveAiValidation = o.payment?.aiValidation
+        let effectiveBank = normalizeBankName(
+          o.payment?.selectedBank ||
+            o.payment?.bankAccount?.bankName ||
+            o.payment?.aiValidation?.bankName ||
+            ''
+        )
 
         // Respaldo automático: si el pedido vino con comprobante adjunto (ej. desde checkout)
         // y todavía no fue analizado por IA, Iris lo analiza y pre-valida en este momento.
@@ -2160,6 +2194,9 @@ async function buildCustomerContext(params: {
             if (valRes.ok && valRes.validation) {
               effectiveAiValidation = valRes.validation
               if (valRes.paymentStatus) effectivePaymentStatus = valRes.paymentStatus
+              if (valRes.validation.bankName && valRes.validation.status !== 'rejected') {
+                effectiveBank = normalizeBankName(valRes.validation.bankName) || effectiveBank
+              }
               if (
                 valRes.validation.status !== 'rejected' &&
                 typeof valRes.validation.amount === 'number' &&
@@ -2214,6 +2251,9 @@ async function buildCustomerContext(params: {
           itemsSummary ? `Productos: ${itemsSummary}` : '',
           totalVal ? `Total: ${totalVal}` : '',
           `Pago: ${paymentMethod} (${paymentStatus})`,
+          (effectivePaymentMethod === 'transfer' || effectivePaymentMethod === 'mixed') && effectiveBank
+            ? `Banco: ${effectiveBank}`
+            : '',
           hasReceiptImage ? 'Comprobante adjunto: SÍ' : '',
           validationDetailParts.length > 0 ? `Validación IA: ${validationDetailParts.join(' | ')}` : '',
         ].filter(Boolean)
@@ -2362,7 +2402,7 @@ function buildSystemPrompt(params: {
     '- PEDIDOS ACTIVOS / EN CURSO Y CIERRE DE TIENDA (PRIORIDAD MÁXIMA): Si el cliente tiene una orden activa en la sección de órdenes activas O en el historial reciente del chat ya envió un pedido que fue recibido/confirmado, ese pedido SÍ está en proceso y SÍ se entregará normalmente aunque la tienda se haya cerrado después. NUNCA le digas que su pedido no se pudo procesar, que no se puede despachar ni le ofrezcas reagendarlo para otro día. Tampoco menciones que la tienda está cerrada (es innecesario y confunde al cliente, pues su orden ya está activa); simplemente respóndele con normalidad sobre su pedido (por ejemplo, que está siendo procesado, listo para entrega o en camino según su estado real, o que en un momentito le confirmas la hora exacta). Solo menciona que la tienda está cerrada si intenta hacer un pedido NUEVO o pregunta expresamente si siguen abiertos para pedir algo nuevo. Nunca uses expresiones internas como "cerrados manualmente" o "cierre manual". Para elegir entre "hoy no hay atención", "aún no inicia la atención" o "ya cerramos por hoy", sigue estrictamente el motivo de cierre del contexto.',
     '- TOTAL A PAGAR Y ENVÍO (OBLIGATORIO): NUNCA le des el total a cancelar ni le envíes los datos de cuentas bancarias para transferencia ANTES de conocer la dirección/zona de entrega y calcular el valor del envío (salvo que el pedido sea para retirar en tienda/pickup y la tienda tenga pickup habilitado). Primero define el producto, la dirección/zona y calcula el envío según las zonas de cobertura; SOLO cuando ya tengas el total final completo (productos + envío) indícale el monto total a cancelar y, si paga por transferencia, envíale las cuentas bancarias para que realice un solo pago. Si todavía no tienes el costo de envío de una ubicación nueva, NO le pidas transferir solo el valor de los productos; dile que en un momentito le confirmas el envío para darle el total exacto.',
     '- ENTREGA Y MÉTODOS DE PAGO DE LA TIENDA (OBLIGATORIO): Respeta estrictamente las modalidades de entrega y métodos de pago configurados para esta tienda en el contexto. Si el retiro en local (pickup) figura como NO DISPONIBLE, NUNCA lo ofrezcas ni preguntes si desea retirar; trabaja únicamente con envío a domicilio (y si el cliente pregunta por retirar, indícale amablemente que por ahora solo realizan envíos a domicilio). Asimismo, ofrece y acepta ÚNICAMENTE los métodos de pago habilitados; NUNCA ofrezcas ni aceptes efectivo, transferencia ni pago mixto si figuran como NO aceptados.',
-    '- STOCK Y DISPONIBILIDAD (OBLIGATORIO): Ofrece y recomienda ÚNICAMENTE productos, variantes y opciones de combos que figuren en el "Catálogo disponible". NUNCA ofrezcas, menciones como disponibles ni incluyas en un pedido productos u opciones que aparezcan en la lista de AGOTADOS / SIN STOCK (aunque el cliente o un mensaje anterior del chat los haya mencionado, o figuren en instrucciones generales). En productos tipo COMBO (como "Arma tu Mix"), lista y ofrece SOLO las opciones que aparecen con stock en el catálogo disponible. Si el cliente pregunta específicamente por un producto u opción agotada, avísale con naturalidad que por el momento está agotado y sugiérele alternativas que sí estén disponibles.',
+    '- STOCK Y DISPONIBILIDAD (OBLIGATORIO): Ofrece y recomienda ÚNICAMENTE productos, variantes y opciones de combos que figuren en el "Catálogo disponible". NUNCA ofrezcas, menciones como disponibles ni incluyas en un pedido productos u opciones que aparezcan en la lista de AGOTADOS / SIN STOCK (aunque el cliente o un mensaje anterior del chat los haya mencionado, o figuren en instrucciones generales). En productos tipo COMBO (como "Arma tu Mix"), lista y ofrece SOLO las opciones que aparecen con stock en el catálogo disponible. Si un producto o variante muestra una cantidad de stock (ej. `[Stock: 3 unidades disponibles]` o `Stock: 2 uds`), verifica SIEMPRE que la cantidad que pide el cliente no supere esas unidades disponibles: si pide más de lo disponible, indícale amablemente cuántas unidades quedan exactamente y NO confirmes ni agregues una cantidad mayor al stock real; si pregunta cuántas unidades quedan, respóndele la cantidad exacta del catálogo. Si el cliente pregunta específicamente por un producto u opción agotada, avísale con naturalidad que por el momento está agotado y sugiérele alternativas que sí estén disponibles.',
     '- CLIENTES NUEVOS Y NOMBRE (OBLIGATORIO): Si el cliente aparece como NUEVO (no registrado en Fuddi), NUNCA asumas ni uses su apodo o nombre de perfil de WhatsApp/Instagram. Atiéndelo de forma natural sin llamarlo por nombre, y pregúntale su nombre recién cuando ya esté finalizando/confirmando su orden.',
     '- PRIVACIDAD Y UBICACIONES DEL CLIENTE (OBLIGATORIO): Aunque en el contexto interno aparezcan ubicaciones registradas del cliente, NUNCA las sugieras, menciones, enumeres ni le preguntes si desea el envío a una dirección o sector específico de su perfil (por ejemplo, NUNCA digas "te lo enviamos a tu dirección registrada en...", "¿es en [sector]?" ni menciones referencias guardadas como color de casa o vehículos). Cuando necesites la dirección de entrega, pregunta SIEMPRE de forma genérica y abierta ("¿Dónde te hacemos la entrega?") para que sea el propio cliente quien mencione su ubicación. Si el cliente ya envió un pedido con su propia dirección/referencia en el chat, confirma usando únicamente lo que el cliente escribió sin sustituirlo por sectores o direcciones guardadas. Las ubicaciones registradas del contexto son SOLO de uso interno (para asignar selectedLocationId o calcular el envío únicamente cuando el cliente indique explícitamente ese mismo lugar).',
     '- MENSAJES CITADOS: Si un mensaje del cliente incluye `[Citando mensaje anterior: "..."]`, significa que está señalando/respondiendo directamente a ese mensaje anterior (aunque solo haya escrito un punto ".", un emoji o una palabra corta). Interpreta su respuesta en función de ese mensaje citado.',
@@ -2440,9 +2480,10 @@ function buildSystemPrompt(params: {
       '',
       '=== EXTRACCIÓN INTERNA DE PREORDEN (OCULTA AL CLIENTE) ===',
       'Si el cliente está armando, modificando o cancelando un pedido en la conversación, agrega AL FINAL de tu respuesta (después del mensaje para el cliente) un bloque exacto con este formato:',
-      '<PREORDER_JSON>{"hasOrderIntent":true,"cancelled":false,"customerName":"NOMBRE_DEL_CLIENTE_SI_ES_NUEVO_Y_LO_DIO","items":[{"productId":"ID_DEL_CATALOGO","variantName":"NOMBRE_VARIANTE_SI_APLICA","quantity":1}],"timingType":"immediate|scheduled|","scheduledDate":"YYYY-MM-DD","scheduledTime":"HH:mm","deliveryType":"delivery|pickup|","selectedLocationId":"ID_DE_UBICACION_GUARDADA_O_NULL","customLocationInput":"DIRECCION_O_LINK_SI_ES_NUEVA","customLocationReference":"REFERENCIA_DEL_LUGAR_SI_DIO","notas":"NOTAS_O_DEDICATORIAS_DEL_PEDIDO_O_VACIO","paymentMethod":"cash|transfer|mixed|","cashAmount":0,"transferAmount":0}</PREORDER_JSON>',
+      '<PREORDER_JSON>{"hasOrderIntent":true,"cancelled":false,"customerName":"NOMBRE_DEL_CLIENTE_SI_ES_NUEVO_Y_LO_DIO","items":[{"productId":"ID_DEL_CATALOGO","variantName":"NOMBRE_VARIANTE_SI_APLICA","quantity":1}],"timingType":"immediate|scheduled|","scheduledDate":"YYYY-MM-DD","scheduledTime":"HH:mm","deliveryType":"delivery|pickup|","selectedLocationId":"ID_DE_UBICACION_GUARDADA_O_NULL","customLocationInput":"DIRECCION_O_LINK_SI_ES_NUEVA","customLocationReference":"REFERENCIA_DEL_LUGAR_SI_DIO","notas":"NOTAS_O_DEDICATORIAS_DEL_PEDIDO_O_VACIO","paymentMethod":"cash|transfer|mixed|","selectedBank":"BANCO_DE_TRANSFERENCIA_SI_APLICA_O_VACIO","cashAmount":0,"transferAmount":0}</PREORDER_JSON>',
       'Reglas del bloque <PREORDER_JSON>:',
       '- Si el cliente es NUEVO (no registrado en Fuddi) y ya indicó su nombre real en la conversación, coloca ese nombre en "customerName" para guardarlo automáticamente en la base de clientes (si aún no lo dio o ya está registrado, déjalo vacío "").',
+      '- En "selectedBank", si el cliente paga por transferencia o pago mixto y ya indicó a qué banco transfirió/va a transferir o se detectó el banco en la auditoría del comprobante (ej. "Banco Pichincha", "Banco Guayaquil", "Banco del Pacífico", "Produbanco", "Deuna!"), colócalo ahí; de lo contrario déjalo vacío "".',
       '- SEPARACIÓN ESTRICTA ENTRE DIRECCIÓN Y NOTAS: "customLocationInput" y "customLocationReference" son EXCLUSIVAMENTE para la dirección física, enlace/coordenadas de Google Maps y referencias visuales del domicilio (ej. "casa blanca con portón negro"). NUNCA pongas dedicatorias, notitas de regalo, mensajes de cumpleaños ni instrucciones del pedido en "customLocationInput" ni en "customLocationReference".',
       '- Coloca en "notas" cualquier dedicatoria o tarjeta (ej. "Notita: Feliz cumple..."), instrucciones especiales de cocina (ej. "sin cebolla", "extra salsa") o indicaciones adicionales del pedido (ej. "avisar cuando esté afuera"). Si no hay notas, déjalo vacío "".',
       '- Si el cliente SOLO preguntó por un producto, horario, precio o por el estado de una orden que YA tiene activa/confirmada, O si ya tiene un pedido confirmado en este chat y su último mensaje es solo un agradecimiento/confirmación breve ("Ok gracias", "Listo", "Perfecto"), su nombre o un comprobante de pago sin pedir un pedido NUEVO, NO agregues el bloque <PREORDER_JSON> (o pon "hasOrderIntent":false).',
@@ -2504,7 +2545,8 @@ function summarizePreorderForLog(preorder?: AiPreorderState | null): string | nu
     parts.push(`dir nueva: ${preorder.customLocationInput.slice(0, 60)}`)
   }
   if (preorder.paymentMethod) {
-    parts.push(`pago: ${preorder.paymentMethod}`)
+    const bankPart = preorder.selectedBank ? ` (${preorder.selectedBank})` : ''
+    parts.push(`pago: ${preorder.paymentMethod}${bankPart}`)
   }
   if (preorder.timingType === 'scheduled') {
     parts.push(`agendado ${preorder.scheduledDate || ''} ${preorder.scheduledTime || ''}`.trim())
@@ -2610,6 +2652,14 @@ function parseAndResolvePreorderFromReply(
 
         const finalPrice = matchedVariant ? matchedVariant.price : prod.price
         const displayName = matchedVariant?.name ? `${prod.name} - ${matchedVariant.name}` : prod.name
+        const maxStockUnits =
+          matchedVariant && typeof matchedVariant.availableUnits === 'number'
+            ? matchedVariant.availableUnits
+            : typeof prod.availableUnits === 'number'
+              ? prod.availableUnits
+              : null
+        const safeQty =
+          maxStockUnits !== null && maxStockUnits > 0 ? Math.min(qty, maxStockUnits) : qty
 
         items.push({
           productId: prod.id,
@@ -2617,7 +2667,7 @@ function parseAndResolvePreorderFromReply(
           productName: prod.name,
           ...(matchedVariant?.name ? { variant: matchedVariant.name, variantName: matchedVariant.name } : {}),
           price: Number(finalPrice || 0),
-          quantity: qty,
+          quantity: safeQty,
           ...(prod.image ? { image: prod.image } : {}),
         })
       }
@@ -2654,6 +2704,14 @@ function parseAndResolvePreorderFromReply(
       parsed.paymentMethod === 'transfer' ||
       parsed.paymentMethod === 'mixed'
         ? parsed.paymentMethod
+        : ''
+
+    const rawSelectedBank = typeof parsed.selectedBank === 'string' ? parsed.selectedBank.trim() : ''
+    const selectedBank =
+      (paymentMethod === 'transfer' || paymentMethod === 'mixed') &&
+      rawSelectedBank &&
+      !rawSelectedBank.toUpperCase().includes('BANCO_DE_TRANSFERENCIA')
+        ? normalizeBankName(rawSelectedBank)
         : ''
 
     const rawCashAmt = Number(parsed.cashAmount)
@@ -2706,6 +2764,7 @@ function parseAndResolvePreorderFromReply(
         customLocationInput,
         customLocationReference,
         paymentMethod,
+        ...(selectedBank ? { selectedBank } : {}),
         cashAmountInput,
         transferAmountInput,
         ...(notas ? { notas } : {}),
@@ -3423,6 +3482,39 @@ export async function generateAiChatReply(params: {
 
         const effectiveClientId = resolvedClientId || createdClient?.id || ''
         const db = ensureAdminDb()
+
+        // Preservar el banco ya detectado por el validador de comprobantes o en la preorden previa
+        // si la nueva extracción de preorderState es transferencia/mixto y no trajo selectedBank.
+        if (
+          db &&
+          params.conversationId &&
+          (parsedOut.preorderState.paymentMethod === 'transfer' ||
+            parsedOut.preorderState.paymentMethod === 'mixed') &&
+          !parsedOut.preorderState.selectedBank
+        ) {
+          try {
+            const convSnap = await db
+              .collection('businesses')
+              .doc(params.businessId)
+              .collection('whatsappPending')
+              .doc(params.conversationId)
+              .get()
+            if (convSnap.exists) {
+              const cData = convSnap.data() || {}
+              const preservedBank = normalizeBankName(
+                cData?.receiptAttachment?.selectedBank ||
+                  cData?.receiptAttachment?.validation?.bankName ||
+                  cData?.preorderState?.selectedBank ||
+                  ''
+              )
+              if (preservedBank) {
+                parsedOut.preorderState.selectedBank = preservedBank
+              }
+            }
+          } catch {
+            // No bloquear si falla la lectura auxiliar
+          }
+        }
 
         if (db && parsedOut.preorderState.selectedLocationId && locationPhotoUrls.length > 0) {
           // Ubicación ya guardada: actualizar foto(s)

@@ -198,7 +198,8 @@ export async function analyzeChatImage(params: {
     '  "shortSummary": "descripción muy corta en español (máx 10 palabras) de lo que se ve en la imagen",',
     '  "isReceipt": true/false,',
     '  "amount": numero_o_null,',
-    '  "bankName": "nombre del banco o app del comprobante (usa nombres estándar: Banco Pichincha, Banco Guayaquil, Banco del Pacífico, Produbanco, Deuna!, Banco Bolivariano, Banco Internacional, Banco del Austro, Cooperativa JEP, etc.) o null",',
+    '  "bankName": "nombre del banco DESTINO donde se acreditó la transferencia o app de pago (usa nombres estándar: Banco Pichincha, Banco Guayaquil, Banco del Pacífico, Produbanco, Deuna!, Banco Bolivariano, Banco Internacional, Banco del Austro, Cooperativa JEP, etc.) o null",',
+    '  "originBankName": "nombre del banco desde donde salió la transferencia si es interbancaria y es distinto al banco destino, o null",',
     '  "destinationAccount": "últimos dígitos o número de cuenta destino visible o null",',
     '  "destinationHolder": "nombre del beneficiario/titular visible o null",',
     '  "referenceNumber": "número de comprobante/transacción/documento visible o null",',
@@ -211,7 +212,7 @@ export async function analyzeChatImage(params: {
     'Reglas estrictas:',
     '- Si imageCategory es "receipt", pon "isReceipt": true y completa los campos bancarios.',
     '- Si imageCategory NO es "receipt", pon "isReceipt": false y deja los campos bancarios en null.',
-    '- Para "bankName", identifica el banco o app del comprobante mirando logos, encabezados, colores corporativos, texto o cuenta destino (ej. si dice Deuna o Deuna!, devuelve "Deuna!"; si es Pichincha / Mi Vecino, "Banco Pichincha"; si es Produbanco, "Produbanco").',
+    '- Para "bankName", identifica el banco DESTINO donde llegó la transferencia (revisando "Banco destino", "Institución financiera destino", "Beneficiario", número de cuenta destino comparado con las cuentas válidas listadas arriba, y también logos/encabezados/colores corporativos). Si el comprobante es un pago por Deuna / Deuna!, devuelve "Deuna!". Si es una transferencia interbancaria (ej. desde Banco Guayaquil hacia la cuenta de Banco Pichincha de la tienda), pon el banco DESTINO en "bankName" ("Banco Pichincha") y el banco emisor en "originBankName" ("Banco Guayaquil"). Si no se distingue un banco destino separado, usa el banco visible del comprobante.',
     '- accountMatches debe ser true si la cuenta o el titular destino coincide con alguna de las cuentas válidas listadas arriba (incluso si el banco enmascara dígitos como ****7517); false si claramente pertenece a OTRA persona/cuenta distinta; null si el comprobante no muestra cuenta ni titular destino.',
     '- isRecentDate debe ser true si la fecha es de hoy o ayer; false si es de hace varios días/meses; null si no se ve fecha.',
   ].join('\n')
@@ -343,7 +344,9 @@ export async function analyzeChatImage(params: {
     typeof parsed.bankName === 'string' && parsed.bankName.trim()
       ? normalizeBankName(parsed.bankName) || null
       : null
-  if (!bankName && destinationAccount) {
+  // Si la cuenta destino coincide exactamente con una de las cuentas válidas de la tienda,
+  // priorizar el banco de esa cuenta destino (salvo que el comprobante sea explícitamente Deuna!).
+  if (destinationAccount) {
     const destDigits = destinationAccount.replace(/\D/g, '')
     if (destDigits.length >= 4) {
       const suffix = destDigits.slice(-4)
@@ -352,7 +355,10 @@ export async function analyzeChatImage(params: {
         return accDigits.length >= 4 && (accDigits === destDigits || accDigits.endsWith(suffix))
       })
       if (matchedValid?.bankName) {
-        bankName = normalizeBankName(matchedValid.bankName) || matchedValid.bankName
+        const isDeunaReceipt = bankName === 'Deuna!'
+        if (!isDeunaReceipt) {
+          bankName = normalizeBankName(matchedValid.bankName) || matchedValid.bankName
+        }
       }
     }
   }
@@ -703,21 +709,22 @@ export async function processChatImageReceiptForBusiness(params: {
     totalTransferred = roundMoney(validReceipts.reduce((sum, r) => sum + Number(r.amount || 0), 0))
 
     if (validation.status !== 'rejected' && totalTransferred > 0) {
+      const bankSummaryBit = resolvedBankName ? ` · ${resolvedBankName}` : ''
       if (orderTotal > 0 && totalTransferred + 0.05 < orderTotal) {
         resolvedMethod = 'mixed'
         resolvedTransferAmount = totalTransferred
         resolvedCashAmount = roundMoney(orderTotal - totalTransferred)
-        paymentAdjustmentNote = `Pago parcial detectado: se registró como PAGO MIXTO ($${resolvedTransferAmount.toFixed(2)} transferido + $${resolvedCashAmount.toFixed(2)} pendiente en efectivo).`
-        validation.summary = `Abono parcial ($${resolvedTransferAmount.toFixed(2)} transf. · saldo $${resolvedCashAmount.toFixed(2)} efectivo)`
+        paymentAdjustmentNote = `Pago parcial detectado: se registró como PAGO MIXTO ($${resolvedTransferAmount.toFixed(2)} transferido${resolvedBankName ? ` en ${resolvedBankName}` : ''} + $${resolvedCashAmount.toFixed(2)} pendiente en efectivo).`
+        validation.summary = `Abono parcial ($${resolvedTransferAmount.toFixed(2)} transf.${bankSummaryBit} · saldo $${resolvedCashAmount.toFixed(2)} efectivo)`
       } else if (orderTotal > 0 && totalTransferred + 0.05 >= orderTotal) {
         resolvedMethod = 'transfer'
         resolvedTransferAmount = totalTransferred
         resolvedCashAmount = 0
         if (validReceipts.length > 1) {
           paymentAdjustmentNote = `Total completado sumando ${validReceipts.length} comprobantes ($${totalTransferred.toFixed(2)}). Método actualizado a TRANSFERENCIA completa.`
-          validation.summary = `Total completado en ${validReceipts.length} comprobantes ($${totalTransferred.toFixed(2)})`
+          validation.summary = `Total completado en ${validReceipts.length} comprobantes ($${totalTransferred.toFixed(2)}${bankSummaryBit})`
         } else {
-          paymentAdjustmentNote = `Pago completo por TRANSFERENCIA ($${totalTransferred.toFixed(2)}).`
+          paymentAdjustmentNote = `Pago completo por TRANSFERENCIA ($${totalTransferred.toFixed(2)}${resolvedBankName ? ` · ${resolvedBankName}` : ''}).`
         }
       } else {
         resolvedMethod = matchedOrderData?.payment?.method === 'mixed' ? 'mixed' : 'transfer'
@@ -749,11 +756,13 @@ export async function processChatImageReceiptForBusiness(params: {
     } else if (o.payment?.method !== 'transfer' && o.payment?.method !== 'mixed') {
       updatePayload['payment.method'] = 'transfer'
     }
-    if (resolvedBankName) {
-      if (!o.payment?.selectedBank) {
+    if (resolvedBankName && validation.status !== 'rejected') {
+      const currentSelectedBank = normalizeBankName(o.payment?.selectedBank)
+      if (currentSelectedBank !== resolvedBankName) {
         updatePayload['payment.selectedBank'] = resolvedBankName
       }
-      if (!o.payment?.bankAccount) {
+      const currentAccountBank = normalizeBankName(o.payment?.bankAccount?.bankName)
+      if (!o.payment?.bankAccount || currentAccountBank !== resolvedBankName) {
         const bizSnap = await db.collection('businesses').doc(params.businessId).get().catch(() => null)
         const bizDataForBank = bizSnap?.exists ? bizSnap.data() || {} : null
         const matchedBankAccount = resolveMatchingBankAccount(
@@ -1030,6 +1039,30 @@ export async function validateCheckoutOrderReceipt(params: {
   }
 
   if (!params.force && o.payment?.aiValidation?.validatedByAi) {
+    // Backfill ligero: si la orden ya tenía aiValidation con bankName pero aún no tenía selectedBank registrado
+    const existingAiBank = normalizeBankName(o.payment.aiValidation.bankName)
+    if (
+      existingAiBank &&
+      o.payment.aiValidation.status !== 'rejected' &&
+      !normalizeBankName(o.payment?.selectedBank)
+    ) {
+      const backfillPayload: Record<string, any> = {
+        'payment.selectedBank': existingAiBank,
+      }
+      if (!o.payment?.bankAccount && o.businessId) {
+        const bizSnap = await db.collection('businesses').doc(String(o.businessId)).get().catch(() => null)
+        const bizDataForBank = bizSnap?.exists ? bizSnap.data() || {} : null
+        const matchedBankAccount = resolveMatchingBankAccount(
+          bizDataForBank,
+          existingAiBank,
+          o.payment.aiValidation.destinationAccount
+        )
+        if (matchedBankAccount) {
+          backfillPayload['payment.bankAccount'] = matchedBankAccount
+        }
+      }
+      await orderRef.update(backfillPayload).catch(() => {})
+    }
     return {
       ok: true,
       orderId,
@@ -1155,11 +1188,12 @@ export async function validateCheckoutOrderReceipt(params: {
   let resolvedCashAmount = 0
 
   if (validation.status !== 'rejected' && totalTransferred > 0) {
+    const bankSummaryBit = resolvedBankName ? ` · ${resolvedBankName}` : ''
     if (orderTotal > 0 && totalTransferred + 0.05 < orderTotal) {
       resolvedMethod = 'mixed'
       resolvedTransferAmount = totalTransferred
       resolvedCashAmount = roundMoney(orderTotal - totalTransferred)
-      validation.summary = `Abono parcial ($${resolvedTransferAmount.toFixed(2)} transf. · saldo $${resolvedCashAmount.toFixed(2)} efectivo)`
+      validation.summary = `Abono parcial ($${resolvedTransferAmount.toFixed(2)} transf.${bankSummaryBit} · saldo $${resolvedCashAmount.toFixed(2)} efectivo)`
     } else if (orderTotal > 0 && totalTransferred + 0.05 >= orderTotal) {
       resolvedMethod = 'transfer'
       resolvedTransferAmount = totalTransferred
@@ -1188,11 +1222,13 @@ export async function validateCheckoutOrderReceipt(params: {
     }
   }
 
-  if (resolvedBankName) {
-    if (!o.payment?.selectedBank) {
+  if (resolvedBankName && validation.status !== 'rejected') {
+    const currentSelectedBank = normalizeBankName(o.payment?.selectedBank)
+    if (currentSelectedBank !== resolvedBankName) {
       updatePayload['payment.selectedBank'] = resolvedBankName
     }
-    if (!o.payment?.bankAccount && businessId) {
+    const currentAccountBank = normalizeBankName(o.payment?.bankAccount?.bankName)
+    if ((!o.payment?.bankAccount || currentAccountBank !== resolvedBankName) && businessId) {
       const bizSnap = await db.collection('businesses').doc(businessId).get().catch(() => null)
       const bizDataForBank = bizSnap?.exists ? bizSnap.data() || {} : null
       const matchedBankAccount = resolveMatchingBankAccount(
