@@ -642,6 +642,8 @@ export function WhatsAppChatPreorderView({
   // Estado de preorden
   const [draftItems, setDraftItems] = useState<WhatsAppPreorderDraftItem[]>([])
   const [productSearch, setProductSearch] = useState('')
+  const [showProductSearch, setShowProductSearch] = useState(false)
+  const [expandedProductIds, setExpandedProductIds] = useState<Record<string, boolean>>({})
   const [timingType, setTimingType] = useState<'' | 'immediate' | 'scheduled'>('')
   const [scheduledDate, setScheduledDate] = useState<string>(getTodayDateString)
   const [scheduledTime, setScheduledTime] = useState<string>('')
@@ -2027,8 +2029,9 @@ export function WhatsAppChatPreorderView({
       clientNameInputRef.current?.focus()
     } else if (target === 'productSearch') {
       setActiveTab('products')
+      setShowProductSearch(true)
       setProductSearch(text)
-      productSearchInputRef.current?.focus()
+      setTimeout(() => productSearchInputRef.current?.focus(), 30)
     } else if (target === 'customLocationReference') {
       setActiveTab('delivery')
       setCustomLocationReference(text)
@@ -2064,12 +2067,12 @@ export function WhatsAppChatPreorderView({
   const filteredProducts = useMemo(() => {
     const available = products.filter(p => p.isAvailable !== false)
     const trimmed = productSearch.trim()
-    if (!trimmed) return available.slice(0, 8)
+    if (!trimmed) return available
     return available
       .map(p => ({ product: p, score: scoreProductSmartMatch(p, trimmed) }))
       .filter(entry => entry.score >= 22)
       .sort((a, b) => b.score - a.score)
-      .slice(0, 10)
+      .slice(0, 25)
       .map(entry => entry.product)
   }, [products, productSearch])
 
@@ -4519,7 +4522,13 @@ export function WhatsAppChatPreorderView({
       <div className="relative z-40 bg-white border-t border-slate-200 shadow-[0_-4px_16px_rgba(15,23,42,0.06)] shrink-0 overflow-visible">
         {activeTab && (
           <div className="absolute bottom-full left-0 right-0 z-40 bg-white border-t border-slate-200 shadow-[0_-8px_24px_rgba(15,23,42,0.12)]">
-            <div className="max-w-3xl mx-auto px-3 sm:px-6 py-2.5 max-h-[45dvh] overflow-y-auto overscroll-contain space-y-2.5">
+            <div
+              className={`max-w-3xl mx-auto px-3 sm:px-6 py-2.5 overscroll-contain ${
+                activeTab === 'products'
+                  ? 'h-[75dvh] max-h-[75dvh] flex flex-col overflow-hidden'
+                  : 'max-h-[45dvh] overflow-y-auto space-y-2.5'
+              }`}
+            >
           {/* Active Preorder Form Drawer in Footer */}
           {activeTab === 'client' && (
             <div className="bg-slate-50/80 border border-slate-200 rounded-xl p-2.5 space-y-2.5 animate-in slide-in-from-bottom-2 duration-150">
@@ -4732,34 +4741,58 @@ export function WhatsAppChatPreorderView({
           )}
 
           {activeTab === 'products' && (
-            <div className="bg-slate-50/80 border border-slate-200 rounded-xl p-2.5 space-y-2 animate-in slide-in-from-bottom-2 duration-150">
+            <div className="bg-slate-50/80 border border-slate-200 rounded-xl p-2.5 flex flex-col gap-2 flex-1 min-h-0 animate-in slide-in-from-bottom-2 duration-150">
               <div className="flex items-center justify-between gap-2">
                 <p className="text-[11px] font-bold uppercase tracking-wider text-blue-700 flex items-center gap-1.5">
                   <i className="bi bi-bag-fill"></i>
                   Productos
                 </p>
-                {draftItems.length > 0 && (
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs font-black text-gray-900">${draftSubtotal.toFixed(2)}</span>
-                    <button
-                      type="button"
-                      style={{ minHeight: 0 }}
-                      onClick={() => {
-                        setDraftItems([])
-                        setAppliedCatalogMsgKeys({})
-                      }}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white hover:bg-rose-50 text-rose-600 border border-rose-200/80 text-[10px] font-bold transition-colors cursor-pointer"
-                      title="Quitar todos los productos"
-                    >
-                      <i className="bi bi-x-circle"></i>
-                      Limpiar
-                    </button>
-                  </div>
-                )}
+                <div className="flex items-center gap-1.5">
+                  {draftItems.length > 0 && (
+                    <>
+                      <span className="text-xs font-black text-gray-900">${draftSubtotal.toFixed(2)}</span>
+                      <button
+                        type="button"
+                        style={{ minHeight: 0 }}
+                        onClick={() => {
+                          setDraftItems([])
+                          setAppliedCatalogMsgKeys({})
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white hover:bg-rose-50 text-rose-600 border border-rose-200/80 text-[10px] font-bold transition-colors cursor-pointer"
+                        title="Quitar todos los productos"
+                      >
+                        <i className="bi bi-x-circle"></i>
+                        Limpiar
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    style={{ minHeight: 0, minWidth: 0 }}
+                    onClick={() => {
+                      if (showProductSearch || productSearch.trim()) {
+                        setProductSearch('')
+                        setShowProductSearch(false)
+                      } else {
+                        setShowProductSearch(true)
+                        setTimeout(() => productSearchInputRef.current?.focus(), 30)
+                      }
+                    }}
+                    title={showProductSearch || productSearch.trim() ? 'Ocultar búsqueda' : 'Buscar producto'}
+                    aria-label="Buscar producto"
+                    className={`w-7 h-7 min-h-0 min-w-0 p-0 rounded-full border inline-flex items-center justify-center text-xs transition-colors cursor-pointer ${
+                      showProductSearch || productSearch.trim()
+                        ? 'bg-blue-600 text-white border-blue-600 hover:bg-blue-700'
+                        : 'bg-white text-slate-500 border-slate-200 hover:bg-blue-50 hover:text-blue-600'
+                    }`}
+                  >
+                    <i className={`bi ${showProductSearch || productSearch.trim() ? 'bi-x-lg text-[10px]' : 'bi-search text-[11px]'}`}></i>
+                  </button>
+                </div>
               </div>
 
               {draftItems.length > 0 && (
-                <div className="space-y-1 max-h-24 overflow-y-auto">
+                <div className="space-y-1 max-h-28 shrink-0 overflow-y-auto">
                   {draftItems.map((item, idx) => (
                     <div
                       key={`${item.productId}-${item.variant || ''}`}
@@ -4790,37 +4823,82 @@ export function WhatsAppChatPreorderView({
                 </div>
               )}
 
-              <input
-                ref={productSearchInputRef}
-                type="text"
-                value={productSearch}
-                onFocus={() => { focusedFieldRef.current = 'productSearch' }}
-                onChange={(e) => setProductSearch(e.target.value)}
-                placeholder="Buscar producto (o toca un mensaje arriba)..."
-                className="w-full px-3 py-1.5 text-xs bg-white border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-400"
-              />
+              {(showProductSearch || productSearch.trim().length > 0) && (
+                <div className="relative animate-in fade-in slide-in-from-top-1 duration-150">
+                  <i className="bi bi-search text-[11px] text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+                  <input
+                    ref={productSearchInputRef}
+                    type="text"
+                    value={productSearch}
+                    onFocus={() => { focusedFieldRef.current = 'productSearch' }}
+                    onChange={(e) => setProductSearch(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        e.preventDefault()
+                        setProductSearch('')
+                        setShowProductSearch(false)
+                      }
+                    }}
+                    placeholder="Buscar producto (o toca un mensaje arriba)..."
+                    className="w-full pl-7 pr-7 py-1.5 text-xs bg-white border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-400"
+                  />
+                  {productSearch && (
+                    <button
+                      type="button"
+                      style={{ minHeight: 0, minWidth: 0 }}
+                      onClick={() => {
+                        setProductSearch('')
+                        productSearchInputRef.current?.focus()
+                      }}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 w-5 h-5 rounded-full text-slate-400 hover:text-slate-600 hover:bg-slate-100 inline-flex items-center justify-center cursor-pointer"
+                      title="Limpiar búsqueda"
+                    >
+                      <i className="bi bi-x text-sm leading-none"></i>
+                    </button>
+                  )}
+                </div>
+              )}
 
               {filteredProducts.length > 0 ? (
-                <div className="max-h-36 overflow-y-auto divide-y divide-gray-100 bg-white rounded-lg border border-gray-100 px-2">
+                <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-gray-100 bg-white rounded-lg border border-gray-100 px-2">
                   {filteredProducts.map(prod => {
                     const hasVariants = Array.isArray(prod.variants) && prod.variants.length > 0
                     if (hasVariants) {
+                      const isExpanded = Boolean(expandedProductIds[prod.id])
                       return (
-                        <div key={prod.id} className="py-1.5 space-y-1">
-                          <p className="text-xs font-bold text-gray-800">{prod.name}</p>
-                          <div className="flex flex-wrap gap-1">
-                            {prod.variants!.map(v => (
-                              <button
-                                key={v.name}
-                                type="button"
-                                style={{ minHeight: 0 }}
-                                onClick={() => handleAddDraftProduct(prod, v)}
-                                className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-gray-100 hover:bg-emerald-100 hover:text-emerald-700 text-gray-700 transition-colors"
-                              >
-                                + {v.name} (${getManualOrderStorePrice(v).toFixed(2)})
-                              </button>
-                            ))}
-                          </div>
+                        <div key={prod.id} className="py-1">
+                          <button
+                            type="button"
+                            style={{ minHeight: 0 }}
+                            onClick={() =>
+                              setExpandedProductIds((prev) => ({
+                                ...prev,
+                                [prod.id]: !prev[prod.id],
+                              }))
+                            }
+                            className="w-full py-1 text-left flex items-center justify-between gap-2 rounded hover:bg-slate-50 transition-colors cursor-pointer"
+                          >
+                            <span className="text-xs font-bold text-gray-800 truncate">{prod.name}</span>
+                            <span className="shrink-0 inline-flex items-center gap-1 text-[10px] font-semibold text-slate-400">
+                              <span>{prod.variants!.length} opc.</span>
+                              <i className={`bi bi-chevron-${isExpanded ? 'up' : 'down'} text-[10px]`}></i>
+                            </span>
+                          </button>
+                          {isExpanded && (
+                            <div className="flex flex-wrap gap-1 pt-1 pb-1 pl-1 animate-in fade-in duration-100">
+                              {prod.variants!.map(v => (
+                                <button
+                                  key={v.name}
+                                  type="button"
+                                  style={{ minHeight: 0 }}
+                                  onClick={() => handleAddDraftProduct(prod, v)}
+                                  className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-gray-100 hover:bg-emerald-100 hover:text-emerald-700 text-gray-700 transition-colors cursor-pointer"
+                                >
+                                  + {v.name} (${getManualOrderStorePrice(v).toFixed(2)})
+                                </button>
+                              ))}
+                            </div>
+                          )}
                         </div>
                       )
                     }
@@ -4830,7 +4908,7 @@ export function WhatsAppChatPreorderView({
                         type="button"
                         style={{ minHeight: 0 }}
                         onClick={() => handleAddDraftProduct(prod)}
-                        className="w-full py-1.5 text-left hover:bg-emerald-50/60 rounded flex items-center justify-between gap-2 text-xs transition-colors"
+                        className="w-full py-1.5 text-left hover:bg-emerald-50/60 rounded flex items-center justify-between gap-2 text-xs transition-colors cursor-pointer"
                       >
                         <span className="font-medium text-gray-800 truncate">{prod.name}</span>
                         <span className="shrink-0 font-bold text-emerald-700">
