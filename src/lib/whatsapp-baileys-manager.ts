@@ -4578,8 +4578,7 @@ class WhatsAppBaileysManager {
 
     const lines: string[] = []
     lines.push(`🛵 *[${businessName}]* ¡Tienes un nuevo pedido!`)
-    lines.push(`Orden: *#${orderId}*`)
-    lines.push(`Hora estimada: ${timingLabel}`)
+    lines.push(`${timingLabel}`)
     lines.push('')
     lines.push(`👤 *Cliente:* ${customerName}`)
     lines.push(`📱 *WhatsApp:* ${customerPhone || 'No registrado'}`)
@@ -4588,8 +4587,6 @@ class WhatsAppBaileysManager {
     if (isPickup) {
       lines.push('🏪 Retiro en tienda')
     } else {
-      lines.push('🛵 Delivery a domicilio')
-      if (deliverySector) lines.push(`📍 Sector: ${deliverySector}`)
       if (deliveryRef) lines.push(`📝 Referencia: ${deliveryRef}`)
       if (mapsLink) lines.push(`🗺️ Mapa: ${mapsLink}`)
     }
@@ -4610,14 +4607,25 @@ class WhatsAppBaileysManager {
     if (creditUsed > 0) {
       lines.push(`🎁 Crédito aplicado: -$${creditUsed.toFixed(2)}`)
     }
-    lines.push(`${paymentMethodText}`)
     if (paymentMethod === 'cash') {
       lines.push(`💰 *Valor a cobrar: $${total.toFixed(2)}*`)
+      lines.push('💵 Efectivo')
+    } else if (paymentMethod === 'transfer') {
+      lines.push('🏦 Transferencia')
     } else if (paymentMethod === 'mixed') {
-      const cashAmount = Number(orderData?.payment?.cashAmount || 0)
-      if (cashAmount > 0) {
-        lines.push(`💰 *Valor a cobrar: $${cashAmount.toFixed(2)}*`)
-      }
+      const rawCashAmount = Number(orderData?.payment?.cashAmount)
+      const rawTransferAmount = Number(orderData?.payment?.transferAmount)
+      const pendingCash =
+        Number.isFinite(rawCashAmount) && rawCashAmount > 0
+          ? rawCashAmount
+          : Number.isFinite(rawTransferAmount) && rawTransferAmount > 0
+            ? Math.max(0, total - rawTransferAmount)
+            : 0
+      lines.push('')
+      lines.push('*Pago Mixto*')
+      lines.push(`Pendiente de cobro: $${pendingCash.toFixed(2)}`)
+    } else {
+      lines.push(`${paymentMethodText}`)
     }
 
     lines.push('')

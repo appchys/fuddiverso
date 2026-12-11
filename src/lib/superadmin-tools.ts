@@ -68,7 +68,7 @@ const WRITABLE_ROOT_COLLECTIONS = new Set([
 ])
 
 /** Subcolecciones permitidas bajo un documento (businesses/{id}/<sub>). */
-const READABLE_SUBCOLLECTIONS = new Set(['whatsappPending', 'aiAgentConfig'])
+const READABLE_SUBCOLLECTIONS = new Set(['whatsappPending', 'aiAgentConfig', 'ingredientLibrary'])
 const WRITABLE_SUBCOLLECTIONS = new Set(['whatsappPending'])
 
 const FORBIDDEN_SEGMENTS = new Set([
