@@ -952,10 +952,10 @@ export async function processChatImageReceiptForBusiness(params: {
     `RESULTADO DEL VALIDADOR DE COMPROBANTES:`,
     `- Estado: ${
       validation.status === 'pre_validated'
-        ? 'PRE-VALIDADO (datos correctos)'
+        ? 'VÁLIDO (agradecer el pago y continuar normalmente con el proceso de la orden; la verificación bancaria final es interna)'
         : validation.status === 'rejected'
-        ? 'RECHAZADO / CON OBSERVACIONES'
-        : 'EN VALIDACIÓN MANUAL'
+        ? 'CON NOVEDAD / OBSERVACIONES (informar amablemente la novedad detectada al cliente)'
+        : 'RECIBIDO SIN NOVEDADES GRAVES (agradecer el pago y continuar normalmente con el proceso de la orden; la verificación es interna y silenciosa, NO mencionar revisiones al cliente)'
     }`,
     validation.amount != null ? `- Monto detectado: $${validation.amount.toFixed(2)}` : '',
     totalTransferred > 0 && updatedReceipts.length > 1
