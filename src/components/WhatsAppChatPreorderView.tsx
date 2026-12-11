@@ -7,6 +7,7 @@ import type { Business, OrderRecipient, Product } from '@/types'
 import type { PendingWhatsAppConversation } from '@/components/WhatsAppPendingModal'
 import { searchClientByPhone, getClientLocations, createClient, createClientLocation, createOrder, updateOrder, generateProductSlug, getDeliveryDetailsForLocation, type ClientLocation } from '@/lib/database'
 import { ClientLocationsModal } from '@/components/ClientLocationsModal'
+import { ChatClientInfoModal } from '@/components/ChatClientInfoModal'
 import { GOOGLE_MAPS_API_KEY } from '@/components/GoogleMap'
 import { getDistanceMeters, parseLatLong } from '@/lib/location-utils'
 import { getManualOrderStorePrice, getPriceMetadata } from '@/lib/price-utils'
@@ -17,7 +18,7 @@ import { formatWhatsAppMessageText } from '@/lib/whatsapp-format'
 import { normalizeBankName, resolveMatchingBankAccount } from '@/lib/bank-utils'
 import { WhatsAppOrderNoticeCard } from '@/components/WhatsAppOrderNoticeCard'
 
-export type PreorderTabKey = 'products' | 'timing' | 'delivery' | 'payment'
+export type PreorderTabKey = 'client' | 'products' | 'timing' | 'delivery' | 'payment'
 
 export interface ResolvedWhatsAppClientProfile {
   clientId?: string
@@ -629,6 +630,11 @@ export function WhatsAppChatPreorderView({
   const [activeTab, setActiveTab] = useState<PreorderTabKey | null>(initialTab ?? null)
   const [resolvedProfile, setResolvedProfile] = useState<ResolvedWhatsAppClientProfile | undefined>(initialProfile)
   const [showLocationsModal, setShowLocationsModal] = useState(false)
+  const [showClientInfoModal, setShowClientInfoModal] = useState(false)
+  const [editingRegisteredName, setEditingRegisteredName] = useState(false)
+  const [registeredNameInput, setRegisteredNameInput] = useState('')
+  const [savingRegisteredName, setSavingRegisteredName] = useState(false)
+  const [copiedClientPhoneInTab, setCopiedClientPhoneInTab] = useState(false)
   const [expandOrderCardTrigger, setExpandOrderCardTrigger] = useState<{ orderId: string; count: number } | null>(null)
   const [showPreorderIndicators, setShowPreorderIndicators] = useState(true)
   const [creatingQuickOrder, setCreatingQuickOrder] = useState(false)
@@ -2106,6 +2112,42 @@ export function WhatsAppChatPreorderView({
     }
   }
 
+  const handleUpdateRegisteredClientName = async () => {
+    const trimmedName = registeredNameInput.trim()
+    const clientId = extractClientIdString(resolvedProfile?.clientId || conversation.fuddiClientId)
+    if (!trimmedName || !clientId || savingRegisteredName) return
+
+    setSavingRegisteredName(true)
+    try {
+      await updateDoc(doc(db, 'clients', clientId), {
+        nombres: trimmedName,
+      })
+      if (businessId && conversation.docId) {
+        updateDoc(doc(db, 'businesses', businessId, 'whatsappPending', conversation.docId), {
+          fuddiClientName: trimmedName,
+          effectiveName: trimmedName,
+        }).catch(() => {})
+      }
+      setResolvedProfile((prev) =>
+        prev
+          ? { ...prev, clientName: trimmedName }
+          : {
+              clientId,
+              clientName: trimmedName,
+              clientPhone: conversation.phone || conversation.rawPhone || undefined,
+              isRegistered: true,
+              locations: savedLocations,
+            }
+      )
+      setEditingRegisteredName(false)
+      setRegisteredNameInput('')
+    } catch (err) {
+      console.error('[WhatsAppChatView] Error updating client name:', err)
+    } finally {
+      setSavingRegisteredName(false)
+    }
+  }
+
   const handleAddDraftProduct = (product: Product, variantObj?: any) => {
     const variantName = variantObj?.name as string | undefined
     const priceSource = variantObj || product
@@ -3190,9 +3232,18 @@ export function WhatsAppChatPreorderView({
               </div>
             ) : (
               <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
-                <h2 className="text-sm sm:text-base font-black text-gray-900 tracking-tight truncate">
-                  {displayName}
-                </h2>
+                <button
+                  type="button"
+                  style={{ minHeight: 0 }}
+                  onClick={() => setShowClientInfoModal(true)}
+                  title="Ver información del cliente"
+                  className="group inline-flex items-center gap-1 min-w-0 text-left cursor-pointer rounded-md focus:outline-none"
+                >
+                  <h2 className="text-sm sm:text-base font-black text-gray-900 group-hover:text-rose-700 tracking-tight leading-tight truncate transition-colors">
+                    {displayName}
+                  </h2>
+                  <i className="bi bi-chevron-right text-[10px] text-slate-400 group-hover:text-rose-500 shrink-0 transition-colors"></i>
+                </button>
                 {isUnregisteredClient && (
                   <button
                     type="button"
@@ -4470,6 +4521,216 @@ export function WhatsAppChatPreorderView({
           <div className="absolute bottom-full left-0 right-0 z-40 bg-white border-t border-slate-200 shadow-[0_-8px_24px_rgba(15,23,42,0.12)]">
             <div className="max-w-3xl mx-auto px-3 sm:px-6 py-2.5 max-h-[45dvh] overflow-y-auto overscroll-contain space-y-2.5">
           {/* Active Preorder Form Drawer in Footer */}
+          {activeTab === 'client' && (
+            <div className="bg-slate-50/80 border border-slate-200 rounded-xl p-2.5 space-y-2.5 animate-in slide-in-from-bottom-2 duration-150">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-700 flex items-center gap-1.5">
+                  <i className="bi bi-person-fill"></i>
+                  Cliente
+                  <span
+                    className={`normal-case tracking-normal text-[10px] font-bold px-1.5 py-0.5 rounded-full border ${
+                      !isUnregisteredClient
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : 'bg-amber-50 text-amber-700 border-amber-200'
+                    }`}
+                  >
+                    {!isUnregisteredClient ? 'Registrado' : 'Nuevo'}
+                  </span>
+                </p>
+                <button
+                  type="button"
+                  style={{ minHeight: 0 }}
+                  onClick={() => {
+                    setActiveTab(null)
+                    setShowClientInfoModal(true)
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 text-[10px] font-bold transition-colors cursor-pointer"
+                >
+                  <i className="bi bi-person-vcard"></i>
+                  Ver ficha completa
+                </button>
+              </div>
+
+              {isUnregisteredClient ? (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2 text-xs text-slate-600 bg-white border border-slate-200 rounded-lg px-2.5 py-1.5">
+                    <span className="font-medium truncate">
+                      <i className="bi bi-whatsapp text-emerald-600 mr-1.5"></i>
+                      {resolvedProfile?.clientPhone || conversation.phone || conversation.rawPhone || 'Sin número'}
+                    </span>
+                    <span className="text-[10px] font-semibold text-amber-600 shrink-0">Sin registrar en Fuddi</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={newClientName}
+                      onFocus={() => { focusedFieldRef.current = 'clientName' }}
+                      onChange={(e) => setNewClientName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault()
+                          void handleSaveNewClient()
+                        }
+                      }}
+                      placeholder="Nombre completo del cliente..."
+                      className="flex-1 min-w-0 h-8 px-2.5 text-xs font-semibold text-gray-900 bg-white border border-amber-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-400/40"
+                    />
+                    <button
+                      type="button"
+                      style={{ minHeight: 0 }}
+                      disabled={!newClientName.trim() || savingNewClient}
+                      onClick={() => void handleSaveNewClient()}
+                      className="h-8 px-3 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1 shrink-0 transition-colors cursor-pointer"
+                    >
+                      {savingNewClient ? (
+                        <span className="w-3 h-3 border-2 border-white/40 border-t-white rounded-full animate-spin"></span>
+                      ) : (
+                        <i className="bi bi-person-plus-fill"></i>
+                      )}
+                      <span>Registrar</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <div className="bg-white border border-slate-200 rounded-lg p-2.5 space-y-1.5">
+                    {editingRegisteredName ? (
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={registeredNameInput}
+                          onChange={(e) => setRegisteredNameInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault()
+                              void handleUpdateRegisteredClientName()
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault()
+                              setEditingRegisteredName(false)
+                              setRegisteredNameInput('')
+                            }
+                          }}
+                          placeholder="Nombre completo..."
+                          autoFocus
+                          className="flex-1 min-w-0 h-8 px-2.5 text-xs font-semibold text-gray-900 bg-white border border-blue-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-400/40"
+                        />
+                        <button
+                          type="button"
+                          style={{ minHeight: 0, minWidth: 0 }}
+                          disabled={!registeredNameInput.trim() || savingRegisteredName}
+                          onClick={() => void handleUpdateRegisteredClientName()}
+                          className="w-8 h-8 min-h-0 min-w-0 p-0 shrink-0 rounded-md bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white inline-flex items-center justify-center cursor-pointer"
+                          title="Guardar nombre"
+                        >
+                          {savingRegisteredName ? (
+                            <span className="w-3 h-3 border-2 border-white/40 border-t-white rounded-full animate-spin"></span>
+                          ) : (
+                            <i className="bi bi-check2 text-sm"></i>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          style={{ minHeight: 0, minWidth: 0 }}
+                          onClick={() => {
+                            setEditingRegisteredName(false)
+                            setRegisteredNameInput('')
+                          }}
+                          className="w-8 h-8 min-h-0 min-w-0 p-0 shrink-0 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-500 inline-flex items-center justify-center cursor-pointer"
+                          title="Cancelar"
+                        >
+                          <i className="bi bi-x text-sm"></i>
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-black text-gray-900 tracking-tight truncate">
+                          {displayName}
+                        </span>
+                        {extractClientIdString(resolvedProfile?.clientId || conversation.fuddiClientId) && (
+                          <button
+                            type="button"
+                            style={{ minHeight: 0, minWidth: 0 }}
+                            onClick={() => {
+                              setRegisteredNameInput(displayName)
+                              setEditingRegisteredName(true)
+                            }}
+                            title="Editar nombre del cliente"
+                            className="w-6 h-6 min-h-0 min-w-0 p-0 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-600 inline-flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+                          >
+                            <i className="bi bi-pencil text-[10px]"></i>
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-between gap-2 flex-wrap text-xs text-slate-600">
+                      <span className="inline-flex items-center gap-1.5 font-medium">
+                        <i className="bi bi-telephone text-slate-400"></i>
+                        {resolvedProfile?.clientPhone || conversation.phone || conversation.rawPhone || 'Sin número'}
+                      </span>
+                      {cleanPhone && (
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            style={{ minHeight: 0 }}
+                            onClick={() => {
+                              const raw = resolvedProfile?.clientPhone || conversation.phone || conversation.rawPhone || cleanPhone
+                              navigator.clipboard?.writeText(raw).then(() => {
+                                setCopiedClientPhoneInTab(true)
+                                setTimeout(() => setCopiedClientPhoneInTab(false), 1500)
+                              }).catch(() => {})
+                            }}
+                            className="px-2 py-0.5 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-700 text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <i className={`bi ${copiedClientPhoneInTab ? 'bi-check2 text-emerald-600' : 'bi-copy'}`}></i>
+                            <span>{copiedClientPhoneInTab ? 'Copiado' : 'Copiar'}</span>
+                          </button>
+                          <a
+                            href={`tel:${resolvedProfile?.clientPhone || conversation.phone || conversation.rawPhone || cleanPhone}`}
+                            className="px-2 py-0.5 rounded-md bg-slate-900 hover:bg-slate-800 text-white text-[10px] font-bold inline-flex items-center gap-1"
+                          >
+                            <i className="bi bi-telephone-fill text-[9px]"></i>
+                            <span>Llamar</span>
+                          </a>
+                        </div>
+                      )}
+                    </div>
+
+                    {(resolvedProfile?.clientEmail || conversation.fuddiClientEmail) && (
+                      <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-500">
+                        <i className="bi bi-envelope text-slate-400"></i>
+                        <span className="truncate">{resolvedProfile?.clientEmail || conversation.fuddiClientEmail}</span>
+                      </div>
+                    )}
+                    {(resolvedProfile?.clientNotes || conversation.fuddiClientNotes) && (
+                      <div className="flex items-start gap-1.5 text-[11px] font-medium text-slate-600 pt-0.5">
+                        <i className="bi bi-sticky text-amber-500 mt-0.5 shrink-0"></i>
+                        <span className="leading-relaxed break-words">
+                          {resolvedProfile?.clientNotes || conversation.fuddiClientNotes}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-1.5 text-center">
+                    <div className="bg-white border border-slate-200/80 rounded-lg py-1.5 px-2">
+                      <p className="text-[9px] font-bold uppercase text-slate-400">Pedidos</p>
+                      <p className="text-xs font-black text-gray-900">{sentOrderBubbles.length}</p>
+                    </div>
+                    <div className="bg-white border border-slate-200/80 rounded-lg py-1.5 px-2">
+                      <p className="text-[9px] font-bold uppercase text-slate-400">Ubicaciones</p>
+                      <p className="text-xs font-black text-gray-900">{savedLocations.length}</p>
+                    </div>
+                    <div className="bg-white border border-slate-200/80 rounded-lg py-1.5 px-2">
+                      <p className="text-[9px] font-bold uppercase text-slate-400">Etiquetas</p>
+                      <p className="text-xs font-black text-gray-900">{localLabels.length}</p>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {activeTab === 'products' && (
             <div className="bg-slate-50/80 border border-slate-200 rounded-xl p-2.5 space-y-2 animate-in slide-in-from-bottom-2 duration-150">
               <div className="flex items-center justify-between gap-2">
@@ -5243,22 +5504,17 @@ export function WhatsAppChatPreorderView({
                 <button
                   type="button"
                   style={{ minHeight: 0, minWidth: 0 }}
-                  onClick={() => {
-                    if (isUnregisteredClient) {
-                      setIsEditingClientName(true)
-                      setTimeout(() => clientNameInputRef.current?.focus(), 30)
-                    }
-                  }}
+                  onClick={() => setActiveTab(prev => (prev === 'client' ? null : 'client'))}
                   title={
                     !isUnregisteredClient
                       ? `Cliente registrado: ${displayName}`
-                      : 'Cliente no registrado · Clic para agregar nombre'
+                      : 'Cliente no registrado · Clic para registrar'
                   }
-                  className={`w-7 h-7 min-h-0 min-w-0 p-0 shrink-0 rounded-full inline-flex items-center justify-center text-xs leading-none transition-all ${
+                  className={`w-7 h-7 min-h-0 min-w-0 p-0 shrink-0 rounded-full inline-flex items-center justify-center text-xs leading-none transition-all cursor-pointer ${
                     !isUnregisteredClient
-                      ? 'bg-emerald-100 text-emerald-600 cursor-default'
-                      : 'bg-gray-100 text-gray-400 hover:bg-gray-200/80 hover:ring-2 hover:ring-gray-300 cursor-pointer'
-                  }`}
+                      ? 'bg-emerald-100 text-emerald-600'
+                      : 'bg-gray-100 text-gray-400 hover:bg-gray-200/80'
+                  } ${activeTab === 'client' ? 'ring-2 ring-blue-500/80 ring-offset-1' : 'hover:ring-2 hover:ring-gray-300'}`}
                 >
                   <i className="bi bi-person-fill"></i>
                 </button>
@@ -5942,6 +6198,29 @@ export function WhatsAppChatPreorderView({
           </div>
         </div>
       </div>
+
+      <ChatClientInfoModal
+        isOpen={showClientInfoModal}
+        onClose={() => setShowClientInfoModal(false)}
+        displayName={displayName}
+        phone={resolvedProfile?.clientPhone || conversation.phone || conversation.rawPhone}
+        clientId={extractClientIdString(resolvedProfile?.clientId || conversation.fuddiClientId) || undefined}
+        email={resolvedProfile?.clientEmail || conversation.fuddiClientEmail}
+        notes={resolvedProfile?.clientNotes || conversation.fuddiClientNotes}
+        isRegistered={isRegisteredClient}
+        labels={localLabels}
+        locations={savedLocations}
+        orders={activeOrder ? [activeOrder, ...clientOrders] : clientOrders}
+        onInspectOrder={onInspectOrder}
+        onStartRegisterClient={
+          isUnregisteredClient
+            ? () => {
+                setIsEditingClientName(true)
+                setTimeout(() => clientNameInputRef.current?.focus(), 30)
+              }
+            : undefined
+        }
+      />
 
       <ClientLocationsModal
         isOpen={showLocationsModal}

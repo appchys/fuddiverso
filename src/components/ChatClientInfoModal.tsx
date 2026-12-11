@@ -1,0 +1,494 @@
+'use client'
+
+import React, { useEffect, useMemo, useState } from 'react'
+import { doc, getDoc } from 'firebase/firestore'
+import { db } from '@/lib/firebase'
+import type { ClientLocation } from '@/lib/database'
+
+export interface ChatClientInfoModalProps {
+  isOpen: boolean
+  onClose: () => void
+  displayName: string
+  phone?: string
+  clientId?: string
+  email?: string
+  notes?: string
+  isRegistered: boolean
+  labels?: string[]
+  locations: ClientLocation[]
+  orders: any[]
+  onInspectOrder?: (order: any) => void
+  onStartRegisterClient?: () => void
+}
+
+const ORDER_STATUS_META: Record<string, { label: string; badgeClass: string }> = {
+  pending: { label: 'Pendiente', badgeClass: 'bg-amber-50 text-amber-700 border-amber-200' },
+  confirmed: { label: 'Confirmado', badgeClass: 'bg-sky-50 text-sky-700 border-sky-200' },
+  preparing: { label: 'Preparando', badgeClass: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+  ready: { label: 'Listo', badgeClass: 'bg-violet-50 text-violet-700 border-violet-200' },
+  on_way: { label: 'En camino', badgeClass: 'bg-blue-50 text-blue-700 border-blue-200' },
+  delivered: { label: 'Entregado', badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+  cancelled: { label: 'Cancelado', badgeClass: 'bg-rose-50 text-rose-700 border-rose-200' },
+}
+
+function parseTimestampToDate(raw: any): Date | null {
+  if (!raw) return null
+  if (raw instanceof Date) return Number.isNaN(raw.getTime()) ? null : raw
+  if (typeof raw?.toDate === 'function') {
+    const d = raw.toDate()
+    return d instanceof Date && !Number.isNaN(d.getTime()) ? d : null
+  }
+  if (typeof raw?.seconds === 'number') return new Date(raw.seconds * 1000)
+  if (typeof raw?._seconds === 'number') return new Date(raw._seconds * 1000)
+  if (typeof raw === 'number' && Number.isFinite(raw)) return new Date(raw)
+  if (typeof raw === 'string' && raw.trim()) {
+    const d = new Date(raw)
+    return Number.isNaN(d.getTime()) ? null : d
+  }
+  return null
+}
+
+function formatShortDate(date: Date | null): string {
+  if (!date) return ''
+  try {
+    return date.toLocaleDateString('es-EC', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    })
+  } catch {
+    return ''
+  }
+}
+
+function getInitials(name: string): string {
+  const parts = String(name || '')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+  if (parts.length === 0) return 'CL'
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase()
+  return `${parts[0][0] || ''}${parts[1][0] || ''}`.toUpperCase()
+}
+
+function formatEcuadorPhone(raw?: string): string {
+  const digits = String(raw || '').replace(/\D/g, '')
+  if (!digits) return ''
+  if (digits.startsWith('593') && digits.length >= 11) {
+    return `0${digits.slice(3)}`
+  }
+  if (digits.startsWith('9') && digits.length === 9) {
+    return `0${digits}`
+  }
+  return digits
+}
+
+export function ChatClientInfoModal({
+  isOpen,
+  onClose,
+  displayName,
+  phone,
+  clientId,
+  email,
+  notes,
+  isRegistered,
+  labels = [],
+  locations,
+  orders,
+  onInspectOrder,
+  onStartRegisterClient,
+}: ChatClientInfoModalProps) {
+  const [copiedPhone, setCopiedPhone] = useState(false)
+  const [extraClientData, setExtraClientData] = useState<{
+    email?: string
+    notes?: string
+    registeredAt?: Date | null
+  } | null>(null)
+  const [loadingExtra, setLoadingExtra] = useState(false)
+
+  useEffect(() => {
+    if (!isOpen) return
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [isOpen, onClose])
+
+  useEffect(() => {
+    if (!isOpen || !clientId) {
+      setExtraClientData(null)
+      return
+    }
+    let cancelled = false
+    setLoadingExtra(true)
+    ;(async () => {
+      try {
+        const snap = await getDoc(doc(db, 'clients', clientId))
+        if (!cancelled && snap.exists()) {
+          const data = snap.data() || {}
+          setExtraClientData({
+            email: typeof data.email === 'string' ? data.email.trim() : undefined,
+            notes: typeof data.notas === 'string' ? data.notas.trim() : undefined,
+            registeredAt: parseTimestampToDate(data.fecha_de_registro || data.createdAt),
+          })
+        }
+      } catch {
+        // Silencioso: usamos los datos ya disponibles en el chat
+      } finally {
+        if (!cancelled) setLoadingExtra(false)
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [isOpen, clientId])
+
+  const formattedPhone = useMemo(() => formatEcuadorPhone(phone), [phone])
+  const effectiveEmail = (extraClientData?.email || email || '').trim()
+  const effectiveNotes = (extraClientData?.notes || notes || '').trim()
+  const registeredDateLabel = formatShortDate(extraClientData?.registeredAt || null)
+
+  const orderStats = useMemo(() => {
+    const uniqueById = new Map<string, any>()
+    for (const o of orders || []) {
+      if (o?.id) uniqueById.set(String(o.id), o)
+    }
+    const sorted = Array.from(uniqueById.values())
+      .map((o) => ({
+        order: o,
+        createdDate: parseTimestampToDate(o.createdAt),
+      }))
+      .sort((a, b) => (b.createdDate?.getTime() || 0) - (a.createdDate?.getTime() || 0))
+
+    let validCount = 0
+    let totalSpent = 0
+    for (const entry of sorted) {
+      const st = String(entry.order?.status || '').toLowerCase()
+      if (st === 'cancelled' || st === 'borrador') continue
+      validCount += 1
+      const amt = Number(entry.order?.total ?? entry.order?.subtotal ?? 0)
+      if (Number.isFinite(amt)) totalSpent += amt
+    }
+
+    return {
+      validCount,
+      totalSpent,
+      recentOrders: sorted.slice(0, 6),
+    }
+  }, [orders])
+
+  if (!isOpen) return null
+
+  const handleCopyPhone = async () => {
+    const value = formattedPhone || String(phone || '').trim()
+    if (!value) return
+    try {
+      await navigator.clipboard.writeText(value)
+      setCopiedPhone(true)
+      setTimeout(() => setCopiedPhone(false), 1800)
+    } catch {
+      // Ignorar si el navegador bloquea clipboard
+    }
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-[130] bg-slate-900/55 backdrop-blur-[2px] flex items-center justify-center p-4 animate-in fade-in duration-150"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-md max-h-[88dvh] bg-white rounded-2xl shadow-2xl border border-slate-200/90 overflow-hidden flex flex-col animate-in zoom-in-95 duration-150"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Cabecera */}
+        <div className="px-5 pt-5 pb-4 bg-gradient-to-br from-slate-50 via-white to-rose-50/40 border-b border-slate-100">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-3.5 min-w-0">
+              <div
+                className={`w-12 h-12 rounded-2xl shrink-0 flex items-center justify-center text-base font-black tracking-tight shadow-xs ${
+                  isRegistered
+                    ? 'bg-gradient-to-br from-emerald-500 to-teal-600 text-white'
+                    : 'bg-gradient-to-br from-amber-400 to-orange-500 text-white'
+                }`}
+              >
+                {getInitials(displayName)}
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-base sm:text-lg font-black text-gray-900 tracking-tight leading-tight truncate">
+                  {displayName}
+                </h3>
+                <div className="flex items-center flex-wrap gap-1.5 mt-1">
+                  <span
+                    className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                      isRegistered
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : 'bg-amber-50 text-amber-700 border-amber-200'
+                    }`}
+                  >
+                    <i className={`bi ${isRegistered ? 'bi-patch-check-fill' : 'bi-person-plus-fill'}`}></i>
+                    {isRegistered ? 'Cliente registrado' : 'Cliente nuevo'}
+                  </span>
+                  {registeredDateLabel && (
+                    <span className="text-[11px] font-medium text-gray-500">
+                      Desde {registeredDateLabel}
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              style={{ minHeight: 0, minWidth: 0 }}
+              onClick={onClose}
+              aria-label="Cerrar"
+              className="w-8 h-8 rounded-full bg-white hover:bg-slate-100 text-slate-400 hover:text-slate-700 border border-slate-200/80 inline-flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+            >
+              <i className="bi bi-x-lg text-xs"></i>
+            </button>
+          </div>
+
+          {/* Acciones rápidas */}
+          <div className="flex items-center gap-2 mt-4">
+            {formattedPhone && (
+              <>
+                <button
+                  type="button"
+                  style={{ minHeight: 0 }}
+                  onClick={() => void handleCopyPhone()}
+                  className="flex-1 h-9 px-3 rounded-xl bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <i className={`bi ${copiedPhone ? 'bi-check2 text-emerald-600' : 'bi-copy text-slate-500'}`}></i>
+                  <span>{copiedPhone ? 'Copiado' : formattedPhone}</span>
+                </button>
+                <a
+                  href={`tel:${formattedPhone}`}
+                  className="h-9 px-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <i className="bi bi-telephone-fill text-[11px]"></i>
+                  <span>Llamar</span>
+                </a>
+              </>
+            )}
+            {!isRegistered && onStartRegisterClient && (
+              <button
+                type="button"
+                style={{ minHeight: 0 }}
+                onClick={() => {
+                  onClose()
+                  onStartRegisterClient()
+                }}
+                className="h-9 px-3.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <i className="bi bi-person-plus-fill"></i>
+                <span>Registrar</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Contenido desplazable */}
+        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+          {/* Métricas rápidas */}
+          <div className="grid grid-cols-3 gap-2">
+            <div className="rounded-xl bg-slate-50 border border-slate-100 px-3 py-2.5 text-center">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Pedidos</p>
+              <p className="text-base font-black text-gray-900 tracking-tight mt-0.5">
+                {orderStats.validCount}
+              </p>
+            </div>
+            <div className="rounded-xl bg-slate-50 border border-slate-100 px-3 py-2.5 text-center">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Total</p>
+              <p className="text-base font-black text-gray-900 tracking-tight mt-0.5">
+                ${orderStats.totalSpent.toFixed(2)}
+              </p>
+            </div>
+            <div className="rounded-xl bg-slate-50 border border-slate-100 px-3 py-2.5 text-center">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Ubicaciones</p>
+              <p className="text-base font-black text-gray-900 tracking-tight mt-0.5">
+                {locations.length}
+              </p>
+            </div>
+          </div>
+
+          {/* Etiquetas del chat */}
+          {labels.length > 0 && (
+            <div>
+              <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
+                Etiquetas
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {labels.map((lbl) => (
+                  <span
+                    key={lbl}
+                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-slate-100 text-slate-700 border border-slate-200"
+                  >
+                    <i className="bi bi-tag-fill text-[9px] text-slate-400"></i>
+                    {lbl}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Datos adicionales (email / notas) */}
+          {(effectiveEmail || effectiveNotes || loadingExtra) && (
+            <div className="rounded-xl border border-slate-100 bg-slate-50/70 p-3 space-y-2">
+              {effectiveEmail && (
+                <div className="flex items-center gap-2 text-xs">
+                  <i className="bi bi-envelope text-slate-400 shrink-0"></i>
+                  <span className="font-medium text-gray-700 truncate">{effectiveEmail}</span>
+                </div>
+              )}
+              {effectiveNotes && (
+                <div className="flex items-start gap-2 text-xs">
+                  <i className="bi bi-sticky text-amber-500 shrink-0 mt-0.5"></i>
+                  <p className="font-medium text-gray-600 leading-relaxed whitespace-pre-wrap break-words">
+                    {effectiveNotes}
+                  </p>
+                </div>
+              )}
+              {loadingExtra && !effectiveEmail && !effectiveNotes && (
+                <p className="text-xs font-medium text-gray-400">Cargando perfil completo...</p>
+              )}
+            </div>
+          )}
+
+          {/* Ubicaciones guardadas */}
+          <div>
+            <div className="flex items-center justify-between mb-2">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                Ubicaciones guardadas
+              </p>
+              <span className="text-[11px] font-semibold text-slate-400">{locations.length}</span>
+            </div>
+            {locations.length === 0 ? (
+              <p className="text-xs font-medium text-gray-400 bg-slate-50 border border-dashed border-slate-200 rounded-xl px-3 py-2.5">
+                Este cliente aún no tiene ubicaciones guardadas.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {locations.slice(0, 6).map((loc) => {
+                  const hasCoords = Boolean(loc.latlong && loc.latlong.includes(','))
+                  const mapUrl = hasCoords
+                    ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(loc.latlong)}`
+                    : null
+                  return (
+                    <div
+                      key={loc.id}
+                      className="rounded-xl border border-slate-200/80 bg-white px-3 py-2.5 flex items-start justify-between gap-2.5"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <i className="bi bi-geo-alt-fill text-rose-500 text-xs shrink-0"></i>
+                          <span className="text-xs font-bold text-gray-900 truncate">
+                            {loc.sector || 'Ubicación'}
+                          </span>
+                          {loc.isFavorite && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.2 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
+                              Favorita
+                            </span>
+                          )}
+                        </div>
+                        {loc.referencia && (
+                          <p className="text-xs font-medium text-gray-500 leading-relaxed mt-0.5 break-words">
+                            {loc.referencia}
+                          </p>
+                        )}
+                      </div>
+                      {mapUrl && (
+                        <a
+                          href={mapUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title="Abrir en Google Maps"
+                          className="shrink-0 w-7 h-7 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-600 inline-flex items-center justify-center transition-colors"
+                        >
+                          <i className="bi bi-map text-xs"></i>
+                        </a>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Historial reciente de pedidos */}
+          <div>
+            <div className="flex items-center justify-between mb-2">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                Últimos pedidos en esta tienda
+              </p>
+              <span className="text-[11px] font-semibold text-slate-400">
+                {orderStats.recentOrders.length}
+              </span>
+            </div>
+            {orderStats.recentOrders.length === 0 ? (
+              <p className="text-xs font-medium text-gray-400 bg-slate-50 border border-dashed border-slate-200 rounded-xl px-3 py-2.5">
+                Sin pedidos registrados todavía en esta tienda.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {orderStats.recentOrders.map(({ order, createdDate }) => {
+                  const statusKey = String(order?.status || 'pending').toLowerCase()
+                  const statusMeta = ORDER_STATUS_META[statusKey] || {
+                    label: statusKey,
+                    badgeClass: 'bg-slate-100 text-slate-600 border-slate-200',
+                  }
+                  const total = Number(order?.total ?? order?.subtotal ?? 0)
+                  const itemsArr: any[] = Array.isArray(order?.items) ? order.items : []
+                  const itemsSummary = itemsArr
+                    .slice(0, 3)
+                    .map((it) => `${Number(it?.quantity || 1)}x ${String(it?.name || it?.productName || 'Producto').trim()}`)
+                    .join(', ')
+                  const clickable = Boolean(onInspectOrder)
+
+                  return (
+                    <button
+                      key={order.id}
+                      type="button"
+                      disabled={!clickable}
+                      onClick={() => {
+                        if (!onInspectOrder) return
+                        onClose()
+                        onInspectOrder(order)
+                      }}
+                      className={`w-full text-left rounded-xl border border-slate-200/80 bg-white px-3 py-2.5 transition-colors ${
+                        clickable ? 'hover:bg-slate-50 hover:border-slate-300 cursor-pointer' : 'cursor-default'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            className={`text-[10px] font-bold px-2 py-0.5 rounded-full border shrink-0 ${statusMeta.badgeClass}`}
+                          >
+                            {statusMeta.label}
+                          </span>
+                          {createdDate && (
+                            <span className="text-[11px] font-medium text-gray-400 truncate">
+                              {formatShortDate(createdDate)}
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-xs font-black text-gray-900 shrink-0">
+                          ${Number.isFinite(total) ? total.toFixed(2) : '0.00'}
+                        </span>
+                      </div>
+                      {itemsSummary && (
+                        <p className="text-xs font-medium text-gray-500 leading-relaxed mt-1 truncate">
+                          {itemsSummary}
+                          {itemsArr.length > 3 ? ` +${itemsArr.length - 3} más` : ''}
+                        </p>
+                      )}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}

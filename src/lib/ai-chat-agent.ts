@@ -3459,6 +3459,7 @@ export async function generateAiChatReply(params: {
       }
 
       // Guardar nueva ubicación (con coordenadas, referencias y fotos) o actualizar foto en ubicación existente
+      let latestLocationPhotoUrls: string[] = []
       if (parsedOut.preorderState) {
         const locationPhotoUrls = Array.from(
           new Set(
@@ -3474,6 +3475,7 @@ export async function generateAiChatReply(params: {
               .map((m: any) => String(m.mediaUrl).trim())
           )
         )
+        latestLocationPhotoUrls = locationPhotoUrls
 
         if (locationPhotoUrls.length > 0) {
           parsedOut.preorderState.locationPhotoUrl = locationPhotoUrls[0]
@@ -3566,16 +3568,47 @@ export async function generateAiChatReply(params: {
               const tarifa =
                 typeof deliveryInfo?.fee === 'number' ? deliveryInfo.fee.toFixed(2) : '0'
 
-              // Evitar duplicar si el cliente ya tiene exactamente esas coordenadas guardadas
-              const existingLocSnap = await db
+              // Evitar duplicar si el cliente ya tiene una ubicación equivalente (por cercanía <= 45m o misma referencia)
+              const targetPoint = parseLatLongStr(extractedLatLong)
+              const normTargetRef = cleanRefText
+                .toLowerCase()
+                .normalize('NFD')
+                .replace(/[\u0300-\u036f]/g, '')
+                .replace(/[^a-z0-9\s]/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim()
+
+              const clientLocsSnap = await db
                 .collection('ubicaciones')
                 .where('id_cliente', '==', effectiveClientId)
-                .where('latlong', '==', extractedLatLong)
-                .limit(1)
                 .get()
 
-              if (!existingLocSnap.empty) {
-                const existingDoc = existingLocSnap.docs[0]
+              let existingDoc: FirebaseFirestore.QueryDocumentSnapshot | null = null
+              for (const docItem of clientLocsSnap.docs) {
+                const d = docItem.data() || {}
+                const storedLatLong = String(d.latlong || '').trim()
+                const storedPoint = parseLatLongStr(storedLatLong)
+                if (targetPoint && storedPoint) {
+                  const distKm = calculateHaversineKm(targetPoint, storedPoint)
+                  if (distKm <= 0.045) {
+                    existingDoc = docItem
+                    break
+                  }
+                }
+                const storedNormRef = String(d.referencia || '')
+                  .toLowerCase()
+                  .normalize('NFD')
+                  .replace(/[\u0300-\u036f]/g, '')
+                  .replace(/[^a-z0-9\s]/g, ' ')
+                  .replace(/\s+/g, ' ')
+                  .trim()
+                if (normTargetRef.length >= 8 && storedNormRef === normTargetRef) {
+                  existingDoc = docItem
+                  break
+                }
+              }
+
+              if (existingDoc) {
                 const existingData = existingDoc.data() || {}
                 const prevStored: string[] = Array.isArray(existingData.photos)
                   ? existingData.photos.filter((u: any) => typeof u === 'string' && u.trim())
@@ -3583,16 +3616,29 @@ export async function generateAiChatReply(params: {
                   ? [String(existingData.photo || existingData.fotoUrl)]
                   : []
                 const finalPhotos = Array.from(new Set([...prevStored, ...locationPhotoUrls]))
+                const locUpdate: Record<string, any> = {
+                  updatedAt: FieldValue.serverTimestamp(),
+                }
                 if (finalPhotos.length > 0) {
-                  await existingDoc.ref.set(
-                    {
-                      photo: finalPhotos[0],
-                      fotoUrl: finalPhotos[0],
-                      photos: finalPhotos,
-                      updatedAt: FieldValue.serverTimestamp(),
-                    },
-                    { merge: true }
-                  )
+                  locUpdate.photo = finalPhotos[0]
+                  locUpdate.fotoUrl = finalPhotos[0]
+                  locUpdate.photos = finalPhotos
+                }
+                if (!String(existingData.latlong || '').trim() && extractedLatLong) {
+                  locUpdate.latlong = extractedLatLong
+                }
+                if (
+                  cleanRefText.length > String(existingData.referencia || '').trim().length &&
+                  !String(existingData.referencia || '').trim()
+                ) {
+                  locUpdate.referencia = cleanRefText
+                }
+                if ((!existingData.sector || existingData.sector === 'Sin especificar') && sector !== 'Sin especificar') {
+                  locUpdate.sector = sector
+                  locUpdate.tarifa = tarifa
+                }
+                if (Object.keys(locUpdate).length > 1) {
+                  await existingDoc.ref.set(locUpdate, { merge: true })
                 }
                 parsedOut.preorderState.selectedLocationId = existingDoc.id
               } else {
@@ -3623,6 +3669,85 @@ export async function generateAiChatReply(params: {
               console.warn('[AI Agent] Error guardando nueva ubicación en Firestore:', newLocErr)
             }
           }
+        }
+      }
+
+      // Sincronizar nombre real del cliente, locationId y fotos de referencia con la orden ya creada
+      // (p. ej. cuando el cliente da su nombre completo o envía foto después de crearse la orden)
+      if (
+        createdClient ||
+        parsedOut.preorderState?.selectedLocationId ||
+        latestLocationPhotoUrls.length > 0
+      ) {
+        try {
+          const db = ensureAdminDb()
+          if (db) {
+            let targetOrderId = String(params.confirmedOrderId || '').trim()
+            if (!targetOrderId && params.conversationId) {
+              const convSnap = await db
+                .collection('businesses')
+                .doc(params.businessId)
+                .collection('whatsappPending')
+                .doc(params.conversationId)
+                .get()
+                .catch(() => null)
+              if (convSnap?.exists) {
+                targetOrderId = String(convSnap.data()?.confirmedOrderId || '').trim()
+              }
+            }
+            if (targetOrderId) {
+              const orderRef = db.collection('orders').doc(targetOrderId)
+              const orderSnap = await orderRef.get()
+              if (orderSnap.exists) {
+                const orderData = orderSnap.data() || {}
+                if (String(orderData.businessId || '') === params.businessId) {
+                  const orderSyncUpdates: Record<string, any> = {}
+                  if (createdClient?.nombres) {
+                    const currentOrderName = String(orderData.customer?.name || '').trim()
+                    if (currentOrderName !== createdClient.nombres) {
+                      orderSyncUpdates['customer.name'] = createdClient.nombres
+                    }
+                    if (!orderData.customer?.id && createdClient.id) {
+                      orderSyncUpdates['customer.id'] = createdClient.id
+                    }
+                  }
+                  if (orderData.delivery?.type !== 'pickup') {
+                    if (
+                      parsedOut.preorderState?.selectedLocationId &&
+                      !orderData.delivery?.locationId
+                    ) {
+                      orderSyncUpdates['delivery.locationId'] =
+                        parsedOut.preorderState.selectedLocationId
+                    }
+                    if (latestLocationPhotoUrls.length > 0) {
+                      const prevOrderPhotos: string[] = Array.isArray(orderData.delivery?.photos)
+                        ? orderData.delivery.photos.filter((u: any) => typeof u === 'string' && u.trim())
+                        : orderData.delivery?.fotoUrl
+                        ? [String(orderData.delivery.fotoUrl)]
+                        : []
+                      const mergedOrderPhotos = Array.from(
+                        new Set([...prevOrderPhotos, ...latestLocationPhotoUrls])
+                      )
+                      if (mergedOrderPhotos.length > prevOrderPhotos.length || !orderData.delivery?.fotoUrl) {
+                        orderSyncUpdates['delivery.fotoUrl'] = mergedOrderPhotos[0]
+                        orderSyncUpdates['delivery.photos'] = mergedOrderPhotos
+                      }
+                    }
+                  }
+                  if (Object.keys(orderSyncUpdates).length > 0) {
+                    orderSyncUpdates.updatedAt = FieldValue.serverTimestamp()
+                    await orderRef.update(orderSyncUpdates)
+                    console.log(
+                      `[AI Agent] Orden ${targetOrderId} sincronizada con datos nuevos del cliente/ubicación:`,
+                      Object.keys(orderSyncUpdates).join(', ')
+                    )
+                  }
+                }
+              }
+            }
+          }
+        } catch (syncErr) {
+          console.warn('[AI Agent] Error sincronizando datos de cliente/ubicación con orden existente:', syncErr)
         }
       }
 
