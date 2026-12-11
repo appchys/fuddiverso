@@ -1,5 +1,4 @@
 import type { Metadata } from 'next'
-import Link from 'next/link'
 import { cache } from 'react'
 import { getBusinessByUsername, getProductsByBusiness } from '@/lib/database'
 import { buildBusinessMetadata } from '@/lib/seo-metadata'
@@ -61,49 +60,53 @@ export default async function BusinessLayout({
         product.isAvailable !== false &&
         !(product.autoHideByStock && product.isStockAvailable === false)
     )
-    .slice(0, 8)
-  const businessUrl = `/${encodeURIComponent(username)}`
+    .slice(0, 20)
+
+  const businessUrl = `https://fuddi.shop/${encodeURIComponent(username)}`
+  const jsonLd = {
+    '@context': 'https://schema.org',
+    '@type': 'Restaurant',
+    name: business.name,
+    url: businessUrl,
+    ...(business.description?.trim() ? { description: business.description.trim() } : {}),
+    ...(business.image ? { image: business.image } : {}),
+    ...(business.categories?.length ? { servesCuisine: business.categories } : {}),
+    ...(availableProducts.length > 0
+      ? {
+          hasMenu: {
+            '@type': 'Menu',
+            name: `Menú de ${business.name}`,
+            hasMenuSection: [
+              {
+                '@type': 'MenuSection',
+                name: 'Platos disponibles',
+                hasMenuItem: availableProducts.map((product) => ({
+                  '@type': 'MenuItem',
+                  name: product.name,
+                  url: `${businessUrl}/${encodeURIComponent(product.slug || product.id)}`,
+                  ...(typeof product.price === 'number' && product.price > 0
+                    ? {
+                        offers: {
+                          '@type': 'Offer',
+                          price: product.price.toFixed(2),
+                          priceCurrency: 'USD',
+                        },
+                      }
+                    : {}),
+                })),
+              },
+            ],
+          },
+        }
+      : {}),
+  }
 
   return (
     <>
-      <section className="border-b border-gray-100 bg-white">
-        <div className="mx-auto max-w-6xl px-4 py-8 sm:px-6">
-          <p className="text-sm font-bold uppercase tracking-wide text-[#aa1918]">
-            Menú en Fuddi
-          </p>
-          <h1 className="mt-1 text-2xl font-black tracking-tight text-gray-900 sm:text-3xl">
-            {business.name}: menú y pedidos online
-          </h1>
-          <p className="mt-3 max-w-3xl text-sm leading-6 text-gray-600 sm:text-base">
-            {business.description?.trim() ||
-              `Descubre los platos de ${business.name} y revisa sus opciones para pedir.`}
-          </p>
-          {business.categories?.length ? (
-            <p className="mt-2 text-sm font-medium text-gray-500">
-              Tipo de comida: {business.categories.join(', ')}
-            </p>
-          ) : null}
-          {availableProducts.length > 0 ? (
-            <div className="mt-5">
-              <h2 className="text-sm font-bold text-gray-900">
-                Platos disponibles
-              </h2>
-              <ul className="mt-2 flex flex-wrap gap-2">
-                {availableProducts.map((product) => (
-                  <li key={product.id}>
-                    <Link
-                      href={`${businessUrl}/${encodeURIComponent(product.slug || product.id)}`}
-                      className="inline-flex rounded-full border border-gray-200 bg-gray-50 px-3 py-1.5 text-sm text-gray-700 hover:border-[#aa1918] hover:text-[#aa1918]"
-                    >
-                      {product.name}
-                    </Link>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          ) : null}
-        </div>
-      </section>
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
+      />
       {children}
     </>
   )

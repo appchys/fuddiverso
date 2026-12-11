@@ -3152,7 +3152,7 @@ export function WhatsAppChatPreorderView({
       }
       className={
         embedded
-          ? `h-full w-full flex flex-col bg-slate-50 overflow-hidden animate-in fade-in duration-150 ${
+          ? `relative h-full w-full flex flex-col bg-slate-50 overflow-hidden animate-in fade-in duration-150 ${
               flushEmbedded ? '' : 'rounded-xl border border-blue-100/80 shadow-sm'
             }`
           : 'fixed inset-0 z-30 h-[100dvh] w-full flex flex-col bg-slate-50 overflow-hidden animate-in fade-in slide-in-from-right-3 duration-150'
@@ -3171,12 +3171,11 @@ export function WhatsAppChatPreorderView({
               type="button"
               style={{ minHeight: 0 }}
               onClick={onBack}
-              className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-bold text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors shrink-0 ${
-                embedded ? 'lg:hidden' : ''
-              }`}
-              title="Volver"
+              className="inline-flex items-center justify-center w-8 h-8 rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors shrink-0 cursor-pointer"
+              title="Volver a mensajes"
+              aria-label="Volver a mensajes"
             >
-              <i className="bi bi-arrow-left text-base"></i>
+              <i className="bi bi-chevron-left text-base"></i>
             </button>
 
             {conversation.channel === 'instagram' ||

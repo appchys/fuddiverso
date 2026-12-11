@@ -193,17 +193,31 @@ export function ChatClientInfoModal({
   }
 
   return (
-    <div
-      className="fixed inset-0 z-[130] bg-slate-900/55 backdrop-blur-[2px] flex items-center justify-center p-4 animate-in fade-in duration-150"
-      onClick={onClose}
-    >
-      <div
-        className="w-full max-w-md max-h-[88dvh] bg-white rounded-2xl shadow-2xl border border-slate-200/90 overflow-hidden flex flex-col animate-in zoom-in-95 duration-150"
-        onClick={(e) => e.stopPropagation()}
-      >
-        {/* Cabecera */}
-        <div className="px-5 pt-5 pb-4 bg-gradient-to-br from-slate-50 via-white to-rose-50/40 border-b border-slate-100">
-          <div className="flex items-start justify-between gap-3">
+    <div className="absolute inset-0 z-50 bg-slate-50 flex flex-col overflow-hidden animate-in fade-in slide-in-from-right-3 duration-150">
+      {/* Barra superior fija con chevron para volver al chat */}
+      <div className="bg-white border-b border-slate-200 px-3 py-2.5 shrink-0">
+        <div className="max-w-3xl mx-auto flex items-center gap-2">
+          <button
+            type="button"
+            style={{ minHeight: 0 }}
+            onClick={onClose}
+            aria-label="Volver al chat"
+            title="Volver al chat"
+            className="inline-flex items-center justify-center w-8 h-8 rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors shrink-0 cursor-pointer"
+          >
+            <i className="bi bi-chevron-left text-base"></i>
+          </button>
+          <h3 className="text-sm sm:text-base font-black text-gray-900 tracking-tight leading-tight truncate">
+            Información del cliente
+          </h3>
+        </div>
+      </div>
+
+      {/* Contenido desplazable */}
+      <div className="flex-1 overflow-y-auto">
+        <div className="max-w-3xl mx-auto px-4 py-4 space-y-4">
+          {/* Tarjeta de perfil */}
+          <div className="bg-white rounded-2xl border border-slate-200/80 p-4 shadow-xs">
             <div className="flex items-center gap-3.5 min-w-0">
               <div
                 className={`w-12 h-12 rounded-2xl shrink-0 flex items-center justify-center text-base font-black tracking-tight shadow-xs ${
@@ -214,10 +228,10 @@ export function ChatClientInfoModal({
               >
                 {getInitials(displayName)}
               </div>
-              <div className="min-w-0">
-                <h3 className="text-base sm:text-lg font-black text-gray-900 tracking-tight leading-tight truncate">
+              <div className="min-w-0 flex-1">
+                <h4 className="text-base sm:text-lg font-black text-gray-900 tracking-tight leading-tight truncate">
                   {displayName}
-                </h3>
+                </h4>
                 <div className="flex items-center flex-wrap gap-1.5 mt-1">
                   <span
                     className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border ${
@@ -237,73 +251,61 @@ export function ChatClientInfoModal({
                 </div>
               </div>
             </div>
-            <button
-              type="button"
-              style={{ minHeight: 0, minWidth: 0 }}
-              onClick={onClose}
-              aria-label="Cerrar"
-              className="w-8 h-8 rounded-full bg-white hover:bg-slate-100 text-slate-400 hover:text-slate-700 border border-slate-200/80 inline-flex items-center justify-center shrink-0 transition-colors cursor-pointer"
-            >
-              <i className="bi bi-x-lg text-xs"></i>
-            </button>
-          </div>
 
-          {/* Acciones rápidas */}
-          <div className="flex items-center gap-2 mt-4">
-            {formattedPhone && (
-              <>
+            {/* Acciones rápidas */}
+            <div className="flex items-center gap-2 mt-4">
+              {formattedPhone && (
+                <>
+                  <button
+                    type="button"
+                    style={{ minHeight: 0 }}
+                    onClick={() => void handleCopyPhone()}
+                    className="flex-1 h-9 px-3 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <i className={`bi ${copiedPhone ? 'bi-check2 text-emerald-600' : 'bi-copy text-slate-500'}`}></i>
+                    <span>{copiedPhone ? 'Copiado' : formattedPhone}</span>
+                  </button>
+                  <a
+                    href={`tel:${formattedPhone}`}
+                    className="h-9 px-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <i className="bi bi-telephone-fill text-[11px]"></i>
+                    <span>Llamar</span>
+                  </a>
+                </>
+              )}
+              {!isRegistered && onStartRegisterClient && (
                 <button
                   type="button"
                   style={{ minHeight: 0 }}
-                  onClick={() => void handleCopyPhone()}
-                  className="flex-1 h-9 px-3 rounded-xl bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                  onClick={() => {
+                    onClose()
+                    onStartRegisterClient()
+                  }}
+                  className="h-9 px-3.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                 >
-                  <i className={`bi ${copiedPhone ? 'bi-check2 text-emerald-600' : 'bi-copy text-slate-500'}`}></i>
-                  <span>{copiedPhone ? 'Copiado' : formattedPhone}</span>
+                  <i className="bi bi-person-plus-fill"></i>
+                  <span>Registrar</span>
                 </button>
-                <a
-                  href={`tel:${formattedPhone}`}
-                  className="h-9 px-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
-                >
-                  <i className="bi bi-telephone-fill text-[11px]"></i>
-                  <span>Llamar</span>
-                </a>
-              </>
-            )}
-            {!isRegistered && onStartRegisterClient && (
-              <button
-                type="button"
-                style={{ minHeight: 0 }}
-                onClick={() => {
-                  onClose()
-                  onStartRegisterClient()
-                }}
-                className="h-9 px-3.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-              >
-                <i className="bi bi-person-plus-fill"></i>
-                <span>Registrar</span>
-              </button>
-            )}
+              )}
+            </div>
           </div>
-        </div>
 
-        {/* Contenido desplazable */}
-        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
           {/* Métricas rápidas */}
           <div className="grid grid-cols-3 gap-2">
-            <div className="rounded-xl bg-slate-50 border border-slate-100 px-3 py-2.5 text-center">
+            <div className="rounded-xl bg-white border border-slate-200/80 px-3 py-2.5 text-center">
               <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Pedidos</p>
               <p className="text-base font-black text-gray-900 tracking-tight mt-0.5">
                 {orderStats.validCount}
               </p>
             </div>
-            <div className="rounded-xl bg-slate-50 border border-slate-100 px-3 py-2.5 text-center">
+            <div className="rounded-xl bg-white border border-slate-200/80 px-3 py-2.5 text-center">
               <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Total</p>
               <p className="text-base font-black text-gray-900 tracking-tight mt-0.5">
                 ${orderStats.totalSpent.toFixed(2)}
               </p>
             </div>
-            <div className="rounded-xl bg-slate-50 border border-slate-100 px-3 py-2.5 text-center">
+            <div className="rounded-xl bg-white border border-slate-200/80 px-3 py-2.5 text-center">
               <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Ubicaciones</p>
               <p className="text-base font-black text-gray-900 tracking-tight mt-0.5">
                 {locations.length}
@@ -321,7 +323,7 @@ export function ChatClientInfoModal({
                 {labels.map((lbl) => (
                   <span
                     key={lbl}
-                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-slate-100 text-slate-700 border border-slate-200"
+                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-white text-slate-700 border border-slate-200"
                   >
                     <i className="bi bi-tag-fill text-[9px] text-slate-400"></i>
                     {lbl}
@@ -333,7 +335,7 @@ export function ChatClientInfoModal({
 
           {/* Datos adicionales (email / notas) */}
           {(effectiveEmail || effectiveNotes || loadingExtra) && (
-            <div className="rounded-xl border border-slate-100 bg-slate-50/70 p-3 space-y-2">
+            <div className="rounded-xl border border-slate-200/80 bg-white p-3 space-y-2">
               {effectiveEmail && (
                 <div className="flex items-center gap-2 text-xs">
                   <i className="bi bi-envelope text-slate-400 shrink-0"></i>
@@ -363,7 +365,7 @@ export function ChatClientInfoModal({
               <span className="text-[11px] font-semibold text-slate-400">{locations.length}</span>
             </div>
             {locations.length === 0 ? (
-              <p className="text-xs font-medium text-gray-400 bg-slate-50 border border-dashed border-slate-200 rounded-xl px-3 py-2.5">
+              <p className="text-xs font-medium text-gray-400 bg-white border border-dashed border-slate-200 rounded-xl px-3 py-2.5">
                 Este cliente aún no tiene ubicaciones guardadas.
               </p>
             ) : (
@@ -425,7 +427,7 @@ export function ChatClientInfoModal({
               </span>
             </div>
             {orderStats.recentOrders.length === 0 ? (
-              <p className="text-xs font-medium text-gray-400 bg-slate-50 border border-dashed border-slate-200 rounded-xl px-3 py-2.5">
+              <p className="text-xs font-medium text-gray-400 bg-white border border-dashed border-slate-200 rounded-xl px-3 py-2.5">
                 Sin pedidos registrados todavía en esta tienda.
               </p>
             ) : (

@@ -3750,87 +3750,92 @@ export default function TodayOrdersPage() {
                                                 )}
 
                                                 <div className="flex flex-col lg:flex-row gap-4 items-start">
-                                                {/* Columna Izquierda en PC: Vista de mensajes o chat embebido */}
+                                                {/* Columna Izquierda en PC: Lista de mensajes (siempre visible) + Chat abierto al lado */}
                                                 {businessId && (
-                                                    <div
-                                                        className="hidden lg:block relative lg:w-[380px] xl:w-[420px] lg:shrink-0 lg:sticky lg:top-16 overflow-hidden"
-                                                        style={{ height: 'calc(100dvh - 6rem)' }}
-                                                    >
+                                                    <>
                                                         <div
-                                                            className={`absolute inset-0 transition-all duration-200 ease-out ${
+                                                            className={`hidden lg:block relative lg:shrink-0 lg:sticky lg:top-16 overflow-hidden transition-[width] duration-200 ease-out ${
                                                                 showChatEmbeddedInDesktop
-                                                                    ? 'opacity-100 translate-x-0 z-30 pointer-events-auto'
-                                                                    : 'opacity-0 translate-x-3 z-0 pointer-events-none'
+                                                                    ? 'lg:w-[300px] xl:w-[340px]'
+                                                                    : 'lg:w-[380px] xl:w-[420px]'
                                                             }`}
-                                                            aria-hidden={!showChatEmbeddedInDesktop}
+                                                            style={{ height: 'calc(100dvh - 6rem)' }}
                                                         >
-                                                            {activeWhatsAppChatView && renderActiveWhatsAppChat(true)}
+                                                            <div
+                                                                className={`absolute inset-0 transition-all duration-200 ease-out ${
+                                                                    showWhatsAppHistoryEmbeddedInDesktop
+                                                                        ? 'opacity-100 translate-x-0 z-20 pointer-events-auto'
+                                                                        : 'opacity-0 translate-x-3 z-0 pointer-events-none'
+                                                                }`}
+                                                                aria-hidden={!showWhatsAppHistoryEmbeddedInDesktop}
+                                                            >
+                                                                {renderWhatsAppHistory(true)}
+                                                            </div>
+                                                            <div
+                                                                className={`absolute inset-0 transition-all duration-200 ease-out ${
+                                                                    !showWhatsAppHistoryEmbeddedInDesktop
+                                                                        ? 'opacity-100 translate-x-0 z-10 pointer-events-auto'
+                                                                        : 'opacity-0 -translate-x-3 z-0 pointer-events-none'
+                                                                }`}
+                                                                aria-hidden={showWhatsAppHistoryEmbeddedInDesktop}
+                                                            >
+                                                                <LiveCheckoutsPanel
+                                                                fullScreen={false}
+                                                                businessId={businessId}
+                                                                business={business}
+                                                                orders={todayOrders}
+                                                                activeOrders={[...orders, ...allUpcomingOrders, ...historicalOrders]}
+                                                                products={products}
+                                                                onCountChange={setCheckoutCount}
+                                                                onOpenManualOrder={handleOpenManualOrderFromCheckout}
+                                                                onInspectOrder={handleEditOrder}
+                                                                onAssignDelivery={handleDeliveryStatusClick}
+                                                                onPrintOrder={handlePrint}
+                                                                renderOrderCard={(order) => (
+                                                                    <WhatsAppOrderNoticeCard
+                                                                        key={order.id}
+                                                                        order={order}
+                                                                        defaultExpanded={true}
+                                                                        collapsible={false}
+                                                                        onAssignDelivery={handleDeliveryStatusClick}
+                                                                        onPrintOrder={handlePrint}
+                                                                        onEditOrder={handleEditOrder}
+                                                                    />
+                                                                )}
+                                                                whatsappPendingCount={whatsappActivePendingCount}
+                                                                whatsappConversations={whatsappPendingConversations}
+                                                                onOpenWhatsApp={() => setWhatsappModalOpen(true)}
+                                                                onOpenWhatsAppChat={(conv, initialTab, resolvedProfile, activeOrder) => {
+                                                                    setActiveWhatsAppChatView({
+                                                                        docId: conv.docId || conv.id,
+                                                                        conversation: conv,
+                                                                        initialTab,
+                                                                        resolvedProfile,
+                                                                        activeOrder
+                                                                    })
+                                                                }}
+                                                                onSelectWhatsAppConversation={(conv, draft) => {
+                                                                    setSelectedWhatsAppConversation(conv)
+                                                                    setSelectedWhatsAppDraft(draft || null)
+                                                                    setSelectedOrderForEdit(null)
+                                                                    setManualSidebarMode('create')
+                                                                    setManualOrderSidebarOpen(true)
+                                                                }}
+                                                                onCloseWhatsAppConversation={handleCloseWhatsAppConversation}
+                                                                onExcludeWhatsAppConversation={handleExcludeWhatsAppConversation}
+                                                            />
+                                                            </div>
                                                         </div>
-                                                        <div
-                                                            className={`absolute inset-0 transition-all duration-200 ease-out ${
-                                                                showWhatsAppHistoryEmbeddedInDesktop
-                                                                    ? 'opacity-100 translate-x-0 z-20 pointer-events-auto'
-                                                                    : 'opacity-0 translate-x-3 z-0 pointer-events-none'
-                                                            }`}
-                                                            aria-hidden={!showWhatsAppHistoryEmbeddedInDesktop}
-                                                        >
-                                                            {renderWhatsAppHistory(true)}
-                                                        </div>
-                                                        <div
-                                                            className={`absolute inset-0 transition-all duration-200 ease-out ${
-                                                                !showChatEmbeddedInDesktop && !showWhatsAppHistoryEmbeddedInDesktop
-                                                                    ? 'opacity-100 translate-x-0 z-10 pointer-events-auto'
-                                                                    : 'opacity-0 -translate-x-3 z-0 pointer-events-none'
-                                                            }`}
-                                                            aria-hidden={showChatEmbeddedInDesktop || showWhatsAppHistoryEmbeddedInDesktop}
-                                                        >
-                                                            <LiveCheckoutsPanel
-                                                            fullScreen={false}
-                                                            businessId={businessId}
-                                                            business={business}
-                                                            orders={todayOrders}
-                                                            activeOrders={[...orders, ...allUpcomingOrders, ...historicalOrders]}
-                                                            products={products}
-                                                            onCountChange={setCheckoutCount}
-                                                            onOpenManualOrder={handleOpenManualOrderFromCheckout}
-                                                            onInspectOrder={handleEditOrder}
-                            onAssignDelivery={handleDeliveryStatusClick}
-                            onPrintOrder={handlePrint}
-                                                            renderOrderCard={(order) => (
-                                                                <WhatsAppOrderNoticeCard
-                                                                    key={order.id}
-                                                                    order={order}
-                                                                    defaultExpanded={true}
-                                                                    collapsible={false}
-                                                                    onAssignDelivery={handleDeliveryStatusClick}
-                                                                    onPrintOrder={handlePrint}
-                                                                    onEditOrder={handleEditOrder}
-                                                                />
-                                                            )}
-                                                            whatsappPendingCount={whatsappActivePendingCount}
-                                                            whatsappConversations={whatsappPendingConversations}
-                                                            onOpenWhatsApp={() => setWhatsappModalOpen(true)}
-                                                            onOpenWhatsAppChat={(conv, initialTab, resolvedProfile, activeOrder) => {
-                                                                setActiveWhatsAppChatView({
-                                                                    docId: conv.docId || conv.id,
-                                                                    conversation: conv,
-                                                                    initialTab,
-                                                                    resolvedProfile,
-                                                                    activeOrder
-                                                                })
-                                                            }}
-                                                            onSelectWhatsAppConversation={(conv, draft) => {
-                                                                setSelectedWhatsAppConversation(conv)
-                                                                setSelectedWhatsAppDraft(draft || null)
-                                                                setSelectedOrderForEdit(null)
-                                                                setManualSidebarMode('create')
-                                                                setManualOrderSidebarOpen(true)
-                                                            }}
-                                                            onCloseWhatsAppConversation={handleCloseWhatsAppConversation}
-                            onExcludeWhatsAppConversation={handleExcludeWhatsAppConversation}
-                                                        />
-                                                        </div>
-                                                    </div>
+
+                                                        {showChatEmbeddedInDesktop && activeWhatsAppChatView && (
+                                                            <div
+                                                                className="hidden lg:block relative lg:w-[340px] xl:w-[390px] lg:shrink-0 lg:sticky lg:top-16 overflow-hidden animate-in fade-in slide-in-from-left-2 duration-150"
+                                                                style={{ height: 'calc(100dvh - 6rem)' }}
+                                                            >
+                                                                {renderActiveWhatsAppChat(true)}
+                                                            </div>
+                                                        )}
+                                                    </>
                                                 )}
 
                                                 {/* En escritorio si no hay pedidos, mostrar estado vacío a la derecha */}
