@@ -1,4 +1,4 @@
-import { updateDoc, doc } from 'firebase/firestore';
+import { updateDoc, doc, serverTimestamp } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { NextRequest, NextResponse } from 'next/server';
 
@@ -27,10 +27,11 @@ export async function GET(request: NextRequest) {
 
     // Actualizar según la acción
     if (action === 'confirm') {
-      // Confirmar: cambiar estado a "preparing"
+      // Confirmar: cambiar estado a "preparing" y registrar timestamp en statusHistory
       await updateDoc(doc(db, 'orders', orderId), {
         status: 'preparing',
-        updatedAt: new Date()
+        'statusHistory.preparingAt': serverTimestamp(),
+        updatedAt: serverTimestamp()
       });
     } else if (action === 'discard') {
       // Descartar: solo remover la asignación de delivery

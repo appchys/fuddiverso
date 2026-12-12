@@ -33,7 +33,13 @@ Para compilar y publicar una nueva versión OTA de la app Android:
 
 ## Directrices de Diseño y Estética
 
-- **Estética Premium**: La aplicación debe tener un diseño visual de alta calidad, moderno, con combinaciones de colores armónicas (evitando colores puros como rojo, azul o verde genéricos).
+- **Guía de Diseño Oficial**: Consultar siempre [DESIGN_GUIDE.md](file:///c:/Users/Lenovo/fuddiverso/.agents/DESIGN_GUIDE.md) como fuente de verdad para colores, tipografía, geometría y componentes en Web (Next.js) y Android (Jetpack Compose).
+- **Estética Premium**: Diseño cálido, gastronómico y artesanal — fondo crema `#F9F5E9`, tarjetas blancas `#FFFFFF` con bordes arena `#E8E1D3`, texto espresso `#1F1A17`.
+- **Formularios Minimalistas (Sin fondo sobre fondo)**: Nunca anidar capas innecesarias en formularios (evitar contenedor con fondo → tarjeta interior blanca → recuadro del campo). Colocar los campos directamente sobre una sola superficie limpia (p. ej. el propio modal o contenedor base en blanco) con espaciado generoso y bordes sutiles.
+- **Personalidad y Botones Primarios (CTA)**:
+  - **Fuddi es un proyecto relajado y cercano** (no corporativo). **Evitar botones primarios en neutro casi negro** (`bg-gray-900` / `bg-black`).
+  - Usar **Carmesí Fuddi (`#C11640`, hover `#A31135`)** en formato pill (`rounded-full`) para CTAs principales de conversión, y **Verde Bosque (`#465945`)** como complementario natural para chips activos, badges de origen/disponibilidad y botones rápidos `+`.
+  - Nunca usar colores claros/brillantes (como `#ff6a8c`) con texto blanco si no alcanzan al menos `4.5:1` de contraste WCAG AA.
 - **Directrices de Tipografía Principal (Basadas en [username])**:
   - **Nombre de la Tienda**: Utilizar peso súper enérgico `font-black` (900), color principal `text-gray-900`, interletrado ajustado `tracking-tight` e interlineado apretado `leading-tight`.
   - **Nombre del Producto**: Utilizar peso destacado `font-black` (900), color principal `text-gray-900`, interletrado `tracking-tight` y `leading-tight`.

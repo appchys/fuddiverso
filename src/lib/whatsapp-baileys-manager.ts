@@ -16,7 +16,10 @@ import {
   trainerPhoneMatchKey,
   tryHandleStoreWhatsAppTrainingCommand,
 } from '@/lib/ai-agent-trainer'
-import { handleAdminWhatsAppStoreInquiry } from '@/lib/store-assistant-agent'
+import {
+  handleAdminWhatsAppStoreInquiry,
+  recordAdminAssistantOutgoingMessage,
+} from '@/lib/store-assistant-agent'
 import { processChatImageReceiptForBusiness } from '@/lib/ai-receipt-validator'
 import { processChatAudioTranscriptionForBusiness } from '@/lib/ai-audio-transcriber'
 import {
@@ -72,6 +75,7 @@ interface ManagedSession {
   firestoreUnsub: (() => void) | null
   excludedUnsub: (() => void) | null
   adminOrdersUnsub?: (() => void) | null
+  adminFollowUpInterval?: ReturnType<typeof setInterval> | null
   deliveredOrdersUnsub: (() => void) | null
   processedDeliveredOrderIds: Set<string>
   excludedPhones: Set<string>
@@ -1291,7 +1295,11 @@ class WhatsAppBaileysManager {
       } catch {}
       try {
         s.excludedUnsub?.()
-      s.adminOrdersUnsub?.()
+        s.adminOrdersUnsub?.()
+        if (s.adminFollowUpInterval) {
+          clearInterval(s.adminFollowUpInterval)
+          s.adminFollowUpInterval = null
+        }
         s.deliveredOrdersUnsub?.()
       } catch {}
       try {
@@ -1304,6 +1312,10 @@ class WhatsAppBaileysManager {
         s.socket?.end?.(undefined)
       } catch {}
     }
+    for (const timer of this.storeOrderFollowUpTimers.values()) {
+      clearTimeout(timer)
+    }
+    this.storeOrderFollowUpTimers.clear()
     this.sessions.clear()
   }
 
@@ -1552,6 +1564,11 @@ class WhatsAppBaileysManager {
               console.warn('[Baileys Admin] Error en listener de nuevas órdenes:', err)
             }
           )
+      }
+      if (!session.adminFollowUpInterval) {
+        session.adminFollowUpInterval = setInterval(() => {
+          void this.sweepPendingStoreOrderFollowUps()
+        }, 60_000)
       }
       // Continuar: el Administrador también tiene buzón de Mensajes (excluidos y respuestas pendientes)
     }
@@ -4466,6 +4483,10 @@ class WhatsAppBaileysManager {
   }
 
   private notifiedStoreOrderKeys = new Set<string>()
+  private followedUpStoreOrderIds = new Set<string>()
+  private storeOrderFollowUpTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private lastStoreIncomingAtByPhone = new Map<string, number>()
+  private pendingFollowUpOrdersByPhone = new Map<string, Set<string>>()
 
   private buildStoreOrderWhatsAppMessage(
     orderData: Record<string, any>,
@@ -4693,6 +4714,22 @@ class WhatsAppBaileysManager {
 
     if (!incomingText) return
 
+    const contextInfo =
+      inner?.extendedTextMessage?.contextInfo ||
+      inner?.imageMessage?.contextInfo ||
+      inner?.videoMessage?.contextInfo ||
+      inner?.documentMessage?.contextInfo ||
+      null
+    const quotedRaw = contextInfo?.quotedMessage ? unwrapMessage(contextInfo.quotedMessage) : null
+    const quotedText = String(
+      quotedRaw?.conversation ||
+        quotedRaw?.extendedTextMessage?.text ||
+        quotedRaw?.imageMessage?.caption ||
+        quotedRaw?.videoMessage?.caption ||
+        quotedRaw?.documentMessage?.caption ||
+        ''
+    ).trim()
+
     // Resolver teléfono real del remitente (soportando @s.whatsapp.net y @lid de Baileys v7)
     const remoteJidAlt = String((msg.key as any)?.remoteJidAlt || '').trim()
     let rawPhone = ''
@@ -4726,6 +4763,33 @@ class WhatsAppBaileysManager {
       return
     }
 
+    // Registrar que este teléfono respondió por WhatsApp Admin para cancelar seguimientos de "sin respuesta"
+    const incomingPhoneKey = normalizeEcuadorPhone(senderPhone).slice(-9)
+    if (incomingPhoneKey.length >= 9) {
+      const repliedAt = Date.now()
+      this.lastStoreIncomingAtByPhone.set(incomingPhoneKey, repliedAt)
+      const pendingOrders = this.pendingFollowUpOrdersByPhone.get(incomingPhoneKey)
+      if (pendingOrders && pendingOrders.size > 0) {
+        const dbReply = ensureAdminDb()
+        for (const pendingOrderId of Array.from(pendingOrders)) {
+          const t = this.storeOrderFollowUpTimers.get(pendingOrderId)
+          if (t) {
+            clearTimeout(t)
+            this.storeOrderFollowUpTimers.delete(pendingOrderId)
+          }
+          this.followedUpStoreOrderIds.add(pendingOrderId)
+          if (dbReply) {
+            void dbReply
+              .collection('orders')
+              .doc(pendingOrderId)
+              .update({ whatsappStoreRepliedAt: repliedAt })
+              .catch(() => {})
+          }
+        }
+        this.pendingFollowUpOrdersByPhone.delete(incomingPhoneKey)
+      }
+    }
+
     // Respetar la pausa del agente configurada desde /admin/messages (aiPaused en la conversación)
     // o si el contacto fue excluido del buzón.
     try {
@@ -4755,6 +4819,7 @@ class WhatsAppBaileysManager {
       senderIdFallback: lidFallback || undefined,
       senderName: typeof msg.pushName === 'string' ? msg.pushName.trim() : undefined,
       incomingText,
+      quotedText: quotedText || undefined,
     })
 
     if (!result.handled || !result.reply) {
@@ -4884,20 +4949,23 @@ class WhatsAppBaileysManager {
         )
         if (res.ok) {
           sentTo.push(targetPhone)
+          recordAdminAssistantOutgoingMessage(targetPhone, messageText)
         } else if (res.error) {
           lastError = res.error
         }
       }
 
       if (sentTo.length > 0) {
+        const notifiedAt = Date.now()
         if (orderSnap.exists) {
           await orderSnap.ref
             .update({
-              whatsappStoreNotifiedAt: Date.now(),
+              whatsappStoreNotifiedAt: notifiedAt,
               whatsappStoreNotifiedPhones: sentTo,
             })
             .catch(() => {})
         }
+        this.scheduleStoreOrderFollowUp(orderId, sentTo, notifiedAt)
         console.log(
           `[Baileys Admin] Notificación de orden #${orderId} enviada a tienda ${businessData.name || businessId} (${sentTo.join(', ')})`
         )
@@ -4913,6 +4981,215 @@ class WhatsAppBaileysManager {
       this.notifiedStoreOrderKeys.delete(dedupKey)
       console.error(`[Baileys Admin] Error notificando orden #${orderId} a tienda:`, err)
       return { ok: false, error: err?.message || 'Error interno al notificar a la tienda' }
+    }
+  }
+
+  /**
+   * Programa el seguimiento automático a los 7 minutos si la tienda no ha respondido
+   * ni aceptado el pedido desde Android, Web, email o WhatsApp.
+   */
+  private scheduleStoreOrderFollowUp(orderId: string, sentTo: string[], notifiedAt: number): void {
+    const FOLLOWUP_DELAY_MS = 7 * 60 * 1000
+    if (this.followedUpStoreOrderIds.has(orderId)) return
+
+    for (const phone of sentTo) {
+      const key = normalizeEcuadorPhone(phone).slice(-9)
+      if (key.length < 9) continue
+      let set = this.pendingFollowUpOrdersByPhone.get(key)
+      if (!set) {
+        set = new Set<string>()
+        this.pendingFollowUpOrdersByPhone.set(key, set)
+      }
+      set.add(orderId)
+    }
+
+    const existing = this.storeOrderFollowUpTimers.get(orderId)
+    if (existing) clearTimeout(existing)
+
+    const delay = Math.max(1000, notifiedAt + FOLLOWUP_DELAY_MS - Date.now())
+    const timer = setTimeout(() => {
+      this.storeOrderFollowUpTimers.delete(orderId)
+      void this.checkAndSendStoreOrderFollowUp(orderId)
+    }, delay)
+    this.storeOrderFollowUpTimers.set(orderId, timer)
+  }
+
+  /**
+   * Barrido periódico de respaldo (cada 60s) para asegurar que pedidos notificados hace ≥7 min
+   * reciban seguimiento incluso si el proceso se reinició antes de que disparara el setTimeout.
+   */
+  private async sweepPendingStoreOrderFollowUps(): Promise<void> {
+    const db = ensureAdminDb()
+    if (!db) return
+    const adminSession = this.sessions.get(ADMIN_WHATSAPP_SESSION_ID)
+    if (!adminSession || adminSession.state.status !== 'connected') return
+
+    const now = Date.now()
+    const FOLLOWUP_DELAY_MS = 7 * 60 * 1000
+    const MAX_AGE_MS = 60 * 60 * 1000
+    const sinceDate = new Date(now - MAX_AGE_MS)
+
+    try {
+      const snap = await db
+        .collection('orders')
+        .where('createdAt', '>=', sinceDate)
+        .get()
+
+      for (const docSnap of snap.docs) {
+        if (this.followedUpStoreOrderIds.has(docSnap.id)) continue
+        const data = docSnap.data() || {}
+        const status = String(data.status || '').trim().toLowerCase()
+        if (status !== 'pending') continue
+        const notifiedAt = Number(data.whatsappStoreNotifiedAt || 0)
+        if (!notifiedAt || data.whatsappStoreFollowUpSentAt || data.whatsappStoreRepliedAt) continue
+        if (now - notifiedAt >= FOLLOWUP_DELAY_MS && now - notifiedAt <= MAX_AGE_MS) {
+          await this.checkAndSendStoreOrderFollowUp(docSnap.id)
+        }
+      }
+    } catch (err) {
+      console.warn('[Baileys Admin] Error en barrido de seguimiento de 7 min:', err)
+    }
+  }
+
+  /**
+   * Verifica en Firestore que el pedido siga pendiente (sin aceptación en Android/Web/WhatsApp)
+   * y sin respuesta de la tienda tras 7 minutos; si es así, envía un mensaje de seguimiento.
+   */
+  private async checkAndSendStoreOrderFollowUp(orderId: string): Promise<void> {
+    if (this.followedUpStoreOrderIds.has(orderId)) return
+    const db = ensureAdminDb()
+    if (!db) return
+
+    const FOLLOWUP_DELAY_MS = 7 * 60 * 1000
+    const MAX_AGE_MS = 60 * 60 * 1000
+
+    try {
+      const orderRef = db.collection('orders').doc(orderId)
+      const orderSnap = await orderRef.get()
+      if (!orderSnap.exists) {
+        this.followedUpStoreOrderIds.add(orderId)
+        return
+      }
+
+      const data = orderSnap.data() || {}
+      const status = String(data.status || '').trim().toLowerCase()
+      const hist = (data.statusHistory || {}) as Record<string, any>
+
+      // 1. Verificar que NO haya sido aceptado/gestionado desde Android, Web, email o WhatsApp
+      const alreadyHandled =
+        status !== 'pending' ||
+        Boolean(
+          hist.confirmedAt ||
+            hist.preparingAt ||
+            hist.readyAt ||
+            hist.on_wayAt ||
+            hist.onWayAt ||
+            hist.deliveredAt ||
+            hist.cancelledAt ||
+            data.deliveredAt
+        )
+      if (alreadyHandled) {
+        this.followedUpStoreOrderIds.add(orderId)
+        return
+      }
+
+      // 2. Verificar que no se haya enviado seguimiento previo ni haya respuesta registrada
+      if (data.whatsappStoreFollowUpSentAt || data.whatsappStoreRepliedAt) {
+        this.followedUpStoreOrderIds.add(orderId)
+        return
+      }
+
+      const notifiedAt = Number(data.whatsappStoreNotifiedAt || 0)
+      const now = Date.now()
+      if (!notifiedAt || now - notifiedAt < FOLLOWUP_DELAY_MS - 2000 || now - notifiedAt > MAX_AGE_MS) {
+        return
+      }
+
+      const notifiedPhones: string[] = Array.isArray(data.whatsappStoreNotifiedPhones)
+        ? data.whatsappStoreNotifiedPhones.map((p: any) => String(p || '').trim()).filter(Boolean)
+        : []
+      if (notifiedPhones.length === 0) {
+        this.followedUpStoreOrderIds.add(orderId)
+        return
+      }
+
+      // 3. Verificar en memoria que ninguno de los teléfonos de la tienda haya respondido tras notifiedAt
+      for (const phone of notifiedPhones) {
+        const key = normalizeEcuadorPhone(phone).slice(-9)
+        const lastIncoming = key.length >= 9 ? this.lastStoreIncomingAtByPhone.get(key) || 0 : 0
+        if (lastIncoming > notifiedAt) {
+          this.followedUpStoreOrderIds.add(orderId)
+          return
+        }
+      }
+
+      // Marcar antes de enviar para evitar duplicados concurrentes
+      this.followedUpStoreOrderIds.add(orderId)
+
+      let businessName = String(data.businessName || '').trim()
+      if (!businessName && data.businessId) {
+        const bizSnap = await db
+          .collection('businesses')
+          .doc(toSafeFirestoreDocId(String(data.businessId)))
+          .get()
+          .catch(() => null)
+        businessName = String(bizSnap?.data()?.name || 'Tienda').trim()
+      }
+
+      const customerName = String(data.customer?.name || 'el cliente').trim()
+      const itemsArr = Array.isArray(data.items) ? data.items : []
+      const itemsSummary = itemsArr
+        .slice(0, 3)
+        .map((it: any) => {
+          const qty = Number(it?.quantity || 1)
+          const name = String(it?.name || it?.productName || 'Producto').trim()
+          const variant = String(it?.variant || it?.variantName || '').trim()
+          return `${qty}x ${name}${variant ? ` (${variant})` : ''}`
+        })
+        .join(', ')
+        .concat(itemsArr.length > 3 ? ` +${itemsArr.length - 3} más` : '')
+
+      const totalNum = Number(data.total ?? data.subtotal ?? 0)
+      const totalLabel = Number.isFinite(totalNum) && totalNum > 0 ? ` por *$${totalNum.toFixed(2)}*` : ''
+
+      const followUpText = [
+        `⏰ *[${businessName || 'Fuddi'}]* Seguimiento de pedido pendiente`,
+        '',
+        `Han pasado 7 minutos desde que llegó el pedido de *${customerName}*${totalLabel}${itemsSummary ? ` (${itemsSummary})` : ''} y aún figura sin confirmar.`,
+        '',
+        '¿Pudieron revisarlo o necesitan alguna ayuda? Puedes responderme por aquí para confirmarlo o avisarme si falta algún producto.',
+      ].join('\n')
+
+      let sentAny = false
+      for (const targetPhone of notifiedPhones) {
+        const res = await this.sendOutgoingMessage(
+          ADMIN_WHATSAPP_SESSION_ID,
+          '',
+          targetPhone,
+          followUpText,
+          `admin_store_followup_${orderId}_${Date.now()}`,
+          null
+        )
+        if (res.ok) {
+          sentAny = true
+          recordAdminAssistantOutgoingMessage(targetPhone, followUpText)
+        }
+        const key = normalizeEcuadorPhone(targetPhone).slice(-9)
+        if (key.length >= 9) {
+          this.pendingFollowUpOrdersByPhone.get(key)?.delete(orderId)
+        }
+      }
+
+      if (sentAny) {
+        await orderRef
+          .update({ whatsappStoreFollowUpSentAt: Date.now() })
+          .catch(() => {})
+        console.log(`[Baileys Admin] Seguimiento de 7 min enviado para orden #${orderId} (${businessName})`)
+      } else {
+        this.followedUpStoreOrderIds.delete(orderId)
+      }
+    } catch (err) {
+      console.warn(`[Baileys Admin] Error verificando seguimiento de 7 min para orden #${orderId}:`, err)
     }
   }
 
@@ -4996,8 +5273,12 @@ export function getWhatsAppBaileysManager(): WhatsAppBaileysManager {
             } catch {}
             try {
               s.excludedUnsub?.()
-      s.adminOrdersUnsub?.()
-        s.deliveredOrdersUnsub?.()
+              s.adminOrdersUnsub?.()
+              if (s.adminFollowUpInterval) {
+                clearInterval(s.adminFollowUpInterval)
+                s.adminFollowUpInterval = null
+              }
+              s.deliveredOrdersUnsub?.()
             } catch {}
             try {
               s.socket?.ev?.removeAllListeners?.('connection.update')

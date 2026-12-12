@@ -978,7 +978,7 @@ function HomePageContent() {
                             fill
                             sizes="256px"
                             className="object-cover"
-                            style={{ objectPosition: getDampenedImagePosition(product.imagePosition) }}
+                            style={{ objectPosition: 'center center' }}
                           />
                         ) : (
                           <div className="w-full h-full bg-gradient-to-br from-gray-100 to-gray-200 flex items-center justify-center">
@@ -1104,7 +1104,7 @@ function HomePageContent() {
                             fill
                             sizes="256px"
                             className="object-cover"
-                            style={{ objectPosition: getDampenedImagePosition(product.imagePosition) }}
+                            style={{ objectPosition: 'center center' }}
                           />
                         ) : (
                           <div className="w-full h-full bg-gradient-to-br from-gray-100 to-gray-200 flex items-center justify-center">
@@ -1600,7 +1600,7 @@ function HomePageContent() {
                                     fill
                                     sizes="288px"
                                     className="object-cover group-hover/product:scale-105 transition-transform duration-500"
-                                    style={{ objectPosition: getDampenedImagePosition(product.imagePosition) }}
+                                    style={{ objectPosition: 'center center' }}
                                   />
                                 ) : (
                                   <div className="w-full h-full bg-gradient-to-br from-gray-50 to-gray-100 flex items-center justify-center">
@@ -1739,7 +1739,7 @@ function HomePageContent() {
                             >
                               <div className="relative aspect-square rounded-xl overflow-hidden bg-gray-50 mb-3 flex items-center justify-center">
                                 {product.image ? (
-                                  <ProgressiveImage src={product.image} alt={product.name} fill sizes="(max-width: 640px) 144px, 176px" className="object-cover group-hover/product:scale-110 transition-transform duration-500" style={{ objectPosition: product.imagePosition || 'center' }} />
+                                  <ProgressiveImage src={product.image} alt={product.name} fill sizes="(max-width: 640px) 144px, 176px" className="object-cover group-hover/product:scale-110 transition-transform duration-500" style={{ objectPosition: 'center center' }} />
                                 ) : (
                                   <div className="w-full h-full flex items-center justify-center text-gray-200 bg-gray-50">
                                     <i className="bi bi-box text-5xl"></i>

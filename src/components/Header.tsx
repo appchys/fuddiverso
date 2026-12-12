@@ -162,8 +162,16 @@ export default function Header({ initialShowLoginModal = false }: HeaderProps) {
             const dateB = tsB?.toDate ? tsB.toDate() : tsB ? new Date(tsB) : new Date(0)
             return dateB.getTime() - dateA.getTime()
           })
-          setNotifications(notifs)
-          setUnreadNotifications(notifs.filter((n: any) => !n.read).length)
+          const seenTrackingOrders = new Set<string>()
+          const deduplicated = notifs.filter((n: any) => {
+            if (n.type === 'order_tracking' && n.orderId) {
+              if (seenTrackingOrders.has(n.orderId)) return false
+              seenTrackingOrders.add(n.orderId)
+            }
+            return true
+          })
+          setNotifications(deduplicated)
+          setUnreadNotifications(deduplicated.filter((n: any) => !n.read).length)
           setLoadingNotifications(false)
         }, (error) => {
           console.error('Error on client notifications snapshot:', error)

@@ -6023,7 +6023,7 @@ export async function upsertOrderTrackingNotification(
   businessId?: string
 ): Promise<void> {
   try {
-    if (!customerPhone) return;
+    if (!orderId || !customerPhone) return;
 
     const statusInfo = ORDER_STATUS_LABELS[status]
     if (!statusInfo) return;
@@ -6038,14 +6038,6 @@ export async function upsertOrderTrackingNotification(
     const clientSnap = await getDocs(clientQuery)
     const userId = clientSnap.empty ? normalizedPhone : clientSnap.docs[0].id
 
-    // Buscar si ya existe una notificación de tracking para esta orden
-    const notifQuery = query(
-      collection(db, 'clientNotifications'),
-      where('orderId', '==', orderId),
-      where('type', '==', 'order_tracking')
-    )
-    const notifSnap = await getDocs(notifQuery)
-
     let businessName = ''
     if (businessId) {
       businessName = await getBusinessNameForNotification(businessId)
@@ -6056,28 +6048,46 @@ export async function upsertOrderTrackingNotification(
       ? `${businessName}: ${statusInfo.message}`
       : statusInfo.message
 
-    if (!notifSnap.empty) {
-      // Actualizar la notificación existente y marcarla como no leída
-      const existingDoc = notifSnap.docs[0]
-      await updateDoc(doc(db, 'clientNotifications', existingDoc.id), {
-        title,
-        message,
-        read: false,
-        updatedAt: serverTimestamp()
-      })
-    } else {
-      // Crear nueva notificación
-      await addDoc(collection(db, 'clientNotifications'), {
+    // ID determinístico por orden: garantiza una sola notificación que se actualiza en cada cambio de estado
+    const deterministicId = `order_tracking_${orderId}`
+    const notifRef = doc(db, 'clientNotifications', deterministicId)
+
+    await setDoc(
+      notifRef,
+      {
         userId,
         type: 'order_tracking' as const,
         title,
         message,
+        status,
         orderId,
         businessId: businessId || '',
         businessName,
         read: false,
-        createdAt: serverTimestamp()
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      },
+      { merge: true }
+    )
+
+    // Limpiar en segundo plano posibles duplicados antiguos creados con addDoc para esta misma orden
+    try {
+      const legacyQuery = query(
+        collection(db, 'clientNotifications'),
+        where('orderId', '==', orderId)
+      )
+      const legacySnap = await getDocs(legacyQuery)
+      const deletes: Promise<void>[] = []
+      legacySnap.docs.forEach((d) => {
+        if (d.id !== deterministicId && d.data()?.type === 'order_tracking') {
+          deletes.push(deleteDoc(doc(db, 'clientNotifications', d.id)))
+        }
       })
+      if (deletes.length > 0) {
+        await Promise.all(deletes)
+      }
+    } catch {
+      // No bloquear si falla la limpieza de duplicados antiguos
     }
   } catch (error) {
     console.error('[upsertOrderTrackingNotification] Error:', error)
@@ -6095,14 +6105,30 @@ export async function getClientNotifications(userIds: string[], limitCount: numb
     );
     const snapshot = await getDocs(notificationsQuery);
 
-    return snapshot.docs
+    const getTimeMs = (n: any) => {
+      const ts = n.updatedAt || n.createdAt;
+      if (!ts) return 0;
+      if (typeof ts?.toDate === 'function') return ts.toDate().getTime();
+      if (typeof ts?.seconds === 'number') return ts.seconds * 1000;
+      const d = new Date(ts);
+      return isNaN(d.getTime()) ? 0 : d.getTime();
+    };
+
+    const sorted = snapshot.docs
       .map(doc => ({ id: doc.id, ...doc.data() } as ClientNotification))
-      .sort((a, b) => {
-        const dateA = a.createdAt?.toDate ? a.createdAt.toDate() : a.createdAt ? new Date(a.createdAt) : new Date(0);
-        const dateB = b.createdAt?.toDate ? b.createdAt.toDate() : b.createdAt ? new Date(b.createdAt) : new Date(0);
-        return dateB.getTime() - dateA.getTime();
-      })
-      .slice(0, limitCount);
+      .sort((a, b) => getTimeMs(b) - getTimeMs(a));
+
+    // Deduplicar notificaciones históricas de tracking por orderId (mantener la más reciente)
+    const seenTrackingOrders = new Set<string>();
+    const deduplicated = sorted.filter((n) => {
+      if (n.type === 'order_tracking' && n.orderId) {
+        if (seenTrackingOrders.has(n.orderId)) return false;
+        seenTrackingOrders.add(n.orderId);
+      }
+      return true;
+    });
+
+    return deduplicated.slice(0, limitCount);
   } catch (error) {
     console.error('[getClientNotifications] Error getting client notifications:', error);
     return [];
@@ -6279,20 +6305,34 @@ export async function addStoreRatingReply(
       updatedAt: serverTimestamp()
     });
 
-    if (ratingData?.clientPhone && ratingData.clientPhone !== reply.userPhone) {
+    const authorPhoneNorm = ratingData?.clientPhone ? normalizeEcuadorianPhone(ratingData.clientPhone) : '';
+    const actorPhoneNorm = reply.userPhone ? normalizeEcuadorianPhone(reply.userPhone) : '';
+    const isSelfReply = Boolean(
+      !reply.isBusinessReply &&
+      authorPhoneNorm &&
+      actorPhoneNorm &&
+      authorPhoneNorm === actorPhoneNorm
+    );
+
+    if (authorPhoneNorm && !isSelfReply) {
       const businessName = await getBusinessNameForNotification(businessId);
       const actorName = reply.isBusinessReply
         ? reply.businessReplyName || businessName
         : reply.userName || (await getClientDisplayNameByPhone(reply.userPhone));
+      const trimmedComment = (reply.comment || '').trim();
+      const snippet = trimmedComment.length > 90 ? `${trimmedComment.slice(0, 90)}...` : trimmedComment;
 
       await createClientNotification({
-        userId: ratingData.clientPhone,
+        userId: authorPhoneNorm,
         type: 'rating_comment',
-        title: 'Nuevo comentario en tu resena',
-        message: `${actorName} comento tu resena de ${businessName}.`,
+        title: 'Nuevo comentario en tu opinión',
+        message: snippet
+          ? `${actorName} comentó tu opinión en ${businessName}: "${snippet}"`
+          : `${actorName} comentó tu opinión en ${businessName}.`,
         businessId,
         businessName,
         ratingId,
+        orderId: (ratingData as any)?.orderId || undefined,
         actorName
       });
     }
@@ -7085,7 +7125,8 @@ export async function getProductRatings(
 export async function toggleRatingLike(
   businessId: string,
   ratingId: string,
-  userIdentifier: string
+  userIdentifier: string,
+  actorName?: string
 ): Promise<{ isLiked: boolean; likesCount: number }> {
   try {
     const ratingRef = doc(db, 'businesses', businessId, 'ratings', ratingId);
@@ -7107,6 +7148,43 @@ export async function toggleRatingLike(
         likes: arrayUnion(userIdentifier),
         updatedAt: serverTimestamp()
       });
+
+      // Notificar al autor de la opinión si quien reacciona es otra persona
+      const rawAuthorPhone = String(data.clientPhone || '').trim();
+      const authorPhoneNorm = rawAuthorPhone ? normalizeEcuadorianPhone(rawAuthorPhone) : '';
+      const actorPhoneNorm = /^\+?[0-9\s-]{9,15}$/.test(userIdentifier)
+        ? normalizeEcuadorianPhone(userIdentifier)
+        : '';
+      const targetUserId = authorPhoneNorm || String(data.clientId || '').trim();
+      const isSelfLike = Boolean(
+        (authorPhoneNorm && actorPhoneNorm && authorPhoneNorm === actorPhoneNorm) ||
+        (data.clientId && data.clientId === userIdentifier) ||
+        (rawAuthorPhone && rawAuthorPhone === userIdentifier)
+      );
+
+      if (targetUserId && !isSelfLike) {
+        try {
+          const businessName = await getBusinessNameForNotification(businessId);
+          const resolvedActorName =
+            (actorName && actorName.trim()) ||
+            (actorPhoneNorm ? await getClientDisplayNameByPhone(actorPhoneNorm) : 'Alguien');
+
+          await createClientNotification({
+            userId: targetUserId,
+            type: 'rating_like',
+            title: 'Nueva reacción en tu opinión',
+            message: `${resolvedActorName} reaccionó con Me gusta a tu opinión en ${businessName}.`,
+            businessId,
+            businessName,
+            ratingId,
+            orderId: data.orderId || undefined,
+            actorName: resolvedActorName
+          });
+        } catch (notifError) {
+          console.warn('[toggleRatingLike] No se pudo crear notificación de reacción:', notifError);
+        }
+      }
+
       return { isLiked: true, likesCount: likes.length + 1 };
     }
   } catch (error) {

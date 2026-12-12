@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useState, useMemo, useRef } from 'react'
-import { usePathname } from 'next/navigation'
+import { usePathname, useRouter } from 'next/navigation'
 import Link from 'next/link'
 import { db, auth, storage } from '@/lib/firebase'
 import { onAuthStateChanged } from 'firebase/auth'
@@ -23,9 +23,15 @@ import {
   getDeliveriesByBusiness,
   getDeliveriesByStatus,
   toggleRatingLike,
-  addStoreRatingReply
+  addStoreRatingReply,
+  FirestoreClient,
+  ClientNotification,
+  getClientById,
+  searchClientByPhone
 } from '@/lib/database'
-import { Heart, MessageSquare, ArrowUp, Package, Store, Star, Camera, X } from 'lucide-react'
+import { Heart, MessageSquare, ArrowUp, Package, Store, Star, Camera, X, ChevronDown, Bell } from 'lucide-react'
+import { normalizeEcuadorianPhone } from '@/lib/validation'
+import { getClientInitials, getGoogleAvatarColor } from '@/lib/avatar-utils'
 import { formatRelativeTime } from '@/lib/date-utils'
 import { useAuth } from '@/contexts/AuthContext'
 import { formatPrice } from '@/lib/price-utils'
@@ -41,6 +47,18 @@ const DeliveryStatusModal = dynamic(
 )
 const PaymentManagementModals = dynamic(
   () => import('@/components/PaymentManagementModals'),
+  { ssr: false }
+)
+const BuyMoreActiveProductsSection = dynamic(
+  () => import('@/components/BuyMoreActiveProductsSection'),
+  { ssr: false }
+)
+const OrderClientProfileModal = dynamic(
+  () => import('@/components/OrderClientProfileModal'),
+  { ssr: false }
+)
+const OrderNotificationsModal = dynamic(
+  () => import('@/components/OrderNotificationsModal'),
   { ssr: false }
 )
 
@@ -87,6 +105,7 @@ const STATUS_STEPS = [
 export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, onBusinessSlug }: OrderSidebarProps) {
   const { user: clientUser } = useAuth()
   const pathname = usePathname()
+  const router = useRouter()
   const isOrderPage = pathname?.startsWith('/o/')
   const matchedInitialOrder = initialOrder && (!orderId || initialOrder.id === orderId) ? initialOrder : null
   
@@ -109,10 +128,16 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
   const [deliveryLocation, setDeliveryLocation] = useState<{ lat: number; lng: number } | null>(null)
   const [estimatedArrival, setEstimatedArrival] = useState<number | null>(null)
   const [showReceiptModal, setShowReceiptModal] = useState(false)
+  const [orderClient, setOrderClient] = useState<FirestoreClient | null>(null)
+  const [isClientProfileOpen, setIsClientProfileOpen] = useState(false)
+  const [isNotificationsOpen, setIsNotificationsOpen] = useState(false)
+  const [clientNotifications, setClientNotifications] = useState<ClientNotification[]>([])
+  const [loadingNotifications, setLoadingNotifications] = useState(false)
 
   // Referencias para evitar consultas redundantes a Firestore durante el ciclo de vida del pedido
   const fetchedBusinessIdRef = useRef<string | null>(null)
   const fetchedDeliveryIdRef = useRef<string | null>(null)
+  const fetchedClientKeyRef = useRef<string | null>(null)
   const ratingCheckedRef = useRef<boolean>(false)
   const autoSelectedDeliveredTabRef = useRef<boolean>(matchedInitialOrder?.status === 'delivered')
   const prevOrderIdRef = useRef<string | null>(orderId)
@@ -122,7 +147,11 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
     prevOrderIdRef.current = orderId
     fetchedBusinessIdRef.current = null
     fetchedDeliveryIdRef.current = null
+    fetchedClientKeyRef.current = null
     ratingCheckedRef.current = false
+    setOrderClient(null)
+    setIsClientProfileOpen(false)
+    setIsNotificationsOpen(false)
     const nextInit = initialOrder && initialOrder.id === orderId ? initialOrder : null
     autoSelectedDeliveredTabRef.current = nextInit?.status === 'delivered'
     setActiveTab(nextInit?.status === 'delivered' ? 'rate' : 'tracking')
@@ -146,6 +175,119 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
       setActiveTab('rate')
     }
   }, [isOpen, order?.id, order?.status])
+
+  // Cargar datos del cliente del pedido (para mostrar su foto de perfil en el encabezado y su ficha)
+  useEffect(() => {
+    if (!isOpen || !order) return
+
+    const clientId = String(order.clientId || '').trim()
+    const orderPhone = String(order.customer?.phone || order.client?.phone || '').trim()
+    const lookupKey = clientId || orderPhone
+
+    if (!lookupKey) {
+      if (clientUser) setOrderClient(clientUser)
+      return
+    }
+
+    // Si el usuario logueado coincide con el cliente del pedido, usarlo de inmediato
+    if (
+      clientUser &&
+      ((clientId && clientUser.id === clientId) ||
+        (orderPhone && clientUser.celular && clientUser.celular.replace(/\D/g, '').endsWith(orderPhone.replace(/\D/g, '').slice(-9))))
+    ) {
+      setOrderClient(clientUser)
+      fetchedClientKeyRef.current = lookupKey
+      return
+    }
+
+    if (fetchedClientKeyRef.current === lookupKey) return
+    fetchedClientKeyRef.current = lookupKey
+
+    let cancelled = false
+    const loadOrderClient = async () => {
+      try {
+        let found: FirestoreClient | null = null
+        if (clientId) {
+          found = await getClientById(clientId)
+        }
+        if (!found && orderPhone) {
+          found = await searchClientByPhone(orderPhone)
+        }
+        if (!cancelled && found) {
+          setOrderClient(found)
+        }
+      } catch (err) {
+        console.warn('No se pudo cargar el perfil del cliente del pedido:', err)
+      }
+    }
+
+    loadOrderClient()
+    return () => {
+      cancelled = true
+    }
+  }, [isOpen, order?.id, order?.clientId, order?.customer?.phone, order?.client?.phone, clientUser])
+
+  // Escuchar notificaciones del cliente en tiempo real dentro del OrderSidebar
+  useEffect(() => {
+    if (!isOpen) return
+
+    const candidateIds = new Set<string>()
+    const addPhoneVariants = (raw?: string | null) => {
+      const cleaned = String(raw || '').trim()
+      if (!cleaned) return
+      candidateIds.add(cleaned)
+      try {
+        const norm = normalizeEcuadorianPhone(cleaned)
+        if (norm) candidateIds.add(norm)
+      } catch {}
+    }
+
+    if (clientUser?.id) candidateIds.add(clientUser.id)
+    addPhoneVariants(clientUser?.celular)
+    if (orderClient?.id) candidateIds.add(orderClient.id)
+    addPhoneVariants(orderClient?.celular)
+    if (order?.clientId) candidateIds.add(String(order.clientId))
+    addPhoneVariants(order?.customer?.phone)
+    addPhoneVariants(order?.client?.phone)
+
+    const ids = Array.from(candidateIds).filter(Boolean).slice(0, 10)
+    if (ids.length === 0) {
+      setClientNotifications([])
+      return
+    }
+
+    setLoadingNotifications(true)
+    const q = query(collection(db, 'clientNotifications'), where('userId', 'in', ids))
+    const unsubscribe = onSnapshot(
+      q,
+      (snapshot) => {
+        const list = snapshot.docs.map((d) => ({ id: d.id, ...d.data() } as ClientNotification))
+        list.sort((a: any, b: any) => {
+          const tsA = a.updatedAt || a.createdAt
+          const tsB = b.updatedAt || b.createdAt
+          const dateA = tsA?.toDate ? tsA.toDate().getTime() : tsA?.seconds ? tsA.seconds * 1000 : tsA ? new Date(tsA).getTime() : 0
+          const dateB = tsB?.toDate ? tsB.toDate().getTime() : tsB?.seconds ? tsB.seconds * 1000 : tsB ? new Date(tsB).getTime() : 0
+          return dateB - dateA
+        })
+        const seenTrackingOrders = new Set<string>()
+        const deduplicated = list.filter((n) => {
+          if (n.type === 'order_tracking' && n.orderId) {
+            if (seenTrackingOrders.has(n.orderId)) return false
+            seenTrackingOrders.add(n.orderId)
+          }
+          return true
+        })
+        setClientNotifications(deduplicated)
+        setLoadingNotifications(false)
+      },
+      (err) => {
+        console.error('Error escuchando notificaciones en OrderSidebar:', err)
+        setLoadingNotifications(false)
+      }
+    )
+
+    return () => unsubscribe()
+  }, [isOpen, clientUser?.id, clientUser?.celular, orderClient?.id, orderClient?.celular, order?.clientId, order?.customer?.phone, order?.client?.phone])
 
   // Estado para Firebase Auth (dueños/administradores del dashboard)
   const [fbUser, setFbUser] = useState<any>(null)
@@ -323,6 +465,7 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
   }
 
   const [allComments, setAllComments] = useState<DisplayComment[]>([])
+  const [visibleCommentsCount, setVisibleCommentsCount] = useState<number>(5)
   const [loadingComments, setLoadingComments] = useState(false)
   const [viewingPhotoModalUrl, setViewingPhotoModalUrl] = useState<string | null>(null)
   const [activeCardId, setActiveCardId] = useState<string | null>(null)
@@ -330,8 +473,62 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
   const [isSendingReply, setIsSendingReply] = useState<{ [cardId: string]: boolean }>({})
   const storeCommentTextareaRef = useRef<HTMLTextAreaElement>(null)
   const storeFileInputRef = useRef<HTMLInputElement>(null)
+  const storeRatingCardRef = useRef<HTMLDivElement>(null)
   const productCommentTextareaRefs = useRef<{ [productId: string]: HTMLTextAreaElement | null }>({})
   const productFileInputRefs = useRef<{ [productId: string]: HTMLInputElement | null }>({})
+  const productRatingCardRefs = useRef<{ [productId: string]: HTMLDivElement | null }>({})
+
+  const closeStoreRatingCard = () => {
+    setGeneralRating(0)
+    setGeneralHover(0)
+  }
+
+  const closeProductRatingCard = (productId: string) => {
+    setProductRatings((prev) => {
+      const current = prev[productId]
+      if (!current) return prev
+      return {
+        ...prev,
+        [productId]: { ...current, rating: 0, hover: 0 }
+      }
+    })
+  }
+
+  // Cerrar recuadros desplegados de calificación al hacer clic fuera
+  useEffect(() => {
+    const hasExpandedProduct = Object.values(productRatings).some((pr) => pr && pr.rating > 0)
+    if (generalRating === 0 && !hasExpandedProduct) return
+
+    const handleClickOutside = (event: MouseEvent) => {
+      const target = event.target as Node
+
+      if (
+        generalRating > 0 &&
+        !isSubmittingStoreRating &&
+        storeRatingCardRef.current &&
+        !storeRatingCardRef.current.contains(target)
+      ) {
+        closeStoreRatingCard()
+      }
+
+      Object.entries(productRatings).forEach(([pId, state]) => {
+        if (
+          state &&
+          state.rating > 0 &&
+          !submittingProducts[pId] &&
+          productRatingCardRefs.current[pId] &&
+          !productRatingCardRefs.current[pId]!.contains(target)
+        ) {
+          closeProductRatingCard(pId)
+        }
+      })
+    }
+
+    document.addEventListener('mousedown', handleClickOutside)
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside)
+    }
+  }, [generalRating, isSubmittingStoreRating, productRatings, submittingProducts])
 
   // Escuchar comentarios recibidos por la tienda y productos en tiempo real (feed unificado)
   useEffect(() => {
@@ -348,9 +545,10 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
         .catch((err) => console.error('Error buscando calificación:', err))
     }
 
+    setVisibleCommentsCount(5)
     setLoadingComments(true)
     const ratingsRef = collection(db, 'businesses', targetBusinessId, 'ratings')
-    const q = query(ratingsRef, orderBy('createdAt', 'desc'), limit(20))
+    const q = query(ratingsRef, orderBy('createdAt', 'desc'), limit(50))
 
     const processRatingsDocs = (docs: any[]) => {
       const cList: DisplayComment[] = []
@@ -432,7 +630,7 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
       },
       (error) => {
         console.error('Error al escuchar comentarios:', error)
-        getBusinessRatings(targetBusinessId, 20)
+        getBusinessRatings(targetBusinessId, 50)
           .then((ratings) => {
             processRatingsDocs(ratings)
           })
@@ -469,7 +667,13 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
     )
 
     try {
-      await toggleRatingLike(targetBusinessId, docId, effectiveUserIdentifier)
+      const actorName =
+        clientUser?.nombres ||
+        fbUser?.displayName ||
+        order?.customer?.name ||
+        order?.client?.name ||
+        'Alguien'
+      await toggleRatingLike(targetBusinessId, docId, effectiveUserIdentifier, actorName)
     } catch (err) {
       console.error('Error al actualizar Me gusta:', err)
       // Rollback en caso de error
@@ -1213,8 +1417,17 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
     return configs[status] || { label: status, bg: 'bg-gray-50 border-gray-100', text: 'text-gray-700' }
   }
 
+  const effectiveHeaderClient = orderClient || clientUser || null
+  const headerClientName =
+    effectiveHeaderClient?.nombres || order?.customer?.name || order?.client?.name || 'Cliente'
+  const headerClientPhoto = effectiveHeaderClient?.photoURL || ''
+  const headerClientInitials = getClientInitials(headerClientName)
+  const headerClientAvatarBg = getGoogleAvatarColor(
+    effectiveHeaderClient?.celular || order?.customer?.phone || headerClientName
+  )
+
   return (
-    <div className={`fixed inset-0 z-[120] overflow-hidden ${isOrderPage ? 'top-16' : ''}`}>
+    <div className="fixed inset-0 z-[140] overflow-hidden">
       {/* Backdrop */}
       <div
         className="absolute inset-0 bg-black/60 backdrop-blur-sm transition-opacity duration-300"
@@ -1223,33 +1436,33 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
 
       {/* Drawer */}
       <div
-        className={`${isOrderPage ? 'absolute' : 'fixed'} right-0 top-0 h-full w-full sm:w-[480px] bg-slate-50 shadow-2xl transform transition-transform duration-300 ease-in-out z-[130] flex flex-col`}
+        className="fixed right-0 top-0 h-full w-full sm:w-[480px] bg-slate-50 shadow-2xl transform transition-transform duration-300 ease-in-out z-[150] flex flex-col"
       >
         {/* Header Glassmorphism */}
-        <div className="bg-white/80 backdrop-blur-md border-b border-gray-100 sticky top-0 z-50 px-4 py-3 flex items-center justify-between">
-          <div className="flex items-center gap-3">
+        <div className="bg-white/80 backdrop-blur-md border-b border-gray-100 sticky top-0 z-50 px-4 py-3 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-3 min-w-0">
             <button
               onClick={onClose}
-              className="w-10 h-10 rounded-full flex items-center justify-center text-slate-700 hover:bg-slate-100 transition-colors"
+              className="w-10 h-10 rounded-full flex items-center justify-center text-slate-700 hover:bg-slate-100 transition-colors flex-shrink-0"
               aria-label="Cerrar"
             >
               <i className="bi bi-chevron-left text-lg"></i>
             </button>
             {business && (
-              <div className="flex items-center gap-2.5">
+              <div className="flex items-center gap-2.5 min-w-0">
                 {business.image ? (
                   <img
                     src={business.image}
                     alt={business.name}
-                    className="w-8 h-8 rounded-full object-cover border border-gray-100"
+                    className="w-8 h-8 rounded-full object-cover border border-gray-100 flex-shrink-0"
                   />
                 ) : (
-                  <div className="w-8 h-8 rounded-full bg-slate-100 flex items-center justify-center">
+                  <div className="w-8 h-8 rounded-full bg-slate-100 flex items-center justify-center flex-shrink-0">
                     <i className="bi bi-shop text-xs text-slate-500"></i>
                   </div>
                 )}
-                <div>
-                  <h3 className="font-extrabold text-sm sm:text-base text-slate-900 leading-none">
+                <div className="min-w-0">
+                  <h3 className="font-extrabold text-sm sm:text-base text-slate-900 leading-none truncate">
                     {business.name}
                   </h3>
                   <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider">
@@ -1260,13 +1473,65 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
             )}
           </div>
 
-          <button
-            onClick={handleCopyLink}
-            className="w-10 h-10 rounded-full flex items-center justify-center text-slate-700 hover:bg-slate-100 transition-colors"
-            title="Copiar enlace del pedido"
-          >
-            <i className="bi bi-share text-base"></i>
-          </button>
+          <div className="flex items-center gap-1.5 flex-shrink-0">
+            <button
+              onClick={handleCopyLink}
+              className="w-9 h-9 !min-h-0 !min-w-0 p-0 aspect-square shrink-0 rounded-full flex items-center justify-center text-slate-700 hover:bg-slate-100 transition-colors"
+              title="Copiar enlace del pedido"
+            >
+              <i className="bi bi-share text-base"></i>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setIsNotificationsOpen(true)}
+              className="relative w-9 h-9 !min-h-0 !min-w-0 p-0 aspect-square shrink-0 rounded-full flex items-center justify-center text-slate-700 hover:bg-slate-100 transition-colors active:scale-95"
+              title="Notificaciones"
+              aria-label="Abrir notificaciones"
+            >
+              <Bell size={18} strokeWidth={2.2} />
+              {clientNotifications.filter((n) => !n.read).length > 0 && (
+                <span className="absolute -top-0.5 -right-0.5 min-w-[17px] h-[17px] px-1 rounded-full bg-red-600 text-white text-[10px] font-black flex items-center justify-center border-2 border-white leading-none">
+                  {clientNotifications.filter((n) => !n.read).length > 9
+                    ? '9+'
+                    : clientNotifications.filter((n) => !n.read).length}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (effectiveHeaderClient?.pinHash && effectiveHeaderClient?.id) {
+                  router.push(`/profile/${effectiveHeaderClient.id}`)
+                } else {
+                  setIsClientProfileOpen(true)
+                }
+              }}
+              style={!headerClientPhoto ? { backgroundColor: headerClientAvatarBg } : undefined}
+              className="w-9 h-9 !min-h-0 !min-w-0 p-0 aspect-square shrink-0 rounded-full overflow-hidden border-2 border-white ring-1 ring-gray-200 hover:ring-gray-900 text-white font-bold text-xs tracking-tight flex items-center justify-center transition-all active:scale-95 shadow-sm select-none"
+              title={
+                effectiveHeaderClient?.pinHash && effectiveHeaderClient?.id
+                  ? `Ir al perfil de ${headerClientName}`
+                  : `Ver datos de ${headerClientName}`
+              }
+              aria-label={
+                effectiveHeaderClient?.pinHash && effectiveHeaderClient?.id
+                  ? `Ir al perfil de ${headerClientName}`
+                  : `Ver datos de ${headerClientName}`
+              }
+            >
+              {headerClientPhoto ? (
+                <img
+                  src={headerClientPhoto}
+                  alt={headerClientName}
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <span>{headerClientInitials}</span>
+              )}
+            </button>
+          </div>
         </div>
 
         {/* Carga o Error */}
@@ -1982,72 +2247,96 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
                       </p>
                     </div>
 
-                    {/* 1. SECCIÓN: TIENDA */}
+                    {/* 1 & 2. SECCIÓN: CALIFICABLES (TIENDA Y PRODUCTOS EN COLUMNAS) */}
                     <div className="space-y-2">
-                      <div className="flex items-center justify-between px-1">
-                        <span className="text-[11px] font-black uppercase tracking-wider text-gray-400">
-                          Tienda
-                        </span>
-                      </div>
-
-                      {existingRating?.storeRated ? (
-                        <div className="bg-white rounded-2xl p-3.5 border border-gray-100 shadow-sm space-y-2">
-                          <div className="flex items-center justify-between gap-3">
-                            <div className="flex items-center gap-2.5 min-w-0">
-                              <div className="w-10 h-10 rounded-2xl overflow-hidden bg-gray-50 border border-gray-100 flex-shrink-0 flex items-center justify-center">
-                                {business?.image ? (
-                                  <img
-                                    src={business.image}
-                                    alt={business.name || 'Tienda'}
-                                    className="w-full h-full object-cover"
-                                  />
-                                ) : (
-                                  <i className="bi bi-shop text-gray-400 text-lg"></i>
-                                )}
+                      <div className={`grid gap-2.5 items-stretch ${ratableItems.length > 0 ? 'grid-cols-2' : 'grid-cols-1'}`}>
+                        {/* Tarjeta Calificable: TIENDA */}
+                        {existingRating?.storeRated ? (
+                          <div className="bg-white rounded-2xl p-3 border border-gray-200 shadow-sm flex flex-col justify-between gap-2">
+                            <div className="space-y-2">
+                              <span className="inline-block text-[10px] font-black uppercase tracking-wider text-gray-500">
+                                Tienda
+                              </span>
+                              <div className="flex items-center gap-2 min-w-0">
+                                <div className="w-10 h-10 rounded-xl overflow-hidden bg-gray-50 border border-gray-100 flex-shrink-0 flex items-center justify-center">
+                                  {business?.image ? (
+                                    <img
+                                      src={business.image}
+                                      alt={business.name || 'Tienda'}
+                                      className="w-full h-full object-cover"
+                                    />
+                                  ) : (
+                                    <i className="bi bi-shop text-gray-400 text-base"></i>
+                                  )}
+                                </div>
+                                <p className="text-xs font-black text-gray-900 leading-tight line-clamp-2 min-w-0">
+                                  {business?.name || 'Tienda'}
+                                </p>
                               </div>
-                              <p className="text-xs font-black text-gray-900 truncate">
-                                {business?.name || 'Tienda'}
-                              </p>
                             </div>
-                            <div className="flex items-center gap-1.5 flex-shrink-0">
-                              <StarRating rating={existingRating.rating} size="sm" showRatingText={false} />
+
+                            <div className="space-y-1.5 pt-1 border-t border-gray-50">
+                              <div className="flex items-center justify-center">
+                                <StarRating rating={existingRating.rating} size="sm" showRatingText={false} />
+                              </div>
+                              {existingRating.comment && (
+                                <p className="text-[11px] text-gray-500 font-medium leading-relaxed line-clamp-3">
+                                  {existingRating.comment}
+                                </p>
+                              )}
+                              {existingRating.image && (
+                                <img
+                                  src={existingRating.image}
+                                  alt="Foto de opinión"
+                                  onClick={() => setViewingPhotoModalUrl(existingRating.image!)}
+                                  className="w-14 h-14 object-cover rounded-xl border border-gray-100 shadow-sm cursor-pointer hover:opacity-90 transition-opacity"
+                                />
+                              )}
                             </div>
                           </div>
-                          {existingRating.comment && (
-                            <p className="text-xs text-gray-600 font-medium leading-relaxed pt-1.5 border-t border-gray-50">
-                              {existingRating.comment}
-                            </p>
-                          )}
-                          {existingRating.image && (
-                            <img
-                              src={existingRating.image}
-                              alt="Foto de opinión"
-                              onClick={() => setViewingPhotoModalUrl(existingRating.image!)}
-                              className="w-20 h-20 object-cover rounded-xl border border-gray-100 shadow-sm cursor-pointer hover:opacity-90 transition-opacity"
-                            />
-                          )}
-                        </div>
-                      ) : (
-                        <div className="bg-white border border-gray-100 rounded-2xl p-3.5 shadow-sm space-y-3">
-                          <div className="flex items-center justify-between gap-3">
-                            <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                              <div className="w-10 h-10 rounded-2xl overflow-hidden bg-gray-50 border border-gray-100 flex-shrink-0 flex items-center justify-center">
-                                {business?.image ? (
-                                  <img
-                                    src={business.image}
-                                    alt={business.name || 'Tienda'}
-                                    className="w-full h-full object-cover"
-                                  />
-                                ) : (
-                                  <i className="bi bi-shop text-gray-400 text-lg"></i>
+                        ) : (
+                          <div
+                            ref={storeRatingCardRef}
+                            className={`bg-white border border-gray-200 rounded-2xl p-3 shadow-sm flex flex-col justify-between gap-2.5 transition-all ${
+                              generalRating > 0 && ratableItems.length > 0 ? 'col-span-2' : ''
+                            }`}
+                          >
+                            <div className="space-y-2">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="inline-block text-[10px] font-black uppercase tracking-wider text-gray-500">
+                                  Tienda
+                                </span>
+                                {generalRating > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={closeStoreRatingCard}
+                                    aria-label="Cerrar calificación de tienda"
+                                    title="Cerrar"
+                                    className="w-6 h-6 rounded-full bg-gray-100 hover:bg-gray-200 text-gray-500 hover:text-gray-900 flex items-center justify-center transition-colors"
+                                  >
+                                    <X size={13} />
+                                  </button>
                                 )}
                               </div>
-                              <p className="text-xs font-black text-gray-900 truncate">
-                                {business?.name || 'Tienda'}
-                              </p>
+                              <div className="flex items-center gap-2 min-w-0">
+                                <div className="w-10 h-10 rounded-xl overflow-hidden bg-gray-50 border border-gray-100 flex-shrink-0 flex items-center justify-center">
+                                  {business?.image ? (
+                                    <img
+                                      src={business.image}
+                                      alt={business.name || 'Tienda'}
+                                      className="w-full h-full object-cover"
+                                    />
+                                  ) : (
+                                    <i className="bi bi-shop text-gray-400 text-base"></i>
+                                  )}
+                                </div>
+                                <p className="text-xs font-black text-gray-900 leading-tight line-clamp-2 min-w-0">
+                                  {business?.name || 'Tienda'}
+                                </p>
+                              </div>
                             </div>
 
-                            <div className="flex items-center gap-0.5 flex-shrink-0">
+                            <div className="flex items-center justify-center gap-0.5 pt-1 border-t border-gray-50">
                               {[1, 2, 3, 4, 5].map((star) => (
                                 <button
                                   key={star}
@@ -2060,105 +2349,95 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
                                   }}
                                   onMouseEnter={() => setGeneralHover(star)}
                                   onMouseLeave={() => setGeneralHover(0)}
-                                  className="p-1 transition-transform hover:scale-125 active:scale-95 text-amber-400"
+                                  className="p-0.5 transition-transform hover:scale-125 active:scale-95 text-amber-400"
                                 >
                                   <i
                                     className={`bi ${
                                       star <= (generalHover || generalRating)
                                         ? 'bi-star-fill text-amber-400'
                                         : 'bi-star text-gray-300'
-                                    } text-lg`}
+                                    } text-base`}
                                   ></i>
                                 </button>
                               ))}
                             </div>
-                          </div>
 
-                          {generalRating > 0 && (
-                            <div className="space-y-2 pt-2 border-t border-gray-50 animate-in fade-in duration-200">
-                              <textarea
-                                ref={storeCommentTextareaRef}
-                                placeholder="Escribe una opinión sobre la tienda (opcional)..."
-                                value={generalComment}
-                                onChange={(e) => setGeneralComment(e.target.value)}
-                                rows={2}
-                                className="w-full bg-gray-50 border border-gray-200/80 rounded-2xl px-3.5 py-2 text-xs text-gray-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-gray-900 font-medium transition-all resize-none"
-                              />
-                              {storeRatingImagePreview && (
-                                <div className="relative inline-block">
-                                  <img
-                                    src={storeRatingImagePreview}
-                                    alt="Vista previa"
-                                    className="w-16 h-16 object-cover rounded-xl border border-gray-200 shadow-sm"
+                            {generalRating > 0 && (
+                              <div className="space-y-2 pt-2 border-t border-gray-100 animate-in fade-in duration-200">
+                                <textarea
+                                  ref={storeCommentTextareaRef}
+                                  placeholder="Escribe una opinión sobre la tienda..."
+                                  value={generalComment}
+                                  onChange={(e) => setGeneralComment(e.target.value)}
+                                  rows={2}
+                                  className="w-full bg-gray-50 border border-gray-200 rounded-xl px-3 py-2 text-xs text-gray-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-gray-900/25 focus:border-gray-900 font-medium transition-all resize-none"
+                                />
+                                {storeRatingImagePreview && (
+                                  <div className="relative inline-block">
+                                    <img
+                                      src={storeRatingImagePreview}
+                                      alt="Vista previa"
+                                      className="w-16 h-16 object-cover rounded-xl border border-gray-200 shadow-sm"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setStoreRatingImageFile(null)
+                                        setStoreRatingImagePreview(null)
+                                        if (storeFileInputRef.current) storeFileInputRef.current.value = ''
+                                      }}
+                                      className="absolute -top-1.5 -right-1.5 bg-gray-900 text-white rounded-full w-5 h-5 flex items-center justify-center shadow hover:bg-gray-900 transition-colors"
+                                      title="Quitar foto"
+                                    >
+                                      <X size={12} />
+                                    </button>
+                                  </div>
+                                )}
+                                <div className="flex items-center gap-2">
+                                  <input
+                                    type="file"
+                                    ref={storeFileInputRef}
+                                    accept="image/*"
+                                    onChange={(e) => {
+                                      const file = e.target.files?.[0]
+                                      if (file && file.type.startsWith('image/')) {
+                                        setStoreRatingImageFile(file)
+                                        setStoreRatingImagePreview(URL.createObjectURL(file))
+                                      }
+                                    }}
+                                    className="hidden"
                                   />
                                   <button
                                     type="button"
-                                    onClick={() => {
-                                      setStoreRatingImageFile(null)
-                                      setStoreRatingImagePreview(null)
-                                      if (storeFileInputRef.current) storeFileInputRef.current.value = ''
-                                    }}
-                                    className="absolute -top-1.5 -right-1.5 bg-gray-900 text-white rounded-full w-5 h-5 flex items-center justify-center shadow hover:bg-red-600 transition-colors"
-                                    title="Quitar foto"
+                                    onClick={() => storeFileInputRef.current?.click()}
+                                    className="px-3 py-2.5 rounded-2xl border border-gray-200 bg-gray-50 hover:bg-gray-100 text-gray-700 font-bold text-xs flex items-center gap-1.5 transition-all shrink-0 cursor-pointer"
+                                    title="Adjuntar foto"
                                   >
-                                    <X size={12} />
+                                    <Camera size={14} />
+                                    <span>{storeRatingImagePreview ? 'Cambiar' : 'Foto'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={handleSaveStoreRating}
+                                    disabled={isSubmittingStoreRating}
+                                    className="flex-1 rounded-2xl bg-gray-900 hover:bg-black text-white font-black text-xs py-2.5 px-4 shadow-sm active:scale-95 transition-all flex items-center justify-center gap-1.5 disabled:opacity-50"
+                                  >
+                                    {isSubmittingStoreRating ? (
+                                      <>
+                                        <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
+                                        <span>Publicando...</span>
+                                      </>
+                                    ) : (
+                                      <span>Publicar opinión</span>
+                                    )}
                                   </button>
                                 </div>
-                              )}
-                              <div className="flex items-center gap-2">
-                                <input
-                                  type="file"
-                                  ref={storeFileInputRef}
-                                  accept="image/*"
-                                  onChange={(e) => {
-                                    const file = e.target.files?.[0]
-                                    if (file && file.type.startsWith('image/')) {
-                                      setStoreRatingImageFile(file)
-                                      setStoreRatingImagePreview(URL.createObjectURL(file))
-                                    }
-                                  }}
-                                  className="hidden"
-                                />
-                                <button
-                                  type="button"
-                                  onClick={() => storeFileInputRef.current?.click()}
-                                  className="px-3 py-2.5 rounded-2xl border border-gray-200 bg-gray-50 hover:bg-gray-100 text-gray-700 font-bold text-xs flex items-center gap-1.5 transition-all shrink-0 cursor-pointer"
-                                  title="Adjuntar foto"
-                                >
-                                  <Camera size={14} />
-                                  <span>{storeRatingImagePreview ? 'Cambiar' : 'Foto'}</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={handleSaveStoreRating}
-                                  disabled={isSubmittingStoreRating}
-                                  className="flex-1 rounded-2xl bg-gray-900 hover:bg-black text-white font-black text-xs py-2.5 px-4 shadow-sm active:scale-95 transition-all flex items-center justify-center gap-1.5 disabled:opacity-50"
-                                >
-                                  {isSubmittingStoreRating ? (
-                                    <>
-                                      <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
-                                      <span>Publicando...</span>
-                                    </>
-                                  ) : (
-                                    <span>Publicar opinión</span>
-                                  )}
-                                </button>
                               </div>
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
+                            )}
+                          </div>
+                        )}
 
-                    {/* 2. SECCIÓN: PRODUCTOS */}
-                    {ratableItems.length > 0 && (
-                      <div className="space-y-2 pt-1">
-                        <div className="flex items-center justify-between px-1">
-                          <span className="text-[11px] font-black uppercase tracking-wider text-gray-400">
-                            Productos
-                          </span>
-                        </div>
-
+                        {/* Tarjetas Calificables: PRODUCTOS */}
                         {ratableItems.map((item: any, index: number) => {
                           const pId = item.productId || item.id
                           const existingProductRating = existingRating?.productRatings?.find((pr: any) => pr.productId === pId)
@@ -2170,10 +2449,13 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
                             return (
                               <div
                                 key={index}
-                                className="bg-white rounded-2xl p-3.5 border border-gray-100 shadow-sm space-y-2"
+                                className="bg-white rounded-2xl p-3 border border-gray-200 shadow-sm flex flex-col justify-between gap-2"
                               >
-                                <div className="flex items-center justify-between gap-3">
-                                  <div className="flex items-center gap-2.5 min-w-0">
+                                <div className="space-y-2">
+                                  <span className="inline-block text-[10px] font-black uppercase tracking-wider text-gray-500">
+                                    Producto
+                                  </span>
+                                  <div className="flex items-center gap-2 min-w-0">
                                     <div className="w-10 h-10 rounded-xl overflow-hidden bg-gray-50 border border-gray-100 flex-shrink-0 flex items-center justify-center">
                                       {pImg ? (
                                         <img
@@ -2197,31 +2479,34 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
                                       )}
                                     </div>
                                     <div className="min-w-0">
-                                      <p className="text-xs font-black text-gray-900 truncate">
+                                      <p className="text-xs font-black text-gray-900 leading-tight line-clamp-1">
                                         {item.variant || item.name}
                                       </p>
-                                      <p className="text-[10px] text-gray-400 mt-0.5 font-medium">
+                                      <p className="text-[10px] text-gray-500 mt-0.5 font-medium tabular-nums">
                                         {formatPrice(item.price)} • x{item.quantity}
                                       </p>
                                     </div>
                                   </div>
-                                  <div className="flex items-center gap-1.5 flex-shrink-0">
+                                </div>
+
+                                <div className="space-y-1.5 pt-1 border-t border-gray-50">
+                                  <div className="flex items-center justify-center">
                                     <StarRating rating={existingProductRating.rating} size="sm" showRatingText={false} />
                                   </div>
+                                  {existingProductRating.comment && (
+                                    <p className="text-[11px] text-gray-500 font-medium leading-relaxed line-clamp-3">
+                                      {existingProductRating.comment}
+                                    </p>
+                                  )}
+                                  {existingProductRating.image && (
+                                    <img
+                                      src={existingProductRating.image}
+                                      alt="Foto de opinión"
+                                      onClick={() => setViewingPhotoModalUrl(existingProductRating.image!)}
+                                      className="w-14 h-14 object-cover rounded-xl border border-gray-100 shadow-sm cursor-pointer hover:opacity-90 transition-opacity"
+                                    />
+                                  )}
                                 </div>
-                                {existingProductRating.comment && (
-                                  <p className="text-xs text-gray-600 font-medium leading-relaxed pt-1.5 border-t border-gray-50">
-                                    {existingProductRating.comment}
-                                  </p>
-                                )}
-                                {existingProductRating.image && (
-                                  <img
-                                    src={existingProductRating.image}
-                                    alt="Foto de opinión"
-                                    onClick={() => setViewingPhotoModalUrl(existingProductRating.image!)}
-                                    className="w-20 h-20 object-cover rounded-xl border border-gray-100 shadow-sm cursor-pointer hover:opacity-90 transition-opacity"
-                                  />
-                                )}
                               </div>
                             )
                           }
@@ -2229,10 +2514,31 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
                           return (
                             <div
                               key={index}
-                              className="bg-white rounded-2xl p-3.5 border border-gray-100 shadow-sm space-y-3"
+                              ref={(el) => {
+                                productRatingCardRefs.current[pId] = el
+                              }}
+                              className={`bg-white rounded-2xl p-3 border border-gray-200 shadow-sm flex flex-col justify-between gap-2.5 transition-all ${
+                                itemState.rating > 0 ? 'col-span-2' : ''
+                              }`}
                             >
-                              <div className="flex items-center justify-between gap-3">
-                                <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                              <div className="space-y-2">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="inline-block text-[10px] font-black uppercase tracking-wider text-gray-500">
+                                    Producto
+                                  </span>
+                                  {itemState.rating > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => closeProductRatingCard(pId)}
+                                      aria-label="Cerrar calificación de producto"
+                                      title="Cerrar"
+                                      className="w-6 h-6 rounded-full bg-gray-100 hover:bg-gray-200 text-gray-500 hover:text-gray-900 flex items-center justify-center transition-colors"
+                                    >
+                                      <X size={13} />
+                                    </button>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-2 min-w-0">
                                   <div className="w-10 h-10 rounded-xl overflow-hidden bg-gray-50 border border-gray-100 flex-shrink-0 flex items-center justify-center">
                                     {pImg ? (
                                       <img
@@ -2245,9 +2551,9 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
                                             target.src = fallbackMainImg
                                           } else {
                                             target.style.display = 'none'
-                                              if (target.parentElement) {
-                                                target.parentElement.innerHTML = '<i class="bi bi-box-seam text-gray-400 text-sm"></i>'
-                                              }
+                                            if (target.parentElement) {
+                                              target.parentElement.innerHTML = '<i class="bi bi-box-seam text-gray-400 text-sm"></i>'
+                                            }
                                           }
                                         }}
                                       />
@@ -2256,53 +2562,53 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
                                     )}
                                   </div>
                                   <div className="min-w-0">
-                                    <p className="text-xs font-black text-gray-900 truncate">
+                                    <p className="text-xs font-black text-gray-900 leading-tight line-clamp-1">
                                       {item.variant || item.name}
                                     </p>
-                                    <p className="text-[10px] text-gray-400 mt-0.5 font-medium">
+                                    <p className="text-[10px] text-gray-500 mt-0.5 font-medium tabular-nums">
                                       {formatPrice(item.price)} • x{item.quantity}
                                     </p>
                                   </div>
                                 </div>
+                              </div>
 
-                                <div className="flex items-center gap-0.5 flex-shrink-0">
-                                  {[1, 2, 3, 4, 5].map((star) => (
-                                    <button
-                                      key={star}
-                                      type="button"
-                                      onClick={() => {
-                                        handleProductRatingChange(pId, star);
-                                        setTimeout(() => {
-                                          productCommentTextareaRefs.current[pId]?.focus();
-                                        }, 50);
-                                      }}
-                                      onMouseEnter={() => handleProductRatingHover(pId, star)}
-                                      onMouseLeave={() => handleProductRatingHover(pId, 0)}
-                                      className="p-1 transition-transform hover:scale-125 active:scale-95 text-amber-400"
-                                    >
-                                      <i
-                                        className={`bi ${
-                                          star <= (itemState.hover || itemState.rating)
-                                            ? 'bi-star-fill text-amber-400'
-                                            : 'bi-star text-gray-300'
-                                        } text-lg`}
-                                      ></i>
-                                    </button>
-                                  ))}
-                                </div>
+                              <div className="flex items-center justify-center gap-0.5 pt-1 border-t border-gray-50">
+                                {[1, 2, 3, 4, 5].map((star) => (
+                                  <button
+                                    key={star}
+                                    type="button"
+                                    onClick={() => {
+                                      handleProductRatingChange(pId, star)
+                                      setTimeout(() => {
+                                        productCommentTextareaRefs.current[pId]?.focus()
+                                      }, 50)
+                                    }}
+                                    onMouseEnter={() => handleProductRatingHover(pId, star)}
+                                    onMouseLeave={() => handleProductRatingHover(pId, 0)}
+                                    className="p-0.5 transition-transform hover:scale-125 active:scale-95 text-amber-400"
+                                  >
+                                    <i
+                                      className={`bi ${
+                                        star <= (itemState.hover || itemState.rating)
+                                          ? 'bi-star-fill text-amber-400'
+                                          : 'bi-star text-gray-300'
+                                      } text-base`}
+                                    ></i>
+                                  </button>
+                                ))}
                               </div>
 
                               {itemState.rating > 0 && (
-                                <div className="space-y-2 pt-2 border-t border-gray-50 animate-in fade-in duration-200">
+                                <div className="space-y-2 pt-2 border-t border-gray-100 animate-in fade-in duration-200">
                                   <textarea
                                     ref={(el) => {
-                                      productCommentTextareaRefs.current[pId] = el;
+                                      productCommentTextareaRefs.current[pId] = el
                                     }}
-                                    placeholder="Escribe una opinión sobre el producto (opcional)..."
+                                    placeholder="Escribe una opinión sobre el producto..."
                                     value={itemState.comment}
                                     onChange={(e) => handleProductCommentChange(pId, e.target.value)}
                                     rows={2}
-                                    className="w-full bg-gray-50 border border-gray-200/80 rounded-2xl px-3.5 py-2 text-xs text-gray-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-gray-900 font-medium transition-all resize-none"
+                                    className="w-full bg-gray-50 border border-gray-200 rounded-xl px-3 py-2 text-xs text-gray-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-gray-900/25 focus:border-gray-900 font-medium transition-all resize-none"
                                   />
                                   {productRatingImages[pId]?.preview && (
                                     <div className="relative inline-block">
@@ -2323,7 +2629,7 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
                                             productFileInputRefs.current[pId]!.value = ''
                                           }
                                         }}
-                                        className="absolute -top-1.5 -right-1.5 bg-gray-900 text-white rounded-full w-5 h-5 flex items-center justify-center shadow hover:bg-red-600 transition-colors"
+                                        className="absolute -top-1.5 -right-1.5 bg-gray-900 text-white rounded-full w-5 h-5 flex items-center justify-center shadow hover:bg-gray-900 transition-colors"
                                         title="Quitar foto"
                                       >
                                         <X size={12} />
@@ -2379,7 +2685,7 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
                           )
                         })}
                       </div>
-                    )}
+                    </div>
 
                     {/* 3. SECCIÓN: FEED DE OPINIONES */}
                     <div className="space-y-3 pt-2">
@@ -2413,7 +2719,7 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
                         </div>
                       ) : (
                         <div className="space-y-3">
-                          {allComments.map((item) => {
+                          {allComments.slice(0, visibleCommentsCount).map((item) => {
                             const isSelected = activeCardId === item.id
                             const effectiveUserIdentifier = clientUser?.celular || clientUser?.id || fbUser?.uid || order?.client?.phone || order?.clientId || ''
                             const likes = item.likes || []
@@ -2634,9 +2940,27 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
                               </div>
                             )
                           })}
+
+                          {allComments.length > visibleCommentsCount && (
+                            <button
+                              type="button"
+                              onClick={() => setVisibleCommentsCount((prev) => prev + 5)}
+                              className="w-full py-3 px-4 rounded-2xl bg-white hover:bg-gray-50 border border-gray-200 text-gray-800 text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition-all active:scale-[0.98]"
+                            >
+                              <span>
+                                Ver más ({Math.min(5, allComments.length - visibleCommentsCount)} de {allComments.length - visibleCommentsCount} restantes)
+                              </span>
+                              <ChevronDown size={14} />
+                            </button>
+                          )}
                         </div>
                       )}
                     </div>
+
+                    {/* 4. SECCIÓN: COMPRAR MÁS (PRODUCTOS DE TIENDAS ACTIVAS AHORA) */}
+                    <BuyMoreActiveProductsSection
+                      currentBusinessId={business?.id || order?.businessId}
+                    />
                   </div>
                 )
               })()}
@@ -2661,7 +2985,7 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
 
       {/* Modal de Comprobante de Pago */}
       {showReceiptModal && order?.payment?.receiptImageUrl && (
-        <div className="fixed inset-0 z-[140] flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-[180] flex items-center justify-center p-4">
           {/* Backdrop propio */}
           <div
             className="absolute inset-0 bg-black/80 backdrop-blur-sm transition-opacity duration-300"
@@ -2717,6 +3041,51 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
           }}
         />
       )}
+
+      {/* Vista de perfil del cliente por encima del OrderSidebar */}
+      {isClientProfileOpen && (
+        <OrderClientProfileModal
+          isOpen={isClientProfileOpen}
+          onClose={() => setIsClientProfileOpen(false)}
+          order={order}
+          clientData={effectiveHeaderClient}
+          onClientUpdated={(updated) => setOrderClient(updated)}
+        />
+      )}
+
+      {/* Modal de notificaciones y detalle de opinión con respuestas y reacciones */}
+      <OrderNotificationsModal
+        isOpen={isNotificationsOpen}
+        onClose={() => setIsNotificationsOpen(false)}
+        notifications={clientNotifications}
+        loading={loadingNotifications}
+        currentUser={{
+          identifier:
+            clientUser?.celular ||
+            clientUser?.id ||
+            fbUser?.uid ||
+            order?.customer?.phone ||
+            order?.client?.phone ||
+            order?.clientId ||
+            '',
+          name:
+            clientUser?.nombres ||
+            fbUser?.displayName ||
+            order?.customer?.name ||
+            order?.client?.name ||
+            'Cliente',
+          phone:
+            clientUser?.celular ||
+            order?.customer?.phone ||
+            order?.client?.phone ||
+            '',
+          photo: clientUser?.photoURL || fbUser?.photoURL || '',
+          isStoreAdmin,
+          businessName: business?.name || 'Tienda',
+          businessImage: business?.image || '',
+          businessOwnerId: business?.ownerId
+        }}
+      />
 
       {/* Modal para ver imagen de opinión en grande */}
       {viewingPhotoModalUrl && (

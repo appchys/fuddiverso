@@ -11,6 +11,13 @@ import {
   listPendingScheduledWhatsAppMessages,
   parseEcuadorDateTime,
 } from '@/lib/scheduled-whatsapp-messages'
+import {
+  TimingStatsAccumulator,
+  extractOrderStatusTimestamps,
+  formatMetricInline,
+  formatMinutesLabel,
+  parseAnyTimestamp,
+} from '@/lib/order-timing-metrics'
 
 // ============================================================================
 // Herramientas avanzadas del Asistente SUPER-ADMIN por WhatsApp
@@ -229,6 +236,13 @@ export type SuperAdminReadAction =
   | { type: 'count_documents'; collection: string; where?: Array<[string, string, any]> }
   | { type: 'list_capabilities' }
   | { type: 'list_scheduled_messages' }
+  | {
+      type: 'get_order_timing_stats'
+      businessId?: string
+      fromDate?: string
+      toDate?: string
+      includeOrderDetails?: boolean
+    }
 
 export type SuperAdminWriteAction =
   | { type: 'update_document'; collection: string; docId: string; updates: Record<string, any> }
@@ -259,6 +273,7 @@ export const SUPERADMIN_READ_TYPES = new Set([
   'count_documents',
   'list_capabilities',
   'list_scheduled_messages',
+  'get_order_timing_stats',
 ])
 export const SUPERADMIN_WRITE_TYPES = new Set([
   'update_document',
@@ -296,6 +311,248 @@ export const CAPABILITIES_TEXT = [
   'NO PUEDO: borrar documentos (no está programado, para evitar pérdidas), tocar credenciales/tokens (whatsappAuth, magic_links, conexiones de Instagram/Google), cambiar dueños/permisos/correos de cuentas, crear usuarios de Firebase Auth, subir imágenes a Storage, mover dinero real, ni cambiar el código o desplegar la app.',
 ].join('\n')
 
+function toEcuadorDateKey(d: Date): string {
+  const shifted = new Date(d.getTime() - 5 * 60 * 60 * 1000)
+  const y = shifted.getUTCFullYear()
+  const m = String(shifted.getUTCMonth() + 1).padStart(2, '0')
+  const day = String(shifted.getUTCDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+function toEcuadorTimeBucket(d: Date): string {
+  const shifted = new Date(d.getTime() - 5 * 60 * 60 * 1000)
+  const h = shifted.getUTCHours()
+  if (h >= 6 && h < 12) return 'Mañana (06:00-11:59)'
+  if (h >= 12 && h < 16) return 'Almuerzo (12:00-15:59)'
+  if (h >= 16 && h < 19) return 'Tarde (16:00-18:59)'
+  if (h >= 19) return 'Noche (19:00-23:59)'
+  return 'Madrugada (00:00-05:59)'
+}
+
+function toEcuadorShortStamp(d: Date): string {
+  const shifted = new Date(d.getTime() - 5 * 60 * 60 * 1000)
+  const m = String(shifted.getUTCMonth() + 1).padStart(2, '0')
+  const day = String(shifted.getUTCDate()).padStart(2, '0')
+  const hh = String(shifted.getUTCHours()).padStart(2, '0')
+  const mm = String(shifted.getUTCMinutes()).padStart(2, '0')
+  return `${day}/${m} ${hh}:${mm}`
+}
+
+async function executeOrderTimingStats(
+  db: FirebaseFirestore.Firestore,
+  action: Extract<SuperAdminReadAction, { type: 'get_order_timing_stats' }>
+): Promise<string> {
+  const now = new Date()
+  const defaultTo = toEcuadorDateKey(now)
+  const defaultFrom = toEcuadorDateKey(new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000))
+
+  const dateRegex = /^\d{4}-\d{2}-\d{2}$/
+  const fromDate = action.fromDate && dateRegex.test(action.fromDate.trim()) ? action.fromDate.trim() : defaultFrom
+  const toDate = action.toDate && dateRegex.test(action.toDate.trim()) ? action.toDate.trim() : defaultTo
+  const startDate = new Date(`${fromDate}T00:00:00-05:00`)
+  const endDate = new Date(`${toDate}T23:59:59.999-05:00`)
+
+  if (Number.isNaN(startDate.getTime()) || Number.isNaN(endDate.getTime())) {
+    return 'ERROR: Formato de fecha inválido. Usa YYYY-MM-DD (ej. "2026-12-01").'
+  }
+  if (startDate.getTime() > endDate.getTime()) {
+    return `ERROR: fromDate (${fromDate}) es posterior a toDate (${toDate}).`
+  }
+
+  const businessId = String(action.businessId || '').trim()
+  const rangeDays = Math.max(1, Math.round((endDate.getTime() - startDate.getTime()) / (24 * 60 * 60 * 1000)))
+
+  const snap = businessId
+    ? await db.collection('orders').where('businessId', '==', businessId).get()
+    : await db
+        .collection('orders')
+        .where('createdAt', '>=', startDate)
+        .where('createdAt', '<=', endDate)
+        .get()
+
+  // Resolver nombres de tiendas si es consulta global o para titular la tienda filtrada
+  const bizNames = new Map<string, string>()
+  if (businessId) {
+    const bSnap = await db.collection('businesses').doc(businessId).get().catch(() => null)
+    if (bSnap?.exists) {
+      bizNames.set(businessId, String(bSnap.data()?.name || businessId))
+    }
+  } else {
+    const bSnap = await db.collection('businesses').get().catch(() => null)
+    if (bSnap) {
+      for (const doc of bSnap.docs) {
+        bizNames.set(doc.id, String(doc.data()?.name || doc.id))
+      }
+    }
+  }
+
+  const overall = new TimingStatsAccumulator()
+  const byBiz = new Map<string, { name: string; acc: TimingStatsAccumulator }>()
+  const bySlot = new Map<string, TimingStatsAccumulator>()
+  const byDay = new Map<string, TimingStatsAccumulator>()
+
+  interface OrderSample {
+    prepMin: number
+    totalMin: number | null
+    when: string
+    customer: string
+    bizName: string
+    items: string
+    source: string
+  }
+  const prepSamples: OrderSample[] = []
+
+  for (const docSnap of snap.docs) {
+    const d = docSnap.data() || {}
+    const status = String(d.status || 'pending').trim().toLowerCase()
+    if (status === 'cancelled' || status === 'borrador') continue
+
+    const ts = extractOrderStatusTimestamps(d)
+    const refDate =
+      (d.timing?.type === 'scheduled' ? parseAnyTimestamp(d.timing?.scheduledDate) : null) ||
+      ts.createdAt ||
+      ts.pendingAt
+    if (!refDate) continue
+
+    const ms = refDate.getTime()
+    if (ms < startDate.getTime() || ms > endDate.getTime()) continue
+
+    const durations = overall.add(d)
+
+    const bId = String(d.businessId || '').trim() || 'sin_tienda'
+    const bName = String(d.businessName || '').trim() || bizNames.get(bId) || bId
+    if (!businessId) {
+      let entry = byBiz.get(bId)
+      if (!entry) {
+        entry = { name: bName, acc: new TimingStatsAccumulator() }
+        byBiz.set(bId, entry)
+      }
+      entry.acc.add(d)
+    }
+
+    const slotDate = ts.preparingAt || refDate
+    const slot = toEcuadorTimeBucket(slotDate)
+    let slotAcc = bySlot.get(slot)
+    if (!slotAcc) {
+      slotAcc = new TimingStatsAccumulator()
+      bySlot.set(slot, slotAcc)
+    }
+    slotAcc.add(d)
+
+    if (rangeDays <= 14) {
+      const dayKey = toEcuadorDateKey(refDate)
+      let dayAcc = byDay.get(dayKey)
+      if (!dayAcc) {
+        dayAcc = new TimingStatsAccumulator()
+        byDay.set(dayKey, dayAcc)
+      }
+      dayAcc.add(d)
+    }
+
+    if (action.includeOrderDetails && durations.preparationMin !== null) {
+      const itemsArr = Array.isArray(d.items) ? d.items : []
+      const itemsStr = itemsArr
+        .slice(0, 2)
+        .map((it: any) => `${Number(it?.quantity || 1)}x ${String(it?.name || it?.product?.name || 'Item').trim()}`)
+        .join(', ')
+        .concat(itemsArr.length > 2 ? ` +${itemsArr.length - 2}` : '')
+      prepSamples.push({
+        prepMin: durations.preparationMin,
+        totalMin: durations.totalCycleMin,
+        when: toEcuadorShortStamp(ts.preparingAt || refDate),
+        customer: String(d.customer?.name || 'Cliente').trim(),
+        bizName: bName,
+        items: itemsStr,
+        source: durations.preparationSource === 'preparing_to_ready' ? 'prep→listo' : 'prep→camino',
+      })
+    }
+  }
+
+  const report = overall.buildReport()
+  const scopeLabel = businessId ? `Tienda: ${bizNames.get(businessId) || businessId}` : 'TODAS LAS TIENDAS'
+  const out: string[] = [
+    `[ANÁLISIS DE TIEMPOS DE PEDIDOS | ${scopeLabel} | ${fromDate} al ${toDate}]`,
+    `- Pedidos válidos analizados: ${report.totalOrders}`,
+    `- Con datos de preparación válidos: ${report.ordersWithPrepData} (${report.ordersWithExactReadyData} con preparing→ready exacto)`,
+    `- Preparación (preparing → ready/on_way): ${formatMetricInline(report.preparation)}${report.preparation ? ` | p90: ${formatMinutesLabel(report.preparation.p90Min)}` : ''}`,
+    `- Espera hasta iniciar preparación (inmediatos): ${formatMetricInline(report.waitToPrepare)}`,
+    `- Espera de repartidor (ready → on_way): ${formatMetricInline(report.readyToDispatch)}`,
+    `- Entrega en ruta (on_way → delivered): ${formatMetricInline(report.deliveryRoute)}`,
+    `- Ciclo total puerta a puerta (inmediatos): ${formatMetricInline(report.totalCycle)}`,
+  ]
+
+  if (!businessId && byBiz.size > 0) {
+    const bizRows = Array.from(byBiz.entries())
+      .map(([id, { name, acc }]) => ({ id, name, rep: acc.buildReport() }))
+      .filter((r) => r.rep.totalOrders > 0)
+      .sort((a, b) => (b.rep.preparation?.count || 0) - (a.rep.preparation?.count || 0) || b.rep.totalOrders - a.rep.totalOrders)
+      .slice(0, 20)
+
+    out.push('', 'Desglose por tienda:')
+    for (const r of bizRows) {
+      const prepStr = r.rep.preparation
+        ? `Prep prom ${formatMinutesLabel(r.rep.preparation.avgMin)} (mediana ${formatMinutesLabel(r.rep.preparation.medianMin)}, n=${r.rep.preparation.count})`
+        : 'Sin datos de preparación'
+      const totalStr = r.rep.totalCycle
+        ? ` | Total prom ${formatMinutesLabel(r.rep.totalCycle.avgMin)} (n=${r.rep.totalCycle.count})`
+        : ''
+      out.push(`- ${r.name} (${r.rep.totalOrders} pedidos): ${prepStr}${totalStr}`)
+    }
+  }
+
+  const slotOrder = [
+    'Mañana (06:00-11:59)',
+    'Almuerzo (12:00-15:59)',
+    'Tarde (16:00-18:59)',
+    'Noche (19:00-23:59)',
+    'Madrugada (00:00-05:59)',
+  ]
+  const slotLines = slotOrder
+    .map((slot) => {
+      const rep = bySlot.get(slot)?.buildReport()
+      if (!rep || !rep.preparation) return null
+      return `- ${slot}: Prep prom ${formatMinutesLabel(rep.preparation.avgMin)} (mediana ${formatMinutesLabel(rep.preparation.medianMin)}, n=${rep.preparation.count})`
+    })
+    .filter((l): l is string => Boolean(l))
+
+  if (slotLines.length > 0) {
+    out.push('', 'Por franja horaria:', ...slotLines)
+  }
+
+  if (rangeDays <= 14 && byDay.size > 0) {
+    const dayLines = Array.from(byDay.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([dayKey, acc]) => {
+        const rep = acc.buildReport()
+        if (!rep.preparation) return `- ${dayKey}: ${rep.totalOrders} pedidos (sin datos de preparación)`
+        return `- ${dayKey}: Prep prom ${formatMinutesLabel(rep.preparation.avgMin)} (n=${rep.preparation.count} de ${rep.totalOrders} pedidos)`
+      })
+    out.push('', 'Evolución diaria:', ...dayLines)
+  }
+
+  if (action.includeOrderDetails && prepSamples.length > 0) {
+    const sorted = prepSamples.slice().sort((a, b) => b.prepMin - a.prepMin)
+    const slowest = sorted.slice(0, 5)
+    const fastest = sorted.slice(-5).reverse()
+    out.push('', 'Pedidos más lentos en preparación:')
+    for (const s of slowest) {
+      out.push(
+        `- ${s.when} | ${!businessId ? `${s.bizName} | ` : ''}${s.customer}: ${formatMinutesLabel(s.prepMin)} (${s.source})${s.totalMin !== null ? `, total ${formatMinutesLabel(s.totalMin)}` : ''}${s.items ? ` | ${s.items}` : ''}`
+      )
+    }
+    if (sorted.length > 5) {
+      out.push('', 'Pedidos más rápidos en preparación:')
+      for (const s of fastest) {
+        out.push(
+          `- ${s.when} | ${!businessId ? `${s.bizName} | ` : ''}${s.customer}: ${formatMinutesLabel(s.prepMin)} (${s.source})${s.items ? ` | ${s.items}` : ''}`
+        )
+      }
+    }
+  }
+
+  return out.join('\n').slice(0, 9000)
+}
+
 export async function executeSuperAdminRead(action: SuperAdminReadAction): Promise<string> {
   const db = ensureAdminDb()
   if (!db) return 'ERROR: base de datos no disponible'
@@ -312,6 +569,10 @@ export async function executeSuperAdminRead(action: SuperAdminReadAction): Promi
             `${idx + 1}. [SCHED:${m.id}] Para: ${m.recipientName ? `${m.recipientName} (${m.phone})` : m.phone} | Cuándo: ${formatEcuadorDateTime(m.sendAtMillis)} | Desde: ${m.fromBusinessId === '__fuddi_admin__' ? 'WhatsApp Admin' : m.fromBusinessId} | Texto: "${m.text.slice(0, 140)}"`
         )
         .join('\n')
+    }
+
+    if (action.type === 'get_order_timing_stats') {
+      return await executeOrderTimingStats(db, action)
     }
 
     const check = checkCollectionPath((action as any).collection, 'read')
@@ -468,7 +729,34 @@ export async function executeSuperAdminWrite(
       const ref = db.collection(check.segments.join('/')).doc(docId)
       const snap = await ref.get()
       if (!snap.exists) return { ok: false, summary: `No existe ${action.collection}/${docId}` }
-      await ref.update({ ...reviveValue(action.updates), updatedAt: FieldValue.serverTimestamp() })
+      const extraStatusHistory: Record<string, any> = {}
+      if (action.collection === 'orders' && typeof action.updates.status === 'string') {
+        const st = action.updates.status.trim().toLowerCase()
+        const validOrderStatuses = new Set([
+          'borrador',
+          'pending',
+          'confirmed',
+          'preparing',
+          'ready',
+          'on_way',
+          'delivered',
+          'cancelled',
+        ])
+        if (validOrderStatuses.has(st)) {
+          const histField = `statusHistory.${st}At`
+          if (!(histField in action.updates)) {
+            extraStatusHistory[histField] = FieldValue.serverTimestamp()
+          }
+          if (st === 'delivered' && !('deliveredAt' in action.updates)) {
+            extraStatusHistory.deliveredAt = FieldValue.serverTimestamp()
+          }
+        }
+      }
+      await ref.update({
+        ...reviveValue(action.updates),
+        ...extraStatusHistory,
+        updatedAt: FieldValue.serverTimestamp(),
+      })
       return { ok: true, summary: `${action.collection}/${docId} actualizado (${Object.keys(action.updates).join(', ')})` }
     }
 
@@ -635,6 +923,9 @@ export function buildSuperAdminToolsPrompt(startIndex: number): string {
     `${n++}. Enviar WhatsApp AHORA: {"type":"send_whatsapp_message","phone":"0991234567","text":"...","fromBusinessId":"ID_TIENDA (opcional; si se omite sale del WhatsApp Admin)"}`,
     `${n++}. Programar envío de WhatsApp para una fecha/hora futura (hora Ecuador -05:00): {"type":"schedule_whatsapp_message","target":"0991234567 o nombre de tienda/cliente","text":"...","sendAtIso":"2026-12-05T09:00:00-05:00","fromBusinessId":"opcional","notifyMe":false}`,
     '   Usa la fecha y hora actual de Ecuador indicada arriba para calcular el sendAtIso exacto. Si el usuario dice "avísame cuando salga", pon "notifyMe":true.',
+    `${n++}. Analizar tiempos reales de preparación, espera y entrega (lectura inmediata con cálculos exactos desde statusHistory):`,
+    '   {"type":"get_order_timing_stats","businessId":"ID_TIENDA (opcional; omítelo para comparar todas las tiendas)","fromDate":"YYYY-MM-DD (opcional, default últimos 30 días)","toDate":"YYYY-MM-DD (opcional, default hoy)","includeOrderDetails":true}',
+    '   Úsala siempre que pregunten por tiempo promedio/mediana de preparación, comparativa entre tiendas, evolución diaria, franjas horarias o pedidos más lentos/rápidos.',
     `${n++}. Ver mensajes programados pendientes (lectura inmediata): {"type":"list_scheduled_messages"}`,
     `${n++}. Cancelar un mensaje programado (usa el ID de [SCHED:ID]): {"type":"cancel_scheduled_message","messageId":"ID"}`,
     `${n++}. AUTOMEJORA — editar tus propias instrucciones: {"type":"update_assistant_instructions","mode":"append","text":"..."} (mode "replace" para reescribirlas). Deshacer: {"type":"revert_assistant_instructions"}`,

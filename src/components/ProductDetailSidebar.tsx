@@ -1053,10 +1053,10 @@ export default function ProductDetailSidebar({ isOpen, onClose, product, busines
                                 <img 
                                     src={allImages[currentImgIndex]} 
                                     alt={product.name} 
-                                    className="w-full h-full object-cover transition-all duration-700" 
+                                    className="w-full h-full object-cover object-center transition-all duration-700" 
                                     style={{ 
-                                        objectPosition: allImages[currentImgIndex] === product.image ? (product.imagePosition || 'center') : 'center',
-                                        transformOrigin: allImages[currentImgIndex] === product.image ? (product.imagePosition || 'center') : 'center',
+                                        objectPosition: 'center center',
+                                        transformOrigin: 'center center',
                                         transform: (allImages[currentImgIndex] === product.image && product.imageScale && product.imageScale > 1) ? `scale(${product.imageScale})` : undefined
                                     }} 
                                 />
