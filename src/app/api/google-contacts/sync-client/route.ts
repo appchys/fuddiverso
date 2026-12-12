@@ -34,7 +34,8 @@ export async function POST(request: NextRequest) {
         if (adminDb) {
           await adminDb.collection('clients').doc(id).update({
             googleContactSynced: true,
-            googleContactSyncedAt: FieldValue.serverTimestamp()
+            googleContactSyncedAt: FieldValue.serverTimestamp(),
+            ...(result.resourceName ? { googleContactResourceName: result.resourceName } : {})
           })
         }
       } catch (e) {

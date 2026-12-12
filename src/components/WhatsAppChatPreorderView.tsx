@@ -2591,7 +2591,7 @@ export function WhatsAppChatPreorderView({
         ? (customLocationInput.trim() || undefined)
         : undefined,
     customLocationReference:
-      effectiveDeliveryType === 'delivery' && !primaryLocation
+      effectiveDeliveryType === 'delivery'
         ? (customLocationReference.trim() || undefined)
         : undefined,
     paymentMethod: paymentMethod || undefined,
@@ -2807,10 +2807,35 @@ export function WhatsAppChatPreorderView({
         let photo = ''
         let selectedLocationObj: any = null
 
+        const normalizeLocCompare = (txt: string) =>
+          txt
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .toLowerCase()
+            .replace(/[^a-z0-9\s]/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+        const combineLocationParts = (basePart: string, extraPart: string): string => {
+          const base = basePart.trim()
+          const extra = extraPart.trim()
+          if (!base) return extra
+          if (!extra) return base
+          const normBase = normalizeLocCompare(base)
+          const normExtra = normalizeLocCompare(extra)
+          if (!normBase) return extra
+          if (!normExtra) return base
+          if (normExtra.includes(normBase)) return extra
+          if (normBase.includes(normExtra)) return base
+          return `${base} - ${extra}`
+        }
+
         if (draft.selectedLocation) {
           const sel = draft.selectedLocation
           latlong = (sel.latlong || '').trim()
-          references = (sel.referencia || '').trim()
+          references = combineLocationParts(
+            (sel.referencia || '').trim(),
+            (draft.customLocationReference || '').trim()
+          )
           sector = (sel.sector || '').trim()
           photo = (sel.photo || '').trim()
 
@@ -2869,7 +2894,8 @@ export function WhatsAppChatPreorderView({
             }
           }
 
-          references = rawCustomRef || (!latlong ? rawCustomInput : '')
+          const plainPlaceName = !latlong && !/^https?:\/\//i.test(rawCustomInput) ? rawCustomInput : ''
+          references = combineLocationParts(plainPlaceName, rawCustomRef)
 
           // Si es una ubicación nueva con coordenadas y referencia para un cliente identificado, guardarla también en ubicaciones
           let savedNewLocationId = ''

@@ -3443,7 +3443,9 @@ class WhatsAppBaileysManager {
             console.warn('[Baileys] No se pudo crear orden por IA:', err)
             return null
           })
-          if (orderRes && (orderRes as any).orderId) {
+          if (typeof orderRes === 'string' && orderRes.trim()) {
+            createdOrderId = orderRes.trim()
+          } else if (orderRes && (orderRes as any).orderId) {
             createdOrderId = String((orderRes as any).orderId)
           }
         }

@@ -195,11 +195,17 @@ export async function POST(req: NextRequest) {
             console.warn('[AI Agent] No se pudo crear orden automática:', err)
             return null
           })
-          if (orderRes && (orderRes as any).orderId && result.logId) {
+          const resolvedOrderId =
+            typeof orderRes === 'string' && orderRes.trim()
+              ? orderRes.trim()
+              : orderRes && (orderRes as any).orderId
+                ? String((orderRes as any).orderId)
+                : ''
+          if (resolvedOrderId && result.logId) {
             void updateAiAgentLogOutcome({
               businessId,
               logId: result.logId,
-              createdOrderId: String((orderRes as any).orderId),
+              createdOrderId: resolvedOrderId,
             })
           }
         }

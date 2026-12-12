@@ -5,6 +5,7 @@ import { checkVariantStockAvailability, evaluateProductStock, getAvailableStockU
 import { normalizeBankName, resolveMatchingBankAccount } from '@/lib/bank-utils'
 import { validateCheckoutOrderReceipt } from '@/lib/ai-receipt-validator'
 import { recordAiAgentLog, type AiAgentLogSource } from '@/lib/ai-agent-logs'
+import { createGoogleContact, getContactsConnection } from '@/lib/google-contacts'
 import type { IngredientStockSummary } from '@/lib/database'
 import type { Product, ProductVariant } from '@/types'
 
@@ -320,6 +321,8 @@ export interface AiPreorderState {
   cashAmountInput: string
   transferAmountInput: string
   notas?: string
+  targetOrderId?: string | null
+  isNewSeparateOrder?: boolean
   updatedAtMillis?: number
 }
 
@@ -351,9 +354,60 @@ export interface GenerateAiReplyResult {
   error?: string
 }
 
+function normalizeTextForComparison(text: string): string {
+  return String(text || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function extractPlainPlaceText(rawInput?: string | null): string {
+  const clean = String(rawInput || '').trim()
+  if (!clean) return ''
+  if (/^https?:\/\//i.test(clean)) return ''
+  if (/^-?\d{1,2}\.\d{3,}\s*,\s*-?\d{1,3}\.\d{3,}$/.test(clean)) return ''
+  // Quitar enlaces o coordenadas incrustadas y quedarse solo con el nombre del lugar si existiera
+  const withoutUrlAndCoords = clean
+    .replace(/https?:\/\/\S+/gi, '')
+    .replace(/-?\d{1,2}\.\d{3,}\s*,\s*-?\d{1,3}\.\d{3,}/g, '')
+    .replace(/^[\s,.\-–—]+|[\s,.\-–—]+$/g, '')
+    .trim()
+  return withoutUrlAndCoords
+}
+
 /**
- * Materializa una preorden completa del agente. Esta operación vive en servidor:
- * así no depende de que el dashboard esté abierto ni de una pulsación humana.
+ * Combina una ubicación/referencia base (ej. "Hospital" o referencia guardada "Entrada principal")
+ * con una referencia adicional o más completa (ej. "Entrada principal" o "Hospital, entrada principal"),
+ * evitando duplicaciones y priorizando siempre el texto más claro para el repartidor.
+ */
+function mergeLocationReference(baseText?: string | null, extraRef?: string | null): string {
+  const base = String(baseText || '').trim()
+  const extra = String(extraRef || '').trim()
+  if (!base) return extra.slice(0, 220)
+  if (!extra) return base.slice(0, 220)
+
+  const normBase = normalizeTextForComparison(base)
+  const normExtra = normalizeTextForComparison(extra)
+  if (!normBase) return extra.slice(0, 220)
+  if (!normExtra) return base.slice(0, 220)
+
+  // Si la referencia nueva ya incluye a la base (ej. base="Entrada principal", extra="Hospital, entrada principal"),
+  // usar la nueva porque es más completa.
+  if (normExtra.includes(normBase)) return extra.slice(0, 220)
+  // Si la base ya incluye a la nueva, conservar la base.
+  if (normBase.includes(normExtra)) return base.slice(0, 220)
+
+  return `${base} - ${extra}`.slice(0, 220)
+}
+
+/**
+ * Materializa una preorden completa del agente o actualiza la orden activa editable
+ * de la conversación cuando el cliente modifica su pedido (ej. cambia cantidades, productos,
+ * horario o pago) en lugar de crear un segundo pedido duplicado.
+ * Esta operación vive en servidor: no depende de que el dashboard esté abierto.
  */
 export async function createOrderFromAiPreorder(params: {
   businessId: string
@@ -364,9 +418,193 @@ export async function createOrderFromAiPreorder(params: {
   customerPhone?: string
   customerClientId?: string
 }): Promise<string | null> {
-  const state = params.preorderState
+  const rawState = params.preorderState
   const db = ensureAdminDb()
-  if (!db || !state || !params.businessId || !params.conversationId) return null
+  if (!db || !rawState || !params.businessId || !params.conversationId) return null
+
+  const EDITABLE_ORDER_STATUSES = new Set(['pending', 'confirmed', 'borrador'])
+  const NON_TERMINAL_ORDER_STATUSES = new Set([
+    'pending',
+    'confirmed',
+    'borrador',
+    'preparing',
+    'ready',
+    'on_way',
+  ])
+
+  const conversationRef = db
+    .collection('businesses')
+    .doc(params.businessId)
+    .collection('whatsappPending')
+    .doc(params.conversationId)
+  const existing = await conversationRef.get()
+  if (!existing.exists) return null
+
+  const conversation = existing.data() || {}
+
+  // Resolver si existe una orden objetivo a actualizar:
+  // 1) Si Iris indicó explícitamente targetOrderId (updateOrderId).
+  // 2) Si no se indicó explícitamente un segundo pedido separado (isNewSeparateOrder !== true)
+  //    y la conversación ya tiene una orden activa en curso (confirmedOrderId).
+  const explicitTargetOrderId = String(rawState.targetOrderId || '').trim()
+  const isExplicitSeparateOrder = rawState.isNewSeparateOrder === true && !explicitTargetOrderId
+  const convConfirmedOrderId = String(conversation.confirmedOrderId || '').trim()
+
+  let precheckExistingOrderId = ''
+  let precheckExistingOrder: Record<string, any> | null = null
+
+  if (explicitTargetOrderId) {
+    const targetSnap = await db.collection('orders').doc(explicitTargetOrderId).get().catch(() => null)
+    if (targetSnap?.exists) {
+      const targetData = targetSnap.data() || {}
+      if (String(targetData.businessId || '') === params.businessId) {
+        precheckExistingOrderId = targetSnap.id
+        precheckExistingOrder = targetData
+      }
+    }
+  } else if (!isExplicitSeparateOrder && convConfirmedOrderId) {
+    const convOrderSnap = await db.collection('orders').doc(convConfirmedOrderId).get().catch(() => null)
+    if (convOrderSnap?.exists) {
+      const convOrderData = convOrderSnap.data() || {}
+      if (String(convOrderData.businessId || '') === params.businessId) {
+        precheckExistingOrderId = convOrderSnap.id
+        precheckExistingOrder = convOrderData
+      }
+    }
+  }
+
+  const precheckOrderStatus = String(precheckExistingOrder?.status || '').trim().toLowerCase()
+  const precheckCanUpdateExisting = Boolean(
+    precheckExistingOrderId &&
+      precheckExistingOrder &&
+      EDITABLE_ORDER_STATUSES.has(precheckOrderStatus) &&
+      !isExplicitSeparateOrder
+  )
+
+  // Si el cliente intenta modificar explícitamente una orden que ya está en cocina/camino,
+  // no crear una segunda orden ni sobrescribirla silenciosamente.
+  if (
+    explicitTargetOrderId &&
+    precheckExistingOrder &&
+    !EDITABLE_ORDER_STATUSES.has(precheckOrderStatus) &&
+    NON_TERMINAL_ORDER_STATUSES.has(precheckOrderStatus)
+  ) {
+    console.log(
+      `[AI Agent] Orden objetivo ${explicitTargetOrderId} ya está en estado "${precheckOrderStatus}"; no se modifica automáticamente ni se duplica (conv=${params.conversationId})`
+    )
+    if (conversation.preorderState) {
+      await conversationRef.set({ preorderState: null }, { merge: true }).catch(() => {})
+    }
+    return null
+  }
+
+  // Cuando estamos actualizando una orden existente, heredar de la orden actual cualquier
+  // campo que el LLM haya omitido al expresar solo el cambio (ej. "mejor ponme 40").
+  const extractDateKey = (rawVal: any): string => {
+    if (!rawVal) return ''
+    if (typeof rawVal === 'string') {
+      const m = rawVal.trim().match(/^(\d{4}-\d{2}-\d{2})/)
+      return m ? m[1] : ''
+    }
+    if (rawVal instanceof Date) return getTodayEcuadorDateKey(rawVal)
+    if (typeof rawVal?.toMillis === 'function') return getTodayEcuadorDateKey(new Date(rawVal.toMillis()))
+    if (typeof rawVal?.seconds === 'number') return getTodayEcuadorDateKey(new Date(rawVal.seconds * 1000))
+    return ''
+  }
+
+  const state: AiPreorderState = precheckCanUpdateExisting && precheckExistingOrder
+    ? (() => {
+        const eo = precheckExistingOrder
+        const inheritedItems: AiPreorderItem[] =
+          rawState.items.length > 0
+            ? rawState.items
+            : Array.isArray(eo.items)
+              ? eo.items.map((it: any) => ({
+                  productId: String(it?.productId || it?.product?.id || '').trim(),
+                  name: String(it?.name || it?.productName || '').trim(),
+                  productName: String(it?.productName || it?.name || '').trim(),
+                  ...(it?.variantName || it?.variant
+                    ? {
+                        variant: String(it?.variantName || it?.variant).trim(),
+                        variantName: String(it?.variantName || it?.variant).trim(),
+                      }
+                    : {}),
+                  price: Number(it?.price ?? it?.basePrice ?? 0),
+                  quantity: Math.max(1, Number(it?.quantity || 1)),
+                  ...(it?.image ? { image: String(it.image) } : {}),
+                }))
+              : []
+        const inheritedTimingType: '' | 'immediate' | 'scheduled' =
+          rawState.timingType ||
+          (eo.timing?.type === 'immediate' || eo.timing?.type === 'scheduled' ? eo.timing.type : '')
+        const inheritedScheduledDate =
+          rawState.timingType === 'scheduled' && rawState.scheduledDate
+            ? rawState.scheduledDate
+            : extractDateKey(eo.timing?.scheduledDate) || rawState.scheduledDate
+        const inheritedScheduledTime =
+          rawState.scheduledTime || String(eo.timing?.scheduledTime || '').trim()
+        const inheritedDeliveryType: '' | 'delivery' | 'pickup' =
+          rawState.deliveryType ||
+          (eo.delivery?.type === 'delivery' || eo.delivery?.type === 'pickup' ? eo.delivery.type : '')
+        const inheritedSelectedLocationId =
+          rawState.selectedLocationId ||
+          (inheritedDeliveryType === 'delivery' && !rawState.customLocationInput.trim()
+            ? String(eo.delivery?.selectedLocation?.id || eo.delivery?.locationId || '').trim() || null
+            : null)
+        const inheritedCustomLocationInput =
+          rawState.customLocationInput.trim() ||
+          (!inheritedSelectedLocationId && inheritedDeliveryType === 'delivery'
+            ? String(eo.delivery?.latlong || eo.delivery?.references || '').trim()
+            : '')
+        const inheritedCustomLocationReference =
+          rawState.customLocationReference?.trim() ||
+          (!inheritedSelectedLocationId && inheritedDeliveryType === 'delivery'
+            ? String(eo.delivery?.references || '').trim()
+            : '')
+        const inheritedPaymentMethod: '' | 'cash' | 'transfer' | 'mixed' =
+          rawState.paymentMethod ||
+          (eo.payment?.method === 'cash' ||
+          eo.payment?.method === 'transfer' ||
+          eo.payment?.method === 'mixed'
+            ? eo.payment.method
+            : '')
+        const inheritedSelectedBank =
+          rawState.selectedBank ||
+          String(eo.payment?.selectedBank || eo.payment?.bankAccount?.bankName || '').trim()
+        const inheritedCashAmount =
+          rawState.cashAmountInput ||
+          (inheritedPaymentMethod === 'mixed' && Number(eo.payment?.cashAmount) > 0
+            ? Number(eo.payment.cashAmount).toFixed(2)
+            : '')
+        const inheritedTransferAmount =
+          rawState.transferAmountInput ||
+          (inheritedPaymentMethod === 'mixed' && Number(eo.payment?.transferAmount) > 0
+            ? Number(eo.payment.transferAmount).toFixed(2)
+            : '')
+        const inheritedNotas =
+          rawState.notas && rawState.notas.trim()
+            ? rawState.notas.trim()
+            : String(eo.notas || '').trim()
+
+        return {
+          ...rawState,
+          items: inheritedItems,
+          timingType: inheritedTimingType,
+          scheduledDate: inheritedScheduledDate,
+          scheduledTime: inheritedScheduledTime,
+          deliveryType: inheritedDeliveryType,
+          selectedLocationId: inheritedSelectedLocationId,
+          customLocationInput: inheritedCustomLocationInput,
+          customLocationReference: inheritedCustomLocationReference,
+          paymentMethod: inheritedPaymentMethod,
+          selectedBank: inheritedSelectedBank,
+          cashAmountInput: inheritedCashAmount,
+          transferAmountInput: inheritedTransferAmount,
+          ...(inheritedNotas ? { notas: inheritedNotas } : {}),
+          targetOrderId: precheckExistingOrderId,
+        }
+      })()
+    : rawState
 
   const hasValidTiming =
     state.timingType === 'immediate' ||
@@ -389,15 +627,6 @@ export async function createOrderFromAiPreorder(params: {
     return null
   }
 
-  const conversationRef = db
-    .collection('businesses')
-    .doc(params.businessId)
-    .collection('whatsappPending')
-    .doc(params.conversationId)
-  const existing = await conversationRef.get()
-  if (!existing.exists) return null
-
-  const conversation = existing.data() || {}
   const buildCanonicalItemsKey = (items: any[]): string => {
     if (!Array.isArray(items)) return '[]'
     return JSON.stringify(
@@ -420,6 +649,7 @@ export async function createOrderFromAiPreorder(params: {
     scheduledTime: state.scheduledTime,
     deliveryType: state.deliveryType,
     paymentMethod: state.paymentMethod,
+    notas: String(state.notas || '').trim(),
   })
   const orderFingerprint = JSON.stringify({
     items: state.items.map((i) => ({ id: i.productId, v: i.variantName || i.variant || '', q: i.quantity })),
@@ -430,19 +660,24 @@ export async function createOrderFromAiPreorder(params: {
     selectedLocationId: state.selectedLocationId,
     customLocationInput: state.customLocationInput.trim(),
     paymentMethod: state.paymentMethod,
+    notas: String(state.notas || '').trim(),
   })
 
   const isDuplicateRecentOrder = (
     convData: Record<string, any>,
-    existingOrderData?: Record<string, any> | null
+    existingOrderData?: Record<string, any> | null,
+    isUpdatingExistingOrder = false
   ): { duplicate: boolean; reason?: string } => {
     const confirmedOrderId = String(convData.confirmedOrderId || '').trim()
     const confirmedAt = Number(convData.confirmedAtMillis || 0)
-    if (!confirmedOrderId) return { duplicate: false }
+    if (!confirmedOrderId && !existingOrderData) return { duplicate: false }
 
     const existingOrderStatus = String(existingOrderData?.status || '').trim().toLowerCase()
     const isExistingOrderActive = Boolean(
-      existingOrderData && existingOrderStatus && existingOrderStatus !== 'delivered' && existingOrderStatus !== 'cancelled'
+      existingOrderData &&
+        existingOrderStatus &&
+        existingOrderStatus !== 'delivered' &&
+        existingOrderStatus !== 'cancelled'
     )
     const sameCoreFingerprint =
       convData.aiLastCoreOrderFingerprint === coreOrderFingerprint ||
@@ -453,8 +688,16 @@ export async function createOrderFromAiPreorder(params: {
         buildCanonicalItemsKey(existingOrderData.items) === incomingItemsKey
     )
 
-    // Si la orden confirmada de esta conversación sigue activa y coinciden los productos o el fingerprint base,
-    // nunca crear una orden duplicada (sin importar si pasaron más de 20 min o si cambió selectedLocationId).
+    // Si estamos actualizando una orden existente, solo es no-op si el fingerprint completo/base no cambió
+    if (isUpdatingExistingOrder) {
+      if (sameCoreFingerprint) {
+        return { duplicate: true, reason: `active_order_unchanged (${existingOrderStatus})` }
+      }
+      return { duplicate: false }
+    }
+
+    // Para creación de orden nueva: si la orden confirmada sigue activa y coinciden productos o fingerprint,
+    // nunca crear una orden duplicada.
     if (isExistingOrderActive && (sameActiveOrderItems || sameCoreFingerprint)) {
       return { duplicate: true, reason: `active_order_match (${existingOrderStatus})` }
     }
@@ -464,25 +707,20 @@ export async function createOrderFromAiPreorder(params: {
     if (sameCoreFingerprint && ageMs < 20 * 60 * 1000) {
       return { duplicate: true, reason: 'recent_same_fingerprint' }
     }
-    if (convData.status === 'confirmed' && ageMs < 3 * 60 * 1000) {
+    if (!isExplicitSeparateOrder && convData.status === 'confirmed' && ageMs < 3 * 60 * 1000) {
       return { duplicate: true, reason: 'recent_confirmed_cooldown' }
     }
     return { duplicate: false }
   }
 
-  let precheckExistingOrder: Record<string, any> | null = null
-  const precheckOrderId = String(conversation.confirmedOrderId || '').trim()
-  if (precheckOrderId) {
-    const precheckSnap = await db.collection('orders').doc(precheckOrderId).get().catch(() => null)
-    if (precheckSnap?.exists) {
-      precheckExistingOrder = precheckSnap.data() || null
-    }
-  }
-
-  const precheckDup = isDuplicateRecentOrder(conversation, precheckExistingOrder)
+  const precheckDup = isDuplicateRecentOrder(
+    conversation,
+    precheckExistingOrder,
+    precheckCanUpdateExisting
+  )
   if (precheckDup.duplicate) {
     console.log(
-      `[AI Agent] Omitiendo duplicado conv=${params.conversationId} order=${conversation.confirmedOrderId} motivo=${precheckDup.reason}`
+      `[AI Agent] Omitiendo duplicado conv=${params.conversationId} order=${precheckExistingOrderId || conversation.confirmedOrderId} motivo=${precheckDup.reason}`
     )
     if (conversation.preorderState) {
       await conversationRef.set({ preorderState: null }, { merge: true }).catch(() => {})
@@ -652,6 +890,19 @@ export async function createOrderFromAiPreorder(params: {
     }
   }
 
+  const resolvedDeliveryReferences = selectedLocation
+    ? mergeLocationReference(selectedLocation.referencia, state.customLocationReference)
+    : mergeLocationReference(
+        extractPlainPlaceText(state.customLocationInput),
+        state.customLocationReference
+      )
+  const resolvedSelectedLocation = selectedLocation
+    ? {
+        ...selectedLocation,
+        ...(resolvedDeliveryReferences ? { referencia: resolvedDeliveryReferences } : {}),
+      }
+    : null
+
   const baseOrder = {
     businessId: params.businessId,
     businessIds: [params.businessId],
@@ -677,12 +928,12 @@ export async function createOrderFromAiPreorder(params: {
     customer: { name: customerName, phone: customerPhone, ...(customerId ? { id: customerId } : {}) },
     delivery: {
       type: state.deliveryType,
-      references: String(selectedLocation?.referencia || state.customLocationReference || ''),
+      references: resolvedDeliveryReferences,
       sector: String(selectedLocation?.sector || deliveryInfo?.zoneName || ''),
       tarifa: String(deliveryCost),
       latlong,
       deliveryCost,
-      ...(selectedLocation ? { selectedLocation } : {}),
+      ...(resolvedSelectedLocation ? { selectedLocation: resolvedSelectedLocation } : {}),
     },
     timing: { type: state.timingType, scheduledDate, scheduledTime: resolvedScheduledTime },
     subtotal,
@@ -701,25 +952,163 @@ export async function createOrderFromAiPreorder(params: {
     updatedAt: now,
   }
 
-  const created = await db.runTransaction(async (tx) => {
+  const txResult = await db.runTransaction(async (tx) => {
     const freshConversation = await tx.get(conversationRef)
     if (!freshConversation.exists) return null
     const freshData = freshConversation.data() || {}
+
+    const freshCandidateOrderId =
+      explicitTargetOrderId || (!isExplicitSeparateOrder ? String(freshData.confirmedOrderId || '').trim() : '')
     let freshExistingOrder: Record<string, any> | null = null
-    const freshConfirmedOrderId = String(freshData.confirmedOrderId || '').trim()
-    if (freshConfirmedOrderId) {
-      const freshOrderSnap = await tx.get(db.collection('orders').doc(freshConfirmedOrderId))
+    let freshExistingOrderRef: FirebaseFirestore.DocumentReference | null = null
+    if (freshCandidateOrderId) {
+      const candidateRef = db.collection('orders').doc(freshCandidateOrderId)
+      const freshOrderSnap = await tx.get(candidateRef)
       if (freshOrderSnap.exists) {
-        freshExistingOrder = freshOrderSnap.data() || null
+        const candidateData = freshOrderSnap.data() || {}
+        if (String(candidateData.businessId || '') === params.businessId) {
+          freshExistingOrder = candidateData
+          freshExistingOrderRef = candidateRef
+        }
       }
     }
-    if (isDuplicateRecentOrder(freshData, freshExistingOrder).duplicate) {
+
+    const freshExistingStatus = String(freshExistingOrder?.status || '').trim().toLowerCase()
+    const canUpdateExisting = Boolean(
+      freshExistingOrderRef &&
+        freshExistingOrder &&
+        EDITABLE_ORDER_STATUSES.has(freshExistingStatus) &&
+        !isExplicitSeparateOrder
+    )
+
+    // Si apuntaba explícitamente a una orden activa ya en cocina/camino, abortar sin duplicar
+    if (
+      explicitTargetOrderId &&
+      freshExistingOrder &&
+      !EDITABLE_ORDER_STATUSES.has(freshExistingStatus) &&
+      NON_TERMINAL_ORDER_STATUSES.has(freshExistingStatus)
+    ) {
       if (freshData.preorderState) {
         tx.set(conversationRef, { preorderState: null }, { merge: true })
       }
       return null
     }
+
+    if (isDuplicateRecentOrder(freshData, freshExistingOrder, canUpdateExisting).duplicate) {
+      if (freshData.preorderState) {
+        tx.set(conversationRef, { preorderState: null }, { merge: true })
+      }
+      return null
+    }
+
     const { eligibleReceipt, payment } = buildPaymentForOrder(freshData)
+
+    if (canUpdateExisting && freshExistingOrderRef && freshExistingOrder) {
+      const existingCreditUsed = Math.max(0, Number(freshExistingOrder.creditUsed || 0))
+      const updatedTotal = Math.max(0, subtotal + deliveryCost - existingCreditUsed)
+      const existingDelivery =
+        freshExistingOrder.delivery && typeof freshExistingOrder.delivery === 'object'
+          ? freshExistingOrder.delivery
+          : {}
+      const existingPayment =
+        freshExistingOrder.payment && typeof freshExistingOrder.payment === 'object'
+          ? freshExistingOrder.payment
+          : {}
+
+      // Preservar comprobante/pago previo si ya existía en la orden y no llegó uno nuevo
+      let mergedPayment: Record<string, any> = { ...payment }
+      if (isTransferOrMixed && !eligibleReceipt && existingPayment.receiptImageUrl) {
+        const prevTotal = Number(freshExistingOrder.total || 0)
+        const totalIncreased = updatedTotal > prevTotal + 0.05
+        const preservedPaymentStatus =
+          existingPayment.paymentStatus === 'paid'
+            ? 'paid'
+            : totalIncreased && existingPayment.paymentStatus === 'pre_validated'
+              ? 'validating'
+              : existingPayment.paymentStatus || payment.paymentStatus
+        mergedPayment = {
+          ...existingPayment,
+          ...payment,
+          paymentStatus: preservedPaymentStatus,
+          receiptImageUrl: existingPayment.receiptImageUrl,
+          ...(Array.isArray(existingPayment.receipts) && existingPayment.receipts.length > 0
+            ? { receipts: existingPayment.receipts }
+            : {}),
+          ...(existingPayment.aiValidation ? { aiValidation: existingPayment.aiValidation } : {}),
+          ...(existingPayment.bankAccount && !payment.bankAccount
+            ? { bankAccount: existingPayment.bankAccount }
+            : {}),
+          ...(existingPayment.selectedBank && !payment.selectedBank
+            ? { selectedBank: existingPayment.selectedBank }
+            : {}),
+        }
+      } else if (existingPayment.paymentStatus === 'paid' && !eligibleReceipt) {
+        mergedPayment = {
+          ...existingPayment,
+          ...payment,
+          paymentStatus: 'paid',
+        }
+      }
+
+      const mergedDelivery: Record<string, any> = {
+        ...existingDelivery,
+        ...baseOrder.delivery,
+      }
+      // Si cambió a pickup, limpiar referencias/coordenadas de delivery que ya no aplican, pero preservar assignedDeliveryId solo si es delivery
+      if (state.deliveryType === 'pickup') {
+        delete mergedDelivery.selectedLocation
+        delete mergedDelivery.assignedDeliveryId
+      }
+
+      const updatePayload: Record<string, any> = {
+        items: baseOrder.items,
+        delivery: mergedDelivery,
+        timing: baseOrder.timing,
+        subtotal,
+        total: updatedTotal,
+        payment: mergedPayment,
+        ...(baseOrder.notas ? { notas: baseOrder.notas } : {}),
+        aiAgent: {
+          ...(freshExistingOrder.aiAgent && typeof freshExistingOrder.aiAgent === 'object'
+            ? freshExistingOrder.aiAgent
+            : {}),
+          updatedByAgent: true,
+          lastUpdatedAt: now,
+          lastUpdateChannel: params.channel,
+          conversationId: params.conversationId,
+        },
+        updatedAt: now,
+      }
+
+      tx.set(freshExistingOrderRef, updatePayload, { merge: true })
+      tx.set(
+        conversationRef,
+        {
+          status: 'confirmed',
+          confirmedOrderId: freshExistingOrderRef.id,
+          confirmedOrderTotal: updatedTotal,
+          confirmedOrderSummary: state.items.map((i) => `${i.quantity}x ${i.name}`).join(', '),
+          confirmedAtMillis: Date.now(),
+          resolvedAtMillis: Date.now(),
+          unreadCount: 0,
+          preorderState: null,
+          aiOrderCreated: true,
+          aiLastOrderFingerprint: orderFingerprint,
+          aiLastCoreOrderFingerprint: coreOrderFingerprint,
+          ...(eligibleReceipt
+            ? {
+                receiptAttachment: {
+                  ...eligibleReceipt,
+                  linkedOrderId: freshExistingOrderRef.id,
+                },
+              }
+            : {}),
+        },
+        { merge: true }
+      )
+      return { orderId: freshExistingOrderRef.id, action: 'updated' as const }
+    }
+
     const order = {
       ...baseOrder,
       payment,
@@ -751,12 +1140,14 @@ export async function createOrderFromAiPreorder(params: {
       },
       { merge: true }
     )
-    return orderRef.id
+    return { orderId: orderRef.id, action: 'created' as const }
   })
-  if (created) {
-    console.log(`[AI Agent] Orden creada automáticamente: ${created} conversación=${params.conversationId}`)
+  if (txResult?.orderId) {
+    console.log(
+      `[AI Agent] Orden ${txResult.action === 'updated' ? 'actualizada' : 'creada'} automáticamente: ${txResult.orderId} conversación=${params.conversationId}`
+    )
   }
-  return created
+  return txResult?.orderId || null
 }
 
 const MAX_CATALOG_ITEMS = 60
@@ -2243,9 +2634,10 @@ async function buildCustomerContext(params: {
           validationDetailParts.push(`Obs: ${effectiveAiValidation.reasons.join('; ')}`)
         }
 
+        const isEditableStatus = status === 'pending' || status === 'confirmed' || status === 'borrador'
         const orderParts = [
-          `Pedido #${docItem.id.slice(-6).toUpperCase()}`,
-          `Estado: ${statusLabels[status] || status}`,
+          `Pedido #${docItem.id.slice(-6).toUpperCase()} [orderId:${docItem.id}]`,
+          `Estado: ${statusLabels[status] || status}${isEditableStatus ? ' (modificable)' : ' (ya en proceso, no modificar automáticamente)'}`,
           timingLabel,
           deliveryLabel,
           itemsSummary ? `Productos: ${itemsSummary}` : '',
@@ -2483,11 +2875,15 @@ function buildSystemPrompt(params: {
       '',
       '=== EXTRACCIÓN INTERNA DE PREORDEN (OCULTA AL CLIENTE) ===',
       'Si el cliente está armando, modificando o cancelando un pedido en la conversación, agrega AL FINAL de tu respuesta (después del mensaje para el cliente) un bloque exacto con este formato:',
-      '<PREORDER_JSON>{"hasOrderIntent":true,"cancelled":false,"customerName":"NOMBRE_DEL_CLIENTE_SI_ES_NUEVO_Y_LO_DIO","items":[{"productId":"ID_DEL_CATALOGO","variantName":"NOMBRE_VARIANTE_SI_APLICA","quantity":1}],"timingType":"immediate|scheduled|","scheduledDate":"YYYY-MM-DD","scheduledTime":"HH:mm","deliveryType":"delivery|pickup|","selectedLocationId":"ID_DE_UBICACION_GUARDADA_O_NULL","customLocationInput":"DIRECCION_O_LINK_SI_ES_NUEVA","customLocationReference":"REFERENCIA_DEL_LUGAR_SI_DIO","notas":"NOTAS_O_DEDICATORIAS_DEL_PEDIDO_O_VACIO","paymentMethod":"cash|transfer|mixed|","selectedBank":"BANCO_DE_TRANSFERENCIA_SI_APLICA_O_VACIO","cashAmount":0,"transferAmount":0}</PREORDER_JSON>',
+      '<PREORDER_JSON>{"hasOrderIntent":true,"cancelled":false,"updateOrderId":"ID_DE_ORDEN_ACTIVA_A_MODIFICAR_O_VACIO","isNewSeparateOrder":false,"customerName":"NOMBRE_DEL_CLIENTE_SI_ES_NUEVO_Y_LO_DIO","items":[{"productId":"ID_DEL_CATALOGO","variantName":"NOMBRE_VARIANTE_SI_APLICA","quantity":1}],"timingType":"immediate|scheduled|","scheduledDate":"YYYY-MM-DD","scheduledTime":"HH:mm","deliveryType":"delivery|pickup|","selectedLocationId":"ID_DE_UBICACION_GUARDADA_O_NULL","customLocationInput":"DIRECCION_O_LINK_SI_ES_NUEVA","customLocationReference":"REFERENCIA_DEL_LUGAR_SI_DIO","notas":"NOTAS_O_DEDICATORIAS_DEL_PEDIDO_O_VACIO","paymentMethod":"cash|transfer|mixed|","selectedBank":"BANCO_DE_TRANSFERENCIA_SI_APLICA_O_VACIO","cashAmount":0,"transferAmount":0}</PREORDER_JSON>',
       'Reglas del bloque <PREORDER_JSON>:',
+      '- MODIFICACIÓN DE PEDIDO ACTIVO (MUY IMPORTANTE): Si el cliente YA tiene una orden activa "(modificable)" en "Órdenes activas del cliente" y pide cambiar cantidades (ej. de 30 a 40), agregar/quitar productos, cambiar hora, dirección, notas o método de pago de ese pedido, NUNCA crees un pedido duplicado: coloca el [orderId:...] de esa orden en "updateOrderId", pon "isNewSeparateOrder":false, e incluye el estado FINAL COMPLETO del pedido ya actualizado (conservando los demás datos que no cambiaron).',
+      '- Si el cliente quiere modificar una orden que dice "(ya en proceso, no modificar automáticamente)", NO emitas <PREORDER_JSON> ni crees otro pedido; indícale amablemente que su pedido ya está en preparación/camino y que el equipo verificará si aún es posible hacer el cambio.',
+      '- Pon "isNewSeparateOrder":true (y "updateOrderId":"") ÚNICAMENTE cuando el cliente pida de forma explícita un SEGUNDO pedido adicional e independiente aparte del que ya tiene (ej. "aparte hazme otro pedido para otra dirección" o "también quiero otro pedido para mañana").',
       '- Si el cliente es NUEVO (no registrado en Fuddi) y ya indicó su nombre real en la conversación, coloca ese nombre en "customerName" para guardarlo automáticamente en la base de clientes (si aún no lo dio o ya está registrado, déjalo vacío "").',
       '- En "selectedBank", si el cliente paga por transferencia o pago mixto y ya indicó a qué banco transfirió/va a transferir o se detectó el banco en la auditoría del comprobante (ej. "Banco Pichincha", "Banco Guayaquil", "Banco del Pacífico", "Produbanco", "Deuna!"), colócalo ahí; de lo contrario déjalo vacío "".',
       '- SEPARACIÓN ESTRICTA ENTRE DIRECCIÓN Y NOTAS: "customLocationInput" y "customLocationReference" son EXCLUSIVAMENTE para la dirección física, enlace/coordenadas de Google Maps y referencias visuales del domicilio (ej. "casa blanca con portón negro"). NUNCA pongas dedicatorias, notitas de regalo, mensajes de cumpleaños ni instrucciones del pedido en "customLocationInput" ni en "customLocationReference".',
+      '- REFERENCIA SIEMPRE COMPLETA PARA EL REPARTIDOR: En "customLocationReference" escribe siempre el lugar principal MÁS el punto exacto para que el repartidor entienda sin ambigüedad a dónde ir (ej. "Hospital, entrada principal" o "Shopping, local 12", NUNCA pongas solo "Entrada principal" sin mencionar el hospital/lugar). Además, si el cliente elige una ubicación YA GUARDADA ("selectedLocationId") pero en el chat aporta datos extra o una referencia más clara/completa para esa misma dirección, mantén "selectedLocationId" Y escribe la referencia completa actualizada en "customLocationReference" para enriquecerla automáticamente.',
       '- Coloca en "notas" cualquier dedicatoria o tarjeta (ej. "Notita: Feliz cumple..."), instrucciones especiales de cocina (ej. "sin cebolla", "extra salsa") o indicaciones adicionales del pedido (ej. "avisar cuando esté afuera"). Si no hay notas, déjalo vacío "".',
       '- Si el cliente SOLO preguntó por un producto, horario, precio o por el estado de una orden que YA tiene activa/confirmada, O si ya tiene un pedido confirmado en este chat y su último mensaje es solo un agradecimiento/confirmación breve ("Ok gracias", "Listo", "Perfecto"), su nombre o un comprobante de pago sin pedir un pedido NUEVO, NO agregues el bloque <PREORDER_JSON> (o pon "hasOrderIntent":false).',
       '- Si la tienda está CERRADA y el cliente hizo un pedido NUEVO sin confirmar todavía que lo quiere agendar para la próxima apertura, NO asumas "timingType":"scheduled" ni fecha futura todavía; espera a que confirme si desea agendarlo.',
@@ -2697,9 +3093,13 @@ function parseAndResolvePreorderFromReply(
       deliveryType === 'delivery' && !validLocId && typeof parsed.customLocationInput === 'string'
         ? parsed.customLocationInput.trim().slice(0, 300)
         : ''
+    const rawCustomLocRef =
+      deliveryType === 'delivery' && typeof parsed.customLocationReference === 'string'
+        ? parsed.customLocationReference.trim()
+        : ''
     const customLocationReference =
-      deliveryType === 'delivery' && !validLocId && typeof parsed.customLocationReference === 'string'
-        ? parsed.customLocationReference.trim().slice(0, 200)
+      rawCustomLocRef && !rawCustomLocRef.toUpperCase().includes('REFERENCIA_DEL_LUGAR')
+        ? rawCustomLocRef.slice(0, 220)
         : ''
 
     const paymentMethod: '' | 'cash' | 'transfer' | 'mixed' =
@@ -2741,6 +3141,20 @@ function parseAndResolvePreorderFromReply(
         ? rawNotas.slice(0, 500)
         : ''
 
+    const rawUpdateOrderId =
+      typeof parsed.updateOrderId === 'string'
+        ? parsed.updateOrderId.trim()
+        : typeof parsed.targetOrderId === 'string'
+          ? parsed.targetOrderId.trim()
+          : ''
+    const targetOrderId =
+      rawUpdateOrderId &&
+      !rawUpdateOrderId.toUpperCase().includes('ID_DE_ORDEN_ACTIVA') &&
+      /^[A-Za-z0-9_-]{4,64}$/.test(rawUpdateOrderId)
+        ? rawUpdateOrderId
+        : null
+    const isNewSeparateOrder = parsed.isNewSeparateOrder === true && !targetOrderId
+
     const hasAnyField =
       items.length > 0 ||
       Boolean(timingType) ||
@@ -2748,7 +3162,8 @@ function parseAndResolvePreorderFromReply(
       Boolean(paymentMethod) ||
       Boolean(validLocId) ||
       Boolean(customLocationInput) ||
-      Boolean(notas)
+      Boolean(notas) ||
+      Boolean(targetOrderId)
 
     if (!hasAnyField) {
       return { cleanReply, ...(extractedCustomerName ? { extractedCustomerName } : {}) }
@@ -2771,6 +3186,8 @@ function parseAndResolvePreorderFromReply(
         cashAmountInput,
         transferAmountInput,
         ...(notas ? { notas } : {}),
+        ...(targetOrderId ? { targetOrderId } : {}),
+        ...(isNewSeparateOrder ? { isNewSeparateOrder: true } : {}),
         updatedAtMillis: Date.now(),
       },
     }
@@ -3457,6 +3874,25 @@ export async function generateAiChatReply(params: {
               console.log(
                 `[AI Agent] Cliente nuevo creado en Firestore: id=${clientRef.id} nombres="${payload.nombres}" celular=${payload.celular}`
               )
+              // Sincronizar también en segundo plano con Google Contacts (cuenta central)
+              void (async () => {
+                try {
+                  const connection = await getContactsConnection()
+                  if (!connection || connection.status !== 'connected') return
+                  const gRes = await createGoogleContact({
+                    name: payload.nombres || payload.celular,
+                    phone: payload.celular,
+                    notes: 'Cliente de Fuddiverso (registrado por Iris)',
+                  })
+                  await clientRef.update({
+                    googleContactSynced: true,
+                    googleContactSyncedAt: FieldValue.serverTimestamp(),
+                    ...(gRes.resourceName ? { googleContactResourceName: gRes.resourceName } : {}),
+                  })
+                } catch (gErr) {
+                  console.warn('[AI Agent] No se pudo sincronizar cliente nuevo con Google Contacts:', gErr)
+                }
+              })()
             }
           }
         } catch (clientErr) {
@@ -3524,31 +3960,54 @@ export async function generateAiChatReply(params: {
           }
         }
 
-        if (db && parsedOut.preorderState.selectedLocationId && locationPhotoUrls.length > 0) {
-          // Ubicación ya guardada: actualizar foto(s)
+        if (
+          db &&
+          parsedOut.preorderState.selectedLocationId &&
+          (locationPhotoUrls.length > 0 || Boolean(parsedOut.preorderState.customLocationReference?.trim()))
+        ) {
+          // Ubicación ya guardada: actualizar foto(s) y/o enriquecer referencia si el cliente aportó datos extra
           try {
             const locRef = db.collection('ubicaciones').doc(parsedOut.preorderState.selectedLocationId)
             const locSnap = await locRef.get()
             if (locSnap.exists) {
               const locData = locSnap.data() || {}
-              const prevStored: string[] = Array.isArray(locData.photos)
-                ? locData.photos.filter((u: any) => typeof u === 'string' && u.trim())
-                : locData.photo || locData.fotoUrl
-                ? [String(locData.photo || locData.fotoUrl)]
-                : []
-              const finalPhotos = Array.from(new Set([...prevStored, ...locationPhotoUrls]))
-              await locRef.set(
-                {
-                  photo: finalPhotos[0],
-                  fotoUrl: finalPhotos[0],
-                  photos: finalPhotos,
-                  updatedAt: FieldValue.serverTimestamp(),
-                },
-                { merge: true }
-              )
+              const locUpdates: Record<string, any> = {}
+
+              if (locationPhotoUrls.length > 0) {
+                const prevStored: string[] = Array.isArray(locData.photos)
+                  ? locData.photos.filter((u: any) => typeof u === 'string' && u.trim())
+                  : locData.photo || locData.fotoUrl
+                  ? [String(locData.photo || locData.fotoUrl)]
+                  : []
+                const finalPhotos = Array.from(new Set([...prevStored, ...locationPhotoUrls]))
+                locUpdates.photo = finalPhotos[0]
+                locUpdates.fotoUrl = finalPhotos[0]
+                locUpdates.photos = finalPhotos
+              }
+
+              const incomingRef = String(parsedOut.preorderState.customLocationReference || '').trim()
+              if (incomingRef) {
+                const prevRef = String(locData.referencia || '').trim()
+                const mergedRef = mergeLocationReference(prevRef, incomingRef)
+                if (
+                  mergedRef &&
+                  normalizeTextForComparison(mergedRef) !== normalizeTextForComparison(prevRef)
+                ) {
+                  locUpdates.referencia = mergedRef
+                  parsedOut.preorderState.customLocationReference = mergedRef
+                  console.log(
+                    `[AI Agent] Referencia de ubicación guardada ${parsedOut.preorderState.selectedLocationId} enriquecida: "${prevRef}" -> "${mergedRef}"`
+                  )
+                }
+              }
+
+              if (Object.keys(locUpdates).length > 0) {
+                locUpdates.updatedAt = FieldValue.serverTimestamp()
+                await locRef.set(locUpdates, { merge: true })
+              }
             }
           } catch (locErr) {
-            console.warn('[AI Agent] Error actualizando foto en ubicación existente:', locErr)
+            console.warn('[AI Agent] Error actualizando ubicación existente:', locErr)
           }
         } else if (
           db &&
