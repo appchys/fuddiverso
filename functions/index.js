@@ -311,8 +311,82 @@ async function notifyDeliveryCommon(orderData, orderId, deliveryId, businessId) 
     };
     await telegramServices.sendDeliveryTelegramNotification(deliveryData, enrichedOrderData, orderId, businessName);
 
+    // Enviar Push FCM de alta prioridad a la App Android Fuddi Delivery
+    try {
+      await sendDeliveryFcmPushOnAssignment(deliveryData, deliveryId, enrichedOrderData, orderId, businessName, customerName);
+    } catch (fcmErr) {
+      console.error(`❌ [FCM Delivery] Error enviando push para orden ${orderId} al delivery ${deliveryId}:`, fcmErr.message);
+    }
+
   } catch (error) {
     console.error(`❌ Error en notificaciones de delivery para orden ${orderId}:`, error);
+  }
+}
+
+/**
+ * Envía una notificación Push FCM de alta prioridad a la app Android Fuddi Delivery
+ * cuando se asigna un pedido al repartidor (funciona incluso con la app cerrada).
+ */
+async function sendDeliveryFcmPushOnAssignment(deliveryData, deliveryId, orderData, orderId, businessName, customerName) {
+  if (!deliveryId) return;
+  if (orderData.status === 'borrador' || orderData.status === 'delivered' || orderData.status === 'cancelled') return;
+
+  const sector = orderData.delivery?.sector || '';
+  const totalAmount = typeof orderData.total === 'number' ? orderData.total.toFixed(2) : (orderData.total || '0.00');
+  const finalTitle = '¡Nuevo Pedido Asignado! 🛵';
+  const finalBody = `${businessName} → ${customerName}${sector ? ` (${sector})` : ''} • Total: $${totalAmount}`;
+
+  const dataPayload = {
+    type: 'delivery_assigned',
+    deliveryId: String(deliveryId),
+    orderId: String(orderId || ''),
+    title: String(finalTitle),
+    body: String(finalBody),
+    message: String(finalBody)
+  };
+
+  const androidConfig = {
+    priority: 'high',
+    ttl: 3600 * 1000
+  };
+
+  const messaging = admin.messaging();
+  let deliveredDirectly = false;
+
+  try {
+    const rawTokens = Array.isArray(deliveryData?.fcmTokens)
+      ? deliveryData.fcmTokens.filter(t => typeof t === 'string' && t.trim().length > 0).map(t => t.trim())
+      : [];
+    const tokens = [...new Set(rawTokens)];
+
+    if (tokens.length > 0) {
+      const multiRes = await messaging.sendEachForMulticast({
+        tokens,
+        data: dataPayload,
+        android: androidConfig
+      });
+      if (multiRes.successCount > 0) {
+        deliveredDirectly = true;
+      }
+      console.log(`✅ [FCM Delivery] Push directo enviado a ${tokens.length} dispositivos para orden ${orderId} (éxitos: ${multiRes.successCount})`);
+    }
+  } catch (err) {
+    console.warn(`⚠️ [FCM Delivery] Error enviando a tokens directos para delivery ${deliveryId}:`, err.message);
+  }
+
+  if (!deliveredDirectly) {
+    const sanitizedId = String(deliveryId).trim().replace(/[^a-zA-Z0-9-_.~%]/g, '_');
+    const topic = `delivery_${sanitizedId}`;
+    try {
+      const topicRes = await messaging.send({
+        topic,
+        data: dataPayload,
+        android: androidConfig
+      });
+      console.log(`✅ [FCM Delivery] Push enviado a topic fallback ${topic} para orden ${orderId}:`, topicRes);
+    } catch (err) {
+      console.warn(`⚠️ [FCM Delivery] Error enviando a topic ${topic}:`, err.message);
+    }
   }
 }
 

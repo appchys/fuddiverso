@@ -4,6 +4,7 @@ import { useState, useEffect, useRef } from 'react'
 import { uploadImage, createDelivery, getAllDeliveries, updateDelivery, deleteDelivery } from '@/lib/database'
 import { Delivery } from '@/types'
 import { isDeliveryAvailable, getDeliveryStatusDescription } from '@/lib/store-utils'
+import AdminDeliveriesLiveMap from '@/components/AdminDeliveriesLiveMap'
 
 // Función para normalizar números de teléfono
 const normalizePhone = (phone: string): string => {
@@ -22,6 +23,7 @@ const normalizePhone = (phone: string): string => {
 
 export default function DeliveriesAdmin() {
   const [deliveries, setDeliveries] = useState<Delivery[]>([])
+  const [activeTab, setActiveTab] = useState<'list' | 'map'>('list')
   const [loading, setLoading] = useState(true)
   const [showAddModal, setShowAddModal] = useState(false)
   const [showEditModal, setShowEditModal] = useState(false)
@@ -508,24 +510,55 @@ export default function DeliveriesAdmin() {
 
   return (
     <div className="space-y-6">
-      <div className="flex justify-between items-center">
+      <div className="flex flex-wrap justify-between items-center gap-4">
         <div>
           <h1 className="text-2xl font-bold text-gray-900">
             <i className="bi bi-scooter me-2"></i>
             Gestión de Deliveries
           </h1>
-          <p className="text-gray-600 mt-1">Administra los repartidores de la plataforma</p>
+          <p className="text-gray-600 mt-1">Administra y monitorea en vivo a los repartidores de la plataforma</p>
         </div>
-        <button
-          onClick={() => setShowAddModal(true)}
-          className="bg-red-600 text-white px-4 py-2 rounded-lg hover:bg-red-700 transition-colors"
-        >
-          <i className="bi bi-plus-circle me-2"></i>
-          Agregar Delivery
-        </button>
+        <div className="flex items-center gap-3">
+          <div className="inline-flex rounded-full bg-gray-100 p-1 border border-gray-200">
+            <button
+              type="button"
+              onClick={() => setActiveTab('list')}
+              className={`px-4 py-1.5 rounded-full text-xs font-bold transition-colors ${
+                activeTab === 'list'
+                  ? 'bg-white text-gray-900 shadow-sm'
+                  : 'text-gray-600 hover:text-gray-900'
+              }`}
+            >
+              <i className="bi bi-list-ul me-1.5"></i>
+              Lista
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('map')}
+              className={`px-4 py-1.5 rounded-full text-xs font-bold transition-colors inline-flex items-center gap-1.5 ${
+                activeTab === 'map'
+                  ? 'bg-[#465945] text-white shadow-sm'
+                  : 'text-gray-600 hover:text-gray-900'
+              }`}
+            >
+              <span className={`h-2 w-2 rounded-full ${activeTab === 'map' ? 'bg-emerald-300 animate-pulse' : 'bg-emerald-500'}`} />
+              Mapa en Vivo
+            </button>
+          </div>
+          <button
+            onClick={() => setShowAddModal(true)}
+            className="bg-[#C11640] text-white px-4 py-2 rounded-full text-sm font-bold hover:bg-[#A31135] transition-colors"
+          >
+            <i className="bi bi-plus-circle me-2"></i>
+            Agregar Delivery
+          </button>
+        </div>
       </div>
 
-      {/* Lista de Deliveries */}
+      {activeTab === 'map' ? (
+        <AdminDeliveriesLiveMap />
+      ) : (
+      /* Lista de Deliveries */
       <div className="bg-white rounded-lg shadow-sm border overflow-hidden">
         <div className="px-6 py-4 border-b border-gray-200">
           <h2 className="text-lg font-medium text-gray-900">
@@ -730,6 +763,7 @@ export default function DeliveriesAdmin() {
           </table>
         </div>
       </div>
+      )}
 
       {/* Modal para Agregar Delivery */}
       {showAddModal && (

@@ -529,6 +529,15 @@ export interface Settlement {
 
 export interface Delivery {
   id: string
+  liveLocation?: {
+    lat: number
+    lng: number
+    accuracy?: number
+    speed?: number
+    bearing?: number
+    updatedAt?: Date | Timestamp
+    updatedAtMillis?: number
+  }
   nombres: string
   celular: string
   email: string
