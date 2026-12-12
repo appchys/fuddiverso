@@ -33,6 +33,7 @@ Copy-Item (Join-Path $RootDir "src\lib\stock-utils.ts") (Join-Path $BundleDir "s
 Copy-Item (Join-Path $RootDir "src\lib\combo-utils.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\bank-utils.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\order-timing-metrics.ts") (Join-Path $BundleDir "src\lib")
+Copy-Item (Join-Path $RootDir "src\lib\google-contacts.ts") (Join-Path $BundleDir "src\lib")
 if (Test-Path (Join-Path $RootDir "src\types")) { Copy-Item -Recurse (Join-Path $RootDir "src\types") (Join-Path $BundleDir "src\types") }
 
 if (Test-Path $ArchivePath) { Remove-Item -Force $ArchivePath }
