@@ -10,13 +10,6 @@ import QRCode from 'qrcode'
 import { ensureAdminDb, uploadWhatsAppMediaToStorage } from '@/lib/firebase-admin'
 import { getEcuadorDate, isStoreOpen } from '@/lib/store-utils'
 import { createOrderFromAiPreorder, evaluateAndGenerateAutoAiReply, getAiAgentConfig } from '@/lib/ai-chat-agent'
-import {
-  buildAiResumePayload,
-  buildHumanAiPausePayload,
-  DEFAULT_AI_PAUSE_INACTIVITY_MS,
-  isAiPauseExpired,
-  isConversationAiPaused,
-} from '@/lib/ai-pause'
 import { updateAiAgentLogOutcome } from '@/lib/ai-agent-logs'
 import {
   looksLikeTrainingCommand,
@@ -2507,6 +2500,14 @@ class WhatsAppBaileysManager {
 
     if (fromMe) {
       this.cancelPendingAiDebounce(session, docId)
+      const isStoreHumanReply =
+        Boolean(session.businessId) && session.businessId !== ADMIN_WHATSAPP_SESSION_ID
+      const aiCfgForPause = isStoreHumanReply
+        ? await getAiAgentConfig(session.businessId).catch(() => null)
+        : null
+      const pauseMinutes = Number(aiCfgForPause?.pauseOnHumanReplyMinutes || 0)
+      const pauseNowMs = Date.now()
+
       if (!existing) {
         // Conversación iniciada por la tienda desde el celular: registrar el mensaje humano
         // (en estado 'closed' para no ensuciar la bandeja) para que la pausa automática de Iris
@@ -2540,7 +2541,14 @@ class WhatsAppBaileysManager {
               timestampMillis: msgMillis,
               canReplyDirectly: true,
               unreadCount: 0,
-              ...buildHumanAiPausePayload(msgMillis),
+              ...(pauseMinutes > 0
+                ? {
+                    aiPaused: true,
+                    aiPausedUntilMillis: pauseNowMs + pauseMinutes * 60_000,
+                    aiPausedAtMillis: pauseNowMs,
+                    aiPausedBy: 'human_reply',
+                  }
+                : {}),
             },
             { merge: true }
           )
@@ -2589,6 +2597,11 @@ class WhatsAppBaileysManager {
           ...currentHistory.filter((h) => h?.id !== msgId),
           outgoingFromPhoneEntry,
         ])
+        const keepIndefiniteAdminPause =
+          freshData?.aiPaused === true &&
+          !Number(freshData?.aiPausedUntilMillis || 0) &&
+          freshData?.aiPausedBy === 'whatsapp_admin_bot'
+        const isRecentHumanMessage = upsertType === 'notify' && Date.now() - msgMillis < 15 * 60 * 1000
         tx.set(
           docRef,
           {
@@ -2598,7 +2611,14 @@ class WhatsAppBaileysManager {
             lastMessage: text,
             timestampMillis: Math.max(Number(freshData.timestampMillis || 0), msgMillis),
             canReplyDirectly: true,
-            ...buildHumanAiPausePayload(msgMillis),
+            ...(pauseMinutes > 0 && isRecentHumanMessage && !keepIndefiniteAdminPause
+              ? {
+                  aiPaused: true,
+                  aiPausedUntilMillis: pauseNowMs + pauseMinutes * 60_000,
+                  aiPausedAtMillis: pauseNowMs,
+                  aiPausedBy: 'human_reply',
+                }
+              : {}),
           },
           { merge: true }
         )
@@ -2695,16 +2715,6 @@ class WhatsAppBaileysManager {
           : [...freshRecent, text].slice(-MAX_RECENT_MESSAGES)
       const freshUnread = typeof freshData.unreadCount === 'number' ? freshData.unreadCount : 0
 
-      const incomingActivityMillis = Math.max(nowMillis, msgMillis)
-      const shouldAutoResumePause =
-        freshData?.aiPaused === true &&
-        isAiPauseExpired(freshData, incomingActivityMillis, DEFAULT_AI_PAUSE_INACTIVITY_MS)
-      if (shouldAutoResumePause) {
-        console.log(
-          `[Baileys] Auto-reactivando bot tras inactividad business=${session.businessId} doc=${docId} phone=${normPhone}`
-        )
-      }
-
       tx.set(
         docRef,
         {
@@ -2731,7 +2741,6 @@ class WhatsAppBaileysManager {
           reopenedAtMillis,
           closedAtMillis,
           resolvedAtMillis,
-          ...(shouldAutoResumePause ? buildAiResumePayload() : {}),
         },
         { merge: true }
       )
@@ -2941,15 +2950,20 @@ class WhatsAppBaileysManager {
             : fallbackHistory
 
           if (freshData?.aiPaused === true) {
-            if (isConversationAiPaused(freshData, Date.now(), DEFAULT_AI_PAUSE_INACTIVITY_MS)) {
-              return
-            }
-            // La pausa ya expiró: limpiar la marca en Firestore y continuar
-            await docRef.set(buildAiResumePayload(), { merge: true }).catch(() => {})
+            const pausedUntil = Number(freshData?.aiPausedUntilMillis || 0)
+            if (!pausedUntil || Date.now() < pausedUntil) return
+            // La pausa temporal ya venció: reactivar automáticamente y limpiar en Firestore
             freshData.aiPaused = false
-            freshData.aiPausedAtMillis = null
             freshData.aiPausedUntilMillis = null
-            freshData.aiPausedBy = null
+            await docRef
+              .set(
+                {
+                  aiPaused: false,
+                  aiPausedUntilMillis: null,
+                },
+                { merge: true }
+              )
+              .catch(() => {})
           }
 
           // Si ya respondimos (humano o IA) al último mensaje, no responder otra vez
@@ -3456,6 +3470,8 @@ class WhatsAppBaileysManager {
         await docRef
           .set(
             {
+              aiPaused: false,
+              aiPausedUntilMillis: null,
               aiLastRepliedAtMillis: Date.now(),
               aiLastProvider: aiResult.provider || null,
               ...(aiResult.preorderState !== undefined
@@ -3801,6 +3817,16 @@ class WhatsAppBaileysManager {
         recordBaileysHistoryEntry(session, targetDocKey, outgoingEntry)
 
         const normPhoneForDoc = normalizeEcuadorPhone(rawCandidatePhone)
+        const isManualStoreHumanReply =
+          resolvedSource === 'baileys' &&
+          !replyId.startsWith('store_order_') &&
+          Boolean(session.businessId) &&
+          session.businessId !== ADMIN_WHATSAPP_SESSION_ID
+        const aiCfgForManualPause = isManualStoreHumanReply
+          ? await getAiAgentConfig(session.businessId).catch(() => null)
+          : null
+        const manualPauseMinutes = Number(aiCfgForManualPause?.pauseOnHumanReplyMinutes || 0)
+
         await db.runTransaction(async (tx) => {
           const freshSnap = await tx.get(docRef!)
           const freshData = freshSnap.exists ? freshSnap.data() || {} : {}
@@ -3826,8 +3852,11 @@ class WhatsAppBaileysManager {
             outgoingEntry,
           ])
 
-          const isManualHumanReply =
-            replyId.startsWith('web_') || replyId.startsWith('baileys_')
+          const keepIndefiniteAdminPause =
+            freshData?.aiPaused === true &&
+            !Number(freshData?.aiPausedUntilMillis || 0) &&
+            freshData?.aiPausedBy === 'whatsapp_admin_bot'
+
           const docPayload: Record<string, any> = {
             whatsappJid: jid,
             sentReplies: nextReplies,
@@ -3836,8 +3865,17 @@ class WhatsAppBaileysManager {
             canReplyDirectly: true,
             lastMessage: cleanText || (cleanMediaUrl ? '📷 Imagen' : ''),
             timestampMillis: Math.max(Number(freshData.timestampMillis || 0), nowOut),
-            ...(resolvedSource === 'ai_agent' ? { aiLastRepliedAtMillis: nowOut } : {}),
-            ...(isManualHumanReply ? buildHumanAiPausePayload(nowOut) : {}),
+            ...(resolvedSource === 'ai_agent'
+              ? { aiLastRepliedAtMillis: nowOut, aiPaused: false, aiPausedUntilMillis: null }
+              : {}),
+            ...(isManualStoreHumanReply && manualPauseMinutes > 0 && !keepIndefiniteAdminPause
+              ? {
+                  aiPaused: true,
+                  aiPausedUntilMillis: nowOut + manualPauseMinutes * 60_000,
+                  aiPausedAtMillis: nowOut,
+                  aiPausedBy: 'human_reply',
+                }
+              : {}),
           }
           if (!freshSnap.exists) {
             const isAutomatedOrderNotice = replyId.startsWith('store_order_')
@@ -4835,18 +4873,9 @@ class WhatsAppBaileysManager {
           colRef.doc(`phone:${pausedKey}`).get(),
           colRef.doc(`phone_${pausedKey}`).get(),
         ])
-        const nowAdminMs = Date.now()
-        for (const snap of [colonSnap, underscoreSnap]) {
-          if (!snap.exists) continue
-          const snapData = snap.data()
-          if (snapData?.aiPaused === true) {
-            if (isConversationAiPaused(snapData, nowAdminMs, DEFAULT_AI_PAUSE_INACTIVITY_MS)) {
-              console.log(`[Baileys Admin Assistant] Agente pausado para ${pausedKey}, no se responde`)
-              return
-            }
-            // Pausa expirada tras 30 min de inactividad (o fin de ventana): reactivar
-            await snap.ref.set(buildAiResumePayload(), { merge: true }).catch(() => {})
-          }
+        if (colonSnap.data()?.aiPaused === true || underscoreSnap.data()?.aiPaused === true) {
+          console.log(`[Baileys Admin Assistant] Agente pausado para ${pausedKey}, no se responde`)
+          return
         }
       }
     } catch {
@@ -5264,54 +5293,6 @@ class WhatsAppBaileysManager {
       console.error('[Baileys Worker] Error listando businesses para auto-conexión:', err)
     }
     return connectedIds
-  }
-
-  public async reactivateInactivePausedChats(): Promise<number> {
-    const db = ensureAdminDb()
-    if (!db) return 0
-
-    const nowMs = Date.now()
-    let reactivatedCount = 0
-
-    for (const businessId of this.sessions.keys()) {
-      try {
-        let inactivityMs = DEFAULT_AI_PAUSE_INACTIVITY_MS
-        if (businessId !== ADMIN_WHATSAPP_SESSION_ID) {
-          try {
-            const aiCfg = await getAiAgentConfig(businessId)
-            if (aiCfg.pauseOnHumanReplyMinutes > 0) {
-              inactivityMs = aiCfg.pauseOnHumanReplyMinutes * 60 * 1000
-            }
-          } catch {
-            // Usar 30 min por defecto
-          }
-        }
-
-        const pausedSnap = await db
-          .collection('businesses')
-          .doc(toSafeFirestoreDocId(businessId))
-          .collection('whatsappPending')
-          .where('aiPaused', '==', true)
-          .get()
-
-        if (pausedSnap.empty) continue
-
-        for (const docSnap of pausedSnap.docs) {
-          const data = docSnap.data() || {}
-          if (isAiPauseExpired(data, nowMs, inactivityMs)) {
-            await docSnap.ref.set(buildAiResumePayload(), { merge: true }).catch(() => {})
-            reactivatedCount += 1
-            console.log(
-              `[Baileys Worker] Bot reactivado por inactividad business=${businessId} doc=${docSnap.id}`
-            )
-          }
-        }
-      } catch (err) {
-        console.warn(`[Baileys Worker] Error revisando pausas inactivas para business=${businessId}:`, err)
-      }
-    }
-
-    return reactivatedCount
   }
 
   public async reconnectIdleSessions(): Promise<void> {

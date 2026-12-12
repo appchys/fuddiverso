@@ -5,7 +5,6 @@ import { checkVariantStockAvailability, evaluateProductStock, getAvailableStockU
 import { normalizeBankName, resolveMatchingBankAccount } from '@/lib/bank-utils'
 import { validateCheckoutOrderReceipt } from '@/lib/ai-receipt-validator'
 import { recordAiAgentLog, type AiAgentLogSource } from '@/lib/ai-agent-logs'
-import { DEFAULT_AI_PAUSE_INACTIVITY_MS, isConversationAiPaused } from '@/lib/ai-pause'
 import { createGoogleContact, getContactsConnection } from '@/lib/google-contacts'
 import type { IngredientStockSummary } from '@/lib/database'
 import type { Product, ProductVariant } from '@/types'
@@ -4368,15 +4367,15 @@ export async function evaluateAndGenerateAutoAiReply(params: {
     console.log(`[AI Agent] Omitido (${channel}) phone=${customerPhone || '-'} motivo=sticker`)
     return null
   }
-  const config = await getAiAgentConfig(businessId)
-  const pauseInactivityMs =
-    config.pauseOnHumanReplyMinutes > 0
-      ? config.pauseOnHumanReplyMinutes * 60 * 1000
-      : DEFAULT_AI_PAUSE_INACTIVITY_MS
-  if (isConversationAiPaused(existingDocData, Date.now(), pauseInactivityMs)) {
-    console.log(`[AI Agent] Omitido (${channel}) phone=${customerPhone || '-'} motivo=aiPaused`)
-    return null
+  if (existingDocData?.aiPaused === true) {
+    const pausedUntil = Number(existingDocData?.aiPausedUntilMillis || 0)
+    if (!pausedUntil || Date.now() < pausedUntil) {
+      console.log(`[AI Agent] Omitido (${channel}) phone=${customerPhone || '-'} motivo=aiPaused`)
+      return null
+    }
   }
+
+  const config = await getAiAgentConfig(businessId)
   if (!config.enabled || config.mode !== 'auto_reply') return null
   if (channel === 'whatsapp' && !config.channels.whatsapp) return null
   if (channel === 'instagram' && !config.channels.instagram) return null
@@ -4419,6 +4418,7 @@ export async function evaluateAndGenerateAutoAiReply(params: {
   // Pausa automática si un humano respondió recientemente en este chat
   if (config.pauseOnHumanReplyMinutes > 0) {
     const pauseWindowMs = config.pauseOnHumanReplyMinutes * 60 * 1000
+    const resumedAtMs = Number(existingDocData?.aiResumedAtMillis || 0)
     const lastHumanReply = [...(Array.isArray(chatHistory) ? chatHistory : [])]
       .reverse()
       .find(
@@ -4429,7 +4429,8 @@ export async function evaluateAndGenerateAutoAiReply(params: {
           !String(m?.id || '').startsWith('ai_') &&
           !String(m?.id || '').startsWith('auto_')
       )
-    if (lastHumanReply?.timestampMillis && nowMs - Number(lastHumanReply.timestampMillis) < pauseWindowMs) {
+    const lastHumanTs = Number(lastHumanReply?.timestampMillis || 0)
+    if (lastHumanReply && lastHumanTs > 0 && lastHumanTs > resumedAtMs && nowMs - lastHumanTs < pauseWindowMs) {
       console.log(
         `[AI Agent] Omitido (${channel}) phone=${customerPhone || '-'} motivo=paused_by_human (id=${lastHumanReply.id}, source=${lastHumanReply.source})`
       )

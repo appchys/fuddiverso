@@ -15,7 +15,6 @@ import { Motorbike } from 'lucide-react'
 import type { WhatsAppPreorderDraft, WhatsAppPreorderDraftItem } from '@/components/LiveCheckoutsPanel'
 import { usePersistedPreorderState, buildBasePreorderState } from '@/hooks/usePersistedPreorderState'
 import { formatWhatsAppMessageText } from '@/lib/whatsapp-format'
-import { buildAiResumePayload, buildHumanAiPausePayload, isConversationAiPaused } from '@/lib/ai-pause'
 import { normalizeBankName, resolveMatchingBankAccount } from '@/lib/bank-utils'
 import { WhatsAppOrderNoticeCard } from '@/components/WhatsAppOrderNoticeCard'
 
@@ -724,21 +723,35 @@ export function WhatsAppChatPreorderView({
   const [aiReplyError, setAiReplyError] = useState<string | null>(null)
   const [togglingAiPause, setTogglingAiPause] = useState<boolean>(false)
   const [aiStoreAutoReplyActive, setAiStoreAutoReplyActive] = useState<boolean>(false)
-  const [aiPausedInChat, setAiPausedInChat] = useState<boolean>(() =>
-    isConversationAiPaused(conversation)
+  const [aiPauseMinutes, setAiPauseMinutes] = useState<number>(30)
+  const [aiPausedFlag, setAiPausedFlag] = useState<boolean>(Boolean(conversation.aiPaused))
+  const [aiPausedUntilMillis, setAiPausedUntilMillis] = useState<number | null>(
+    typeof conversation.aiPausedUntilMillis === 'number' ? conversation.aiPausedUntilMillis : null
   )
+  const [aiPauseClockMs, setAiPauseClockMs] = useState<number>(() => Date.now())
   const [showPauseAiModal, setShowPauseAiModal] = useState<boolean>(false)
   const [isAiGeneratedDraft, setIsAiGeneratedDraft] = useState<boolean>(false)
 
   useEffect(() => {
-    setAiPausedInChat(isConversationAiPaused(conversation))
-  }, [
-    conversation.docId,
-    conversation.aiPaused,
-    conversation.aiPausedAtMillis,
-    conversation.aiPausedUntilMillis,
-    conversation.timestampMillis,
-  ])
+    setAiPausedFlag(Boolean(conversation.aiPaused))
+    setAiPausedUntilMillis(
+      typeof conversation.aiPausedUntilMillis === 'number' ? conversation.aiPausedUntilMillis : null
+    )
+    setAiPauseClockMs(Date.now())
+  }, [conversation.docId, conversation.aiPaused, conversation.aiPausedUntilMillis])
+
+  useEffect(() => {
+    if (!aiPausedFlag || !aiPausedUntilMillis) return
+    const remainingMs = aiPausedUntilMillis - Date.now()
+    if (remainingMs <= 0) {
+      setAiPauseClockMs(Date.now())
+      return
+    }
+    const timer = window.setTimeout(() => {
+      setAiPauseClockMs(Date.now())
+    }, Math.min(remainingMs + 250, 2_147_483_647))
+    return () => window.clearTimeout(timer)
+  }, [aiPausedFlag, aiPausedUntilMillis])
 
   useEffect(() => {
     if (!businessId) {
@@ -761,6 +774,8 @@ export function WhatsAppChatPreorderView({
           ? data.channels?.instagram !== false
           : data.channels?.whatsapp !== false
         setAiStoreAutoReplyActive(Boolean(data.enabled && data.mode === 'auto_reply' && channelEnabled))
+        const rawPause = Number(data.pauseOnHumanReplyMinutes)
+        setAiPauseMinutes(Number.isFinite(rawPause) ? Math.max(0, Math.min(1440, rawPause)) : 30)
       },
       () => {
         setAiStoreAutoReplyActive(false)
@@ -773,8 +788,11 @@ export function WhatsAppChatPreorderView({
           (snap) => {
             if (!snap.exists()) return
             const data = snap.data() || {}
-            const effectiveAiPaused = isConversationAiPaused(data)
-            setAiPausedInChat(effectiveAiPaused)
+            setAiPausedFlag(data.aiPaused === true)
+            setAiPausedUntilMillis(
+              typeof data.aiPausedUntilMillis === 'number' ? data.aiPausedUntilMillis : null
+            )
+            setAiPauseClockMs(Date.now())
 
             const rawFuddiClientId = data.fuddiClientId
             const normalizedFuddiClientId =
@@ -829,10 +847,9 @@ export function WhatsAppChatPreorderView({
                 ...(normalizedFuddiClientId !== undefined ? { fuddiClientId: normalizedFuddiClientId } : {}),
                 ...(typeof data.fuddiClientName === 'string' ? { fuddiClientName: data.fuddiClientName } : {}),
                 ...(typeof data.isRegisteredClient === 'boolean' ? { isRegisteredClient: data.isRegisteredClient } : {}),
-                aiPaused: effectiveAiPaused,
-                aiPausedAtMillis: typeof data.aiPausedAtMillis === 'number' ? data.aiPausedAtMillis : null,
-                aiPausedUntilMillis: typeof data.aiPausedUntilMillis === 'number' ? data.aiPausedUntilMillis : null,
-                aiPausedBy: typeof data.aiPausedBy === 'string' ? data.aiPausedBy : null,
+                aiPaused: data.aiPaused === true,
+                aiPausedUntilMillis:
+                  typeof data.aiPausedUntilMillis === 'number' ? data.aiPausedUntilMillis : null,
               },
             })
           },
@@ -846,6 +863,8 @@ export function WhatsAppChatPreorderView({
     }
   }, [businessId, conversation.channel, conversation.sourcePackage, conversation.docId])
 
+  const aiPausedInChat =
+    aiPausedFlag && (!aiPausedUntilMillis || aiPauseClockMs < aiPausedUntilMillis)
   const isAiActiveInChat = aiStoreAutoReplyActive && !aiPausedInChat
   const lockComposerForAi = isAiActiveInChat && !isAiGeneratedDraft
   const [optimisticReplies, setOptimisticReplies] = useState<
@@ -1682,18 +1701,25 @@ export function WhatsAppChatPreorderView({
 
   const handleConfirmPauseAiFromModal = async () => {
     if (!businessId || !conversation.docId || togglingAiPause) return
+    const nowMs = Date.now()
+    const pausedUntil = aiPauseMinutes > 0 ? nowMs + aiPauseMinutes * 60_000 : null
     setTogglingAiPause(true)
-    setAiPausedInChat(true)
+    setAiPausedFlag(true)
+    setAiPausedUntilMillis(pausedUntil)
+    setAiPauseClockMs(nowMs)
     setShowPauseAiModal(false)
     try {
-      await updateDoc(
-        doc(db, 'businesses', businessId, 'whatsappPending', conversation.docId),
-        buildHumanAiPausePayload()
-      )
+      await updateDoc(doc(db, 'businesses', businessId, 'whatsappPending', conversation.docId), {
+        aiPaused: true,
+        aiPausedUntilMillis: pausedUntil,
+        aiPausedAtMillis: nowMs,
+        aiPausedBy: 'human_reply',
+      })
       setTimeout(() => replyInputRef.current?.focus(), 80)
     } catch (err) {
       console.error('[WhatsAppChatView] Error pausando IA:', err)
-      setAiPausedInChat(false)
+      setAiPausedFlag(false)
+      setAiPausedUntilMillis(null)
     } finally {
       setTogglingAiPause(false)
     }
@@ -1729,15 +1755,30 @@ export function WhatsAppChatPreorderView({
     if (!businessId || !conversation.docId || togglingAiPause) return
     setTogglingAiPause(true)
     const nextPaused = !aiPausedInChat
-    setAiPausedInChat(nextPaused)
+    const nowMs = Date.now()
+    const pausedUntil = nextPaused && aiPauseMinutes > 0 ? nowMs + aiPauseMinutes * 60_000 : null
+    setAiPausedFlag(nextPaused)
+    setAiPausedUntilMillis(pausedUntil)
+    setAiPauseClockMs(nowMs)
     try {
       await updateDoc(
         doc(db, 'businesses', businessId, 'whatsappPending', conversation.docId),
-        nextPaused ? buildHumanAiPausePayload() : buildAiResumePayload()
+        nextPaused
+          ? {
+              aiPaused: true,
+              aiPausedUntilMillis: pausedUntil,
+              aiPausedAtMillis: nowMs,
+              aiPausedBy: 'human_reply',
+            }
+          : {
+              aiPaused: false,
+              aiPausedUntilMillis: null,
+              aiResumedAtMillis: nowMs,
+            }
       )
     } catch (err) {
       console.error('[WhatsAppChatView] Error cambiando pausa de IA:', err)
-      setAiPausedInChat(!nextPaused)
+      setAiPausedFlag(!nextPaused)
     } finally {
       setTogglingAiPause(false)
     }
@@ -1803,10 +1844,11 @@ export function WhatsAppChatPreorderView({
           sendFailed = true
           console.error('[Instagram] Error enviando DM:', data?.error)
         } else if (activateAiAfterSend) {
-          await updateDoc(
-            doc(db, 'businesses', businessId, 'whatsappPending', conversation.docId),
-            buildAiResumePayload()
-          ).catch(() => {})
+          await updateDoc(doc(db, 'businesses', businessId, 'whatsappPending', conversation.docId), {
+            aiPaused: false,
+            aiPausedUntilMillis: null,
+            aiResumedAtMillis: Date.now(),
+          }).catch(() => {})
         }
         return
       }
@@ -1851,13 +1893,16 @@ export function WhatsAppChatPreorderView({
             status: 'pending',
             requestedAtMillis: Date.now(),
           },
-          ...(activateAiAfterSend ? buildAiResumePayload() : buildHumanAiPausePayload(nowSent)),
+          ...(activateAiAfterSend
+            ? { aiPaused: false, aiPausedUntilMillis: null, aiResumedAtMillis: Date.now() }
+            : {}),
         })
       } else if (activateAiAfterSend) {
-        await updateDoc(
-          doc(db, 'businesses', businessId, 'whatsappPending', conversation.docId),
-          buildAiResumePayload()
-        ).catch(() => {})
+        await updateDoc(doc(db, 'businesses', businessId, 'whatsappPending', conversation.docId), {
+          aiPaused: false,
+          aiPausedUntilMillis: null,
+          aiResumedAtMillis: Date.now(),
+        }).catch(() => {})
       }
     } catch (err) {
       sendFailed = true
@@ -6407,7 +6452,13 @@ export function WhatsAppChatPreorderView({
                   ¿Pausar a Iris?
                 </h3>
                 <p className="text-xs font-medium text-gray-500 leading-relaxed mt-1">
-                  Iris está respondiendo automáticamente en este chat. Si la pausas, podrás escribir manualmente y se reactivará sola tras 30 minutos sin actividad.
+                  {aiPauseMinutes > 0
+                    ? `Iris está respondiendo automáticamente en este chat. Si la pausas, podrás escribir manualmente y volverá a activarse automáticamente en ${
+                        aiPauseMinutes >= 60 && aiPauseMinutes % 60 === 0
+                          ? `${aiPauseMinutes / 60} ${aiPauseMinutes === 60 ? 'hora' : 'horas'}`
+                          : `${aiPauseMinutes} minutos`
+                      }.`
+                    : 'Iris está respondiendo automáticamente en este chat. Si la pausas, podrás escribir manualmente.'}
                 </p>
               </div>
             </div>

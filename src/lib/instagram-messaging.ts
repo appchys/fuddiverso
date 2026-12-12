@@ -540,6 +540,8 @@ export async function processIncomingInstagramWebhook(body: any): Promise<{ proc
             await docRef
               .set(
                 {
+                  aiPaused: false,
+                  aiPausedUntilMillis: null,
                   aiLastRepliedAtMillis: Date.now(),
                   aiLastProvider: aiResult.provider || null,
                   ...(aiResult.preorderState !== undefined

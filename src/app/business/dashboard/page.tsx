@@ -6,7 +6,6 @@ import dynamic from 'next/dynamic'
 import { Business, Order, Delivery, Product, BusinessAdministrator } from '@/types'
 import { useBusinessAuth } from '@/contexts/BusinessAuthContext'
 import { db } from '@/lib/firebase'
-import { isConversationAiPaused } from '@/lib/ai-pause'
 import { addDoc, collection, query, where, orderBy, limit, onSnapshot, doc, setDoc, updateDoc, deleteDoc, getDocs, runTransaction, serverTimestamp, Timestamp } from 'firebase/firestore'
 import {
     getBusiness,
@@ -2082,10 +2081,8 @@ export default function TodayOrdersPage() {
                     labels: Array.isArray(data.labels)
                         ? data.labels.filter((l: any) => typeof l === 'string' && l.trim()).map((l: string) => l.trim())
                         : [],
-                    aiPaused: isConversationAiPaused(data),
-                    aiPausedAtMillis: typeof data.aiPausedAtMillis === 'number' ? data.aiPausedAtMillis : null,
-                    aiPausedUntilMillis: typeof data.aiPausedUntilMillis === 'number' ? data.aiPausedUntilMillis : null,
-                    aiPausedBy: typeof data.aiPausedBy === 'string' ? data.aiPausedBy : null
+                    aiPaused: Boolean(data.aiPaused),
+                    aiPausedUntilMillis: typeof data.aiPausedUntilMillis === 'number' ? data.aiPausedUntilMillis : null
                 }
             })
 

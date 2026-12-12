@@ -17,7 +17,6 @@ import { WhatsAppAutoRepliesModal } from '@/components/WhatsAppAutoRepliesModal'
 import { AiAgentConfigModal } from '@/components/AiAgentConfigModal';
 import { InstagramConnectModal } from '@/components/InstagramConnectModal';
 import { formatWhatsAppMessageText } from '@/lib/whatsapp-format';
-import { buildAiResumePayload, buildHumanAiPausePayload, isConversationAiPaused } from '@/lib/ai-pause';
 
 export interface WhatsAppPreorderDraftItem {
     productId: string;
@@ -172,6 +171,7 @@ export function LiveCheckoutsPanel({
     const [showAutoRepliesModal, setShowAutoRepliesModal] = useState(false);
     const [showAiAgentModal, setShowAiAgentModal] = useState(false);
     const [aiAgentEnabled, setAiAgentEnabled] = useState(false);
+    const [aiPauseMinutes, setAiPauseMinutes] = useState<number>(30);
     const [showInstagramModal, setShowInstagramModal] = useState(false);
     const [instagramConnected, setInstagramConnected] = useState(false);
     const [showSettingsMenu, setShowSettingsMenu] = useState(false);
@@ -195,6 +195,8 @@ export function LiveCheckoutsPanel({
             (snap) => {
                 const data = snap.exists() ? snap.data() : null;
                 setAiAgentEnabled(Boolean(data?.enabled));
+                const rawPause = Number(data?.pauseOnHumanReplyMinutes);
+                setAiPauseMinutes(Number.isFinite(rawPause) ? Math.max(0, Math.min(1440, rawPause)) : 30);
             },
             () => {}
         );
@@ -612,6 +614,8 @@ export function LiveCheckoutsPanel({
                 onClose={onCloseWhatsAppConversation}
                 onExclude={onExcludeWhatsAppConversation}
                 aiAgentEnabled={aiAgentEnabled}
+                aiPauseMinutes={aiPauseMinutes}
+                nowMillis={nowMillis}
                 onClientRegistered={(profile) => {
                     const convKey = entry.conversation.docId || entry.conversation.id;
                     if (!convKey) return;
@@ -1324,6 +1328,8 @@ function WhatsAppConversationCard({
     onClose,
     onExclude,
     aiAgentEnabled = false,
+    aiPauseMinutes = 30,
+    nowMillis = Date.now(),
     onClientRegistered,
     renderOrderCard,
 }: {
@@ -1348,6 +1354,8 @@ function WhatsAppConversationCard({
     onClose?: (docId: string) => void;
     onExclude?: (conv: PendingWhatsAppConversation) => void;
     aiAgentEnabled?: boolean;
+    aiPauseMinutes?: number;
+    nowMillis?: number;
     onClientRegistered?: (profile: ResolvedWhatsAppClientProfile) => void;
     renderOrderCard?: (order: any) => React.ReactNode;
 }) {
@@ -1355,7 +1363,10 @@ function WhatsAppConversationCard({
     const [localLabels, setLocalLabels] = useState<string[]>(
         Array.isArray(conversation.labels) ? conversation.labels : []
     );
-    const [localAiPaused, setLocalAiPaused] = useState<boolean>(() => isConversationAiPaused(conversation));
+    const [localAiPausedFlag, setLocalAiPausedFlag] = useState<boolean>(Boolean(conversation.aiPaused));
+    const [localAiPausedUntil, setLocalAiPausedUntil] = useState<number | null>(
+        typeof conversation.aiPausedUntilMillis === 'number' ? conversation.aiPausedUntilMillis : null
+    );
     const [togglingAiPause, setTogglingAiPause] = useState(false);
 
     useEffect(() => {
@@ -1363,23 +1374,43 @@ function WhatsAppConversationCard({
     }, [conversation.labels]);
 
     useEffect(() => {
-        setLocalAiPaused(isConversationAiPaused(conversation));
-    }, [conversation.aiPaused, conversation.aiPausedAtMillis, conversation.aiPausedUntilMillis, conversation.timestampMillis]);
+        setLocalAiPausedFlag(Boolean(conversation.aiPaused));
+        setLocalAiPausedUntil(
+            typeof conversation.aiPausedUntilMillis === 'number' ? conversation.aiPausedUntilMillis : null
+        );
+    }, [conversation.aiPaused, conversation.aiPausedUntilMillis]);
+
+    const localAiPaused =
+        localAiPausedFlag && (!localAiPausedUntil || nowMillis < localAiPausedUntil);
 
     const handleToggleCardAiPause = async (e: React.MouseEvent) => {
         e.stopPropagation();
         if (!businessId || !conversation.docId || togglingAiPause) return;
         const nextPaused = !localAiPaused;
-        setLocalAiPaused(nextPaused);
+        const nowMs = Date.now();
+        const pausedUntil = nextPaused && aiPauseMinutes > 0 ? nowMs + aiPauseMinutes * 60_000 : null;
+        setLocalAiPausedFlag(nextPaused);
+        setLocalAiPausedUntil(pausedUntil);
         setTogglingAiPause(true);
         try {
             await updateDoc(
                 doc(db, 'businesses', businessId, 'whatsappPending', conversation.docId),
-                nextPaused ? buildHumanAiPausePayload() : buildAiResumePayload()
+                nextPaused
+                    ? {
+                          aiPaused: true,
+                          aiPausedUntilMillis: pausedUntil,
+                          aiPausedAtMillis: nowMs,
+                          aiPausedBy: 'human_reply',
+                      }
+                    : {
+                          aiPaused: false,
+                          aiPausedUntilMillis: null,
+                          aiResumedAtMillis: nowMs,
+                      }
             );
         } catch (err) {
             console.error('[LiveCheckoutsPanel] Error alternando pausa de IA:', err);
-            setLocalAiPaused(!nextPaused);
+            setLocalAiPausedFlag(!nextPaused);
         } finally {
             setTogglingAiPause(false);
         }
