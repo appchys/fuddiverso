@@ -5,6 +5,7 @@ import { checkVariantStockAvailability, evaluateProductStock, getAvailableStockU
 import { normalizeBankName, resolveMatchingBankAccount } from '@/lib/bank-utils'
 import { validateCheckoutOrderReceipt } from '@/lib/ai-receipt-validator'
 import { recordAiAgentLog, type AiAgentLogSource } from '@/lib/ai-agent-logs'
+import { DEFAULT_AI_PAUSE_INACTIVITY_MS, isConversationAiPaused } from '@/lib/ai-pause'
 import { createGoogleContact, getContactsConnection } from '@/lib/google-contacts'
 import type { IngredientStockSummary } from '@/lib/database'
 import type { Product, ProductVariant } from '@/types'
@@ -4367,15 +4368,15 @@ export async function evaluateAndGenerateAutoAiReply(params: {
     console.log(`[AI Agent] Omitido (${channel}) phone=${customerPhone || '-'} motivo=sticker`)
     return null
   }
-  if (existingDocData?.aiPaused === true) {
-    const pausedUntil = Number(existingDocData?.aiPausedUntilMillis || 0)
-    if (!pausedUntil || Date.now() < pausedUntil) {
-      console.log(`[AI Agent] Omitido (${channel}) phone=${customerPhone || '-'} motivo=aiPaused`)
-      return null
-    }
-  }
-
   const config = await getAiAgentConfig(businessId)
+  const pauseInactivityMs =
+    config.pauseOnHumanReplyMinutes > 0
+      ? config.pauseOnHumanReplyMinutes * 60 * 1000
+      : DEFAULT_AI_PAUSE_INACTIVITY_MS
+  if (isConversationAiPaused(existingDocData, Date.now(), pauseInactivityMs)) {
+    console.log(`[AI Agent] Omitido (${channel}) phone=${customerPhone || '-'} motivo=aiPaused`)
+    return null
+  }
   if (!config.enabled || config.mode !== 'auto_reply') return null
   if (channel === 'whatsapp' && !config.channels.whatsapp) return null
   if (channel === 'instagram' && !config.channels.instagram) return null

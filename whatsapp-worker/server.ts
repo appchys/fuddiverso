@@ -263,6 +263,7 @@ const watchdog = setInterval(() => {
     return
   }
   void manager.reconnectIdleSessions()
+  void manager.reactivateInactivePausedChats()
 }, 60_000)
 
 function shutdown(signal: string) {

@@ -15,6 +15,7 @@ import { Motorbike } from 'lucide-react'
 import type { WhatsAppPreorderDraft, WhatsAppPreorderDraftItem } from '@/components/LiveCheckoutsPanel'
 import { usePersistedPreorderState, buildBasePreorderState } from '@/hooks/usePersistedPreorderState'
 import { formatWhatsAppMessageText } from '@/lib/whatsapp-format'
+import { buildAiResumePayload, buildHumanAiPausePayload, isConversationAiPaused } from '@/lib/ai-pause'
 import { normalizeBankName, resolveMatchingBankAccount } from '@/lib/bank-utils'
 import { WhatsAppOrderNoticeCard } from '@/components/WhatsAppOrderNoticeCard'
 
@@ -723,13 +724,21 @@ export function WhatsAppChatPreorderView({
   const [aiReplyError, setAiReplyError] = useState<string | null>(null)
   const [togglingAiPause, setTogglingAiPause] = useState<boolean>(false)
   const [aiStoreAutoReplyActive, setAiStoreAutoReplyActive] = useState<boolean>(false)
-  const [aiPausedInChat, setAiPausedInChat] = useState<boolean>(Boolean(conversation.aiPaused))
+  const [aiPausedInChat, setAiPausedInChat] = useState<boolean>(() =>
+    isConversationAiPaused(conversation)
+  )
   const [showPauseAiModal, setShowPauseAiModal] = useState<boolean>(false)
   const [isAiGeneratedDraft, setIsAiGeneratedDraft] = useState<boolean>(false)
 
   useEffect(() => {
-    setAiPausedInChat(Boolean(conversation.aiPaused))
-  }, [conversation.docId, conversation.aiPaused])
+    setAiPausedInChat(isConversationAiPaused(conversation))
+  }, [
+    conversation.docId,
+    conversation.aiPaused,
+    conversation.aiPausedAtMillis,
+    conversation.aiPausedUntilMillis,
+    conversation.timestampMillis,
+  ])
 
   useEffect(() => {
     if (!businessId) {
@@ -764,7 +773,8 @@ export function WhatsAppChatPreorderView({
           (snap) => {
             if (!snap.exists()) return
             const data = snap.data() || {}
-            setAiPausedInChat(data.aiPaused === true)
+            const effectiveAiPaused = isConversationAiPaused(data)
+            setAiPausedInChat(effectiveAiPaused)
 
             const rawFuddiClientId = data.fuddiClientId
             const normalizedFuddiClientId =
@@ -819,7 +829,10 @@ export function WhatsAppChatPreorderView({
                 ...(normalizedFuddiClientId !== undefined ? { fuddiClientId: normalizedFuddiClientId } : {}),
                 ...(typeof data.fuddiClientName === 'string' ? { fuddiClientName: data.fuddiClientName } : {}),
                 ...(typeof data.isRegisteredClient === 'boolean' ? { isRegisteredClient: data.isRegisteredClient } : {}),
-                aiPaused: data.aiPaused === true,
+                aiPaused: effectiveAiPaused,
+                aiPausedAtMillis: typeof data.aiPausedAtMillis === 'number' ? data.aiPausedAtMillis : null,
+                aiPausedUntilMillis: typeof data.aiPausedUntilMillis === 'number' ? data.aiPausedUntilMillis : null,
+                aiPausedBy: typeof data.aiPausedBy === 'string' ? data.aiPausedBy : null,
               },
             })
           },
@@ -1673,9 +1686,10 @@ export function WhatsAppChatPreorderView({
     setAiPausedInChat(true)
     setShowPauseAiModal(false)
     try {
-      await updateDoc(doc(db, 'businesses', businessId, 'whatsappPending', conversation.docId), {
-        aiPaused: true,
-      })
+      await updateDoc(
+        doc(db, 'businesses', businessId, 'whatsappPending', conversation.docId),
+        buildHumanAiPausePayload()
+      )
       setTimeout(() => replyInputRef.current?.focus(), 80)
     } catch (err) {
       console.error('[WhatsAppChatView] Error pausando IA:', err)
@@ -1717,9 +1731,10 @@ export function WhatsAppChatPreorderView({
     const nextPaused = !aiPausedInChat
     setAiPausedInChat(nextPaused)
     try {
-      await updateDoc(doc(db, 'businesses', businessId, 'whatsappPending', conversation.docId), {
-        aiPaused: nextPaused,
-      })
+      await updateDoc(
+        doc(db, 'businesses', businessId, 'whatsappPending', conversation.docId),
+        nextPaused ? buildHumanAiPausePayload() : buildAiResumePayload()
+      )
     } catch (err) {
       console.error('[WhatsAppChatView] Error cambiando pausa de IA:', err)
       setAiPausedInChat(!nextPaused)
@@ -1788,9 +1803,10 @@ export function WhatsAppChatPreorderView({
           sendFailed = true
           console.error('[Instagram] Error enviando DM:', data?.error)
         } else if (activateAiAfterSend) {
-          await updateDoc(doc(db, 'businesses', businessId, 'whatsappPending', conversation.docId), {
-            aiPaused: false,
-          }).catch(() => {})
+          await updateDoc(
+            doc(db, 'businesses', businessId, 'whatsappPending', conversation.docId),
+            buildAiResumePayload()
+          ).catch(() => {})
         }
         return
       }
@@ -1835,12 +1851,13 @@ export function WhatsAppChatPreorderView({
             status: 'pending',
             requestedAtMillis: Date.now(),
           },
-          ...(activateAiAfterSend ? { aiPaused: false } : {}),
+          ...(activateAiAfterSend ? buildAiResumePayload() : buildHumanAiPausePayload(nowSent)),
         })
       } else if (activateAiAfterSend) {
-        await updateDoc(doc(db, 'businesses', businessId, 'whatsappPending', conversation.docId), {
-          aiPaused: false,
-        }).catch(() => {})
+        await updateDoc(
+          doc(db, 'businesses', businessId, 'whatsappPending', conversation.docId),
+          buildAiResumePayload()
+        ).catch(() => {})
       }
     } catch (err) {
       sendFailed = true
@@ -6390,7 +6407,7 @@ export function WhatsAppChatPreorderView({
                   ¿Pausar a Iris?
                 </h3>
                 <p className="text-xs font-medium text-gray-500 leading-relaxed mt-1">
-                  Iris está respondiendo automáticamente en este chat. Si la pausas, podrás escribir manualmente.
+                  Iris está respondiendo automáticamente en este chat. Si la pausas, podrás escribir manualmente y se reactivará sola tras 30 minutos sin actividad.
                 </p>
               </div>
             </div>

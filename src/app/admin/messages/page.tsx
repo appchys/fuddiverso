@@ -17,6 +17,7 @@ import {
 } from 'firebase/firestore'
 import { auth, db, googleProvider } from '@/lib/firebase'
 import { getAllBusinesses, normalizeWhatsAppConversationPhone } from '@/lib/database'
+import { isConversationAiPaused } from '@/lib/ai-pause'
 import { WhatsAppBaileysModal, type BaileysStatus } from '@/components/WhatsAppBaileysModal'
 import { AdminAiAgentPanel } from '@/components/AdminAiAgentPanel'
 import {
@@ -116,7 +117,10 @@ function mapConversation(id: string, data: Record<string, any>): PendingWhatsApp
     labels: Array.isArray(data.labels)
       ? data.labels.filter((l: any) => typeof l === 'string' && l.trim()).map((l: string) => l.trim())
       : [],
-    aiPaused: Boolean(data.aiPaused),
+    aiPaused: isConversationAiPaused(data),
+    aiPausedAtMillis: typeof data.aiPausedAtMillis === 'number' ? data.aiPausedAtMillis : null,
+    aiPausedUntilMillis: typeof data.aiPausedUntilMillis === 'number' ? data.aiPausedUntilMillis : null,
+    aiPausedBy: typeof data.aiPausedBy === 'string' ? data.aiPausedBy : null,
   } as PendingWhatsAppConversation
 }
 

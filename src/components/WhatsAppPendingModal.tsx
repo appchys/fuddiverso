@@ -69,6 +69,9 @@ export interface PendingWhatsAppConversation {
   }>
   canReplyDirectly?: boolean
   aiPaused?: boolean
+  aiPausedAtMillis?: number | null
+  aiPausedUntilMillis?: number | null
+  aiPausedBy?: string | null
   aiLastRepliedAtMillis?: number
   receiptAttachment?: {
     imageUrl: string

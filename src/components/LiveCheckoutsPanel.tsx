@@ -17,6 +17,7 @@ import { WhatsAppAutoRepliesModal } from '@/components/WhatsAppAutoRepliesModal'
 import { AiAgentConfigModal } from '@/components/AiAgentConfigModal';
 import { InstagramConnectModal } from '@/components/InstagramConnectModal';
 import { formatWhatsAppMessageText } from '@/lib/whatsapp-format';
+import { buildAiResumePayload, buildHumanAiPausePayload, isConversationAiPaused } from '@/lib/ai-pause';
 
 export interface WhatsAppPreorderDraftItem {
     productId: string;
@@ -1354,7 +1355,7 @@ function WhatsAppConversationCard({
     const [localLabels, setLocalLabels] = useState<string[]>(
         Array.isArray(conversation.labels) ? conversation.labels : []
     );
-    const [localAiPaused, setLocalAiPaused] = useState<boolean>(Boolean(conversation.aiPaused));
+    const [localAiPaused, setLocalAiPaused] = useState<boolean>(() => isConversationAiPaused(conversation));
     const [togglingAiPause, setTogglingAiPause] = useState(false);
 
     useEffect(() => {
@@ -1362,8 +1363,8 @@ function WhatsAppConversationCard({
     }, [conversation.labels]);
 
     useEffect(() => {
-        setLocalAiPaused(Boolean(conversation.aiPaused));
-    }, [conversation.aiPaused]);
+        setLocalAiPaused(isConversationAiPaused(conversation));
+    }, [conversation.aiPaused, conversation.aiPausedAtMillis, conversation.aiPausedUntilMillis, conversation.timestampMillis]);
 
     const handleToggleCardAiPause = async (e: React.MouseEvent) => {
         e.stopPropagation();
@@ -1374,7 +1375,7 @@ function WhatsAppConversationCard({
         try {
             await updateDoc(
                 doc(db, 'businesses', businessId, 'whatsappPending', conversation.docId),
-                { aiPaused: nextPaused }
+                nextPaused ? buildHumanAiPausePayload() : buildAiResumePayload()
             );
         } catch (err) {
             console.error('[LiveCheckoutsPanel] Error alternando pausa de IA:', err);
