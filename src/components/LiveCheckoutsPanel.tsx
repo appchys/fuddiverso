@@ -16,6 +16,7 @@ import { WhatsAppAutoRepliesModal } from '@/components/WhatsAppAutoRepliesModal'
 import { AiAgentConfigModal } from '@/components/AiAgentConfigModal';
 import { InstagramConnectModal } from '@/components/InstagramConnectModal';
 import { formatWhatsAppMessageText } from '@/lib/whatsapp-format';
+import { evaluateChatAiPause } from '@/lib/ai-pause-utils';
 
 export interface WhatsAppPreorderDraftItem {
     productId: string;
@@ -170,6 +171,7 @@ export function LiveCheckoutsPanel({
     const [showAiAgentModal, setShowAiAgentModal] = useState(false);
     const [aiAgentEnabled, setAiAgentEnabled] = useState(false);
     const [aiPauseMinutes, setAiPauseMinutes] = useState<number>(30);
+    const [aiIgnoredLabels, setAiIgnoredLabels] = useState<string[]>([]);
     const [showInstagramModal, setShowInstagramModal] = useState(false);
     const [instagramConnected, setInstagramConnected] = useState(false);
     const [showSettingsMenu, setShowSettingsMenu] = useState(false);
@@ -195,6 +197,11 @@ export function LiveCheckoutsPanel({
                 setAiAgentEnabled(Boolean(data?.enabled));
                 const rawPause = Number(data?.pauseOnHumanReplyMinutes);
                 setAiPauseMinutes(Number.isFinite(rawPause) ? Math.max(0, Math.min(1440, rawPause)) : 30);
+                setAiIgnoredLabels(
+                    Array.isArray(data?.ignoredLabels)
+                        ? data.ignoredLabels.map((l: unknown) => String(l || '').trim()).filter(Boolean)
+                        : []
+                );
             },
             () => {}
         );
@@ -356,16 +363,38 @@ export function LiveCheckoutsPanel({
         });
     }, [rawCheckouts, orders, dismissedCheckoutIds, startOfTodayMillis]);
 
-    // Vista principal: solo conversaciones de hoy (no archivadas). Los demás días pasan a Historial.
-    const activeWhatsAppConversations = useMemo(
-        () =>
-            whatsappConversations.filter(c => {
-                if ((c.status || 'pending') === 'closed') return false;
-                const effectiveTs = getConversationActivityMillis(c);
-                return effectiveTs >= startOfTodayMillis;
-            }),
-        [whatsappConversations, startOfTodayMillis]
-    );
+    // Vista principal: conversaciones de hoy (no archivadas) + siempre visible el chat con el agente Fuddi (0995661584).
+    const activeWhatsAppConversations = useMemo(() => {
+        const filtered = whatsappConversations.filter(c => {
+            if (isFuddiAgentConversation(c)) return true;
+            if ((c.status || 'pending') === 'closed') return false;
+            const effectiveTs = getConversationActivityMillis(c);
+            return effectiveTs >= startOfTodayMillis;
+        });
+
+        const hasFuddiAgent = filtered.some(isFuddiAgentConversation);
+        if (!hasFuddiAgent && !whatsappLoading && businessId) {
+            filtered.push({
+                docId: FUDDI_AGENT_E164_PHONE,
+                id: FUDDI_AGENT_E164_PHONE,
+                channel: 'whatsapp',
+                phone: FUDDI_AGENT_DISPLAY_PHONE,
+                rawPhone: FUDDI_AGENT_E164_PHONE,
+                displayName: 'Fuddi',
+                effectiveName: 'Fuddi',
+                lastMessage: 'Escribe aquí para gestionar tu tienda con Fuddi',
+                recentMessages: [],
+                sentReplies: [],
+                chatHistory: [],
+                canReplyDirectly: true,
+                timestampMillis: 0,
+                unreadCount: 0,
+                status: 'pending',
+            });
+        }
+
+        return filtered;
+    }, [whatsappConversations, startOfTodayMillis, whatsappLoading, businessId]);
 
     const [resolvedClientsByConvKey, setResolvedClientsByConvKey] = useState<Record<string, ResolvedWhatsAppClientProfile>>({});
     const resolvingConvKeysRef = useRef<Set<string>>(new Set());
@@ -377,6 +406,7 @@ export function LiveCheckoutsPanel({
         let cancelled = false;
 
         activeWhatsAppConversations.forEach((conv) => {
+            if (isFuddiAgentConversation(conv) && !conv.timestampMillis) return;
             const convKey = conv.docId || conv.id;
             if (!convKey) return;
             if (resolvedClientsByConvKey[convKey] || resolvingConvKeysRef.current.has(convKey)) return;
@@ -580,6 +610,7 @@ export function LiveCheckoutsPanel({
                 onClose={onCloseWhatsAppConversation}
                 aiAgentEnabled={aiAgentEnabled}
                 aiPauseMinutes={aiPauseMinutes}
+                aiIgnoredLabels={aiIgnoredLabels}
                 nowMillis={nowMillis}
                 onClientRegistered={(profile) => {
                     const convKey = entry.conversation.docId || entry.conversation.id;
@@ -1055,10 +1086,25 @@ function getSessionUpdatedDate(session: CheckoutSession): Date {
     return Number.isNaN(parsed.getTime()) ? new Date() : parsed;
 }
 
+const FUDDI_AGENT_PHONE_KEY = '995661584';
+const FUDDI_AGENT_DISPLAY_PHONE = '0995661584';
+const FUDDI_AGENT_E164_PHONE = '593995661584';
+
 function normalizePhoneKey(phone?: string): string {
     const digits = (phone || '').replace(/\D/g, '');
     if (!digits) return '';
     return digits.length >= 9 ? digits.slice(-9) : digits;
+}
+
+function isFuddiAgentConversation(c: PendingWhatsAppConversation): boolean {
+    if (c.channel === 'instagram') return false;
+    const keys = [
+        normalizePhoneKey(c.rawPhone),
+        normalizePhoneKey(c.phone),
+        normalizePhoneKey(c.docId),
+        normalizePhoneKey(c.id),
+    ];
+    return keys.includes(FUDDI_AGENT_PHONE_KEY);
 }
 
 function getConversationActivityMillis(c: PendingWhatsAppConversation): number {
@@ -1358,6 +1404,7 @@ function WhatsAppConversationCard({
     onClose,
     aiAgentEnabled = false,
     aiPauseMinutes = 30,
+    aiIgnoredLabels = [],
     nowMillis = Date.now(),
     onClientRegistered,
     renderOrderCard,
@@ -1383,6 +1430,7 @@ function WhatsAppConversationCard({
     onClose?: (docId: string) => void;
     aiAgentEnabled?: boolean;
     aiPauseMinutes?: number;
+    aiIgnoredLabels?: string[];
     nowMillis?: number;
     onClientRegistered?: (profile: ResolvedWhatsAppClientProfile) => void;
     renderOrderCard?: (order: any) => React.ReactNode;
@@ -1408,12 +1456,18 @@ function WhatsAppConversationCard({
         );
     }, [conversation.aiPaused, conversation.aiPausedUntilMillis]);
 
-    const localAiPaused =
-        localAiPausedFlag && (!localAiPausedUntil || nowMillis < localAiPausedUntil);
+    const aiPauseState = evaluateChatAiPause({
+        labels: localLabels,
+        ignoredLabels: aiIgnoredLabels,
+        aiPaused: localAiPausedFlag,
+        aiPausedUntilMillis: localAiPausedUntil,
+        nowMillis,
+    });
+    const localAiPaused = aiPauseState.isPaused;
 
     const handleToggleCardAiPause = async (e: React.MouseEvent) => {
         e.stopPropagation();
-        if (!businessId || !conversation.docId || togglingAiPause) return;
+        if (!businessId || !conversation.docId || togglingAiPause || aiPauseState.pausedByLabel) return;
         const nextPaused = !localAiPaused;
         const nowMs = Date.now();
         const pausedUntil = nextPaused && aiPauseMinutes > 0 ? nowMs + aiPauseMinutes * 60_000 : null;
@@ -1805,12 +1859,14 @@ function WhatsAppConversationCard({
         <button
             type="button"
             style={{ minHeight: 0, minWidth: 0 }}
-            disabled={togglingAiPause}
+            disabled={togglingAiPause || aiPauseState.pausedByLabel}
             onClick={(e) => void handleToggleCardAiPause(e)}
             title={
-                !localAiPaused
-                    ? 'Iris activa en este chat · Clic para pausar'
-                    : 'Iris pausada en este chat · Clic para reactivar'
+                aiPauseState.pausedByLabel
+                    ? `Iris pausada porque este chat está etiquetado como "${aiPauseState.matchedPauseLabel}"`
+                    : !localAiPaused
+                        ? 'Iris activa en este chat · Clic para pausar'
+                        : 'Iris pausada en este chat · Clic para reactivar'
             }
             aria-label={!localAiPaused ? 'Agente de IA activo' : 'Agente de IA pausado'}
             className={`relative w-6 h-6 min-h-0 min-w-0 p-0 shrink-0 rounded-full border inline-flex items-center justify-center transition-colors cursor-pointer disabled:opacity-50 ${

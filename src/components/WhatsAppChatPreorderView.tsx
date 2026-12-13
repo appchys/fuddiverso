@@ -16,6 +16,7 @@ import { Motorbike } from 'lucide-react'
 import type { WhatsAppPreorderDraft, WhatsAppPreorderDraftItem } from '@/components/LiveCheckoutsPanel'
 import { usePersistedPreorderState, buildBasePreorderState } from '@/hooks/usePersistedPreorderState'
 import { formatWhatsAppMessageText } from '@/lib/whatsapp-format'
+import { evaluateChatAiPause } from '@/lib/ai-pause-utils'
 import { normalizeBankName, resolveMatchingBankAccount } from '@/lib/bank-utils'
 import { WhatsAppOrderNoticeCard } from '@/components/WhatsAppOrderNoticeCard'
 
@@ -508,6 +509,56 @@ function findMatchingSavedLocation(
   return best
 }
 
+interface ParsedFuddiOrderReceipt {
+  totalLabel?: string
+  paymentMethod?: string
+  orderUrl?: string
+}
+
+function parseFuddiOrderReceiptMessage(rawText?: string | null): ParsedFuddiOrderReceipt | null {
+  const text = String(rawText || '').trim()
+  if (!text || text.length < 40) return null
+
+  const normalized = text
+    .replace(/\*/g, '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+
+  const hasGreeting = /hola\b[^\n]*he realizado un pedido/i.test(normalized)
+  const hasNames = /\bnombres?\s*:/i.test(normalized)
+  const hasDeliverySection = /detalles?\s+de\s+la\s+entrega/i.test(normalized)
+  const hasOrderSection = /detalles?\s+del\s+pedido/i.test(normalized)
+  const hasPaymentMethod = /forma\s+de\s+pago\s*:/i.test(normalized)
+  const hasTotal = /\btotal\b\s*:?\s*\$\s*\d+(?:[.,]\d{1,2})?/i.test(normalized)
+  const hasOrderLink = /https?:\/\/[^\s]*\/o\/[a-z0-9_-]+/i.test(text)
+
+  const structuralCount =
+    Number(hasNames) +
+    Number(hasDeliverySection) +
+    Number(hasOrderSection) +
+    Number(hasPaymentMethod) +
+    Number(hasTotal)
+
+  const isOrderReceipt =
+    (hasGreeting && structuralCount >= 2) ||
+    (hasOrderLink && structuralCount >= 2) ||
+    structuralCount >= 4
+
+  if (!isOrderReceipt) return null
+
+  const plainText = text.replace(/\*/g, '')
+  const totalMatch = plainText.match(/\btotal\b\s*:?\s*(\$\s*\d+(?:[.,]\d{1,2})?)/i)
+  const paymentMatch = plainText.match(/forma\s+de\s+pago\s*:\s*([^\n]+)/i)
+  const urlMatch = text.match(/https?:\/\/[^\s]*\/o\/[^\s]+/i)
+
+  return {
+    totalLabel: totalMatch ? totalMatch[1].replace(/\s+/g, '') : undefined,
+    paymentMethod: paymentMatch ? paymentMatch[1].trim() : undefined,
+    orderUrl: urlMatch ? urlMatch[0].trim() : undefined,
+  }
+}
+
 function extractLocationPreviewFromMessage(rawText?: string | null): {
   lat: string
   lng: string
@@ -922,6 +973,7 @@ export function WhatsAppChatPreorderView({
   const [productSearch, setProductSearch] = useState('')
   const [showProductSearch, setShowProductSearch] = useState(false)
   const [expandedProductIds, setExpandedProductIds] = useState<Record<string, boolean>>({})
+  const [expandedOrderReceiptKeys, setExpandedOrderReceiptKeys] = useState<Record<string, boolean>>({})
   const [timingType, setTimingType] = useState<'' | 'immediate' | 'scheduled'>('')
   const [scheduledDate, setScheduledDate] = useState<string>(getTodayDateString)
   const [scheduledTime, setScheduledTime] = useState<string>('')
@@ -1054,6 +1106,11 @@ export function WhatsAppChatPreorderView({
         setAiStoreAutoReplyActive(Boolean(data.enabled && data.mode === 'auto_reply' && channelEnabled))
         const rawPause = Number(data.pauseOnHumanReplyMinutes)
         setAiPauseMinutes(Number.isFinite(rawPause) ? Math.max(0, Math.min(1440, rawPause)) : 30)
+        setAiIgnoredLabels(
+          Array.isArray(data.ignoredLabels)
+            ? data.ignoredLabels.map((l: unknown) => String(l || '').trim()).filter(Boolean)
+            : []
+        )
       },
       () => {
         setAiStoreAutoReplyActive(false)
@@ -1141,10 +1198,6 @@ export function WhatsAppChatPreorderView({
     }
   }, [businessId, conversation.channel, conversation.sourcePackage, conversation.docId])
 
-  const aiPausedInChat =
-    aiPausedFlag && (!aiPausedUntilMillis || aiPauseClockMs < aiPausedUntilMillis)
-  const isAiActiveInChat = aiStoreAutoReplyActive && !aiPausedInChat
-  const lockComposerForAi = isAiActiveInChat && !isAiGeneratedDraft
   const [optimisticReplies, setOptimisticReplies] = useState<
     Array<{
       id: string
@@ -1209,9 +1262,20 @@ export function WhatsAppChatPreorderView({
   const [showHeaderMenu, setShowHeaderMenu] = useState<boolean>(false)
   const [showHeaderLabelPicker, setShowHeaderLabelPicker] = useState<boolean>(false)
   const [customHeaderLabelInput, setCustomHeaderLabelInput] = useState<string>('')
+  const [aiIgnoredLabels, setAiIgnoredLabels] = useState<string[]>([])
   const [localLabels, setLocalLabels] = useState<string[]>(
     Array.isArray(conversation.labels) ? conversation.labels : []
   )
+  const aiPauseState = evaluateChatAiPause({
+    labels: localLabels,
+    ignoredLabels: aiIgnoredLabels,
+    aiPaused: aiPausedFlag,
+    aiPausedUntilMillis,
+    nowMillis: aiPauseClockMs,
+  })
+  const aiPausedInChat = aiPauseState.isPaused
+  const isAiActiveInChat = aiStoreAutoReplyActive && !aiPausedInChat
+  const lockComposerForAi = isAiActiveInChat && !isAiGeneratedDraft
   const [showAttachMenu, setShowAttachMenu] = useState<boolean>(false)
   const [attachMenuView, setAttachMenuView] = useState<'main' | 'products'>('main')
   const [attachProductSearch, setAttachProductSearch] = useState<string>('')
@@ -3106,6 +3170,7 @@ export function WhatsAppChatPreorderView({
 
     for (const entry of timelineEntries) {
       if (entry.kind !== 'message' || entry.msg?.fromMe) continue
+      if (parseFuddiOrderReceiptMessage(entry.msg?.text)) continue
       enqueuePreview(extractLocationPreviewFromMessage(entry.msg?.text))
     }
 
@@ -4015,7 +4080,7 @@ export function WhatsAppChatPreorderView({
                 <button
                   type="button"
                   style={{ minHeight: 0, minWidth: 0 }}
-                  disabled={togglingAiPause}
+                  disabled={togglingAiPause || aiPauseState.pausedByLabel}
                   onClick={() => {
                     if (isAiActiveInChat) {
                       setShowPauseAiModal(true)
@@ -4024,9 +4089,11 @@ export function WhatsAppChatPreorderView({
                     }
                   }}
                   title={
-                    isAiActiveInChat
-                      ? 'Iris activa en este chat · Clic para pausar'
-                      : 'Iris pausada en este chat · Clic para reactivar'
+                    aiPauseState.pausedByLabel
+                      ? `Iris pausada porque este chat está etiquetado como "${aiPauseState.matchedPauseLabel}"`
+                      : isAiActiveInChat
+                        ? 'Iris activa en este chat · Clic para pausar'
+                        : 'Iris pausada en este chat · Clic para reactivar'
                   }
                   aria-label={isAiActiveInChat ? 'Iris activa' : 'Iris pausada'}
                   className={`relative w-7 h-7 min-h-0 min-w-0 p-0 shrink-0 rounded-full border inline-flex items-center justify-center transition-colors cursor-pointer disabled:opacity-50 ${
@@ -4313,7 +4380,11 @@ export function WhatsAppChatPreorderView({
               }
 
               const sharedContact = !msg.fromMe ? parseSharedContactFromMessage(msg.text, msg.mediaType) : null
-              const locationPreview = !msg.fromMe ? extractLocationPreviewFromMessage(msg.text) : null
+              const orderReceiptMessage =
+                !msg.fromMe && !msg.mediaUrl ? parseFuddiOrderReceiptMessage(msg.text) : null
+              const isOrderReceiptExpanded = Boolean(expandedOrderReceiptKeys[entry.key])
+              const locationPreview =
+                !msg.fromMe && !orderReceiptMessage ? extractLocationPreviewFromMessage(msg.text) : null
               const locationCoordKey = locationPreview ? `${locationPreview.lat},${locationPreview.lng}` : ''
               const resolvedLoc = locationCoordKey ? resolvedLocationsByCoord[locationCoordKey] : undefined
               const matchedSavedLoc = locationPreview
@@ -4757,6 +4828,50 @@ export function WhatsAppChatPreorderView({
                     <span>{formatWhatsAppBubbleTime(msg.timestampMillis)}</span>
                     {renderWhatsAppDeliveryTick((msg as any).deliveryStatus)}
                   </div>
+                </div>
+              ) : orderReceiptMessage ? (
+                <div className="max-w-[290px] sm:max-w-[330px] bg-white border border-amber-200/90 rounded-xl overflow-hidden shadow-2xs">
+                  <button
+                    type="button"
+                    style={{ minHeight: 0 }}
+                    onClick={() =>
+                      setExpandedOrderReceiptKeys((prev) => ({
+                        ...prev,
+                        [entry.key]: !prev[entry.key],
+                      }))
+                    }
+                    className="w-full px-2.5 py-2 flex items-center gap-2.5 text-left hover:bg-amber-50/50 transition-colors cursor-pointer"
+                    title={isOrderReceiptExpanded ? 'Ocultar comprobante' : 'Clic para ver el mensaje completo'}
+                  >
+                    <span className="w-8 h-8 rounded-lg bg-amber-50 border border-amber-200/80 text-amber-700 flex items-center justify-center shrink-0">
+                      <i className="bi bi-receipt text-sm"></i>
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-bold text-slate-900 leading-tight truncate">
+                        Comprobante de pedido
+                      </p>
+                      <p className="text-[11px] text-slate-500 truncate leading-snug">
+                        {[orderReceiptMessage.totalLabel, orderReceiptMessage.paymentMethod]
+                          .filter(Boolean)
+                          .join(' · ') || 'Clic para ver el mensaje'}
+                      </p>
+                    </div>
+                    <div className="flex flex-col items-end gap-0.5 shrink-0 pl-1">
+                      <i
+                        className={`bi bi-chevron-${isOrderReceiptExpanded ? 'up' : 'down'} text-[11px] text-slate-400`}
+                      ></i>
+                      {msg.timestampMillis ? (
+                        <span className="text-[10px] text-slate-400 leading-none">
+                          {formatWhatsAppBubbleTime(msg.timestampMillis)}
+                        </span>
+                      ) : null}
+                    </div>
+                  </button>
+                  {isOrderReceiptExpanded && (
+                    <div className="px-3 py-2 border-t border-amber-100 bg-amber-50/25 text-xs leading-snug text-slate-800 whitespace-pre-wrap break-words select-text">
+                      {formatWhatsAppMessageText(msg.text)}
+                    </div>
+                  )}
                 </div>
               ) : locationPreview ? (
                 <div className="w-[260px] sm:w-[285px] bg-white border border-slate-200/90 rounded-xl overflow-hidden shadow-2xs">
@@ -7450,57 +7565,60 @@ export function WhatsAppChatPreorderView({
           document.body
         )}
 
-      {showPauseAiModal && (
-        <div
-          className="fixed inset-0 z-[130] bg-slate-900/50 backdrop-blur-[2px] flex items-center justify-center p-4"
-          onClick={() => setShowPauseAiModal(false)}
-        >
+      {showPauseAiModal &&
+        typeof document !== 'undefined' &&
+        createPortal(
           <div
-            className="w-full max-w-xs bg-white rounded-2xl shadow-2xl border border-slate-200 p-5 space-y-4"
-            onClick={(e) => e.stopPropagation()}
+            className="fixed inset-0 z-[9999] bg-slate-900/50 backdrop-blur-[2px] flex items-center justify-center p-4"
+            onClick={() => setShowPauseAiModal(false)}
           >
-            <div className="flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-violet-100 text-violet-700 flex items-center justify-center shrink-0">
-                <i className="bi bi-robot text-lg"></i>
+            <div
+              className="w-full max-w-xs bg-white rounded-2xl shadow-2xl border border-slate-200 p-5 space-y-4"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-violet-100 text-violet-700 flex items-center justify-center shrink-0">
+                  <i className="bi bi-robot text-lg"></i>
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-sm font-black text-gray-900 tracking-tight leading-tight">
+                    ¿Pausar a Iris?
+                  </h3>
+                  <p className="text-xs font-medium text-gray-500 leading-relaxed mt-1">
+                    {aiPauseMinutes > 0
+                      ? `Iris está respondiendo automáticamente en este chat. Si la pausas, podrás escribir manualmente y volverá a activarse automáticamente en ${
+                          aiPauseMinutes >= 60 && aiPauseMinutes % 60 === 0
+                            ? `${aiPauseMinutes / 60} ${aiPauseMinutes === 60 ? 'hora' : 'horas'}`
+                            : `${aiPauseMinutes} minutos`
+                        }.`
+                      : 'Iris está respondiendo automáticamente en este chat. Si la pausas, podrás escribir manualmente.'}
+                  </p>
+                </div>
               </div>
-              <div className="min-w-0">
-                <h3 className="text-sm font-black text-gray-900 tracking-tight leading-tight">
-                  ¿Pausar a Iris?
-                </h3>
-                <p className="text-xs font-medium text-gray-500 leading-relaxed mt-1">
-                  {aiPauseMinutes > 0
-                    ? `Iris está respondiendo automáticamente en este chat. Si la pausas, podrás escribir manualmente y volverá a activarse automáticamente en ${
-                        aiPauseMinutes >= 60 && aiPauseMinutes % 60 === 0
-                          ? `${aiPauseMinutes / 60} ${aiPauseMinutes === 60 ? 'hora' : 'horas'}`
-                          : `${aiPauseMinutes} minutos`
-                      }.`
-                    : 'Iris está respondiendo automáticamente en este chat. Si la pausas, podrás escribir manualmente.'}
-                </p>
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  style={{ minHeight: 0 }}
+                  onClick={() => setShowPauseAiModal(false)}
+                  className="px-3.5 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50 transition-colors cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  style={{ minHeight: 0 }}
+                  disabled={togglingAiPause}
+                  onClick={() => void handleConfirmPauseAiFromModal()}
+                  className="px-3.5 py-2 rounded-xl bg-violet-600 hover:bg-violet-700 disabled:opacity-50 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer inline-flex items-center gap-1.5"
+                >
+                  <i className="bi bi-pause-circle"></i>
+                  <span>{togglingAiPause ? 'Pausando...' : 'Pausar agente'}</span>
+                </button>
               </div>
             </div>
-            <div className="flex items-center justify-end gap-2 pt-1">
-              <button
-                type="button"
-                style={{ minHeight: 0 }}
-                onClick={() => setShowPauseAiModal(false)}
-                className="px-3.5 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50 transition-colors cursor-pointer"
-              >
-                Cancelar
-              </button>
-              <button
-                type="button"
-                style={{ minHeight: 0 }}
-                disabled={togglingAiPause}
-                onClick={() => void handleConfirmPauseAiFromModal()}
-                className="px-3.5 py-2 rounded-xl bg-violet-600 hover:bg-violet-700 disabled:opacity-50 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer inline-flex items-center gap-1.5"
-              >
-                <i className="bi bi-pause-circle"></i>
-                <span>{togglingAiPause ? 'Pausando...' : 'Pausar agente'}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
     </div>
   )
 }

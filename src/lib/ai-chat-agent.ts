@@ -1,6 +1,7 @@
 import { FieldValue } from 'firebase-admin/firestore'
 import { ensureAdminDb } from '@/lib/firebase-admin'
 import { getEcuadorDate, isStoreOpen } from '@/lib/store-utils'
+import { evaluateChatAiPause } from '@/lib/ai-pause-utils'
 import { checkVariantStockAvailability, evaluateProductStock, getAvailableStockUnits } from '@/lib/stock-utils'
 import { normalizeBankName, resolveMatchingBankAccount } from '@/lib/bank-utils'
 import { validateCheckoutOrderReceipt } from '@/lib/ai-receipt-validator'
@@ -4434,12 +4435,18 @@ export async function evaluateAndGenerateAutoAiReply(params: {
     console.log(`[AI Agent] Omitido (${channel}) phone=${customerPhone || '-'} motivo=sticker`)
     return null
   }
-  if (existingDocData?.aiPaused === true) {
-    const pausedUntil = Number(existingDocData?.aiPausedUntilMillis || 0)
-    if (!pausedUntil || Date.now() < pausedUntil) {
-      console.log(`[AI Agent] Omitido (${channel}) phone=${customerPhone || '-'} motivo=aiPaused`)
-      return null
-    }
+  const preConfigPause = evaluateChatAiPause({
+    labels: existingDocData?.labels,
+    aiPaused: existingDocData?.aiPaused === true,
+    aiPausedUntilMillis: Number(existingDocData?.aiPausedUntilMillis || 0) || null,
+  })
+  if (preConfigPause.isPaused) {
+    console.log(
+      `[AI Agent] Omitido (${channel}) phone=${customerPhone || '-'} motivo=${
+        preConfigPause.pausedByLabel ? `label (${preConfigPause.matchedPauseLabel})` : 'aiPaused'
+      }`
+    )
+    return null
   }
 
   const config = await getAiAgentConfig(businessId)
@@ -4448,18 +4455,17 @@ export async function evaluateAndGenerateAutoAiReply(params: {
   if (channel === 'instagram' && !config.channels.instagram) return null
 
   // Omitir si el chat tiene alguna etiqueta configurada para ser ignorada por la IA
-  const ignoredLabels = Array.isArray(config.ignoredLabels)
-    ? config.ignoredLabels.map((l) => String(l || '').trim().toLowerCase()).filter(Boolean)
-    : []
-  if (ignoredLabels.length > 0 && Array.isArray(existingDocData?.labels)) {
-    const convLabels = existingDocData.labels.map((l: any) => String(l || '').trim().toLowerCase())
-    const matchedIgnored = convLabels.find((l: string) => ignoredLabels.includes(l))
-    if (matchedIgnored) {
-      console.log(
-        `[AI Agent] Omitido (${channel}) phone=${customerPhone || '-'} motivo=ignored_label (${matchedIgnored})`
-      )
-      return null
-    }
+  const fullPause = evaluateChatAiPause({
+    labels: existingDocData?.labels,
+    ignoredLabels: config.ignoredLabels,
+    aiPaused: existingDocData?.aiPaused === true,
+    aiPausedUntilMillis: Number(existingDocData?.aiPausedUntilMillis || 0) || null,
+  })
+  if (fullPause.pausedByLabel) {
+    console.log(
+      `[AI Agent] Omitido (${channel}) phone=${customerPhone || '-'} motivo=ignored_label (${fullPause.matchedPauseLabel})`
+    )
+    return null
   }
 
   const now = new Date()

@@ -2392,9 +2392,31 @@ export async function getAllOrders(): Promise<Order[]> {
   }
 }
 
+const PRE_DELIVERED_ORDER_STATUSES = new Set<Order['status']>([
+  'borrador',
+  'pending',
+  'confirmed',
+  'preparing',
+  'ready',
+  'on_way',
+])
+
 export async function updateOrderStatus(orderId: string, status: Order['status'], reason?: string, confirmationSource?: 'email' | 'app' | 'telegram_bot' | 'telegram_miniapp') {
   try {
     const docRef = doc(db, 'orders', orderId)
+
+    // Protección: no retroceder un pedido que ya figura como Entregado a un estado anterior
+    if (PRE_DELIVERED_ORDER_STATUSES.has(status)) {
+      try {
+        const currentSnap = await getDocSmart(docRef)
+        if (currentSnap.exists() && currentSnap.data()?.status === 'delivered') {
+          console.warn(`[updateOrderStatus] Bloqueado retroceso de delivered -> ${status} para orden ${orderId}`)
+          return
+        }
+      } catch {
+        // Si falla la lectura previa (p. ej. offline), la regla de Firestore valida en servidor al sincronizar
+      }
+    }
     // Mapear el campo de historial correspondiente al estado
     const historyFieldMap: Record<Order['status'], string> = {
       borrador: 'statusHistory.borradorAt',

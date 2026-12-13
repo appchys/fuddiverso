@@ -166,7 +166,25 @@ service cloud.firestore {
 
     // Los pedidos pueden ser creados, leídos, editados y eliminados sin autenticación (para panel de admin local y checkout)
     match /orders/{document} {
-      allow create, read, update, delete: if true;
+      // Evita retrocesos de estado desde 'delivered' a estados previos (p. ej. por sincronizaciones tardías de colas offline)
+      function isValidDeliveredStatusTransition() {
+        return !(
+          resource.data.get('status', '') == 'delivered' &&
+          request.resource.data.get('status', '') in [
+            'borrador',
+            'pending',
+            'confirmed',
+            'preparing',
+            'ready',
+            'on_way'
+          ]
+        );
+      }
+
+      allow create, read, delete: if true;
+      // Permite seguir actualizando otros campos en pedidos 'delivered' (pago, rating, notas, etc.)
+      // o cambiar a 'cancelled', pero bloquea cualquier retroceso a un estado anterior.
+      allow update: if isValidDeliveredStatusTransition();
     }
 
     // Cola para enviar y gestionar trabajos de impresión.
