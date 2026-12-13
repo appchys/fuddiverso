@@ -1623,6 +1623,34 @@ type StoreAssistantAction =
       minutes: number
     }
   | {
+      type: 'create_order'
+      businessId: string
+      customerPhone?: string
+      customerName?: string
+      items: Array<{
+        productId?: string
+        productName?: string
+        variantName?: string
+        quantity: number
+        price?: number
+      }>
+      deliveryType?: 'delivery' | 'pickup'
+      deliveryReferences?: string
+      deliveryLatlong?: string
+      deliveryCost?: number
+      deliveryId?: string | null
+      deliveryName?: string
+      paymentMethod?: 'cash' | 'transfer' | 'mixed'
+      paymentStatus?: 'paid' | 'pending' | 'validating'
+      cashAmount?: number
+      transferAmount?: number
+      selectedBank?: string
+      timingType?: 'immediate' | 'scheduled'
+      scheduledDate?: string
+      scheduledTime?: string
+      notas?: string
+    }
+  | {
       type: 'update_order_status'
       businessId: string
       orderId: string
@@ -2063,6 +2091,448 @@ async function executeStoreAssistantActions(
           action,
           ok: true,
           summary: `Tiempo de entrega actualizado a ${mins} min`,
+        })
+        continue
+      }
+
+      if (action.type === 'create_order') {
+        const rawItems = Array.isArray(action.items) ? action.items : []
+        if (rawItems.length === 0) {
+          results.push({
+            action,
+            ok: false,
+            summary: 'Debes indicar al menos un producto para registrar el pedido',
+          })
+          continue
+        }
+
+        const bizSnap = await db.collection('businesses').doc(businessId).get()
+        if (!bizSnap.exists) {
+          results.push({ action, ok: false, summary: 'Tienda no encontrada' })
+          continue
+        }
+        const bizData = bizSnap.data() || {}
+
+        // 1. Resolver cliente por teléfono (si se proporcionó) y sus ubicaciones guardadas
+        const rawPhone = String(action.customerPhone || '').trim()
+        const normalizedPhone = normalizePhoneDigits(rawPhone)
+        let customerId = ''
+        let customerName = String(action.customerName || '').trim()
+        let customerPhone = normalizedPhone || rawPhone
+        let clientLocations: Array<Record<string, any>> = []
+
+        if (normalizedPhone.length >= 9) {
+          const phoneVariants = buildEcuadorPhoneVariants(normalizedPhone)
+          if (phoneVariants.length > 0) {
+            const clientSnap = await db
+              .collection('clients')
+              .where('celular', 'in', phoneVariants)
+              .limit(1)
+              .get()
+              .catch(() => null)
+            if (clientSnap && !clientSnap.empty) {
+              const cDoc = clientSnap.docs[0]
+              const cData = cDoc.data() || {}
+              customerId = cDoc.id
+              if (!customerName && cData.nombres) {
+                customerName = String(cData.nombres).trim()
+              }
+              if (cData.celular) {
+                customerPhone = String(cData.celular).trim()
+              }
+              const locSnap = await db
+                .collection('ubicaciones')
+                .where('id_cliente', '==', customerId)
+                .get()
+                .catch(() => null)
+              if (locSnap && !locSnap.empty) {
+                clientLocations = locSnap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) }))
+              }
+            }
+          }
+        }
+
+        if (!customerName) {
+          customerName = customerPhone ? `Cliente ${customerPhone}` : 'Cliente'
+        }
+
+        // 2. Resolver productos y variantes desde el catálogo real de la tienda
+        const productsSnap = await db
+          .collection('products')
+          .where('businessId', '==', businessId)
+          .get()
+        const catalogProducts = productsSnap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() || {}),
+        })) as Array<Record<string, any>>
+
+        const resolvedItems: Array<Record<string, any>> = []
+        const unresolvedLabels: string[] = []
+        const salesCountDeltas = new Map<string, number>()
+
+        for (const rawItem of rawItems.slice(0, 30)) {
+          const qty = Math.max(1, Math.round(Number(rawItem?.quantity || 1)))
+          const reqProdId = String(rawItem?.productId || '').trim()
+          const reqProdName = String(rawItem?.productName || '').trim()
+          const reqVarName = String(rawItem?.variantName || '').trim()
+          const normReqName = normalizeSearchText(reqProdName)
+          const normReqVar = normalizeSearchText(reqVarName)
+
+          let matchedProd: Record<string, any> | undefined
+          if (reqProdId) {
+            matchedProd = catalogProducts.find((p) => p.id === reqProdId)
+          }
+          if (!matchedProd && normReqName) {
+            matchedProd =
+              catalogProducts.find((p) => normalizeSearchText(String(p.name || '')) === normReqName) ||
+              catalogProducts.find((p) => {
+                const pn = normalizeSearchText(String(p.name || ''))
+                return pn && (pn.includes(normReqName) || normReqName.includes(pn))
+              })
+          }
+
+          if (matchedProd) {
+            const variants = Array.isArray(matchedProd.variants) ? matchedProd.variants : []
+            let matchedVar: Record<string, any> | undefined
+            if (variants.length > 0 && normReqVar) {
+              matchedVar =
+                variants.find(
+                  (v: any) => normalizeSearchText(String(v?.name || '')) === normReqVar
+                ) ||
+                variants.find((v: any) => {
+                  const vn = normalizeSearchText(String(v?.name || ''))
+                  return vn && (vn.includes(normReqVar) || normReqVar.includes(vn))
+                })
+            }
+
+            const rawManualPrice = Number(rawItem?.price)
+            const unitPrice = matchedVar
+              ? Number(matchedVar.price || 0)
+              : Number(matchedProd.price || 0) > 0
+                ? Number(matchedProd.price || 0)
+                : Number.isFinite(rawManualPrice) && rawManualPrice > 0
+                  ? rawManualPrice
+                  : 0
+
+            const finalName = String(matchedProd.name || reqProdName || 'Producto').trim()
+            const finalVariant = String(matchedVar?.name || reqVarName || '').trim()
+
+            resolvedItems.push({
+              productId: matchedProd.id,
+              name: finalName,
+              productName: finalName,
+              variant: finalVariant,
+              variantName: finalVariant,
+              price: unitPrice,
+              basePrice: unitPrice,
+              quantity: qty,
+              commission: 0,
+              commissionType: 'no_commission',
+              storeReceives: unitPrice,
+              ingredients: [],
+              ...(matchedProd.image ? { image: String(matchedProd.image) } : {}),
+            })
+            salesCountDeltas.set(matchedProd.id, (salesCountDeltas.get(matchedProd.id) || 0) + qty)
+          } else {
+            const manualPrice = Number(rawItem?.price)
+            if (reqProdName && Number.isFinite(manualPrice) && manualPrice >= 0) {
+              resolvedItems.push({
+                productId: reqProdId || `manual_${Date.now()}_${resolvedItems.length}`,
+                name: reqProdName,
+                productName: reqProdName,
+                variant: reqVarName,
+                variantName: reqVarName,
+                price: manualPrice,
+                basePrice: manualPrice,
+                quantity: qty,
+                commission: 0,
+                commissionType: 'no_commission',
+                storeReceives: manualPrice,
+                ingredients: [],
+              })
+            } else {
+              unresolvedLabels.push(reqProdName || reqProdId || 'producto sin nombre')
+            }
+          }
+        }
+
+        if (resolvedItems.length === 0) {
+          results.push({
+            action,
+            ok: false,
+            summary: `No se encontraron productos válidos en el catálogo (${unresolvedLabels.join(', ')})`,
+          })
+          continue
+        }
+
+        // 3. Resolver entrega, ubicación guardada y costo de envío
+        const deliveryType: 'delivery' | 'pickup' =
+          action.deliveryType === 'pickup' ? 'pickup' : 'delivery'
+        const rawRefs = String(action.deliveryReferences || '').trim()
+        const rawLatlongInput = String(action.deliveryLatlong || rawRefs || '').trim()
+        const coordMatch = rawLatlongInput.match(/(-?\d{1,2}\.\d{3,})\s*,\s*(-?\d{1,3}\.\d{3,})/)
+        let latlong = coordMatch ? `${coordMatch[1]},${coordMatch[2]}` : ''
+
+        let matchedLocation: Record<string, any> | null = null
+        if (deliveryType === 'delivery' && clientLocations.length > 0) {
+          const normRefs = normalizeSearchText(rawRefs)
+          if (normRefs) {
+            matchedLocation =
+              clientLocations.find((loc) => {
+                const hay = normalizeSearchText(
+                  `${loc.referencia || ''} ${loc.sector || ''} ${loc.name || ''}`
+                )
+                return hay && (hay.includes(normRefs) || normRefs.includes(hay))
+              }) || null
+          } else if (clientLocations.length === 1) {
+            matchedLocation = clientLocations[0]
+          }
+        }
+
+        if (!latlong && matchedLocation?.latlong) {
+          latlong = String(matchedLocation.latlong).trim()
+        }
+
+        const deliveryReferences =
+          rawRefs || String(matchedLocation?.referencia || '').trim()
+        const deliverySector = String(matchedLocation?.sector || '').trim()
+
+        let deliveryCost = 0
+        if (deliveryType === 'delivery') {
+          const explicitCost =
+            action.deliveryCost !== undefined && action.deliveryCost !== null
+              ? Number(action.deliveryCost)
+              : NaN
+          if (Number.isFinite(explicitCost) && explicitCost >= 0) {
+            deliveryCost = explicitCost
+          } else if (
+            matchedLocation?.tarifa !== undefined &&
+            Number.isFinite(Number(matchedLocation.tarifa))
+          ) {
+            deliveryCost = Math.max(0, Number(matchedLocation.tarifa))
+          } else {
+            deliveryCost = 1.25
+          }
+        }
+
+        // 4. Resolver repartidor si se solicitó asignarlo en el mismo paso
+        let assignedDeliveryPayload: Record<string, any> = {}
+        let assignedDriverName = ''
+        const reqDeliveryId = action.deliveryId ? String(action.deliveryId).trim() : ''
+        const reqDeliveryName = action.deliveryName ? String(action.deliveryName).trim() : ''
+
+        if (deliveryType === 'delivery' && (reqDeliveryId || reqDeliveryName)) {
+          let drvId = ''
+          let drvData: Record<string, any> | null = null
+
+          if (reqDeliveryId) {
+            const drvSnap = await db.collection('deliveries').doc(reqDeliveryId).get().catch(() => null)
+            if (drvSnap?.exists) {
+              drvId = drvSnap.id
+              drvData = drvSnap.data() || {}
+            }
+          }
+
+          if (!drvData && (reqDeliveryName || reqDeliveryId)) {
+            const needle = normalizeSearchText(reqDeliveryName || reqDeliveryId)
+            if (needle) {
+              const allDrvSnap = await db.collection('deliveries').get().catch(() => null)
+              if (allDrvSnap && !allDrvSnap.empty) {
+                const exact = allDrvSnap.docs.find((d) => {
+                  const dd = d.data() || {}
+                  return normalizeSearchText(String(dd.nombres || dd.name || '')) === needle
+                })
+                const partial =
+                  exact ||
+                  allDrvSnap.docs.find((d) => {
+                    const dd = d.data() || {}
+                    const dn = normalizeSearchText(String(dd.nombres || dd.name || ''))
+                    return dn && (dn.includes(needle) || needle.includes(dn))
+                  })
+                if (partial) {
+                  drvId = partial.id
+                  drvData = partial.data() || {}
+                }
+              }
+            }
+          }
+
+          if (drvId && drvData) {
+            assignedDriverName = String(drvData.nombres || drvData.name || 'Repartidor').trim()
+            assignedDeliveryPayload = {
+              assignedDelivery: drvId,
+              acceptanceStatus: 'pending',
+              assignedDeliveryData: {
+                id: drvId,
+                nombres: assignedDriverName,
+                celular: String(drvData.celular || drvData.phone || '').trim(),
+              },
+            }
+          }
+        }
+
+        // 5. Resolver pago y totales
+        const paymentMethod: 'cash' | 'transfer' | 'mixed' = VALID_PAYMENT_METHODS.has(
+          String(action.paymentMethod || '')
+        )
+          ? (action.paymentMethod as 'cash' | 'transfer' | 'mixed')
+          : 'cash'
+        const paymentStatus: 'paid' | 'pending' | 'validating' = VALID_PAYMENT_STATUSES.has(
+          String(action.paymentStatus || '')
+        )
+          ? (action.paymentStatus as 'paid' | 'pending' | 'validating')
+          : 'pending'
+
+        const subtotal = Number(
+          resolvedItems
+            .reduce((sum, it) => sum + Number(it.price || 0) * Number(it.quantity || 1), 0)
+            .toFixed(2)
+        )
+        const total = Number((subtotal + deliveryCost).toFixed(2))
+
+        const paymentPayload: Record<string, any> = {
+          method: paymentMethod,
+          paymentStatus,
+          ...(action.selectedBank ? { selectedBank: String(action.selectedBank).trim() } : {}),
+        }
+        if (paymentMethod === 'mixed') {
+          const cashAmt = Number(action.cashAmount)
+          const transferAmt = Number(action.transferAmount)
+          paymentPayload.cashAmount =
+            Number.isFinite(cashAmt) && cashAmt > 0 ? cashAmt : Number((total / 2).toFixed(2))
+          paymentPayload.transferAmount =
+            Number.isFinite(transferAmt) && transferAmt > 0
+              ? transferAmt
+              : Number((total - paymentPayload.cashAmount).toFixed(2))
+        }
+
+        // 6. Resolver horario (inmediato o agendado en hora Ecuador)
+        const baseDeliveryMinutes = Math.max(5, Number(bizData.deliveryTime) || 30)
+        const isScheduled =
+          action.timingType === 'scheduled' &&
+          Boolean(String(action.scheduledDate || '').trim())
+        const rawSchedDate = String(action.scheduledDate || '').trim()
+        const rawSchedTime = String(action.scheduledTime || '').trim()
+        const normTimeTuple = normalizeHHMM(rawSchedTime)
+        const defaultEtaDate = new Date(now.getTime() + (baseDeliveryMinutes + 1) * 60 * 1000)
+        const defaultEtaParts = toEcuadorDateParts(defaultEtaDate)
+        const resolvedScheduledTime = normTimeTuple
+          ? `${String(normTimeTuple[0]).padStart(2, '0')}:${String(normTimeTuple[1]).padStart(2, '0')}`
+          : defaultEtaParts.timeStr
+        let scheduledDate = now
+        if (isScheduled && /^\d{4}-\d{2}-\d{2}$/.test(rawSchedDate)) {
+          const parsedSched = new Date(`${rawSchedDate}T${resolvedScheduledTime}:00-05:00`)
+          if (!Number.isNaN(parsedSched.getTime())) {
+            scheduledDate = parsedSched
+          }
+        }
+
+        const notas = typeof action.notas === 'string' ? action.notas.trim().slice(0, 500) : ''
+        const serverNow = FieldValue.serverTimestamp()
+        const orderRef = db.collection('orders').doc()
+
+        const orderPayload: Record<string, any> = {
+          businessId,
+          businessIds: [businessId],
+          businessSnapshot: {
+            id: businessId,
+            name: String(bizData.name || ''),
+            phone: String(bizData.phone || ''),
+            logo: String(bizData.image || ''),
+            username: String(bizData.username || ''),
+          },
+          items: resolvedItems,
+          customer: {
+            name: customerName,
+            phone: customerPhone,
+            ...(customerId ? { id: customerId } : {}),
+          },
+          delivery: {
+            type: deliveryType,
+            references: deliveryReferences,
+            sector: deliverySector,
+            tarifa: String(deliveryCost),
+            latlong,
+            deliveryCost,
+            ...(matchedLocation ? { selectedLocation: matchedLocation } : {}),
+            ...assignedDeliveryPayload,
+          },
+          timing: {
+            type: isScheduled ? 'scheduled' : 'immediate',
+            scheduledDate,
+            scheduledTime: resolvedScheduledTime,
+          },
+          payment: paymentPayload,
+          subtotal,
+          total,
+          creditUsed: 0,
+          ...(notas ? { notas } : {}),
+          status: 'confirmed',
+          createdByAdmin: true,
+          orderSource: 'whatsapp_admin_bot',
+          source: 'whatsapp_admin_bot',
+          confirmationSource: 'whatsapp_admin_bot',
+          paymentCollector: 'store',
+          statusHistory: {
+            pendingAt: serverNow,
+            confirmedAt: serverNow,
+          },
+          createdAt: serverNow,
+          updatedAt: serverNow,
+        }
+
+        await orderRef.set(orderPayload)
+
+        for (const [prodId, qty] of salesCountDeltas.entries()) {
+          await db
+            .collection('products')
+            .doc(prodId)
+            .update({ salesCount: FieldValue.increment(qty) })
+            .catch(() => {})
+        }
+
+        const itemsSummaryLines = resolvedItems.map((it) => {
+          const varLabel = it.variantName ? ` (${it.variantName})` : ''
+          const lineTotal = Number(it.price || 0) * Number(it.quantity || 1)
+          return `• ${it.quantity}x ${it.name}${varLabel} — ${formatMoney(lineTotal)}`
+        })
+        const payMethodLabel =
+          paymentMethod === 'transfer'
+            ? 'Transferencia'
+            : paymentMethod === 'mixed'
+              ? 'Mixto'
+              : 'Efectivo'
+        const payStatusLabel =
+          paymentStatus === 'paid'
+            ? 'Pagado'
+            : paymentStatus === 'validating'
+              ? 'Validando'
+              : 'Pendiente'
+
+        const replyLines = [
+          `✅ *Pedido registrado en ${String(bizData.name || 'tu tienda')}*`,
+          '',
+          `👤 *Cliente:* ${customerName}${customerPhone ? ` (${customerPhone})` : ''}`,
+          `🛍️ *Productos:*`,
+          ...itemsSummaryLines,
+          deliveryType === 'pickup'
+            ? `🏪 *Entrega:* Retiro en local`
+            : `📍 *Entrega:* Delivery${deliveryReferences ? ` — ${deliveryReferences}` : ''} (${formatMoney(deliveryCost)})`,
+          `💳 *Pago:* ${payMethodLabel} (${payStatusLabel})`,
+          `💰 *Total:* ${formatMoney(total)}`,
+          ...(assignedDriverName ? [`🛵 *Repartidor asignado:* ${assignedDriverName}`] : []),
+          ...(isScheduled ? [`📅 *Agendado:* ${rawSchedDate} ${resolvedScheduledTime}`] : []),
+          ...(notas ? [`📝 *Notas:* ${notas}`] : []),
+          ...(unresolvedLabels.length > 0
+            ? [`⚠️ *No encontrados en catálogo:* ${unresolvedLabels.join(', ')}`]
+            : []),
+        ]
+
+        results.push({
+          action,
+          ok: true,
+          summary: `Pedido registrado para ${customerName} por ${formatMoney(total)}${assignedDriverName ? ` (repartidor: ${assignedDriverName})` : ''}`,
+          assistantReply: replyLines.join('\n'),
         })
         continue
       }
@@ -3385,6 +3855,15 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     '   Ejemplo: si pide "cierra la tienda por hoy" -> mode:"closed"; "abre la tienda" -> mode:"open"; "vuelve al horario normal" -> mode:"auto".',
     '2. Cambiar tiempo estimado de entrega (en minutos, 5-180):',
     '   {"type":"set_store_delivery_time","businessId":"ID_TIENDA","minutes":45}',
+    '2b. Registrar / crear un pedido nuevo directamente en Fuddi (con opción de asignar repartidor en el mismo paso):',
+    '   {"type":"create_order","businessId":"ID_TIENDA","customerPhone":"0991234567","customerName":"Opcional si ya dio el teléfono","items":[{"productId":"ID_PROD","productName":"Nombre exacto","variantName":"Opcional: nombre exacto de variante","quantity":1}],"deliveryType":"delivery","deliveryReferences":"Dirección o referencia","deliveryCost":1.25,"paymentMethod":"transfer","paymentStatus":"pending","deliveryId":"Opcional ID de [DELIVERY:ID]","deliveryName":"Opcional nombre del repartidor","timingType":"immediate","notas":"Opcional"}',
+    '   Reglas para create_order:',
+    '   • Usa los IDs reales de [PRODUCTOS DE LA TIENDA] ([PROD:ID]) y [REPARTIDORES DISPONIBLES] ([DELIVERY:ID]).',
+    '   • IMPORTANTE SOBRE VARIANTES: Si el producto en el catálogo tiene variantes por cantidad/presentación (ej. "Wantancitos" con variante "x20" o "20 unidades") y el dueño pide "20 wantancitos", elige esa variante con "variantName" exacto y "quantity": 1 (NO pongas quantity: 20 salvo que el producto se venda por unidad suelta sin variante de 20).',
+    '   • Si el dueño solo dio el teléfono del cliente (sin nombre), igual registra el pedido: el sistema buscará automáticamente el nombre y ubicación del cliente en Fuddi.',
+    '   • Si el dueño NO menciona costo de envío, omite "deliveryCost" para que el sistema use la tarifa de la ubicación guardada o la tarifa estándar.',
+    '   • Si el dueño NO especifica método de pago, usa "cash" solo si es claro; si faltan datos críticos como qué productos son o a qué cliente corresponde, pregunta antes de emitir create_order.',
+    '   • Si el dueño también pide asignar un repartidor (ej. "asigna como delivery a Pedro"), incluye "deliveryId" (y/o "deliveryName") directamente dentro de create_order.',
     '3. Cambiar estado de un pedido (pending, confirmed, preparing, ready, on_way, delivered, cancelled):',
     '   {"type":"update_order_status","businessId":"ID_TIENDA","orderId":"ID_PEDIDO","status":"delivered","reason":"opcional si es cancelled"}',
     '4. Actualizar estado o método de pago de un pedido (paymentStatus: paid|pending|validating, paymentMethod: cash|transfer|mixed):',
