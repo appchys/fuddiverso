@@ -1,6 +1,7 @@
 'use client'
 
 import React, { useState, useMemo, useRef, useEffect, useLayoutEffect, useCallback } from 'react'
+import { createPortal } from 'react-dom'
 import { collection, doc, getDoc, updateDoc, addDoc, deleteDoc, onSnapshot, query, orderBy, Timestamp } from 'firebase/firestore'
 import { auth, db } from '@/lib/firebase'
 import type { Business, OrderRecipient, Product } from '@/types'
@@ -259,6 +260,25 @@ function getChatLabelBadgeClass(label: string): string {
   if (key === 'vip') return 'bg-amber-50 text-amber-800 border-amber-200'
   if (key === 'pendiente') return 'bg-rose-50 text-rose-700 border-rose-200'
   return 'bg-indigo-50 text-indigo-700 border-indigo-200'
+}
+
+function renderWhatsAppDeliveryTick(
+  deliveryStatus?: 'pending' | 'sent' | 'delivered' | 'read' | string | null,
+  onDark = false
+) {
+  const neutralClass = onDark ? 'text-white/85' : 'text-slate-500/90'
+  const readClass = onDark ? 'text-sky-400' : 'text-sky-500'
+  switch (deliveryStatus) {
+    case 'pending':
+      return <i className={`bi bi-clock text-[10px] ${neutralClass}`} title="Enviando" />
+    case 'sent':
+      return <i className={`bi bi-check2 text-xs ${neutralClass}`} title="Enviado" />
+    case 'read':
+      return <i className={`bi bi-check2-all text-xs ${readClass}`} title="Leído" />
+    case 'delivered':
+    default:
+      return <i className={`bi bi-check2-all text-xs ${neutralClass}`} title="Entregado" />
+  }
 }
 
 function formatWhatsAppBubbleTime(dateInput: Date | number | undefined | null): string {
@@ -530,6 +550,264 @@ function extractLocationPreviewFromMessage(rawText?: string | null): {
   }
 }
 
+interface ParsedStoreOrderNotification {
+  customerName: string
+  customerPhone: string
+  timingType: 'immediate' | 'scheduled'
+  scheduledTime: string
+  isPickup: boolean
+  deliveryRef: string
+  items: Array<{ name: string; variant?: string; quantity: number }>
+  subtotal: number
+  deliveryCost: number
+  total: number
+  paymentMethod: 'cash' | 'transfer' | 'mixed'
+}
+
+function parseStoreOrderNotificationMessage(rawText?: string | null): ParsedStoreOrderNotification | null {
+  const text = String(rawText || '').trim()
+  if (!text) return null
+
+  const hasOrderHeader = /tienes un nuevo pedido/i.test(text)
+  const hasOrderSections =
+    /\*?cliente:?/i.test(text) &&
+    (/\*?detalles del pedido\*?/i.test(text) || /\*?datos de entrega\*?/i.test(text))
+  if (!hasOrderHeader && !hasOrderSections) return null
+
+  const lines = text.split(/\r?\n/).map((l) => l.trim())
+  const stripMd = (s: string) => s.replace(/\*/g, '').trim()
+
+  let customerName = ''
+  let customerPhone = ''
+  let timingType: 'immediate' | 'scheduled' = 'immediate'
+  let scheduledTime = ''
+  let isPickup = false
+  let deliveryRef = ''
+  let subtotal = 0
+  let deliveryCost = 0
+  let explicitTotal: number | null = null
+  let paymentMethod: 'cash' | 'transfer' | 'mixed' = 'cash'
+  const items: Array<{ name: string; variant?: string; quantity: number }> = []
+
+  let inItemsSection = false
+  let currentProductHeader = ''
+
+  for (const rawLine of lines) {
+    const clean = stripMd(rawLine)
+    if (!clean) {
+      if (inItemsSection) {
+        inItemsSection = false
+        currentProductHeader = ''
+      }
+      continue
+    }
+
+    if (/^detalles del pedido$/i.test(clean)) {
+      inItemsSection = true
+      currentProductHeader = ''
+      continue
+    }
+    if (/^(detalles del pago|datos de entrega|pago mixto)$/i.test(clean)) {
+      inItemsSection = false
+      currentProductHeader = ''
+      if (/^pago mixto$/i.test(clean)) paymentMethod = 'mixed'
+      continue
+    }
+
+    if (inItemsSection) {
+      const qtyMatch = clean.match(/^\(\s*(\d+)\s*\)\s*(.+)$/)
+      if (qtyMatch) {
+        const qty = Math.max(1, parseInt(qtyMatch[1], 10) || 1)
+        const label = qtyMatch[2].trim()
+        if (currentProductHeader) {
+          items.push({ name: currentProductHeader, variant: label, quantity: qty })
+        } else {
+          items.push({ name: label, quantity: qty })
+        }
+      } else if (/^\*[^*]+\*$/.test(rawLine)) {
+        currentProductHeader = clean
+      }
+      continue
+    }
+
+    const schedMatch = clean.match(/programado(?:\s*\(([^)]+)\))?/i)
+    if (schedMatch) {
+      timingType = 'scheduled'
+      if (schedMatch[1]) scheduledTime = schedMatch[1].trim()
+    }
+
+    const clientMatch = clean.match(/cliente:\s*(.+)$/i)
+    if (clientMatch && !customerName) {
+      customerName = clientMatch[1].trim()
+      continue
+    }
+
+    const phoneMatch = clean.match(/whatsapp:\s*(.+)$/i)
+    if (phoneMatch && !customerPhone) {
+      const rawPhone = phoneMatch[1].trim()
+      customerPhone = /no registrado/i.test(rawPhone) ? '' : rawPhone
+      continue
+    }
+
+    if (/retiro en tienda/i.test(clean)) {
+      isPickup = true
+      continue
+    }
+
+    const refMatch = clean.match(/referencia:\s*(.+)$/i)
+    if (refMatch && !deliveryRef) {
+      deliveryRef = refMatch[1].trim()
+      continue
+    }
+
+    const pedidoAmt = clean.match(/^pedido:\s*\$?([\d.,]+)/i)
+    if (pedidoAmt) {
+      subtotal = parseFloat(pedidoAmt[1].replace(',', '.')) || 0
+      continue
+    }
+
+    const deliveryAmt = clean.match(/^delivery:\s*\$?([\d.,]+)/i)
+    if (deliveryAmt) {
+      deliveryCost = parseFloat(deliveryAmt[1].replace(',', '.')) || 0
+      continue
+    }
+
+    const totalAmt = clean.match(/valor a cobrar:\s*\$?([\d.,]+)/i)
+    if (totalAmt) {
+      explicitTotal = parseFloat(totalAmt[1].replace(',', '.')) || 0
+      continue
+    }
+
+    if (/transferencia/i.test(clean)) paymentMethod = 'transfer'
+    else if (/efectivo/i.test(clean)) paymentMethod = 'cash'
+    else if (/mixto/i.test(clean)) paymentMethod = 'mixed'
+  }
+
+  const total = explicitTotal !== null ? explicitTotal : Math.round((subtotal + deliveryCost) * 100) / 100
+
+  return {
+    customerName: customerName || 'Cliente',
+    customerPhone,
+    timingType,
+    scheduledTime,
+    isPickup,
+    deliveryRef,
+    items,
+    subtotal,
+    deliveryCost,
+    total,
+    paymentMethod,
+  }
+}
+
+function resolveStoreNotifiedOrder(
+  parsed: ParsedStoreOrderNotification,
+  msgTimestampMillis: number,
+  candidateOrders: any[]
+): any {
+  const normDigits = (raw?: string) => {
+    const d = String(raw || '').replace(/\D/g, '')
+    if (d.startsWith('593') && d.length >= 11) return '0' + d.slice(3)
+    if (d.startsWith('9') && d.length === 9) return '0' + d
+    return d
+  }
+  const normName = (raw?: string) =>
+    String(raw || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/\s+/g, ' ')
+      .trim()
+
+  const getOrderTimeMs = (ord: any): number => {
+    if (typeof ord?.whatsappStoreNotifiedAt === 'number' && ord.whatsappStoreNotifiedAt > 0) {
+      return ord.whatsappStoreNotifiedAt
+    }
+    const raw = ord?.createdAt ?? ord?.timestamp
+    if (!raw) return 0
+    if (raw instanceof Date) return raw.getTime()
+    if (typeof raw?.toMillis === 'function') return raw.toMillis()
+    if (typeof raw?.toDate === 'function') return raw.toDate().getTime()
+    if (typeof raw?.seconds === 'number') return raw.seconds * 1000
+    if (typeof raw === 'number') return raw
+    const parsedDate = new Date(raw).getTime()
+    return Number.isFinite(parsedDate) ? parsedDate : 0
+  }
+
+  const targetPhone = normDigits(parsed.customerPhone)
+  const targetName = normName(parsed.customerName)
+
+  const seenIds = new Set<string>()
+  const uniqueOrders: any[] = []
+  for (const o of candidateOrders) {
+    if (!o || !o.id) continue
+    const id = String(o.id)
+    if (seenIds.has(id)) continue
+    seenIds.add(id)
+    uniqueOrders.push(o)
+  }
+
+  let bestOrder: any = null
+  let bestScore = Infinity
+
+  for (const ord of uniqueOrders) {
+    const ordPhone = normDigits(ord?.customer?.phone)
+    const ordName = normName(ord?.customer?.name)
+    const phoneMatch = Boolean(targetPhone.length >= 9 && ordPhone && ordPhone === targetPhone)
+    const nameMatch = Boolean(
+      targetName &&
+        targetName !== 'cliente' &&
+        targetName !== 'no especificado' &&
+        ordName &&
+        (ordName === targetName || ordName.includes(targetName) || targetName.includes(ordName))
+    )
+
+    if (!phoneMatch && !nameMatch) continue
+
+    const ordMs = getOrderTimeMs(ord)
+    const diffMs = msgTimestampMillis && ordMs ? Math.abs(msgTimestampMillis - ordMs) : 0
+
+    // Ventana máxima de 20 minutos entre la creación/notificación y el mensaje recibido en WhatsApp
+    if (msgTimestampMillis && ordMs && diffMs > 20 * 60 * 1000) continue
+
+    // Priorizar match por teléfono + cercanía temporal
+    const score = diffMs + (phoneMatch ? 0 : 60 * 1000)
+    if (score < bestScore) {
+      bestScore = score
+      bestOrder = ord
+    }
+  }
+
+  if (bestOrder) return bestOrder
+
+  // Fallback estructurado con los datos parseados del mensaje si el pedido ya no está en memoria
+  return {
+    id: `notif_${msgTimestampMillis || Date.now()}`,
+    _fallbackSummary: true,
+    status: 'pending',
+    createdAt: msgTimestampMillis ? new Date(msgTimestampMillis) : new Date(),
+    customer: {
+      name: parsed.customerName,
+      phone: parsed.customerPhone,
+    },
+    timing: {
+      type: parsed.timingType,
+      ...(parsed.scheduledTime ? { scheduledTime: parsed.scheduledTime } : {}),
+    },
+    delivery: {
+      type: parsed.isPickup ? 'pickup' : 'delivery',
+      references: parsed.deliveryRef,
+      deliveryCost: parsed.deliveryCost,
+    },
+    items: parsed.items,
+    subtotal: parsed.subtotal,
+    total: parsed.total,
+    payment: {
+      method: parsed.paymentMethod,
+    },
+  }
+}
+
 interface WhatsAppChatPreorderViewProps {
   businessId?: string
   conversation: PendingWhatsAppConversation
@@ -537,11 +815,11 @@ interface WhatsAppChatPreorderViewProps {
   initialProfile?: ResolvedWhatsAppClientProfile
   activeOrder?: any
   clientOrders?: any[]
+  storeOrders?: any[]
   products?: Product[]
   onBack: () => void
   onCreateOrder: (conv: PendingWhatsAppConversation, draft?: WhatsAppPreorderDraft) => void
   onCloseConversation?: (docId: string) => void
-  onExcludeConversation?: (conv: PendingWhatsAppConversation) => void
   onInspectOrder?: (order: any) => void
   onAssignDelivery?: (order: any) => void
   onPrintOrder?: (order: any) => void
@@ -556,11 +834,11 @@ export function WhatsAppChatPreorderView({
   initialProfile,
   activeOrder,
   clientOrders = [],
+  storeOrders = [],
   products = [],
   onBack,
   onCreateOrder,
   onCloseConversation,
-  onExcludeConversation,
   onInspectOrder,
   onAssignDelivery,
   onPrintOrder,
@@ -873,6 +1151,7 @@ export function WhatsAppChatPreorderView({
       text: string
       createdAt: number
       mediaUrl?: string
+      mediaType?: 'image' | 'sticker'
       linkPreview?: {
         url: string
         matchedText?: string
@@ -936,6 +1215,32 @@ export function WhatsAppChatPreorderView({
   const [showAttachMenu, setShowAttachMenu] = useState<boolean>(false)
   const [attachMenuView, setAttachMenuView] = useState<'main' | 'products'>('main')
   const [attachProductSearch, setAttachProductSearch] = useState<string>('')
+  const [showStickerPicker, setShowStickerPicker] = useState<boolean>(false)
+  const [savedStickers, setSavedStickers] = useState<
+    Array<{
+      id: string
+      url: string
+      mimetype: string
+      isAnimated: boolean
+      lastUsedAtMillis: number
+      useCount: number
+    }>
+  >([])
+  const [loadingSavedStickers, setLoadingSavedStickers] = useState<boolean>(false)
+  const [deletingStickerId, setDeletingStickerId] = useState<string | null>(null)
+  const [savedStickerUrlsSet, setSavedStickerUrlsSet] = useState<Record<string, boolean>>({})
+  const [savingStickerUrl, setSavingStickerUrl] = useState<string | null>(null)
+  const [isDraggingStickerImage, setIsDraggingStickerImage] = useState<boolean>(false)
+  const dragStickerDepthRef = useRef<number>(0)
+  const [stickerCreatorModal, setStickerCreatorModal] = useState<{
+    previewUrl: string
+    webpBase64: string
+    isAnimated: boolean
+    description: string
+    saveToLibrary: boolean
+    submitting: boolean
+    error: string | null
+  } | null>(null)
   const [businessUsername, setBusinessUsername] = useState<string>('')
   const [businessData, setBusinessData] = useState<Business | null>(null)
   const resolvedLocStorageKey = businessId ? `fuddi_wa_resolved_locs_${businessId}` : ''
@@ -992,6 +1297,8 @@ export function WhatsAppChatPreorderView({
   const [appliedCatalogMsgKeys, setAppliedCatalogMsgKeys] = useState<Record<string, boolean>>({})
   const headerMenuRef = useRef<HTMLDivElement | null>(null)
   const attachMenuRef = useRef<HTMLDivElement | null>(null)
+  const stickerPickerRef = useRef<HTMLDivElement | null>(null)
+  const stickerFileInputRef = useRef<HTMLInputElement | null>(null)
   const replyInputRef = useRef<HTMLTextAreaElement | null>(null)
 
   useEffect(() => {
@@ -1060,6 +1367,366 @@ export function WhatsAppChatPreorderView({
     document.addEventListener('mousedown', handleOutsideClick)
     return () => document.removeEventListener('mousedown', handleOutsideClick)
   }, [showAttachMenu])
+
+  useEffect(() => {
+    if (!showStickerPicker) return
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (stickerPickerRef.current && !stickerPickerRef.current.contains(event.target as Node)) {
+        setShowStickerPicker(false)
+      }
+    }
+    document.addEventListener('mousedown', handleOutsideClick)
+    return () => document.removeEventListener('mousedown', handleOutsideClick)
+  }, [showStickerPicker])
+
+  const fetchSavedStickers = useCallback(async () => {
+    if (!businessId) return
+    setLoadingSavedStickers(true)
+    try {
+      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined)
+      const headers: Record<string, string> = {}
+      if (idToken) headers.Authorization = `Bearer ${idToken}`
+      if (businessId === 'fuddi_admin') headers['x-fuddi-admin'] = 'authenticated'
+      const res = await fetch(
+        `/api/whatsapp/stickers?businessId=${encodeURIComponent(businessId)}`,
+        { headers, cache: 'no-store' }
+      )
+      if (!res.ok) return
+      const data = await res.json().catch(() => null)
+      if (data?.ok && Array.isArray(data.stickers)) {
+        setSavedStickers(data.stickers)
+        const urlMap: Record<string, boolean> = {}
+        for (const s of data.stickers) {
+          if (s?.url) urlMap[s.url] = true
+        }
+        setSavedStickerUrlsSet(urlMap)
+      }
+    } catch {
+      // Ignorar errores transitorios cargando stickers
+    } finally {
+      setLoadingSavedStickers(false)
+    }
+  }, [businessId])
+
+  const handleSaveChatSticker = async (url: string) => {
+    if (!businessId || !url || savingStickerUrl === url) return
+    setSavingStickerUrl(url)
+    try {
+      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined)
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+      if (idToken) headers.Authorization = `Bearer ${idToken}`
+      if (businessId === 'fuddi_admin') headers['x-fuddi-admin'] = 'authenticated'
+      const res = await fetch('/api/whatsapp/stickers', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ businessId, url }),
+      })
+      if (res.ok) {
+        setSavedStickerUrlsSet((prev) => ({ ...prev, [url]: true }))
+        void fetchSavedStickers()
+      }
+    } catch {
+      // Ignorar
+    } finally {
+      setSavingStickerUrl(null)
+    }
+  }
+
+  const handleDeleteSavedSticker = async (stickerId: string) => {
+    if (!businessId || !stickerId || deletingStickerId) return
+    setDeletingStickerId(stickerId)
+    try {
+      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined)
+      const headers: Record<string, string> = {}
+      if (idToken) headers.Authorization = `Bearer ${idToken}`
+      if (businessId === 'fuddi_admin') headers['x-fuddi-admin'] = 'authenticated'
+      const res = await fetch(
+        `/api/whatsapp/stickers?businessId=${encodeURIComponent(businessId)}&stickerId=${encodeURIComponent(stickerId)}`,
+        { method: 'DELETE', headers }
+      )
+      if (res.ok) {
+        setSavedStickers((prev) => prev.filter((s) => s.id !== stickerId))
+      }
+    } catch {
+      // Ignorar
+    } finally {
+      setDeletingStickerId(null)
+    }
+  }
+
+  const handleSendSavedSticker = async (sticker: { id: string; url: string }) => {
+    if (!businessId || !sticker?.url || sendingReply) return
+    setShowStickerPicker(false)
+    const replyId = `stk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+    const nowSent = Date.now()
+    setSendingReply(true)
+    setOptimisticReplies((prev) => [
+      ...prev,
+      {
+        id: replyId,
+        text: '💟 Sticker',
+        createdAt: nowSent,
+        mediaUrl: sticker.url,
+        mediaType: 'sticker',
+      },
+    ])
+    setTimeout(() => {
+      setOptimisticReplies((prev) => prev.filter((item) => item.id !== replyId))
+    }, 20_000)
+
+    const targetPhone =
+      resolvedProfile?.clientPhone || conversation.phone || conversation.rawPhone || ''
+    let sendFailed = false
+    try {
+      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined)
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+      if (idToken) headers.Authorization = `Bearer ${idToken}`
+      if (businessId === 'fuddi_admin') headers['x-fuddi-admin'] = 'authenticated'
+
+      const res = await fetch('/api/whatsapp/bridge', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          action: 'send',
+          businessId,
+          docId: conversation.docId,
+          phone: targetPhone,
+          text: '',
+          replyId,
+          mediaUrl: sticker.url,
+          mediaType: 'sticker',
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || !data?.ok) {
+        sendFailed = true
+      } else {
+        void fetch('/api/whatsapp/stickers', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ businessId, stickerId: sticker.id, url: sticker.url }),
+        }).catch(() => {})
+      }
+    } catch {
+      sendFailed = true
+    } finally {
+      if (sendFailed) {
+        setOptimisticReplies((prev) => prev.filter((item) => item.id !== replyId))
+      }
+      setSendingReply(false)
+    }
+  }
+
+  const convertDroppedImageToStickerWebp = useCallback(
+    async (file: File): Promise<{ webpBase64: string; previewUrl: string; isAnimated: boolean }> => {
+      const arrayBuf = await file.arrayBuffer()
+      const bytes = new Uint8Array(arrayBuf)
+      const isWebpFile =
+        file.type === 'image/webp' ||
+        (bytes.length >= 12 &&
+          String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]) === 'RIFF' &&
+          String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]) === 'WEBP')
+
+      if (isWebpFile) {
+        let isAnimated = false
+        for (let i = 12; i < bytes.length - 4; i++) {
+          if (
+            bytes[i] === 0x41 &&
+            bytes[i + 1] === 0x4e &&
+            ((bytes[i + 2] === 0x49 && bytes[i + 3] === 0x4d) ||
+              (bytes[i + 2] === 0x4d && bytes[i + 3] === 0x46))
+          ) {
+            isAnimated = true
+            break
+          }
+        }
+        if (isAnimated) {
+          const dataUrl = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader()
+            reader.onload = () => resolve(String(reader.result || ''))
+            reader.onerror = () => reject(new Error('No se pudo leer el WebP animado'))
+            reader.readAsDataURL(file)
+          })
+          return { webpBase64: dataUrl, previewUrl: dataUrl, isAnimated: true }
+        }
+      }
+
+      const objectUrl = URL.createObjectURL(file)
+      try {
+        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const el = new Image()
+          el.onload = () => resolve(el)
+          el.onerror = () => reject(new Error('No se pudo cargar la imagen'))
+          el.src = objectUrl
+        })
+        const size = 512
+        const canvas = document.createElement('canvas')
+        canvas.width = size
+        canvas.height = size
+        const ctx = canvas.getContext('2d')
+        if (!ctx) throw new Error('Canvas no disponible')
+        ctx.clearRect(0, 0, size, size)
+        const scale = Math.min(size / img.naturalWidth, size / img.naturalHeight)
+        const drawW = Math.round(img.naturalWidth * scale)
+        const drawH = Math.round(img.naturalHeight * scale)
+        const dx = Math.round((size - drawW) / 2)
+        const dy = Math.round((size - drawH) / 2)
+        ctx.drawImage(img, dx, dy, drawW, drawH)
+        const webpDataUrl = canvas.toDataURL('image/webp', 0.9)
+        if (!webpDataUrl.startsWith('data:image/webp')) {
+          throw new Error('Tu navegador no soporta conversión a WebP para stickers')
+        }
+        return { webpBase64: webpDataUrl, previewUrl: webpDataUrl, isAnimated: false }
+      } finally {
+        URL.revokeObjectURL(objectUrl)
+      }
+    },
+    []
+  )
+
+  const handleChatDragEnter = useCallback(
+    (e: React.DragEvent<HTMLDivElement>) => {
+      const isIg =
+        conversation.channel === 'instagram' ||
+        conversation.sourcePackage === 'instagram' ||
+        conversation.docId?.startsWith('ig:')
+      if (isIg) return
+      if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return
+      e.preventDefault()
+      dragStickerDepthRef.current += 1
+      setIsDraggingStickerImage(true)
+    },
+    [conversation.channel, conversation.sourcePackage, conversation.docId]
+  )
+
+  const handleChatDragOver = useCallback(
+    (e: React.DragEvent<HTMLDivElement>) => {
+      const isIg =
+        conversation.channel === 'instagram' ||
+        conversation.sourcePackage === 'instagram' ||
+        conversation.docId?.startsWith('ig:')
+      if (isIg) return
+      if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return
+      e.preventDefault()
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
+    },
+    [conversation.channel, conversation.sourcePackage, conversation.docId]
+  )
+
+  const handleChatDragLeave = useCallback((e: React.DragEvent<HTMLDivElement>) => {
+    if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return
+    e.preventDefault()
+    dragStickerDepthRef.current = Math.max(0, dragStickerDepthRef.current - 1)
+    if (dragStickerDepthRef.current === 0) {
+      setIsDraggingStickerImage(false)
+    }
+  }, [])
+
+  const openStickerCreatorFromFile = useCallback(
+    async (imageFile: File) => {
+      try {
+        const converted = await convertDroppedImageToStickerWebp(imageFile)
+        setStickerCreatorModal({
+          previewUrl: converted.previewUrl,
+          webpBase64: converted.webpBase64,
+          isAnimated: converted.isAnimated,
+          description: '',
+          saveToLibrary: false,
+          submitting: false,
+          error: null,
+        })
+      } catch (err: any) {
+        setStickerCreatorModal({
+          previewUrl: '',
+          webpBase64: '',
+          isAnimated: false,
+          description: '',
+          saveToLibrary: false,
+          submitting: false,
+          error: err?.message || 'No se pudo procesar la imagen para sticker',
+        })
+      }
+    },
+    [convertDroppedImageToStickerWebp]
+  )
+
+  const handleChatDrop = useCallback(
+    async (e: React.DragEvent<HTMLDivElement>) => {
+      const isIg =
+        conversation.channel === 'instagram' ||
+        conversation.sourcePackage === 'instagram' ||
+        conversation.docId?.startsWith('ig:')
+      dragStickerDepthRef.current = 0
+      setIsDraggingStickerImage(false)
+      if (isIg) return
+      const files = Array.from(e.dataTransfer?.files || [])
+      const imageFile = files.find((f) => f.type.startsWith('image/'))
+      if (!imageFile) return
+      e.preventDefault()
+      e.stopPropagation()
+      await openStickerCreatorFromFile(imageFile)
+    },
+    [conversation.channel, conversation.sourcePackage, conversation.docId, openStickerCreatorFromFile]
+  )
+
+  const handleConfirmCreateSticker = async () => {
+    if (!stickerCreatorModal || !stickerCreatorModal.webpBase64 || stickerCreatorModal.submitting) {
+      return
+    }
+    setStickerCreatorModal((prev) => (prev ? { ...prev, submitting: true, error: null } : null))
+    try {
+      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined)
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+      if (idToken) headers.Authorization = `Bearer ${idToken}`
+      if (businessId === 'fuddi_admin') headers['x-fuddi-admin'] = 'authenticated'
+
+      const publisherName =
+        businessId === 'fuddi_admin' ? 'Fuddi' : businessData?.name || 'Fuddi'
+
+      const res = await fetch('/api/whatsapp/stickers', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          businessId,
+          webpBase64: stickerCreatorModal.webpBase64,
+          description: stickerCreatorModal.description.trim(),
+          publisher: publisherName,
+          isAnimated: stickerCreatorModal.isAnimated,
+          saveToLibrary: stickerCreatorModal.saveToLibrary,
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || !data?.ok || !data?.url) {
+        setStickerCreatorModal((prev) =>
+          prev
+            ? {
+                ...prev,
+                submitting: false,
+                error: data?.error || 'No se pudo crear el sticker',
+              }
+            : null
+        )
+        return
+      }
+
+      const shouldRefresh = stickerCreatorModal.saveToLibrary
+      setStickerCreatorModal(null)
+      await handleSendSavedSticker({ id: String(data.id || ''), url: String(data.url) })
+      if (shouldRefresh) {
+        void fetchSavedStickers()
+      }
+    } catch (err: any) {
+      setStickerCreatorModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              submitting: false,
+              error: err?.message || 'Error creando el sticker',
+            }
+          : null
+      )
+    }
+  }
 
   useEffect(() => {
     if (!businessId) return
@@ -1960,7 +2627,6 @@ export function WhatsAppChatPreorderView({
     },
   })
 
-  const focusedFieldRef = useRef<'clientName' | 'productSearch' | 'customLocation' | 'customLocationReference' | 'cashAmount' | 'transferAmount' | null>(null)
   const clientNameInputRef = useRef<HTMLInputElement | null>(null)
   const productSearchInputRef = useRef<HTMLInputElement | null>(null)
   const customLocationInputRef = useRef<HTMLInputElement | null>(null)
@@ -1993,7 +2659,21 @@ export function WhatsAppChatPreorderView({
         let clientNotes = (conversation.fuddiClientNotes || '').trim()
         let isRegistered = Boolean(conversation.isRegisteredClient && clientId)
 
-        if (!clientId && candidatePhone.replace(/\D/g, '').length >= 9) {
+        if (clientId) {
+          const clientSnap = await getDoc(doc(db, 'clients', clientId))
+          if (clientSnap.exists()) {
+            const found = clientSnap.data() || {}
+            const freshName = String(found.nombres || '').trim()
+            const freshPhone = String(found.celular || '').trim()
+            const freshEmail = String(found.email || '').trim()
+            const freshNotes = String(found.notas || '').trim()
+            if (freshName) clientName = freshName
+            if (freshPhone) clientPhone = freshPhone
+            clientEmail = freshEmail || clientEmail
+            clientNotes = freshNotes || clientNotes
+            isRegistered = true
+          }
+        } else if (candidatePhone.replace(/\D/g, '').length >= 9) {
           const found = await searchClientByPhone(candidatePhone)
           if (found) {
             clientId = found.id
@@ -2002,6 +2682,19 @@ export function WhatsAppChatPreorderView({
             clientEmail = (found.email || '').trim() || clientEmail
             clientNotes = (found.notas || '').trim() || clientNotes
             isRegistered = true
+          }
+        }
+        if (businessId && conversation.docId && clientId && isRegistered && clientName) {
+          const prevName = (conversation.fuddiClientName || '').trim()
+          const prevEff = (conversation.effectiveName || '').trim()
+          if (clientName !== prevName || clientName !== prevEff) {
+            updateDoc(doc(db, 'businesses', businessId, 'whatsappPending', conversation.docId), {
+              fuddiClientId: clientId,
+              fuddiClientName: clientName,
+              effectiveName: clientName,
+              displayName: clientName,
+              isRegisteredClient: true,
+            }).catch(() => {})
           }
         }
         const locations = clientId ? await getClientLocations(clientId) : []
@@ -2072,59 +2765,6 @@ export function WhatsAppChatPreorderView({
       : conversation.lastMessage
         ? [conversation.lastMessage]
         : []
-
-  const handlePasteMessageToActiveField = (rawMessage: string) => {
-    const text = rawMessage.trim()
-    if (!text) return
-    const target =
-      focusedFieldRef.current ||
-      (isEditingClientName
-        ? 'clientName'
-        : activeTab === 'products'
-          ? 'productSearch'
-          : activeTab === 'delivery' && effectiveDeliveryType !== 'pickup' && !primaryLocation
-            ? 'customLocation'
-            : null)
-
-    if (target === 'clientName') {
-      setNewClientName(text)
-      clientNameInputRef.current?.focus()
-    } else if (target === 'productSearch') {
-      setActiveTab('products')
-      setShowProductSearch(true)
-      setProductSearch(text)
-      setTimeout(() => productSearchInputRef.current?.focus(), 30)
-    } else if (target === 'customLocationReference') {
-      setActiveTab('delivery')
-      setCustomLocationReference(text)
-      customLocationReferenceInputRef.current?.focus()
-    } else if (target === 'customLocation') {
-      setActiveTab('delivery')
-      const hasCurrentMap = Boolean(extractLocationPreviewFromMessage(customLocationInput))
-      const incomingIsMap = Boolean(extractLocationPreviewFromMessage(text))
-      if (hasCurrentMap && !incomingIsMap) {
-        setCustomLocationReference(text)
-        customLocationReferenceInputRef.current?.focus()
-      } else {
-        setCustomLocationInput(text)
-        setSelectedLocationId('__custom__')
-        if (deliveryType !== 'delivery') setDeliveryType('delivery')
-        customLocationInputRef.current?.focus()
-      }
-    } else if (target === 'cashAmount' || target === 'transferAmount') {
-      const numMatch = text.replace(',', '.').match(/\d+(?:\.\d{1,2})?/)
-      if (numMatch) {
-        setActiveTab('payment')
-        if (target === 'cashAmount') {
-          setCashAmountInput(numMatch[0])
-          cashAmountInputRef.current?.focus()
-        } else {
-          setTransferAmountInput(numMatch[0])
-          transferAmountInputRef.current?.focus()
-        }
-      }
-    }
-  }
 
   const filteredProducts = useMemo(() => {
     const available = products.filter(p => p.isAvailable !== false)
@@ -3233,6 +3873,10 @@ export function WhatsAppChatPreorderView({
       onTouchMove={handleChatTouchMove}
       onTouchEnd={handleChatTouchEnd}
       onTouchCancel={handleChatTouchEnd}
+      onDragEnter={handleChatDragEnter}
+      onDragOver={handleChatDragOver}
+      onDragLeave={handleChatDragLeave}
+      onDrop={(e) => void handleChatDrop(e)}
       style={
         swipeOffsetX > 0
           ? { transform: `translateX(${swipeOffsetX}px)`, transition: 'none' }
@@ -3246,6 +3890,21 @@ export function WhatsAppChatPreorderView({
           : 'fixed inset-0 z-30 h-[100dvh] w-full flex flex-col bg-slate-50 overflow-hidden animate-in fade-in slide-in-from-right-3 duration-150'
       }
     >
+      {isDraggingStickerImage && (
+        <div className="pointer-events-none absolute inset-0 z-[90] bg-[#1F1A17]/40 backdrop-blur-[2px] flex items-center justify-center p-6 animate-in fade-in duration-100">
+          <div className="bg-white border-2 border-dashed border-[#C11640] rounded-2xl px-6 py-5 shadow-2xl flex flex-col items-center gap-2 text-center max-w-xs">
+            <span className="w-12 h-12 rounded-full bg-[#C11640]/10 text-[#C11640] inline-flex items-center justify-center">
+              <i className="bi bi-sticky-fill text-2xl"></i>
+            </span>
+            <p className="text-sm font-black text-[#1F1A17] tracking-tight">
+              Suelta la imagen para crear un sticker
+            </p>
+            <p className="text-xs text-slate-500">
+              Podrás añadirle una descripción antes de enviarlo
+            </p>
+          </div>
+        </div>
+      )}
       {/* Top Header (siempre fijo arriba) */}
       <div
         onClick={() => {
@@ -3280,7 +3939,6 @@ export function WhatsAppChatPreorderView({
                   ref={clientNameInputRef}
                   type="text"
                   value={newClientName}
-                  onFocus={() => { focusedFieldRef.current = 'clientName' }}
                   onChange={(e) => setNewClientName(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') {
@@ -3321,7 +3979,7 @@ export function WhatsAppChatPreorderView({
                 </button>
               </div>
             ) : (
-              <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+              <div className="flex flex-col min-w-0">
                 <button
                   type="button"
                   style={{ minHeight: 0 }}
@@ -3334,19 +3992,18 @@ export function WhatsAppChatPreorderView({
                   </h2>
                   <i className="bi bi-chevron-right text-[10px] text-slate-400 group-hover:text-rose-500 shrink-0 transition-colors"></i>
                 </button>
-                {isUnregisteredClient && (
-                  <button
-                    type="button"
-                    style={{ minHeight: 0 }}
-                    onClick={() => {
-                      setIsEditingClientName(true)
-                      setTimeout(() => clientNameInputRef.current?.focus(), 30)
-                    }}
-                    className="shrink-0 inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 cursor-pointer"
-                  >
-                    <i className="bi bi-person-plus-fill"></i>
-                    Nuevo
-                  </button>
+                {localLabels.length > 0 && (
+                  <div className="flex items-center gap-2 flex-wrap mt-0.5">
+                    {localLabels.map((lbl) => (
+                      <span
+                        key={lbl}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 leading-none"
+                      >
+                        <i className="bi bi-tag text-[10px] text-slate-400"></i>
+                        <span className="truncate">{lbl}</span>
+                      </span>
+                    ))}
+                  </div>
                 )}
               </div>
             )}
@@ -3354,23 +4011,6 @@ export function WhatsAppChatPreorderView({
 
           {!isEditingClientName && (
             <div className="shrink-0 flex items-center gap-1.5">
-              {headerActiveOrders.length > 0 && (
-                <div className="flex items-center gap-1 flex-wrap justify-end">
-                  {headerActiveOrders.map((ord) => (
-                    <button
-                      key={ord.id}
-                      type="button"
-                      style={{ minHeight: 0 }}
-                      onClick={() => onInspectOrder?.(ord)}
-                      title={`Ver orden (${getOrderStatusLabel(ord.status)})`}
-                      className="shrink-0 inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 cursor-pointer transition-colors"
-                    >
-                      <i className="bi bi-bag-check-fill"></i>
-                      <span>{getOrderStatusLabel(ord.status)}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
               {aiStoreAutoReplyActive && (
                 <button
                   type="button"
@@ -3405,7 +4045,7 @@ export function WhatsAppChatPreorderView({
                   )}
                 </button>
               )}
-              {(cleanPhone || onCloseConversation || onExcludeConversation || (businessId && conversation.docId) || (activeOrder && onInspectOrder)) && (
+              {(cleanPhone || onCloseConversation || (businessId && conversation.docId) || (activeOrder && onInspectOrder)) && (
                 <div ref={headerMenuRef} className="relative">
                   <button
                     type="button"
@@ -3554,21 +4194,6 @@ export function WhatsAppChatPreorderView({
                           Archivar conversación
                         </button>
                       )}
-                      {onExcludeConversation && (
-                        <button
-                          type="button"
-                          style={{ minHeight: 0 }}
-                          onClick={() => {
-                            setShowHeaderMenu(false)
-                            onExcludeConversation(conversation)
-                            onBack()
-                          }}
-                          className="w-full h-8 px-2.5 bg-white hover:bg-red-50 text-red-600 text-xs font-bold rounded-lg transition-colors inline-flex items-center gap-2 cursor-pointer"
-                        >
-                          <i className="bi bi-slash-circle text-sm"></i>
-                          Excluir
-                        </button>
-                      )}
                     </div>
                   )}
                 </div>
@@ -3657,6 +4282,36 @@ export function WhatsAppChatPreorderView({
               }
 
               const msg = entry.msg
+              const storeOrderNotification =
+                !msg.fromMe && !msg.mediaUrl
+                  ? parseStoreOrderNotificationMessage(msg.text)
+                  : null
+              if (storeOrderNotification) {
+                const resolvedNotifiedOrder = resolveStoreNotifiedOrder(
+                  storeOrderNotification,
+                  Number(msg.timestampMillis || 0),
+                  [...storeOrders, ...clientOrders, ...(activeOrder ? [activeOrder] : [])]
+                )
+                const notifTime = formatWhatsAppTime(msg.timestampMillis || Date.now())
+                return (
+                  <React.Fragment key={entry.key}>
+                    {daySeparatorNode}
+                    <div className="self-start my-1 w-full max-w-[92%] sm:max-w-[82%]">
+                      <WhatsAppOrderNoticeCard
+                        order={resolvedNotifiedOrder}
+                        timeLabel={notifTime}
+                        showCustomerHeader={true}
+                        defaultExpanded={false}
+                        collapsible={true}
+                        onAssignDelivery={onAssignDelivery}
+                        onPrintOrder={onPrintOrder}
+                        onEditOrder={onInspectOrder}
+                      />
+                    </div>
+                  </React.Fragment>
+                )
+              }
+
               const sharedContact = !msg.fromMe ? parseSharedContactFromMessage(msg.text, msg.mediaType) : null
               const locationPreview = !msg.fromMe ? extractLocationPreviewFromMessage(msg.text) : null
               const locationCoordKey = locationPreview ? `${locationPreview.lat},${locationPreview.lng}` : ''
@@ -3937,37 +4592,95 @@ export function WhatsAppChatPreorderView({
               const isReactionPickerOpen = openReactionMsgKey === entry.key
 
               const bubbleNode = isStickerMsg ? (
-                <button
-                  type="button"
-                  style={{ minHeight: 0 }}
-                  onClick={() =>
-                    setPreviewImageModal({
-                      url: msg.mediaUrl,
-                      caption: 'Sticker',
-                    })
-                  }
-                  className="relative inline-flex flex-col items-end bg-transparent p-1 rounded-xl hover:bg-slate-100/60 transition-colors cursor-zoom-in"
-                  title="Clic para ampliar sticker"
-                >
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src={msg.mediaUrl}
-                    alt="Sticker"
-                    onLoad={() => {
-                      if (isInitialScrollPendingRef.current) {
-                        scrollMessagesToBottom(false)
+                <div className="group/stk relative inline-flex flex-col items-end">
+                  <button
+                    type="button"
+                    style={{ minHeight: 0 }}
+                    onClick={() =>
+                      setPreviewImageModal({
+                        url: msg.mediaUrl,
+                        caption: 'Sticker',
+                      })
+                    }
+                    className="relative inline-flex flex-col items-end bg-transparent p-1 rounded-xl hover:bg-slate-100/60 transition-colors cursor-zoom-in"
+                    title="Clic para ampliar sticker"
+                  >
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src={msg.mediaUrl}
+                      alt="Sticker"
+                      onLoad={() => {
+                        if (isInitialScrollPendingRef.current) {
+                          scrollMessagesToBottom(false)
+                        }
+                      }}
+                      className="w-32 h-32 sm:w-36 sm:h-36 object-contain drop-shadow-xs select-none"
+                    />
+                    {msg.timestampMillis ? (
+                      <span className="mt-0.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-slate-900/50 text-[10px] font-medium text-white">
+                        <span>{formatWhatsAppBubbleTime(msg.timestampMillis)}</span>
+                        {msg.fromMe && renderWhatsAppDeliveryTick((msg as any).deliveryStatus, true)}
+                      </span>
+                    ) : null}
+                  </button>
+                  {msg.mediaUrl && (
+                    <button
+                      type="button"
+                      style={{ minHeight: 0, minWidth: 0 }}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        void handleSaveChatSticker(msg.mediaUrl!)
+                      }}
+                      disabled={savingStickerUrl === msg.mediaUrl || Boolean(savedStickerUrlsSet[msg.mediaUrl])}
+                      title={
+                        savedStickerUrlsSet[msg.mediaUrl]
+                          ? 'Guardado en tus stickers'
+                          : 'Guardar en tus stickers'
                       }
-                    }}
-                    className="w-32 h-32 sm:w-36 sm:h-36 object-contain drop-shadow-xs select-none"
-                  />
-                  {msg.timestampMillis ? (
-                    <span className="mt-0.5 px-1.5 py-0.5 rounded-full bg-slate-900/50 text-[10px] font-medium text-white">
-                      {formatWhatsAppBubbleTime(msg.timestampMillis)}
-                    </span>
-                  ) : null}
-                </button>
+                      className={`absolute top-1 left-1 w-6 h-6 rounded-full inline-flex items-center justify-center shadow-xs border transition-opacity cursor-pointer ${
+                        savedStickerUrlsSet[msg.mediaUrl]
+                          ? 'bg-emerald-600 text-white border-emerald-500 opacity-0 group-hover/stk:opacity-100'
+                          : 'bg-white/95 text-slate-700 hover:text-rose-600 border-slate-200 opacity-0 group-hover/stk:opacity-100'
+                      }`}
+                    >
+                      <i
+                        className={`bi ${
+                          savedStickerUrlsSet[msg.mediaUrl]
+                            ? 'bi-bookmark-check-fill text-[11px]'
+                            : 'bi-bookmark-plus text-[11px]'
+                        }`}
+                      ></i>
+                    </button>
+                  )}
+                </div>
               ) : msg.fromMe ? (
                 <div className="bg-[#dcf8c6] border border-emerald-200/90 rounded-xl rounded-tr-xs px-3 py-1.5 text-xs text-slate-800 shadow-2xs space-y-1.5">
+                  {msg.mediaUrl && msg.mediaType === 'gif' && (
+                    <div className="rounded-lg overflow-hidden border border-emerald-200/80 bg-black/5 max-w-[240px]">
+                      <video
+                        src={msg.mediaUrl}
+                        autoPlay
+                        loop
+                        muted
+                        playsInline
+                        className="w-full max-h-56 object-contain"
+                      />
+                    </div>
+                  )}
+                  {msg.mediaUrl && msg.mediaType === 'video' && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="rounded-lg overflow-hidden border border-emerald-200/80 bg-black max-w-[250px]"
+                    >
+                      <video
+                        src={msg.mediaUrl}
+                        controls
+                        playsInline
+                        preload="metadata"
+                        className="w-full max-h-60 object-contain"
+                      />
+                    </div>
+                  )}
                   {msg.mediaUrl && (!msg.mediaType || msg.mediaType === 'image') && (
                     <div
                       onClick={(e) => {
@@ -4042,7 +4755,7 @@ export function WhatsAppChatPreorderView({
                       </>
                     )}
                     <span>{formatWhatsAppBubbleTime(msg.timestampMillis)}</span>
-                    <i className="bi bi-check2-all text-sky-600 text-xs"></i>
+                    {renderWhatsAppDeliveryTick((msg as any).deliveryStatus)}
                   </div>
                 </div>
               ) : locationPreview ? (
@@ -4181,32 +4894,44 @@ export function WhatsAppChatPreorderView({
                   </button>
                   {imageBadgeNode}
                   {hasRealImageCaption && (
-                    <button
-                      type="button"
-                      style={{ minHeight: 0 }}
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => handlePasteMessageToActiveField(cleanedImageCaption)}
-                      title="Toca para pegar en el campo activo"
-                      className="w-full text-left px-2.5 py-1.5 text-xs leading-snug text-slate-800 whitespace-pre-wrap break-words hover:bg-blue-50/50 transition-colors cursor-pointer border-t border-slate-100"
-                    >
+                    <div className="w-full text-left px-2.5 py-1.5 text-xs leading-snug text-slate-800 whitespace-pre-wrap break-words border-t border-slate-100 select-text">
                       <span className="block">{formatWhatsAppMessageText(cleanedImageCaption)}</span>
                       {msg.timestampMillis ? (
                         <span className="flex items-center justify-end text-[10px] text-slate-400 pt-0.5">
                           {formatWhatsAppBubbleTime(msg.timestampMillis)}
                         </span>
                       ) : null}
-                    </button>
+                    </div>
                   )}
                 </div>
               ) : (
-                <button
-                  type="button"
-                  style={{ minHeight: 0 }}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => handlePasteMessageToActiveField(msg.text)}
-                  title="Toca para pegar en el campo activo"
-                  className="text-left bg-white hover:bg-blue-50/50 border border-slate-200/90 hover:border-blue-300 rounded-xl px-2.5 py-1.5 text-xs leading-snug text-slate-800 whitespace-pre-wrap break-words transition-colors cursor-pointer shadow-2xs space-y-1.5"
-                >
+                <div className="text-left bg-white border border-slate-200/90 rounded-xl px-2.5 py-1.5 text-xs leading-snug text-slate-800 whitespace-pre-wrap break-words shadow-2xs space-y-1.5 select-text">
+                  {msg.mediaUrl && msg.mediaType === 'gif' && (
+                    <div className="overflow-hidden rounded-lg border border-slate-200 bg-black/5 max-w-[240px]">
+                      <video
+                        src={msg.mediaUrl}
+                        autoPlay
+                        loop
+                        muted
+                        playsInline
+                        className="w-full max-h-56 object-contain"
+                      />
+                    </div>
+                  )}
+                  {msg.mediaUrl && msg.mediaType === 'video' && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="overflow-hidden rounded-lg border border-slate-200 bg-black max-w-[250px]"
+                    >
+                      <video
+                        src={msg.mediaUrl}
+                        controls
+                        playsInline
+                        preload="metadata"
+                        className="w-full max-h-60 object-contain"
+                      />
+                    </div>
+                  )}
                   {msg.mediaUrl && (msg.mediaType === 'image' || msg.mediaType === 'order') && (
                     <div
                       role="button"
@@ -4335,7 +5060,7 @@ export function WhatsAppChatPreorderView({
                       {formatWhatsAppBubbleTime(msg.timestampMillis)}
                     </span>
                   ) : null}
-                </button>
+                </div>
               )
 
               const isLocationAppliedToOrder = Boolean(
@@ -4557,29 +5282,44 @@ export function WhatsAppChatPreorderView({
                       Number(m.timestampMillis || 0) >= opt.createdAt - 10_000)
                 ) && !conversation.sentReplies?.some((r) => r.id === opt.id)
             )
-            .map((opt) => (
-              <div
-                key={opt.id}
-                className="self-end max-w-[88%] sm:max-w-[75%] bg-[#dcf8c6]/80 border border-emerald-200 rounded-xl rounded-tr-xs px-3 py-1.5 text-xs text-slate-800 shadow-2xs space-y-1"
-              >
-                {opt.mediaUrl && (
+            .map((opt) =>
+              opt.mediaType === 'sticker' && opt.mediaUrl ? (
+                <div key={opt.id} className="self-end inline-flex flex-col items-end p-1">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img
                     src={opt.mediaUrl}
-                    alt="Enviando imagen"
-                    className="max-h-48 rounded-lg object-cover border border-emerald-200/70"
+                    alt="Enviando sticker"
+                    className="w-32 h-32 sm:w-36 sm:h-36 object-contain opacity-80 drop-shadow-xs select-none"
                   />
-                )}
-                {opt.text && (
-                  <p className="whitespace-pre-wrap break-words leading-snug">
-                    {formatWhatsAppMessageText(opt.text)}
-                  </p>
-                )}
-                <div className="flex items-center justify-end gap-1 pt-0.5 text-[10px] text-emerald-800">
-                  <span>Enviando...</span>
-                  <i className="bi bi-clock text-[10px]"></i>
+                  <span className="mt-0.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-slate-900/50 text-[10px] font-medium text-white">
+                    <span>Enviando...</span>
+                    <i className="bi bi-clock text-[10px]"></i>
+                  </span>
                 </div>
-              </div>
-            ))}
+              ) : (
+                <div
+                  key={opt.id}
+                  className="self-end max-w-[88%] sm:max-w-[75%] bg-[#dcf8c6]/80 border border-emerald-200 rounded-xl rounded-tr-xs px-3 py-1.5 text-xs text-slate-800 shadow-2xs space-y-1"
+                >
+                  {opt.mediaUrl && (
+                    <img
+                      src={opt.mediaUrl}
+                      alt="Enviando imagen"
+                      className="max-h-48 rounded-lg object-cover border border-emerald-200/70"
+                    />
+                  )}
+                  {opt.text && (
+                    <p className="whitespace-pre-wrap break-words leading-snug">
+                      {formatWhatsAppMessageText(opt.text)}
+                    </p>
+                  )}
+                  <div className="flex items-center justify-end gap-1 pt-0.5 text-[10px] text-emerald-800">
+                    <span>Enviando...</span>
+                    <i className="bi bi-clock text-[10px]"></i>
+                  </div>
+                </div>
+              )
+            )}
 
           {conversation.pendingReply?.status === 'failed' && (
             <div className="self-end max-w-[88%] sm:max-w-[75%] bg-amber-50 border border-amber-200 rounded-xl rounded-tr-xs px-3 py-2 text-xs text-amber-900 shadow-2xs space-y-1">
@@ -4660,8 +5400,7 @@ export function WhatsAppChatPreorderView({
                     <input
                       type="text"
                       value={newClientName}
-                      onFocus={() => { focusedFieldRef.current = 'clientName' }}
-                      onChange={(e) => setNewClientName(e.target.value)}
+                          onChange={(e) => setNewClientName(e.target.value)}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') {
                           e.preventDefault()
@@ -4917,8 +5656,7 @@ export function WhatsAppChatPreorderView({
                     ref={productSearchInputRef}
                     type="text"
                     value={productSearch}
-                    onFocus={() => { focusedFieldRef.current = 'productSearch' }}
-                    onChange={(e) => setProductSearch(e.target.value)}
+                      onChange={(e) => setProductSearch(e.target.value)}
                     onKeyDown={(e) => {
                       if (e.key === 'Escape') {
                         e.preventDefault()
@@ -5244,8 +5982,7 @@ export function WhatsAppChatPreorderView({
                       ref={customLocationReferenceInputRef}
                       type="text"
                       value={customLocationReference}
-                      onFocus={() => { focusedFieldRef.current = 'customLocationReference' }}
-                      onChange={(e) => setCustomLocationReference(e.target.value)}
+                          onChange={(e) => setCustomLocationReference(e.target.value)}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' && customLocationReference.trim()) {
                           e.preventDefault()
@@ -5306,8 +6043,7 @@ export function WhatsAppChatPreorderView({
                     ref={customLocationInputRef}
                     type="text"
                     value={customLocationInput}
-                    onFocus={() => { focusedFieldRef.current = 'customLocation' }}
-                    onChange={(e) => {
+                      onChange={(e) => {
                       setCustomLocationInput(e.target.value)
                       if (e.target.value.trim()) {
                         setSelectedLocationId('__custom__')
@@ -5468,8 +6204,7 @@ export function WhatsAppChatPreorderView({
                       min="0"
                       step="0.01"
                       value={cashAmountInput}
-                      onFocus={() => { focusedFieldRef.current = 'cashAmount' }}
-                      onChange={(e) => setCashAmountInput(e.target.value)}
+                          onChange={(e) => setCashAmountInput(e.target.value)}
                       placeholder="0.00"
                       className="w-full px-2.5 py-1.5 text-xs bg-white border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
                     />
@@ -5482,8 +6217,7 @@ export function WhatsAppChatPreorderView({
                       min="0"
                       step="0.01"
                       value={transferAmountInput}
-                      onFocus={() => { focusedFieldRef.current = 'transferAmount' }}
-                      onChange={(e) => setTransferAmountInput(e.target.value)}
+                          onChange={(e) => setTransferAmountInput(e.target.value)}
                       placeholder="0.00"
                       className="w-full px-2.5 py-1.5 text-xs bg-white border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
                     />
@@ -5704,33 +6438,37 @@ export function WhatsAppChatPreorderView({
                 })}
               </>
             )}
-            {headerActiveOrders.length > 0 && (
-              <button
-                type="button"
-                style={{ minHeight: 0, minWidth: 0 }}
-                onClick={() => {
-                  if (activeTab) setActiveTab(null)
-                  setShowPreorderIndicators((visible) => !visible)
-                  const latestActiveOrder = headerActiveOrders[headerActiveOrders.length - 1]
-                  if (!latestActiveOrder?.id) return
-                  const targetOrderId = String(latestActiveOrder.id)
-                  setExpandOrderCardTrigger((prev) => ({
-                    orderId: targetOrderId,
-                    count: (prev?.count || 0) + 1,
-                  }))
-                  setTimeout(() => {
-                    const el = document.getElementById(`wa-order-card-${targetOrderId}`)
-                    el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
-                  }, 30)
-                }}
-                title={showPreorderIndicators ? 'Ver pedido activo y contraer opciones' : 'Ver pedido activo y mostrar opciones'}
-                aria-label={showPreorderIndicators ? 'Contraer opciones y ver pedido activo' : 'Mostrar opciones y ver pedido activo'}
-                className="relative w-7 h-7 min-h-0 min-w-0 p-0 shrink-0 rounded-full inline-flex items-center justify-center text-xs leading-none transition-all cursor-pointer bg-blue-50 border border-blue-200 text-blue-600 hover:bg-blue-100 hover:ring-2 hover:ring-blue-300"
-              >
-                <i className="bi bi-receipt"></i>
-                <i className={`bi ${showPreorderIndicators ? 'bi-chevron-right' : 'bi-chevron-left'} absolute -right-1 -top-1 w-3 h-3 rounded-full bg-white border border-blue-200 text-[7px] leading-[11px] text-blue-500`}></i>
-              </button>
-            )}
+            {headerActiveOrders.length > 0 && (() => {
+              const latestActiveOrder = headerActiveOrders[headerActiveOrders.length - 1]
+              const statusLabel = getOrderStatusLabel(latestActiveOrder?.status)
+              const extraCount = headerActiveOrders.length > 1 ? ` +${headerActiveOrders.length - 1}` : ''
+              return (
+                <button
+                  type="button"
+                  style={{ minHeight: 0, minWidth: 0 }}
+                  onClick={() => {
+                    if (activeTab) setActiveTab(null)
+                    setShowPreorderIndicators((visible) => !visible)
+                    if (!latestActiveOrder?.id) return
+                    const targetOrderId = String(latestActiveOrder.id)
+                    setExpandOrderCardTrigger((prev) => ({
+                      orderId: targetOrderId,
+                      count: (prev?.count || 0) + 1,
+                    }))
+                    setTimeout(() => {
+                      const el = document.getElementById(`wa-order-card-${targetOrderId}`)
+                      el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+                    }, 30)
+                  }}
+                  title={showPreorderIndicators ? `Pedido: ${statusLabel} · Contraer opciones` : `Pedido: ${statusLabel} · Mostrar opciones`}
+                  aria-label={`Estado del pedido: ${statusLabel}`}
+                  className="h-7 min-h-0 px-2.5 shrink-0 rounded-full inline-flex items-center gap-1 text-[11px] font-bold leading-none transition-all cursor-pointer bg-blue-50 border border-blue-200 text-blue-700 hover:bg-blue-100 hover:ring-2 hover:ring-blue-300"
+                >
+                  <span>{statusLabel}{extraCount}</span>
+                  <i className={`bi ${showPreorderIndicators ? 'bi-chevron-right' : 'bi-chevron-left'} text-[9px] text-blue-500`}></i>
+                </button>
+              )
+            })()}
           </div>
 
           {/* Vista previa de enlace en vivo al escribir una URL (igual que WhatsApp) */}
@@ -6038,6 +6776,7 @@ export function WhatsAppChatPreorderView({
                 type="button"
                 style={{ minHeight: 0, minWidth: 0 }}
                 onClick={() => {
+                  setShowStickerPicker(false)
                   setShowAttachMenu((prev) => {
                     const next = !prev
                     if (!next) {
@@ -6126,6 +6865,32 @@ export function WhatsAppChatPreorderView({
                           </p>
                         </div>
                       </button>
+
+                      {conversation.channel !== 'instagram' &&
+                        conversation.sourcePackage !== 'instagram' &&
+                        !conversation.docId?.startsWith('ig:') && (
+                          <button
+                            type="button"
+                            style={{ minHeight: 0 }}
+                            onClick={() => {
+                              setShowAttachMenu(false)
+                              stickerFileInputRef.current?.click()
+                            }}
+                            className="w-full px-3 py-2 rounded-xl hover:bg-slate-50 text-left flex items-center gap-2.5 transition-colors cursor-pointer"
+                          >
+                            <span className="w-8 h-8 rounded-full bg-[#C11640]/10 text-[#C11640] inline-flex items-center justify-center shrink-0">
+                              <i className="bi bi-sticky-fill text-sm"></i>
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <p className="text-xs font-bold text-slate-900 leading-tight">
+                                Crear sticker
+                              </p>
+                              <p className="text-[11px] text-slate-500 truncate">
+                                Elige una imagen o arrástrala al chat
+                              </p>
+                            </div>
+                          </button>
+                        )}
                     </div>
                   ) : (
                     <div className="flex flex-col max-h-72">
@@ -6206,6 +6971,130 @@ export function WhatsAppChatPreorderView({
                 </div>
               )}
             </div>
+
+            {conversation.channel !== 'instagram' &&
+              conversation.sourcePackage !== 'instagram' &&
+              !conversation.docId?.startsWith('ig:') && (
+                <div ref={stickerPickerRef} className="relative shrink-0">
+                  <input
+                    ref={stickerFileInputRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0]
+                      e.target.value = ''
+                      if (file) void openStickerCreatorFromFile(file)
+                    }}
+                  />
+                  <button
+                    type="button"
+                    style={{ minHeight: 0, minWidth: 0 }}
+                    onClick={() => {
+                      setShowAttachMenu(false)
+                      setShowStickerPicker((prev) => {
+                        const next = !prev
+                        if (next) void fetchSavedStickers()
+                        return next
+                      })
+                    }}
+                    title="Stickers guardados"
+                    className={`w-8 h-8 min-h-0 min-w-0 p-0 shrink-0 rounded-full transition-colors inline-flex items-center justify-center cursor-pointer ${
+                      showStickerPicker
+                        ? 'bg-[#C11640] text-white'
+                        : 'bg-slate-200/80 hover:bg-slate-300/80 text-slate-900'
+                    }`}
+                  >
+                    <i className="bi bi-sticky text-sm"></i>
+                  </button>
+
+                  {showStickerPicker && (
+                    <div className="absolute -left-10 bottom-full mb-2.5 w-72 sm:w-80 bg-white border border-slate-200 rounded-2xl shadow-2xl overflow-hidden z-[70] animate-in fade-in slide-in-from-bottom-2 duration-150">
+                      <div className="flex items-center justify-between px-3 py-2 border-b border-slate-100 bg-slate-50/70">
+                        <div className="flex items-center gap-1.5">
+                          <i className="bi bi-sticky-fill text-xs text-[#C11640]"></i>
+                          <span className="text-xs font-bold text-slate-900">
+                            Stickers guardados
+                          </span>
+                          {savedStickers.length > 0 && (
+                            <span className="text-[10px] font-semibold text-slate-500">
+                              ({savedStickers.length})
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          style={{ minHeight: 0, minWidth: 0 }}
+                          onClick={() => void fetchSavedStickers()}
+                          title="Actualizar stickers"
+                          className="w-6 h-6 rounded-full hover:bg-slate-200/80 text-slate-500 inline-flex items-center justify-center cursor-pointer"
+                        >
+                          <i
+                            className={`bi bi-arrow-clockwise text-xs ${
+                              loadingSavedStickers ? 'animate-spin' : ''
+                            }`}
+                          ></i>
+                        </button>
+                      </div>
+
+                      <div className="max-h-64 overflow-y-auto p-2">
+                        {loadingSavedStickers && savedStickers.length === 0 ? (
+                          <div className="py-8 text-center text-xs text-slate-400">
+                            Cargando stickers...
+                          </div>
+                        ) : savedStickers.length === 0 ? (
+                          <div className="py-6 px-3 text-center space-y-1">
+                            <p className="text-xs font-semibold text-slate-600">
+                              Aún no tienes stickers guardados
+                            </p>
+                            <p className="text-[11px] text-slate-400 leading-snug">
+                              Guarda stickers del chat con el marcador o crea uno nuevo desde el botón +.
+                            </p>
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-4 gap-1.5">
+                            {savedStickers.map((stk) => (
+                              <div
+                                key={stk.id}
+                                className="group/item relative aspect-square rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-100 flex items-center justify-center p-1 transition-colors"
+                              >
+                                <button
+                                  type="button"
+                                  style={{ minHeight: 0, minWidth: 0 }}
+                                  onClick={() => void handleSendSavedSticker(stk)}
+                                  className="w-full h-full flex items-center justify-center cursor-pointer"
+                                  title="Enviar sticker"
+                                >
+                                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                                  <img
+                                    src={stk.url}
+                                    alt="Sticker"
+                                    loading="lazy"
+                                    className="w-full h-full object-contain select-none"
+                                  />
+                                </button>
+                                <button
+                                  type="button"
+                                  style={{ minHeight: 0, minWidth: 0 }}
+                                  disabled={deletingStickerId === stk.id}
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    void handleDeleteSavedSticker(stk.id)
+                                  }}
+                                  title="Quitar sticker"
+                                  className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-slate-800/85 hover:bg-rose-600 text-white inline-flex items-center justify-center opacity-0 group-hover/item:opacity-100 transition-opacity cursor-pointer"
+                                >
+                                  <i className="bi bi-x text-[10px]"></i>
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
             <div className="relative flex-1 min-w-0 flex items-center">
               {aiReplyError && (
@@ -6401,38 +7290,165 @@ export function WhatsAppChatPreorderView({
         }}
       />
 
-      {previewImageModal && (
-        <div
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150"
-          onClick={() => setPreviewImageModal(null)}
-        >
+      {stickerCreatorModal &&
+        typeof document !== 'undefined' &&
+        createPortal(
           <div
-            className="relative max-w-2xl w-full max-h-[90dvh] flex flex-col items-center gap-2"
-            onClick={(e) => e.stopPropagation()}
+            className="fixed inset-0 z-[9999] bg-slate-900/55 backdrop-blur-[2px] flex items-center justify-center p-4 animate-in fade-in duration-150"
+            onClick={() => {
+              if (!stickerCreatorModal.submitting) setStickerCreatorModal(null)
+            }}
           >
-            <button
-              type="button"
-              style={{ minHeight: 0, minWidth: 0 }}
-              onClick={() => setPreviewImageModal(null)}
-              className="self-end w-9 h-9 rounded-full bg-white/15 hover:bg-white/25 text-white inline-flex items-center justify-center transition-colors cursor-pointer"
-              title="Cerrar"
+            <form
+              onSubmit={(e) => {
+                e.preventDefault()
+                void handleConfirmCreateSticker()
+              }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-sm bg-white rounded-2xl shadow-2xl border border-[#E8E1D3] p-5 space-y-4"
             >
-              <i className="bi bi-x-lg text-base"></i>
-            </button>
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={previewImageModal.url}
-              alt={previewImageModal.caption || 'Imagen ampliada'}
-              className="max-w-full max-h-[78dvh] object-contain rounded-xl shadow-2xl bg-black/40"
-            />
-            {previewImageModal.caption && (
-              <p className="text-xs text-white/90 bg-black/60 px-3 py-1.5 rounded-lg max-w-full text-center whitespace-pre-wrap break-words">
-                {previewImageModal.caption}
-              </p>
-            )}
-          </div>
-        </div>
-      )}
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-base font-black text-[#1F1A17] tracking-tight">
+                  Crear sticker
+                </h3>
+                <button
+                  type="button"
+                  style={{ minHeight: 0, minWidth: 0 }}
+                  disabled={stickerCreatorModal.submitting}
+                  onClick={() => setStickerCreatorModal(null)}
+                  className="w-7 h-7 rounded-full hover:bg-slate-100 text-slate-500 inline-flex items-center justify-center cursor-pointer"
+                  aria-label="Cerrar"
+                >
+                  <i className="bi bi-x-lg text-xs"></i>
+                </button>
+              </div>
+
+              {stickerCreatorModal.previewUrl && (
+                <div className="flex justify-center py-2">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={stickerCreatorModal.previewUrl}
+                    alt="Vista previa del sticker"
+                    className="w-36 h-36 object-contain drop-shadow-sm select-none"
+                  />
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="sticker-description-input"
+                  className="block text-xs font-bold text-[#1F1A17]"
+                >
+                  Descripción del sticker
+                </label>
+                <input
+                  id="sticker-description-input"
+                  type="text"
+                  autoFocus
+                  maxLength={128}
+                  disabled={stickerCreatorModal.submitting}
+                  value={stickerCreatorModal.description}
+                  onChange={(e) =>
+                    setStickerCreatorModal((prev) =>
+                      prev ? { ...prev, description: e.target.value } : null
+                    )
+                  }
+                  placeholder="Ej. ¡Gracias por tu pedido!"
+                  className="w-full h-10 px-3 text-sm text-[#1F1A17] bg-white border border-[#E8E1D3] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#C11640]/25 focus:border-[#C11640]"
+                />
+                <p className="text-[11px] text-slate-500 leading-snug">
+                  Se muestra en WhatsApp debajo del sticker al tocarlo (junto a Añadir a favoritos).
+                </p>
+              </div>
+
+              <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={stickerCreatorModal.saveToLibrary}
+                  disabled={stickerCreatorModal.submitting}
+                  onChange={(e) =>
+                    setStickerCreatorModal((prev) =>
+                      prev ? { ...prev, saveToLibrary: e.target.checked } : null
+                    )
+                  }
+                  className="w-4 h-4 rounded accent-[#465945] cursor-pointer"
+                />
+                <span>Guardar en mis stickers para volver a usarlo</span>
+              </label>
+
+              {stickerCreatorModal.error && (
+                <p className="text-xs font-medium text-rose-600">{stickerCreatorModal.error}</p>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  style={{ minHeight: 0 }}
+                  disabled={stickerCreatorModal.submitting}
+                  onClick={() => setStickerCreatorModal(null)}
+                  className="px-4 py-2 rounded-full text-xs font-semibold text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  style={{ minHeight: 0 }}
+                  disabled={stickerCreatorModal.submitting || !stickerCreatorModal.webpBase64}
+                  className="px-5 py-2 rounded-full text-xs font-bold text-white bg-[#C11640] hover:bg-[#A31135] disabled:opacity-50 transition-colors inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {stickerCreatorModal.submitting ? (
+                    <>
+                      <span className="w-3.5 h-3.5 border-2 border-white/40 border-t-white rounded-full animate-spin"></span>
+                      <span>Enviando...</span>
+                    </>
+                  ) : (
+                    <>
+                      <i className="bi bi-send-fill text-[11px]"></i>
+                      <span>Enviar sticker</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </form>
+          </div>,
+          document.body
+        )}
+
+      {previewImageModal &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[9999] bg-black/80 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150"
+            onClick={() => setPreviewImageModal(null)}
+          >
+            <div
+              className="relative max-w-2xl w-full max-h-[90dvh] flex flex-col items-center gap-2"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                style={{ minHeight: 0, minWidth: 0 }}
+                onClick={() => setPreviewImageModal(null)}
+                className="self-end w-9 h-9 rounded-full bg-white/15 hover:bg-white/25 text-white inline-flex items-center justify-center transition-colors cursor-pointer"
+                title="Cerrar"
+              >
+                <i className="bi bi-x-lg text-base"></i>
+              </button>
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={previewImageModal.url}
+                alt={previewImageModal.caption || 'Imagen ampliada'}
+                className="max-w-full max-h-[78dvh] object-contain rounded-xl shadow-2xl bg-black/40"
+              />
+              {previewImageModal.caption && (
+                <p className="text-xs text-white/90 bg-black/60 px-3 py-1.5 rounded-lg max-w-full text-center whitespace-pre-wrap break-words">
+                  {previewImageModal.caption}
+                </p>
+              )}
+            </div>
+          </div>,
+          document.body
+        )}
 
       {showPauseAiModal && (
         <div

@@ -17,33 +17,14 @@ import { ref, uploadBytes, getDownloadURL } from 'firebase/storage'
 import { storage } from '@/lib/firebase'
 import { optimizeImage } from '@/lib/image-utils'
 import { isProductAvailableBySchedule } from '@/lib/product-availability-utils'
+import { isProductVisibleInStore } from '@/lib/stock-utils'
 
 const StoreRatingModal = dynamic(() => import('@/components/StoreRatingModal'), { ssr: false })
 
 function isProductAvailable(p: Product): boolean {
-    if (!p) return false
+    if (!isProductVisibleInStore(p)) return false
 
-    // 1. Disponibilidad explícita global
-    if (p.isAvailable === false || (p as any).isAvailable === 'false') {
-        return false
-    }
-
-    // 2. Control de stock automático (autoHideByStock)
-    if (p.autoHideByStock && p.isStockAvailable === false) {
-        return false
-    }
-
-    // 3. Si tiene variantes, verificar que al menos una variante esté disponible y con stock
-    if (p.variants && Array.isArray(p.variants) && p.variants.length > 0) {
-        const hasAvailableVariant = p.variants.some(v => {
-            if (v.isAvailable === false || (v as any).isAvailable === 'false') return false
-            if (v.autoHideByStock && v.isStockAvailable === false) return false
-            return true
-        })
-        if (!hasAvailableVariant) return false
-    }
-
-    // 4. Control de horarios de atención / disponibilidad programada
+    // Control de horarios de atención / disponibilidad programada
     if (p.scheduleAvailability?.enabled) {
         try {
             if (!isProductAvailableBySchedule(p)) {

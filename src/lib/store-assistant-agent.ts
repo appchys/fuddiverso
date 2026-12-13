@@ -930,6 +930,7 @@ function summarizeOrderLine(order: {
   status: string
   total: number
   deliveryType: string
+  deliveryReferences?: string
   paymentMethod: string
   paymentStatus?: string
   driverName?: string
@@ -953,9 +954,10 @@ function summarizeOrderLine(order: {
       : ''
   const phoneTag = order.customerPhone ? ` (${order.customerPhone})` : ''
   const driverTag = order.driverName ? ` | Repartidor: ${order.driverName}` : ''
+  const locationTag = order.deliveryReferences ? ` | Ubicación: ${order.deliveryReferences}` : ''
   const schedTag = order.isScheduled ? ' [Agendado]' : ''
   const timingStr = order.timingTag || ''
-  return `- [ID:${order.id}] ${order.timeLabel} | ${order.customerName}${phoneTag} | ${statusLabel} | ${formatMoney(order.total)} (${payLabel}${payStatusTag}, ${modeLabel})${driverTag}${schedTag}${timingStr}${order.itemsSummary ? ` | ${order.itemsSummary}` : ''}`
+  return `- [ID:${order.id}] ${order.timeLabel} | ${order.customerName}${phoneTag} | ${statusLabel} | ${formatMoney(order.total)} (${payLabel}${payStatusTag}, ${modeLabel})${driverTag}${locationTag}${schedTag}${timingStr}${order.itemsSummary ? ` | ${order.itemsSummary}` : ''}`
 }
 
 const DAY_KEYS_EN = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday']
@@ -1136,6 +1138,7 @@ async function buildBusinessMetricsContext(
     status: string
     total: number
     deliveryType: string
+    deliveryReferences?: string
     paymentMethod: string
     paymentStatus?: string
     driverName?: string
@@ -1173,6 +1176,15 @@ async function buildBusinessMetricsContext(
     const paymentMethod = String(data.payment?.method || 'cash').toLowerCase()
     const paymentStatus = String(data.payment?.paymentStatus || '').toLowerCase()
     const deliveryType = String(data.delivery?.type || 'delivery').toLowerCase()
+    const rawDeliveryRef = String(
+      data.delivery?.references || data.delivery?.selectedLocation?.referencia || ''
+    ).trim()
+    const deliveryReferences =
+      deliveryType !== 'pickup' &&
+      rawDeliveryRef &&
+      (dateKey === todayKey || ACTIVE_STATUSES.has(status))
+        ? rawDeliveryRef.slice(0, 160)
+        : undefined
     const assignedDriverId = String(data.delivery?.assignedDelivery || '').trim()
     const assignedDriverName = assignedDriverId
       ? String(
@@ -1208,6 +1220,7 @@ async function buildBusinessMetricsContext(
       status,
       total,
       deliveryType,
+      deliveryReferences,
       paymentMethod,
       paymentStatus: paymentStatus || undefined,
       driverName: assignedDriverName || undefined,
@@ -1626,6 +1639,13 @@ type StoreAssistantAction =
       note: string
     }
   | {
+      type: 'update_order_location'
+      businessId: string
+      orderId: string
+      references: string
+      updateClientLocation?: boolean
+    }
+  | {
       type: 'set_product_availability'
       businessId: string
       productId: string
@@ -1959,6 +1979,40 @@ async function executeStoreAssistantActions(
           continue
         }
 
+        const orderCustomerName = String(orderData.customer?.name || 'el cliente').trim()
+        const currentStatus = String(orderData.status || 'pending').trim().toLowerCase()
+        const statusRank: Record<string, number> = {
+          pending: 0,
+          confirmed: 1,
+          preparing: 2,
+          ready: 3,
+          on_way: 4,
+          delivered: 5,
+        }
+        const currentRank = statusRank[currentStatus]
+        const targetRank = statusRank[status]
+
+        // Si el pedido ya fue aceptado/avanzado desde otro canal (app, web, Telegram, email),
+        // no volver a confirmarlo ni retroceder su estado por una respuesta tardía de seguimiento.
+        if (
+          !meta.isSuperAdmin &&
+          currentStatus !== 'pending' &&
+          currentStatus !== 'cancelled' &&
+          status !== 'cancelled' &&
+          typeof currentRank === 'number' &&
+          typeof targetRank === 'number' &&
+          (status === 'confirmed' || targetRank <= currentRank)
+        ) {
+          const currentLabel = STATUS_LABELS_ES[currentStatus] || currentStatus
+          results.push({
+            action,
+            ok: true,
+            summary: `El pedido de ${orderCustomerName} ya estaba en estado ${currentLabel} (sin cambios)`,
+            assistantReply: `✅ ¡Gracias! El pedido de *${orderCustomerName}* ya estaba registrado como *${currentLabel}* (aceptado desde otro canal), así que no fue necesario modificarlo.`,
+          })
+          continue
+        }
+
         const updatePayload: Record<string, any> = {
           status,
           updatedAt: FieldValue.serverTimestamp(),
@@ -1967,7 +2021,7 @@ async function executeStoreAssistantActions(
         if (status === 'delivered') {
           updatePayload.deliveredAt = FieldValue.serverTimestamp()
         }
-        if (status === 'confirmed' || status === 'preparing') {
+        if ((status === 'confirmed' || status === 'preparing') && !orderData.confirmationSource) {
           updatePayload.confirmationSource = 'whatsapp_admin_bot'
         }
         if (status === 'cancelled' && typeof action.reason === 'string' && action.reason.trim()) {
@@ -2005,7 +2059,6 @@ async function executeStoreAssistantActions(
           }
         }
 
-        const orderCustomerName = String(orderData.customer?.name || 'el cliente').trim()
         results.push({
           action,
           ok: true,
@@ -2133,10 +2186,10 @@ async function executeStoreAssistantActions(
           results.push({ action, ok: false, summary: 'El pedido no pertenece a tu tienda' })
           continue
         }
-        const existingNotes = String(orderData.notes || '').trim()
+        const existingNotes = String(orderData.notas || orderData.notes || '').trim()
         const mergedNotes = existingNotes ? `${existingNotes}\n${note}` : note
         await orderRef.update({
-          notes: mergedNotes,
+          notas: mergedNotes,
           updatedAt: FieldValue.serverTimestamp(),
         })
         const orderCustomerName = String(orderData.customer?.name || 'el cliente').trim()
@@ -2144,6 +2197,109 @@ async function executeStoreAssistantActions(
           action,
           ok: true,
           summary: `Nota agregada al pedido de ${orderCustomerName}`,
+        })
+        continue
+      }
+
+      if (action.type === 'update_order_location') {
+        const orderId = String(action.orderId || '').trim()
+        const references = String(action.references || '').trim().slice(0, 500)
+        if (!orderId || !references) {
+          results.push({ action, ok: false, summary: 'orderId y references requeridos' })
+          continue
+        }
+        const orderRef = db.collection('orders').doc(orderId)
+        const orderSnap = await orderRef.get()
+        if (!orderSnap.exists) {
+          results.push({ action, ok: false, summary: `Pedido ${orderId} no encontrado` })
+          continue
+        }
+        const orderData = orderSnap.data() || {}
+        if (String(orderData.businessId || '') !== businessId) {
+          results.push({ action, ok: false, summary: 'El pedido no pertenece a tu tienda' })
+          continue
+        }
+
+        const mergeLocationDetails = (existing: string, added: string): string => {
+          const base = existing.trim()
+          const extra = added.trim()
+          if (!base) return extra.slice(0, 500)
+          if (!extra) return base.slice(0, 500)
+          const normBase = normalizeSearchText(base)
+          const normExtra = normalizeSearchText(extra)
+          if (normBase && normExtra && normBase.includes(normExtra)) {
+            return base.slice(0, 500)
+          }
+          if (normBase && normExtra && normExtra.includes(normBase)) {
+            return extra.slice(0, 500)
+          }
+          return `${base}, ${extra}`.slice(0, 500)
+        }
+
+        const existingRef = String(
+          orderData.delivery?.references || orderData.delivery?.selectedLocation?.referencia || ''
+        ).trim()
+        const newReferences = mergeLocationDetails(existingRef, references)
+
+        const orderUpdatePayload: Record<string, any> = {
+          'delivery.references': newReferences,
+          updatedAt: FieldValue.serverTimestamp(),
+        }
+        if (
+          orderData.delivery?.selectedLocation &&
+          typeof orderData.delivery.selectedLocation === 'object'
+        ) {
+          orderUpdatePayload['delivery.selectedLocation.referencia'] = newReferences
+        }
+        await orderRef.update(orderUpdatePayload)
+
+        let clientLocationUpdated = false
+        if (action.updateClientLocation !== false) {
+          try {
+            const savedLocationId = String(orderData.delivery?.selectedLocation?.id || '').trim()
+            if (savedLocationId) {
+              const locRef = db.collection('ubicaciones').doc(savedLocationId)
+              const locSnap = await locRef.get()
+              if (locSnap.exists) {
+                const existingLocRef = String(locSnap.data()?.referencia || '').trim()
+                await locRef.update({
+                  referencia: mergeLocationDetails(existingLocRef, references),
+                })
+                clientLocationUpdated = true
+              }
+            } else {
+              const customerId = String(orderData.customer?.id || '').trim()
+              const orderLatLong = String(orderData.delivery?.latlong || '').trim()
+              if (customerId && orderLatLong) {
+                const locSnap = await db
+                  .collection('ubicaciones')
+                  .where('id_cliente', '==', customerId)
+                  .limit(20)
+                  .get()
+                const matchedLoc = locSnap.docs.find(
+                  (d) => String(d.data()?.latlong || '').trim() === orderLatLong
+                )
+                if (matchedLoc) {
+                  const existingLocRef = String(matchedLoc.data()?.referencia || '').trim()
+                  await matchedLoc.ref.update({
+                    referencia: mergeLocationDetails(existingLocRef, references),
+                  })
+                  clientLocationUpdated = true
+                }
+              }
+            }
+          } catch (locErr) {
+            console.warn('[Store Assistant] No se pudo actualizar ubicaciones del cliente:', locErr)
+          }
+        }
+
+        const orderCustomerName = String(orderData.customer?.name || 'el cliente').trim()
+        results.push({
+          action,
+          ok: true,
+          summary: clientLocationUpdated
+            ? `Ubicación actualizada en el pedido de ${orderCustomerName} y en sus ubicaciones guardadas`
+            : `Ubicación actualizada en el pedido de ${orderCustomerName}`,
         })
         continue
       }
@@ -2901,12 +3057,15 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     '- Cuando la tienda te pida el *cierre*, *cierre de caja*, *cierre por delivery* o *reporte de repartidores* (de hoy, ayer, pendientes o de un repartidor específico), usa EXACTAMENTE el formato de Cierre por Delivery de los datos de abajo (conservando las líneas "Valor cobrado en efectivo: $X", "Delivery (N entregas): $X", "*Diferencia a entregar:*" o "*Diferencia a recibir:*", y las listas "Efectivo" y "Transferencias" con "° Cliente $X"). Si hay varios repartidores, sepáralos claramente con su nombre y estado (Pendiente / Liquidado).',
     '- No saludes repetidamente si ya hay mensajes recientes en la conversación.',
     '- Si el número está asociado a más de una tienda y la pregunta no especifica cuál, muestra el resumen separado por cada tienda (y si pide una acción sin especificar qué tienda, pregunta primero cuál tienda antes de ejecutarla).',
-    '- Cuando la tienda pregunte por el stock disponible (en números/unidades) de un producto, variante o ingrediente, responde con la cantidad exacta que figura en [PRODUCTOS DE LA TIENDA] o [STOCK DE INGREDIENTES LIMITADOS]. Si un producto aparece como "sin límite configurado", indícale claramente que ese producto no tiene un límite numérico de stock configurado en Fuddi (no digas que no puedes ver el stock).',
+    '- CONSULTAS DE STOCK (RESPUESTA CONCISA POR DEFECTO): Cuando la tienda pregunte por el stock disponible (en general o de un ingrediente, ej. "¿cuánto stock tengo de Wantancitos?" o "¿cómo está mi stock?"), responde ÚNICAMENTE con la cantidad exacta del stock de ingredientes de [STOCK DE INGREDIENTES LIMITADOS] (o, si preguntó específicamente por un producto o variante concreto que NO sea un ingrediente, solo el stock de ese producto/variante). PROHIBIDO desglosar o calcular automáticamente cuántas unidades/porciones se pueden vender de cada producto o variante del menú según ese stock; entrega ese cálculo o desglose por producto/variante ÚNICAMENTE si el usuario te lo pide explícitamente (ej. "¿cuánto puedo vender por producto?", "¿para cuántas porciones me alcanza?", "dame el detalle por variantes"). Si preguntan por un producto que aparece como "sin límite configurado", indícale claramente que ese producto no tiene un límite numérico de stock configurado en Fuddi (no digas que no puedes ver el stock).',
     '- Cuando pregunten por tiempos de preparación, espera, despacho o entrega (promedios, medianas, mínimos/máximos o cuánto tardó un pedido concreto), usa los datos reales de [TIEMPOS DE PREPARACIÓN Y ENTREGA] y las etiquetas "Tiempos:" de cada pedido (calculados desde los timestamps reales de cada cambio de estado en statusHistory). Si como super-admin necesitas otro rango de fechas, comparativa entre todas las tiendas o el top de pedidos más lentos/rápidos, usa la herramienta get_order_timing_stats.',
     '',
     'GESTIÓN DE PEDIDOS NOTIFICADOS POR ESTE WHATSAPP:',
     '- Cada vez que una tienda recibe un pedido, se le envía un mensaje desde este WhatsApp con los detalles del pedido y el número de WhatsApp del cliente. La tienda puede responder directamente (o citando ese mensaje) para gestionar el pedido contigo.',
-    '- Si la tienda confirma, empieza a preparar, marca listo, despacha, entrega, cancela, asigna repartidor o actualiza el pago de un pedido (por ejemplo: "recibido", "ya lo estamos preparando", "listo", "ya salió", "entregado"), ejecuta la acción correspondiente (update_order_status, assign_order_delivery, update_order_payment, add_order_note) identificando el pedido correcto del historial reciente o de [PEDIDOS ACTIVOS].',
+    '- Si la tienda confirma, empieza a preparar, marca listo, despacha, entrega, cancela, asigna repartidor, actualiza el pago o actualiza/agrega detalles a la ubicación de entrega de un pedido (por ejemplo: "recibido", "ya lo estamos preparando", "listo", "ya salió", "entregado", "agrega detalles a su ubicación"), ejecuta la acción correspondiente (update_order_status, assign_order_delivery, update_order_payment, update_order_location, add_order_note) identificando el pedido correcto del historial reciente o de [PEDIDOS ACTIVOS].',
+    '- RESPUESTAS A SEGUIMIENTO DE CONFIRMACIÓN ("¿Me podrías confirmar el pedido de [Cliente]?"): Cuando la tienda responda a ese mensaje (ej. "sí", "ok", "confirmado", "ya lo estamos preparando", "ya está listo", "no podemos/cancelar"), revisa primero el estado actual de ese pedido en [PEDIDOS ACTIVOS] / [PEDIDOS DE HOY]:',
+    '  • Si el pedido sigue en estado "Pendiente", actualiza su estado con update_order_status según la respuesta (ej. "sí/ok/recibido" -> "confirmed", "ya preparando" -> "preparing", "listo" -> "ready", "no podemos/cancelar" -> "cancelled").',
+    '  • Si el pedido YA fue aceptado o avanzado desde otro canal (ya figura como Confirmado, En preparación, Listo, En camino o Entregado), NO emitas update_order_status para volver a confirmarlo ni retroceder su estado; solo responde brevemente confirmando que el pedido ya figura en su estado actual (solo actualiza si la tienda te indica un estado MÁS avanzado, por ejemplo de Confirmado a En preparación o Listo).',
     '- PRODUCTO O VARIANTE NO DISPONIBLE EN UN PEDIDO: Si la tienda te avisa que NO dispone / se acabó / ya no tiene un producto (o una variante específica) incluido en el pedido o de su catálogo:',
     '  1. Procede DE INMEDIATO a ocultarlo en Fuddi emitiendo la acción set_product_availability con "isAvailable": false (incluye "variantName" si solo se agotó una variante específica; omítelo para ocultar el producto completo).',
     '  2. REGLA DE ALTERNATIVAS ANTES DE CONTACTAR AL CLIENTE:',
@@ -2935,8 +3094,11 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     '   {"type":"update_order_payment","businessId":"ID_TIENDA","orderId":"ID_PEDIDO","paymentStatus":"paid"}',
     '5. Asignar o quitar repartidor a un pedido (usa el ID de [DELIVERY:ID], o null para quitar):',
     '   {"type":"assign_order_delivery","businessId":"ID_TIENDA","orderId":"ID_PEDIDO","deliveryId":"ID_DELIVERY"}',
-    '6. Agregar una nota a un pedido:',
+    '6. Agregar una nota de preparación/pedido (SOLO para indicaciones del pedido como "sin cebolla" o "llamar al llegar"; NUNCA la uses para ubicación/dirección):',
     '   {"type":"add_order_note","businessId":"ID_TIENDA","orderId":"ID_PEDIDO","note":"texto"}',
+    '6b. Complementar la ubicación/dirección/referencias de entrega de un pedido (SIEMPRE acumula/suma detalles a la ubicación existente sin reemplazar ni borrar lo anterior; actualiza el pedido y también la ubicación guardada del cliente):',
+    '   {"type":"update_order_location","businessId":"ID_TIENDA","orderId":"ID_PEDIDO","references":"nuevos detalles complementarios"}',
+    '   Envía en "references" los detalles adicionales a complementar; el sistema conservará intacta la referencia actual y le añadirá estos nuevos detalles.',
     '7. Marcar un producto (o una variante específica) como agotado/oculto o disponible (usa el ID de [PROD:ID] y copia también su nombre exacto como productName; agrega "variantName" solo si deseas ocultar/mostrar una variante concreta):',
     '   {"type":"set_product_availability","businessId":"ID_TIENDA","productId":"ID_PRODUCTO","productName":"Nombre exacto del producto","variantName":"Opcional: nombre de la variante","isAvailable":false}',
     '7b. Contactar al cliente de un pedido por WhatsApp (SOLO cuando la tienda ya te dio alternativas concretas para un producto agotado o te pidió avisarle algo sobre su pedido):',

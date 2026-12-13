@@ -6,54 +6,28 @@ import Link from 'next/link'
 import { getProductPublicPrice, formatPrice, getPriceMetadata, getPackagingFee } from '@/lib/price-utils'
 import { Business, Product } from '@/types'
 import { getProductsByBusiness, getProductsByIds, getBusinessesByIds, incrementVisitFirestore, unredeemQRCodePrize, generateReferralLink, trackReferralClick, getUserReferredProductIds, getProductsReferralCounts, getBranchesForBusiness, getIngredientStockSummary, IngredientStockSummary, getCachedBusinessByUsername, getCachedProductsByBusiness, cacheBusiness, cacheProductsByBusiness, getBusinessRatings, BusinessRating, syncProductsStockAvailability, getAllBusinesses } from '@/lib/database'
+import { filterAvailableStoreProducts } from '@/lib/stock-utils'
+
 function prepareInitialStoreProducts(
   targetBiz: Business,
   productsData: Product[],
   sharedProducts: Product[] = [],
-  ownerBizs: Business[] = []
+  ownerBizs: Business[] = [],
+  stockMap?: Map<string, IngredientStockSummary>
 ): Product[] {
   const storePackagingFee = getPackagingFee(targetBiz)
 
-  const initialAvailable = productsData
-    .filter(product => {
-      if (product.isAvailable === false) return false
-      if (product.autoHideByStock && product.isStockAvailable === false) {
-        return false
-      }
-      return true
-    })
-    .map(product => {
-      let availableVariants = product.variants
-      if (product.variants && product.variants.length > 0) {
-        availableVariants = product.variants.filter(v => {
-          if (v.isAvailable === false) return false
-          if (v.autoHideByStock && v.isStockAvailable === false) return false
-          return true
-        })
-      }
-
-      return {
-        ...product,
-        packagingFee: storePackagingFee,
-        variants: availableVariants
-      }
-    })
-    .filter(product => {
-      const originalProd = productsData.find(p => p.id === product.id)
-      if (product.autoHideByStock && originalProd?.variants && originalProd.variants.length > 0) {
-        return Boolean(product.variants && product.variants.length > 0)
-      }
-      return true
-    })
+  const initialAvailable = filterAvailableStoreProducts(productsData, stockMap).map(product => ({
+    ...product,
+    packagingFee: storePackagingFee
+  }))
 
   if (!sharedProducts || sharedProducts.length === 0) {
     return initialAvailable
   }
 
-  const availableShared = sharedProducts
+  const availableShared = filterAvailableStoreProducts(sharedProducts)
     .filter(p => {
-      if (p.isAvailable === false) return false
-      if (p.autoHideByStock && p.isStockAvailable === false) return false
       const ownerBiz = ownerBizs.find(b => b.id === p.businessId)
       if (!ownerBiz || ownerBiz.isHidden) return false
       return isStoreOpen(ownerBiz)
@@ -74,7 +48,6 @@ function prepareInitialStoreProducts(
 
   return [...initialAvailable, ...availableShared]
 }
-import { evaluateProductStock, isProductEffectivelyAvailable } from '@/lib/stock-utils'
 import { collection, query, where, onSnapshot, doc, limit, getDocs, orderBy } from 'firebase/firestore'
 import { db } from '@/lib/firebase'
 import { isStoreOpen, getNextOpeningMessage, formatBusinessName, getEcuadorDate } from '@/lib/store-utils'
@@ -747,11 +720,17 @@ function RestaurantContent() {
     try {
       scheduleBackgroundStoreTasks(targetBiz)
 
-      const storePackagingFee = getPackagingFee(targetBiz)
       const hasShared = Boolean(targetBiz.sharedProductIds && targetBiz.sharedProductIds.length > 0)
 
-      // 1. CARGA DE PRODUCTOS: Obtener productos propios del negocio y mostrarlos de inmediato
-      const productsData = await getProductsByBusiness(targetBiz.id)
+      // 1. CARGA INSTANTÁNEA (stale-while-revalidate): mostrar caché si existe y siempre revalidar en fresco
+      // desde Firestore para reflejar cambios recientes de stock (isStockAvailable) y disponibilidad.
+      const cachedProducts = getCachedProductsByBusiness(targetBiz.id)
+      if (cachedProducts && cachedProducts.length > 0) {
+        setProducts(prepareInitialStoreProducts(targetBiz, cachedProducts))
+        setLoading(false)
+      }
+
+      const productsData = await getProductsByBusiness(targetBiz.id, true)
       const initialAvailable = prepareInitialStoreProducts(targetBiz, productsData)
 
       setProducts(initialAvailable)
@@ -777,60 +756,34 @@ function RestaurantContent() {
             })
           : Promise.resolve([] as IngredientStockSummary[])
       ]).then(async ([sharedProducts, stockSummaryData]) => {
-        let baseAvailable = initialAvailable
-
+        let stockMap: Map<string, IngredientStockSummary> | undefined
         if (needsInitialStockSync && stockSummaryData.length > 0) {
-          const stockMap = new Map<string, IngredientStockSummary>()
+          stockMap = new Map<string, IngredientStockSummary>()
           stockSummaryData.forEach(item => {
             if (item.ingredientName) {
-              stockMap.set(item.ingredientName.toLowerCase().trim(), item)
+              stockMap!.set(item.ingredientName.toLowerCase().trim(), item)
             }
           })
           void syncProductsStockAvailability(targetBiz.id, stockSummaryData, productsData)
-
-          baseAvailable = productsData
-            .filter(product => {
-              if (product.isAvailable === false) return false
-              if (product.autoHideByStock) {
-                return isProductEffectivelyAvailable(product, stockMap)
-              }
-              return true
-            })
-            .map(product => {
-              let availableVariants = product.variants
-              if (product.variants && product.variants.length > 0) {
-                const evaluation = evaluateProductStock(product, stockMap)
-                availableVariants = product.variants.filter(v => {
-                  const isAvailByStock = evaluation.availableVariants.some(av => av.id === v.id || av.name === v.name)
-                  return isAvailByStock && v.isAvailable !== false
-                })
-              }
-              return {
-                ...product,
-                packagingFee: storePackagingFee,
-                variants: availableVariants
-              }
-            })
-            .filter(product => {
-              const originalProd = productsData.find(p => p.id === product.id)
-              if (product.autoHideByStock && originalProd?.variants && originalProd.variants.length > 0) {
-                return Boolean(product.variants && product.variants.length > 0)
-              }
-              return true
-            })
         }
 
-        let enrichedProducts: Product[] = [...baseAvailable]
-
+        let ownerBizs: Business[] = []
         if (sharedProducts && sharedProducts.length > 0) {
           try {
             const ownerIds = Array.from(new Set(sharedProducts.map(p => p.businessId)))
-            const ownerBizs = await getBusinessesByIds(ownerIds)
-            enrichedProducts = prepareInitialStoreProducts(targetBiz, baseAvailable, sharedProducts, ownerBizs)
+            ownerBizs = await getBusinessesByIds(ownerIds)
           } catch (e) {
             console.error('Error procesando productos compartidos:', e)
           }
         }
+
+        const enrichedProducts = prepareInitialStoreProducts(
+          targetBiz,
+          productsData,
+          sharedProducts,
+          ownerBizs,
+          stockMap
+        )
 
         setProducts(enrichedProducts)
         setSelectedProduct((prev: any) => {

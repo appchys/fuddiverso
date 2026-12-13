@@ -4,7 +4,7 @@ import { useState, useEffect } from 'react'
 import { useParams, useSearchParams } from 'next/navigation'
 import Link from 'next/link'
 import { getProduct, getProductBySlug, getBusinessByProduct, getProductsByBusiness, unredeemQRCodePrize, trackReferralClick, getIngredientStockSummary } from '@/lib/database'
-import { evaluateProductStock, isProductEffectivelyAvailable } from '@/lib/stock-utils'
+import { filterAvailableStoreProducts, isProductVisibleInStore } from '@/lib/stock-utils'
 import { getProductPublicPrice, formatPrice, ensureCartItemMetadata, getPackagingFee } from '@/lib/price-utils'
 import { normalizeEcuadorianPhone } from '@/lib/validation'
 import type { Product, Business } from '@/types/index'
@@ -70,45 +70,25 @@ export default function ProductPageByUsername() {
         if (businessData) {
           setBusiness(businessData)
 
-          // Verificar stock de producto y sus variantes/combos
+          // Verificar stock de producto y sus variantes/combos usando fuente única de verdad
           try {
             const hasStockPersisted = productData.isStockAvailable !== undefined
             const needsStockCalculation = productData.autoHideByStock && !hasStockPersisted
+            let stockMap: Map<string, any> | undefined
 
             if (needsStockCalculation) {
               const summary = await getIngredientStockSummary(businessData.id)
-              const stockMap = new Map<string, any>()
+              stockMap = new Map<string, any>()
               summary.forEach(item => {
-                if (item.ingredientName) stockMap.set(item.ingredientName.toLowerCase().trim(), item)
+                if (item.ingredientName) stockMap!.set(item.ingredientName.toLowerCase().trim(), item)
               })
+            }
 
-              const isEffectivelyAvailable = isProductEffectivelyAvailable(productData, stockMap)
-              const evaluation = evaluateProductStock(productData, stockMap)
-
-              if (productData.variants && productData.variants.length > 0) {
-                productData = {
-                  ...productData,
-                  isAvailable: isEffectivelyAvailable,
-                  variants: productData.variants.filter(v => {
-                    const isAvail = evaluation.availableVariants.some(av => av.id === v.id || av.name === v.name)
-                    return isAvail && v.isAvailable !== false
-                  })
-                }
-              } else if (!isEffectivelyAvailable) {
-                productData = { ...productData, isAvailable: false }
-              }
-            } else if (productData.autoHideByStock && productData.isStockAvailable === false) {
-              productData = { ...productData, isAvailable: false }
-            } else if (productData.variants && productData.variants.length > 0) {
-              // Filtrar variantes usando el dato persistido si no hubo cálculo dinámico
-              productData = {
-                ...productData,
-                variants: productData.variants.filter(v => {
-                  if (v.isAvailable === false) return false
-                  if (v.autoHideByStock && v.isStockAvailable === false) return false
-                  return true
-                })
-              }
+            const filtered = filterAvailableStoreProducts([productData], stockMap)
+            if (filtered.length === 0) {
+              productData = { ...productData, isAvailable: false, variants: [] }
+            } else {
+              productData = filtered[0]
             }
           } catch (e) {
             console.error('Error evaluando stock de producto individual:', e)
@@ -116,7 +96,7 @@ export default function ProductPageByUsername() {
 
           setProduct(productData)
 
-          const allProducts = await getProductsByBusiness(businessData.id)
+          const allProducts = await getProductsByBusiness(businessData.id, true)
 
           // Ordenar productos según el orden de la categoría definido en business.categories (uso interno)
           const categoryOrder: string[] = Array.isArray(businessData.categories) ? businessData.categories : []
@@ -127,7 +107,7 @@ export default function ProductPageByUsername() {
           }
 
           const otherProducts = allProducts
-            .filter(p => p.id !== productId && p.isAvailable && (!p.autoHideByStock || p.isStockAvailable !== false))
+            .filter(p => p.id !== productId && isProductVisibleInStore(p))
             .sort((a, b) => getCategoryIndex(a.category) - getCategoryIndex(b.category))
             .slice(0, 10)
 

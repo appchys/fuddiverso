@@ -371,32 +371,126 @@ export default function NotificationsBell({ businessId, onNewOrder }: Notificati
             </div>
           ) : (
             <div className="overflow-y-auto flex-1">
-              {notifications.map((notif) => (
+              {notifications.map((notif) => {
+                if (notif.type === 'rating') {
+                  const isProductRating =
+                    Boolean(notif.productId || notif.productName) ||
+                    /producto/i.test(notif.title || '')
+                  const productLabel = (() => {
+                    if (notif.productName) {
+                      return notif.variantName
+                        ? `${notif.productName} (${notif.variantName})`
+                        : notif.productName
+                    }
+                    const match = (notif.message || '').match(/calific[oó]\s+"([^"]+)"/i)
+                    return match?.[1] || ''
+                  })()
+                  const starCount = Math.max(0, Math.min(5, Math.round(Number(notif.rating || 0))))
+                  const cleanReview = (notif.review || '').trim()
+                  const timeAgo = formatTimeAgo(notif.createdAt)
+
+                  return (
+                    <div
+                      key={notif.id}
+                      onClick={() => handleNotificationClick(notif)}
+                      className={`px-4 py-3 border-b border-gray-100 cursor-pointer transition-colors hover:bg-gray-50 ${
+                        notif.read ? 'bg-white' : 'bg-blue-50/70'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex-1 min-w-0 space-y-0.5">
+                          <div className="flex items-center justify-between gap-2 text-sm leading-snug">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <i className="bi bi-star-fill text-amber-400 text-xs shrink-0"></i>
+                              <span className="font-bold text-gray-900 truncate">
+                                {isProductRating ? 'Opinión en producto' : 'Calificación de tienda'}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {timeAgo && (
+                                <span className="text-[11px] text-gray-400 font-normal whitespace-nowrap">
+                                  {timeAgo}
+                                </span>
+                              )}
+                              {!notif.read && (
+                                <span className="w-2 h-2 bg-blue-600 rounded-full shrink-0"></span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center flex-wrap gap-x-1.5 text-sm leading-snug text-gray-800">
+                            <span className="font-medium">{notif.clientName || 'Cliente'}</span>
+                            {starCount > 0 && (
+                              <>
+                                <span className="text-gray-400">·</span>
+                                <span
+                                  className="inline-flex items-center gap-0.5 leading-none"
+                                  aria-label={`${starCount} de 5 estrellas`}
+                                >
+                                  {Array.from({ length: starCount }).map((_, idx) => (
+                                    <i key={idx} className="bi bi-star-fill text-amber-400 text-[11px]"></i>
+                                  ))}
+                                </span>
+                              </>
+                            )}
+                          </div>
+
+                          {(cleanReview || (isProductRating && productLabel)) && (
+                            <p className="text-sm text-gray-700 leading-snug pt-0.5">
+                              {cleanReview && <span>&ldquo;{cleanReview}&rdquo;</span>}
+                              {cleanReview && isProductRating && productLabel && (
+                                <span className="text-gray-400"> — </span>
+                              )}
+                              {isProductRating && productLabel && (
+                                <span>
+                                  <em className="text-gray-500">sobre</em>{' '}
+                                  <span className="font-semibold text-gray-900">{productLabel}</span>
+                                </span>
+                              )}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )
+                }
+
+                const otherTimeAgo = formatTimeAgo(notif.createdAt)
+                return (
                 <div
                   key={notif.id}
                   onClick={() => handleNotificationClick(notif)}
-                  className={`p-4 border-b cursor-pointer transition-colors hover:bg-gray-50 ${notif.read ? 'bg-white' : 'bg-blue-50'
+                  className={`px-4 py-3 border-b border-gray-100 cursor-pointer transition-colors hover:bg-gray-50 ${notif.read ? 'bg-white' : 'bg-blue-50/70'
                     }`}
                 >
-                  <div className="flex items-start justify-between">
-                    <div className="flex-1">
-                      <div className="flex items-center">
-                        {notif.type === 'new_order' && (
-                          <i className="bi bi-bag-check text-green-600 mr-2"></i>
-                        )}
-                        {notif.type === 'qr_scan' && (
-                          <i className={`bi text-blue-600 mr-2 ${notif.isCompleted ? 'bi-check-circle-fill text-green-600' : 'bi-qr-code'}`}></i>
-                        )}
-                        {notif.type === 'rating' && (
-                          <span className="mr-2 text-lg">⭐</span>
-                        )}
-                        {notif.type === 'stock_out' && (
-                          <i className="bi bi-box-seam text-amber-500 mr-2 text-base"></i>
-                        )}
-                        <h4 className={`font-semibold text-sm ${notif.read ? 'text-gray-700' : 'text-gray-900'
-                          }`}>
-                          {notif.title}
-                        </h4>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center min-w-0">
+                          {notif.type === 'new_order' && (
+                            <i className="bi bi-bag-check text-green-600 mr-2 shrink-0"></i>
+                          )}
+                          {notif.type === 'qr_scan' && (
+                            <i className={`bi text-blue-600 mr-2 shrink-0 ${notif.isCompleted ? 'bi-check-circle-fill text-green-600' : 'bi-qr-code'}`}></i>
+                          )}
+                          {notif.type === 'stock_out' && (
+                            <i className="bi bi-box-seam text-amber-500 mr-2 text-base shrink-0"></i>
+                          )}
+                          <h4 className={`font-semibold text-sm truncate ${notif.read ? 'text-gray-700' : 'text-gray-900'
+                            }`}>
+                            {notif.title}
+                          </h4>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {otherTimeAgo && (
+                            <span className="text-[11px] text-gray-400 font-normal whitespace-nowrap">
+                              {otherTimeAgo}
+                            </span>
+                          )}
+                          {!notif.read && (
+                            <span className="w-2 h-2 bg-blue-600 rounded-full shrink-0"></span>
+                          )}
+                        </div>
                       </div>
                       <p className="text-sm text-gray-600 mt-1">{notif.message}</p>
 
@@ -443,33 +537,17 @@ export default function NotificationsBell({ businessId, onNewOrder }: Notificati
                           )}
                           {notif.isCompleted && (
                             <p className="text-green-600 font-medium">
-                              <i className="bi bi-star-fill me-1"></i>
+                              <i className="bi bi-star-fill text-amber-400 me-1"></i>
                               ¡Colección completada!
                             </p>
                           )}
                         </div>
                       )}
-
-                      {/* Detalles de la calificación si está disponible */}
-                      {notif.type === 'rating' && (
-                        <div className="mt-2 text-xs text-gray-500 space-y-1">
-                          {notif.clientName && <p><strong>Cliente:</strong> {notif.clientName}</p>}
-                          {notif.rating && <p><strong>Calificación:</strong> {'⭐'.repeat(notif.rating)} ({notif.rating}/5)</p>}
-                          {notif.review && <p><strong>Comentario:</strong> "{notif.review}"</p>}
-                        </div>
-                      )}
-
-                      <p className="text-xs text-gray-400 mt-2">
-                        {formatTimeAgo(notif.createdAt)}
-                      </p>
                     </div>
-
-                    {!notif.read && (
-                      <div className="ml-2 w-2 h-2 bg-blue-600 rounded-full flex-shrink-0 mt-1"></div>
-                    )}
                   </div>
                 </div>
-              ))}
+                )
+              })}
             </div>
           )}
 

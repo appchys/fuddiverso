@@ -81,7 +81,7 @@ export default function CartSidebar({
         if (isOpen && business?.id) {
             const fetchProducts = async () => {
                 try {
-                    const fetched = await getProductsByBusiness(business.id)
+                    const fetched = await getProductsByBusiness(business.id, true)
                     setAllProducts(fetched)
                 } catch (e) {
                     console.error('Error fetching products in CartSidebar:', e)

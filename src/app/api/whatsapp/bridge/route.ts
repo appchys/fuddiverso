@@ -289,6 +289,10 @@ export async function POST(req: NextRequest) {
       const phone = String(body?.phone || '').trim()
       const text = String(body?.text || '').trim()
       const mediaUrl = String(body?.mediaUrl || '').trim() || undefined
+      const mediaType =
+        body?.mediaType === 'sticker' || body?.mediaType === 'image'
+          ? (body.mediaType as 'sticker' | 'image')
+          : undefined
       const replyId = String(body?.replyId || `web_${Date.now()}`).trim()
       const linkPreview =
         body && Object.prototype.hasOwnProperty.call(body, 'linkPreview')
@@ -302,7 +306,8 @@ export async function POST(req: NextRequest) {
         text,
         replyId,
         linkPreview,
-        mediaUrl
+        mediaUrl,
+        mediaType
       )
       return NextResponse.json(result)
     }

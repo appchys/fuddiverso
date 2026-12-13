@@ -101,8 +101,44 @@ import { WhatsAppOrderNoticeCard } from '@/components/WhatsAppOrderNoticeCard'
 const PaymentManagementModals = dynamic(() => import('@/components/PaymentManagementModals'), { ssr: false })
 const ManualOrderSidebar = dynamic(() => import('@/components/ManualOrderSidebar'), { ssr: false })
 const WhatsAppPendingModal = dynamic(() => import('@/components/WhatsAppPendingModal'), { ssr: false })
-import type { PendingWhatsAppConversation, ExcludedWhatsAppContact } from '@/components/WhatsAppPendingModal'
-const LiveCheckoutsPanel = dynamic(() => import('@/components/LiveCheckoutsPanel').then(m => m.LiveCheckoutsPanel), { ssr: false })
+const StoreStatusAndScheduleModal = dynamic(() => import('@/components/StoreStatusAndScheduleModal'), { ssr: false })
+import type { PendingWhatsAppConversation } from '@/components/WhatsAppPendingModal'
+const LiveCheckoutsPanel = dynamic(
+    () => import('@/components/LiveCheckoutsPanel').then(m => m.LiveCheckoutsPanel),
+    {
+        ssr: false,
+        loading: () => (
+            <div className="bg-white rounded-xl shadow-sm border border-blue-100/80 mb-6 lg:mb-0 flex flex-col flex-1 h-full min-h-0">
+                <div className="shrink-0 w-full px-4 py-3 flex justify-between items-center bg-gradient-to-r from-blue-50/80 to-indigo-50/50 rounded-t-xl">
+                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                        <i className="bi bi-chat-dots-fill text-blue-600 text-base shrink-0"></i>
+                        <h3 className="font-black text-gray-900 text-sm sm:text-base tracking-tight truncate">
+                            Mensajes de hoy
+                        </h3>
+                    </div>
+                </div>
+                <div className="flex-1 min-h-0 flex flex-col bg-gray-50/40 border-t border-blue-100/60 rounded-b-xl">
+                    <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 space-y-3" aria-label="Cargando mensajes">
+                        {[0, 1, 2, 3].map((idx) => (
+                            <div key={idx} className="bg-white rounded-xl border border-slate-200/70 p-3 shadow-2xs animate-pulse">
+                                <div className="flex items-center gap-2.5">
+                                    <div className="w-9 h-9 rounded-full bg-slate-200/80 shrink-0" />
+                                    <div className="flex-1 min-w-0 space-y-2">
+                                        <div className="flex items-center justify-between gap-2">
+                                            <div className="h-3 bg-slate-200/80 rounded-md w-28" />
+                                            <div className="h-2.5 bg-slate-100 rounded-md w-10" />
+                                        </div>
+                                        <div className="h-2.5 bg-slate-100 rounded-md w-4/5" />
+                                    </div>
+                                </div>
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            </div>
+        )
+    }
+)
 
 // Helper to get the display time for an order (24h HH:mm)
 const getOrderDisplayTime = (order: Order) => {
@@ -403,6 +439,7 @@ export default function TodayOrdersPage() {
     const [selectedOrderForStatusModal, setSelectedOrderForStatusModal] = useState<Order | null>(null)
 
     const [manualOrderSidebarOpen, setManualOrderSidebarOpen] = useState(false)
+    const [storeStatusModalOpen, setStoreStatusModalOpen] = useState(false)
     const [whatsappModalOpen, setWhatsappModalOpen] = useState(false)
     const [activeWhatsAppChatView, setActiveWhatsAppChatView] = useState<{
         docId: string
@@ -418,8 +455,8 @@ export default function TodayOrdersPage() {
         setActiveWhatsAppChatView(null)
     }, [activeTab])
     const [whatsappPendingConversations, setWhatsappPendingConversations] = useState<PendingWhatsAppConversation[]>([])
+    const [whatsappLoading, setWhatsappLoading] = useState(true)
     const revivedWhatsAppIdsRef = useRef<Set<string>>(new Set())
-    const [whatsappExcludedContacts, setWhatsappExcludedContacts] = useState<ExcludedWhatsAppContact[]>([])
     const [selectedWhatsAppConversation, setSelectedWhatsAppConversation] = useState<PendingWhatsAppConversation | null>(null)
     const [selectedWhatsAppDraft, setSelectedWhatsAppDraft] = useState<WhatsAppPreorderDraft | null>(null)
     const [manualSidebarMode, setManualSidebarMode] = useState<'create' | 'edit'>('create')
@@ -1850,6 +1887,17 @@ export default function TodayOrdersPage() {
         }
     }
 
+    const handleSaveStoreSchedule = async (updatedSchedule: Business['schedule']) => {
+        if (!business?.id) return
+        await updateBusiness(business.id, { schedule: updatedSchedule })
+        const updatedBusiness = { ...business, schedule: updatedSchedule }
+        setBusiness(updatedBusiness)
+        if (editedBusiness?.id === business.id) {
+            setEditedBusiness(prev => prev ? { ...prev, schedule: updatedSchedule } : prev)
+        }
+        setBusinesses(prev => prev.map(b => b.id === business.id ? updatedBusiness : b))
+    }
+
     const handleUpdateDeliveryTime = async (minutes: number) => {
         if (!business?.id) return
         setUpdatingDeliveryTime(true)
@@ -2004,11 +2052,13 @@ export default function TodayOrdersPage() {
     }, [])
 
     useEffect(() => {
-        const bizId = business?.id
+        const bizId = business?.id || businessId
         if (!bizId) {
             setWhatsappPendingConversations([])
+            setWhatsappLoading(false)
             return
         }
+        setWhatsappLoading(true)
         let isFirstWhatsAppSnapshot = true
         const prevConvMeta = new Map<string, { unreadCount: number; lastIncomingTs: number }>()
         const q = query(
@@ -2129,6 +2179,7 @@ export default function TodayOrdersPage() {
             }
 
             setWhatsappPendingConversations(list)
+            setWhatsappLoading(false)
 
             // Persistir la reactivación (solo desde el servidor para evitar escrituras con caché obsoleta)
             if (!snap.metadata.fromCache) {
@@ -2147,19 +2198,32 @@ export default function TodayOrdersPage() {
             }
         }, (err) => {
             console.error('Error listening to whatsappPending:', err)
+            setWhatsappLoading(false)
         })
         return () => unsub()
-    }, [business?.id])
+    }, [business?.id, businessId])
 
-    const whatsappActivePendingCount = useMemo(
-        () => whatsappPendingConversations.filter((c) => (c.status || 'pending') === 'pending').length,
-        [whatsappPendingConversations]
-    )
+    const whatsappActivePendingCount = useMemo(() => {
+        const startOfToday = new Date()
+        startOfToday.setHours(0, 0, 0, 0)
+        const startOfTodayMs = startOfToday.getTime()
+        return whatsappPendingConversations.filter((c) => {
+            if ((c.status || 'pending') !== 'pending') return false
+            const activityTs = Math.max(c.timestampMillis || 0, c.reopenedAtMillis || 0, c.confirmedAtMillis || 0)
+            return activityTs >= startOfTodayMs
+        }).length
+    }, [whatsappPendingConversations])
 
-    const whatsappUnreadChatsCount = useMemo(
-        () => whatsappPendingConversations.filter((c) => (c.status || 'pending') !== 'closed' && (c.unreadCount || 0) > 0).length,
-        [whatsappPendingConversations]
-    )
+    const whatsappUnreadChatsCount = useMemo(() => {
+        const startOfToday = new Date()
+        startOfToday.setHours(0, 0, 0, 0)
+        const startOfTodayMs = startOfToday.getTime()
+        return whatsappPendingConversations.filter((c) => {
+            if ((c.status || 'pending') === 'closed' || (c.unreadCount || 0) <= 0) return false
+            const activityTs = Math.max(c.timestampMillis || 0, c.reopenedAtMillis || 0, c.confirmedAtMillis || 0)
+            return activityTs >= startOfTodayMs
+        }).length
+    }, [whatsappPendingConversations])
 
     useEffect(() => {
         const bizId = business?.id
@@ -2249,66 +2313,6 @@ export default function TodayOrdersPage() {
             await deleteDoc(doc(db, 'businesses', business.id, 'whatsappPending', docId))
         } catch (err) {
             console.error('Error removing WhatsApp pending conversation:', err)
-        }
-    }, [business?.id])
-
-    useEffect(() => {
-        const bizId = business?.id
-        if (!bizId) {
-            setWhatsappExcludedContacts([])
-            return
-        }
-        const q = query(
-            collection(db, 'businesses', bizId, 'whatsappExcluded'),
-            orderBy('excludedAtMillis', 'desc')
-        )
-        const unsub = onSnapshot(q, (snap) => {
-            const list: ExcludedWhatsAppContact[] = snap.docs.map((d) => {
-                const data = d.data() || {}
-                return {
-                    docId: d.id,
-                    id: data.id || d.id,
-                    channel: (data.channel === 'instagram' || data.sourcePackage === 'instagram' || d.id.startsWith('ig:')) ? 'instagram' : 'whatsapp',
-                    instagramSenderId: data.instagramSenderId || '',
-                    instagramUsername: data.instagramUsername || null,
-                    phone: data.phone || '',
-                    displayName: data.displayName || '',
-                    excludedAtMillis: typeof data.excludedAtMillis === 'number' ? data.excludedAtMillis : Date.now()
-                }
-            })
-            setWhatsappExcludedContacts(list)
-        }, (err) => {
-            console.error('Error listening to whatsappExcluded:', err)
-        })
-        return () => unsub()
-    }, [business?.id])
-
-    const handleExcludeWhatsAppConversation = useCallback(async (conv: PendingWhatsAppConversation) => {
-        if (!business?.id || !conv) return
-        try {
-            const normPhone = normalizeWhatsAppConversationPhone(conv.phone || conv.rawPhone)
-            const excludedId = normPhone.length >= 9 ? `phone:${normPhone}` : conv.id
-            const docId = excludedId.replace(/[^a-zA-Z0-9_:-]/g, '_')
-            await setDoc(doc(db, 'businesses', business.id, 'whatsappExcluded', docId), {
-                id: excludedId,
-                phone: normPhone || conv.phone || '',
-                displayName: conv.effectiveName || conv.fuddiClientName || conv.displayName || '',
-                excludedAtMillis: Date.now()
-            })
-            if (conv.docId) {
-                await deleteDoc(doc(db, 'businesses', business.id, 'whatsappPending', conv.docId))
-            }
-        } catch (err) {
-            console.error('Error excluding WhatsApp contact:', err)
-        }
-    }, [business?.id])
-
-    const handleUnexcludeWhatsAppContact = useCallback(async (docId: string) => {
-        if (!business?.id || !docId) return
-        try {
-            await deleteDoc(doc(db, 'businesses', business.id, 'whatsappExcluded', docId))
-        } catch (err) {
-            console.error('Error unexcluding WhatsApp contact:', err)
         }
     }, [business?.id])
 
@@ -2979,7 +2983,6 @@ export default function TodayOrdersPage() {
         isDesktopLg &&
         activeTab === 'orders' &&
         ordersSubTab === 'today' &&
-        !activeWhatsAppChatView &&
         !liveCheckoutsFullScreenOpen
     )
 
@@ -3009,7 +3012,6 @@ export default function TodayOrdersPage() {
         return (
             <WhatsAppChatPreorderView
                 embedded={embedded}
-                onExcludeConversation={handleExcludeWhatsAppConversation}
                 key={activeWhatsAppChatView.docId}
                 businessId={business?.id}
                 conversation={liveConv}
@@ -3017,6 +3019,7 @@ export default function TodayOrdersPage() {
                 initialProfile={activeWhatsAppChatView.resolvedProfile}
                 activeOrder={activeWhatsAppChatView.activeOrder}
                 clientOrders={matchedClientOrders}
+                storeOrders={[...todayOrders, ...orders, ...allUpcomingOrders, ...historicalOrders]}
                 products={products}
                 onBack={() => setActiveWhatsAppChatView(null)}
                 onCreateOrder={(conv, draft) => {
@@ -3041,7 +3044,6 @@ export default function TodayOrdersPage() {
             embedded={embedded}
             businessId={business?.id}
             conversations={whatsappPendingConversations}
-            excludedContacts={whatsappExcludedContacts}
             orders={[...todayOrders, ...orders, ...allUpcomingOrders, ...historicalOrders]}
             onClose={() => setWhatsappModalOpen(false)}
             onOpenChatView={(conv, initialTab, resolvedProfile, activeOrder) => {
@@ -3074,8 +3076,6 @@ export default function TodayOrdersPage() {
             }}
             onCompleteCheckout={(session) => handleOpenManualOrderFromCheckout(session)}
             onCloseConversation={handleCloseWhatsAppConversation}
-            onExcludeConversation={handleExcludeWhatsAppConversation}
-            onUnexcludeContact={handleUnexcludeWhatsAppContact}
             onReopenConversation={handleReopenWhatsAppConversation}
             onRemoveConversation={handleRemoveWhatsAppConversation}
             onClearAll={handleClearAllWhatsAppConversations}
@@ -3174,15 +3174,14 @@ export default function TodayOrdersPage() {
 
                                         return (
                                             <button
-                                                onClick={handleToggleStoreStatus}
-                                                disabled={updatingStoreStatus}
-                                                className={`p-2 rounded-lg transition-colors disabled:opacity-50 ${
+                                                onClick={() => setStoreStatusModalOpen(true)}
+                                                className={`p-2 rounded-lg transition-colors ${
                                                     isOpen
                                                         ? 'text-emerald-600 bg-emerald-50 hover:bg-emerald-100'
                                                         : 'text-rose-600 bg-rose-50 hover:bg-rose-100'
                                                 }`}
-                                                title={`Tienda: ${isOpen ? 'Abierta' : 'Cerrada'} ${isManualActive ? '(Manual)' : '(Horario Automático)'} - Clic para cambiar`}
-                                                aria-label={`Tienda ${isOpen ? 'abierta' : 'cerrada'} ${isManualActive ? 'manual' : 'horario'}`}
+                                                title={`Tienda: ${isOpen ? 'Abierta' : 'Cerrada'} ${isManualActive ? '(Manual)' : '(Horario Automático)'} - Clic para gestionar estado y horario`}
+                                                aria-label={`Tienda ${isOpen ? 'abierta' : 'cerrada'} ${isManualActive ? 'manual' : 'horario'}, abrir estado y horario`}
                                             >
                                                 <i className={`bi ${iconName} text-xl`}></i>
                                             </button>
@@ -3444,6 +3443,7 @@ export default function TodayOrdersPage() {
                             )}
                             whatsappPendingCount={whatsappActivePendingCount}
                             whatsappConversations={whatsappPendingConversations}
+                            whatsappLoading={whatsappLoading}
                             onOpenWhatsApp={() => setWhatsappModalOpen(true)}
                             onOpenWhatsAppChat={(conv, initialTab, resolvedProfile, activeOrder) => {
                                 setActiveWhatsAppChatView({
@@ -3462,7 +3462,6 @@ export default function TodayOrdersPage() {
                                 setManualOrderSidebarOpen(true)
                             }}
                             onCloseWhatsAppConversation={handleCloseWhatsAppConversation}
-                            onExcludeWhatsAppConversation={handleExcludeWhatsAppConversation}
                         />
                     ) : activeTab === 'admins' || (activeTab === 'profile' && profileSubTab === 'admins') ? (
                         <div className="p-4 sm:p-6">
@@ -3757,8 +3756,8 @@ export default function TodayOrdersPage() {
                                                         <div
                                                             className={`hidden lg:block relative lg:shrink-0 lg:sticky lg:top-16 overflow-hidden transition-[width] duration-200 ease-out ${
                                                                 showChatEmbeddedInDesktop
-                                                                    ? 'lg:w-[300px] xl:w-[340px]'
-                                                                    : 'lg:w-[380px] xl:w-[420px]'
+                                                                    ? 'lg:w-[290px] xl:w-[320px]'
+                                                                    : 'lg:w-[360px] xl:w-[400px]'
                                                             }`}
                                                             style={{ height: 'calc(100dvh - 6rem)' }}
                                                         >
@@ -3782,6 +3781,7 @@ export default function TodayOrdersPage() {
                                                             >
                                                                 <LiveCheckoutsPanel
                                                                 fullScreen={false}
+                                                                isVisible={true}
                                                                 businessId={businessId}
                                                                 business={business}
                                                                 orders={todayOrders}
@@ -3805,6 +3805,7 @@ export default function TodayOrdersPage() {
                                                                 )}
                                                                 whatsappPendingCount={whatsappActivePendingCount}
                                                                 whatsappConversations={whatsappPendingConversations}
+                                                                whatsappLoading={whatsappLoading}
                                                                 onOpenWhatsApp={() => setWhatsappModalOpen(true)}
                                                                 onOpenWhatsAppChat={(conv, initialTab, resolvedProfile, activeOrder) => {
                                                                     setActiveWhatsAppChatView({
@@ -3823,14 +3824,13 @@ export default function TodayOrdersPage() {
                                                                     setManualOrderSidebarOpen(true)
                                                                 }}
                                                                 onCloseWhatsAppConversation={handleCloseWhatsAppConversation}
-                                                                onExcludeWhatsAppConversation={handleExcludeWhatsAppConversation}
                                                             />
                                                             </div>
                                                         </div>
 
                                                         {showChatEmbeddedInDesktop && activeWhatsAppChatView && (
                                                             <div
-                                                                className="hidden lg:block relative lg:w-[340px] xl:w-[390px] lg:shrink-0 lg:sticky lg:top-16 overflow-hidden animate-in fade-in slide-in-from-left-2 duration-150"
+                                                                className="hidden lg:block relative lg:w-[330px] xl:w-[380px] lg:shrink-0 lg:sticky lg:top-16 overflow-hidden animate-in fade-in slide-in-from-left-2 duration-150"
                                                                 style={{ height: 'calc(100dvh - 6rem)' }}
                                                             >
                                                                 {renderActiveWhatsAppChat(true)}
@@ -3839,201 +3839,205 @@ export default function TodayOrdersPage() {
                                                     </>
                                                 )}
 
-                                                {/* En escritorio si no hay pedidos, mostrar estado vacío a la derecha */}
-                                                {todayOrders.length === 0 ? (
-                                                    <div className="hidden lg:block lg:flex-[2] w-full space-y-6">
-                                                        <div className="flex flex-col items-center justify-center py-20 px-4 text-center bg-white rounded-2xl border border-gray-100 shadow-sm w-full animate-in fade-in duration-300">
-                                                            <div className="w-12 h-12 bg-red-50 rounded-2xl flex items-center justify-center text-[#aa1918] mb-4">
-                                                                <i className="bi bi-inbox text-xl"></i>
-                                                            </div>
-                                                            <h3 className="text-sm font-black text-gray-900 uppercase tracking-wider mb-1">Sin pedidos para hoy</h3>
-                                                            <p className="text-[10px] text-gray-400 font-bold uppercase tracking-wider leading-relaxed">Aquí aparecerán los pedidos de tus clientes conforme vayan llegando.</p>
-                                                        </div>
-                                                    </div>
-                                                ) : (
-                                                    <>
-                                                        {/* Columna 1: Borrador y Pendiente */}
-                                                        <div className={`${showCol1 ? 'block' : 'hidden'} w-full lg:flex-1 lg:min-w-0 space-y-6`}>
-                                                            <OrderStatusColumn
-                                                                statuses={['borrador', 'pending']}
-                                                                orders={todayOrders}
-                                                                availableDeliveries={availableDeliveries}
-                                                                handleStatusChange={handleStatusChange}
-                                                                handleDeliveryAssignment={handleDeliveryAssignment}
-                                                                handlePaymentClick={handlePaymentClick}
-                                                                handleSendWhatsAppToDelivery={handleSendWhatsAppToDelivery}
-                                                                handlePrint={handlePrint}
-                                                                handleDeliveryStatusClick={handleDeliveryStatusClick}
-                                                                handleEditOrder={handleEditOrder}
-                                                                handleDeleteOrder={handleDeleteOrder}
-                                                                handleCustomerClick={handleCustomerClick}
-                                                                handlePreparationTimeChange={handleUpdatePreparationTime}
-                                                                business={business}
-                                                                canChangeDelivery={canChangeDelivery}
-                                                                canDeleteOrders={canDeleteOrders}
-                                                                deliveryTimeMinutes={currentDeliveryTime}
-                                                                autoPrintOnConfirm={business?.notificationSettings?.autoPrintOnConfirm ?? true}
-                                                                clientsWithNotes={clientsWithNotes}
-                                                            />
-                                                        </div>
+                                                {/* Sección Derecha: Pedidos de hoy + Resumen */}
+                                                {(() => {
+                                                    const sharedOrderColumnProps = {
+                                                        orders: todayOrders,
+                                                        availableDeliveries,
+                                                        handleStatusChange,
+                                                        handleDeliveryAssignment,
+                                                        handlePaymentClick,
+                                                        handleSendWhatsAppToDelivery,
+                                                        handlePrint,
+                                                        handleDeliveryStatusClick,
+                                                        handleEditOrder,
+                                                        handleDeleteOrder,
+                                                        handleCustomerClick,
+                                                        handlePreparationTimeChange: handleUpdatePreparationTime,
+                                                        business,
+                                                        canChangeDelivery,
+                                                        canDeleteOrders,
+                                                        deliveryTimeMinutes: currentDeliveryTime,
+                                                        autoPrintOnConfirm: business?.notificationSettings?.autoPrintOnConfirm ?? true,
+                                                        clientsWithNotes,
+                                                        singleColumn: showChatEmbeddedInDesktop
+                                                    }
 
-                                                        {/* Columna 2: Confirmados */}
-                                                        <div className={`${showCol2 ? 'block' : 'hidden'} w-full lg:flex-1 lg:min-w-0 space-y-6`}>
-                                                            <OrderStatusColumn
-                                                                statuses={['confirmed']}
-                                                                orders={todayOrders}
-                                                                availableDeliveries={availableDeliveries}
-                                                                handleStatusChange={handleStatusChange}
-                                                                handleDeliveryAssignment={handleDeliveryAssignment}
-                                                                handlePaymentClick={handlePaymentClick}
-                                                                handleSendWhatsAppToDelivery={handleSendWhatsAppToDelivery}
-                                                                handlePrint={handlePrint}
-                                                                handleDeliveryStatusClick={handleDeliveryStatusClick}
-                                                                handleEditOrder={handleEditOrder}
-                                                                handleDeleteOrder={handleDeleteOrder}
-                                                                handleCustomerClick={handleCustomerClick}
-                                                                handlePreparationTimeChange={handleUpdatePreparationTime}
-                                                                business={business}
-                                                                canChangeDelivery={canChangeDelivery}
-                                                                canDeleteOrders={canDeleteOrders}
-                                                                deliveryTimeMinutes={currentDeliveryTime}
-                                                                autoPrintOnConfirm={business?.notificationSettings?.autoPrintOnConfirm ?? true}
-                                                                clientsWithNotes={clientsWithNotes}
-                                                            />
-                                                        </div>
-                                                    </>
-                                                )}
-
-                                                {/* Columna 3: El resto */}
-                                                <div className={`${showCol3 || todayOrders.length > 0 ? 'block' : 'hidden'} w-full lg:flex-1 lg:min-w-0 space-y-6`}>
-                                                    {/* Totals Summary for Desktop ONLY */}
-                                                    <div 
-                                                        onClick={() => setSummaryExpanded(!summaryExpanded)}
-                                                        className="hidden lg:block bg-white rounded-xl border border-gray-100 p-4 shadow-sm cursor-pointer hover:bg-gray-50 transition-all relative"
-                                                    >
-                                                        <div className="grid grid-cols-2 gap-4">
-                                                            <div
-                                                                className="min-w-0 text-left group cursor-pointer hover:bg-gray-50 rounded-lg px-1.5 -mx-1.5 transition-colors"
-                                                                onClick={(e) => {
-                                                                    e.stopPropagation()
-                                                                    setLiveCheckoutsFullScreenOpen(true)
-                                                                }}
-                                                                title="Abrir Clientes comprando ahora"
-                                                            >
-                                                                <div className="flex items-center gap-1.5 mb-1">
-                                                                    <p className="text-[10px] text-gray-500 font-bold uppercase tracking-wider truncate group-hover:text-blue-500 transition-colors">Visitas Hoy</p>
-                                                                </div>
-                                                                <p className="text-xl font-bold text-gray-900 flex items-center gap-2">
-                                                                    <i className="bi bi-people text-gray-400 text-sm"></i>
-                                                                    {visitsCount}
-                                                                </p>
-                                                            </div>
-
-                                                            <div className="text-right">
-                                                                <div className="flex flex-col items-end">
-                                                                    <p className="text-xl font-bold text-emerald-600">
-                                                                        ${totalTodaySales.toFixed(2)}
+                                                    const desktopSummaryCard = (
+                                                        <div
+                                                            onClick={() => setSummaryExpanded(!summaryExpanded)}
+                                                            className="hidden lg:block bg-white rounded-xl border border-gray-100 p-3.5 shadow-sm cursor-pointer hover:bg-gray-50 transition-all relative"
+                                                        >
+                                                            <div className="grid grid-cols-2 gap-3 items-center">
+                                                                <div
+                                                                    className="min-w-0 text-left group cursor-pointer hover:bg-gray-50 rounded-lg px-1.5 -mx-1.5 transition-colors"
+                                                                    onClick={(e) => {
+                                                                        e.stopPropagation()
+                                                                        setLiveCheckoutsFullScreenOpen(true)
+                                                                    }}
+                                                                    title="Abrir Clientes comprando ahora"
+                                                                >
+                                                                    <div className="flex items-center gap-1.5 mb-0.5">
+                                                                        <p className="text-[10px] text-gray-500 font-bold uppercase tracking-wider truncate group-hover:text-blue-500 transition-colors">Visitas Hoy</p>
+                                                                    </div>
+                                                                    <p className="text-lg font-bold text-gray-900 flex items-center gap-1.5">
+                                                                        <i className="bi bi-people text-gray-400 text-sm"></i>
+                                                                        {visitsCount}
                                                                     </p>
-                                                                    {totalTodayPublicSales > totalTodaySales && (
-                                                                        <p className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">
-                                                                            Público: ${totalTodayPublicSales.toFixed(2)}
-                                                                        </p>
-                                                                    )}
                                                                 </div>
-                                                            </div>
-                                                            {summaryExpanded && (
-                                                                <div className="col-span-2 mt-2 pt-2 border-t border-gray-100 animate-in fade-in slide-in-from-top-2 flex justify-end px-2">
-                                                                    <div className="flex flex-col items-end gap-2">
-                                                                        <div 
-                                                                            className="group cursor-pointer"
-                                                                            onClick={(e) => {
-                                                                                e.stopPropagation()
-                                                                                setActiveTab('expenses')
-                                                                            }}
-                                                                        >
-                                                                            <p className="text-[10px] text-gray-500 font-bold uppercase tracking-wider mb-1 group-hover:text-red-500 transition-colors text-right">Gastos Hoy</p>
-                                                                            <p className="text-lg font-bold text-red-600 transition-all">
-                                                                                -${totalTodayExpenses.toFixed(2)}
+
+                                                                <div className="min-w-0 text-right">
+                                                                    <div className="flex flex-col items-end">
+                                                                        <p className="text-lg font-bold text-emerald-600 leading-tight">
+                                                                            ${totalTodaySales.toFixed(2)}
+                                                                        </p>
+                                                                        {totalTodayPublicSales > totalTodaySales && (
+                                                                            <p className="text-[10px] font-bold text-gray-400 uppercase tracking-wider truncate max-w-full">
+                                                                                Público: ${totalTodayPublicSales.toFixed(2)}
                                                                             </p>
-                                                                        </div>
-                                                                        <div className="text-right">
-                                                                            <p className="text-[10px] text-gray-400 font-medium italic">
-                                                                                Neto: ${(totalTodaySales - totalTodayExpenses).toFixed(2)}
-                                                                            </p>
-                                                                        </div>
+                                                                        )}
                                                                     </div>
                                                                 </div>
+                                                                {summaryExpanded && (
+                                                                    <div className="col-span-2 mt-2 pt-2 border-t border-gray-100 animate-in fade-in slide-in-from-top-2 flex justify-end px-1">
+                                                                        <div className="flex flex-col items-end gap-1.5">
+                                                                            <div
+                                                                                className="group cursor-pointer"
+                                                                                onClick={(e) => {
+                                                                                    e.stopPropagation()
+                                                                                    setActiveTab('expenses')
+                                                                                }}
+                                                                            >
+                                                                                <p className="text-[10px] text-gray-500 font-bold uppercase tracking-wider mb-0.5 group-hover:text-red-500 transition-colors text-right">Gastos Hoy</p>
+                                                                                <p className="text-base font-bold text-red-600 transition-all">
+                                                                                    -${totalTodayExpenses.toFixed(2)}
+                                                                                </p>
+                                                                            </div>
+                                                                            <div className="text-right">
+                                                                                <p className="text-[10px] text-gray-400 font-medium italic">
+                                                                                    Neto: ${(totalTodaySales - totalTodayExpenses).toFixed(2)}
+                                                                                </p>
+                                                                            </div>
+                                                                        </div>
+                                                                    </div>
+                                                                )}
+                                                            </div>
+                                                        </div>
+                                                    )
+
+                                                    const activeColumnsCount =
+                                                        (showCol1 ? 1 : 0) +
+                                                        (showCol2 ? 1 : 0) +
+                                                        (showCol3 || todayOrders.length > 0 ? 1 : 0)
+
+                                                    const ordersGridDirectionClass = showChatEmbeddedInDesktop
+                                                        ? 'flex flex-col gap-5'
+                                                        : activeColumnsCount >= 3
+                                                            ? 'flex flex-col 2xl:flex-row gap-4 items-start'
+                                                            : 'flex flex-col xl:flex-row gap-4 items-start'
+
+                                                    if (todayOrders.length === 0) {
+                                                        return (
+                                                            <div className="w-full lg:flex-1 lg:min-w-0 flex flex-col gap-4 pb-20">
+                                                                {desktopSummaryCard}
+                                                                <div
+                                                                    className="hidden lg:flex w-full"
+                                                                    style={{ height: 'calc(100dvh - 12rem)' }}
+                                                                >
+                                                                    <div className="flex flex-col items-center justify-center h-full px-6 text-center bg-white rounded-2xl border border-gray-100 shadow-sm w-full animate-in fade-in duration-300">
+                                                                        <div className="w-12 h-12 bg-red-50 rounded-2xl flex items-center justify-center text-[#aa1918] mb-4">
+                                                                            <i className="bi bi-inbox text-xl"></i>
+                                                                        </div>
+                                                                        <h3 className="text-sm font-black text-gray-900 uppercase tracking-wider mb-1">Sin pedidos para hoy</h3>
+                                                                        <p className="text-[10px] text-gray-400 font-bold uppercase tracking-wider leading-relaxed">Aquí aparecerán los pedidos de tus clientes conforme vayan llegando.</p>
+                                                                    </div>
+                                                                </div>
+                                                            </div>
+                                                        )
+                                                    }
+
+                                                    return (
+                                                        <div className={`w-full lg:flex-1 lg:min-w-0 pb-20 ${ordersGridDirectionClass}`}>
+                                                            {/* Cuando el chat está abierto en PC (1 columna), el resumen va arriba del todo */}
+                                                            {showChatEmbeddedInDesktop && desktopSummaryCard}
+
+                                                            {/* Columna 1: Borrador y Pendiente */}
+                                                            {showCol1 && (
+                                                                <div className="w-full lg:flex-1 lg:min-w-0 space-y-5">
+                                                                    <OrderStatusColumn
+                                                                        statuses={['borrador', 'pending']}
+                                                                        {...sharedOrderColumnProps}
+                                                                    />
+                                                                </div>
                                                             )}
-                                                        </div>
-                                                    </div>
-                                                    <OrderStatusColumn
-                                                        statuses={[
-                                                            'preparing',
-                                                            { key: 'delivered-group', title: 'Entregado', statuses: ['ready', 'on_way', 'delivered'], statusColor: 'delivered', countStatus: 'delivered', defaultExpanded: false },
-                                                            'cancelled'
-                                                        ]}
-                                                        orders={todayOrders}
-                                                        availableDeliveries={availableDeliveries}
-                                                        handleStatusChange={handleStatusChange}
-                                                        handleDeliveryAssignment={handleDeliveryAssignment}
-                                                        handlePaymentClick={handlePaymentClick}
-                                                        handleSendWhatsAppToDelivery={handleSendWhatsAppToDelivery}
-                                                        handlePrint={handlePrint}
-                                                        handleDeliveryStatusClick={handleDeliveryStatusClick}
-                                                        handleEditOrder={handleEditOrder}
-                                                        handleDeleteOrder={handleDeleteOrder}
-                                                        handleCustomerClick={handleCustomerClick}
-                                                        handlePreparationTimeChange={handleUpdatePreparationTime}
-                                                        business={business}
-                                                        canChangeDelivery={canChangeDelivery}
-                                                        canDeleteOrders={canDeleteOrders}
-                                                        deliveryTimeMinutes={currentDeliveryTime}
-                                                        autoPrintOnConfirm={business?.notificationSettings?.autoPrintOnConfirm ?? true}
-                                                        clientsWithNotes={clientsWithNotes}
-                                                    />
-                                                    {previousActiveOrders.length > 0 && (
-                                                        <div className="border-t-2 border-dashed border-amber-200/80 pt-4">
-                                                            <CollapsibleSection
-                                                                title="Órdenes anteriores pendientes"
-                                                                count={previousActiveOrders.length}
-                                                                status="borrador"
-                                                                defaultExpanded={false}
-                                                            >
-                                                                <div className="mb-3 px-1">
-                                                                    <p className="text-xs text-amber-800 bg-amber-50/80 border border-amber-200 rounded-lg p-2.5 flex items-center gap-2">
-                                                                        <i className="bi bi-info-circle-fill text-amber-600 text-sm shrink-0"></i>
-                                                                        <span>Estos pedidos fueron creados o programados en días anteriores y continúan activos sin haberse marcado como entregados o cancelados.</span>
-                                                                    </p>
+
+                                                            {/* Columna 2: Confirmados */}
+                                                            {showCol2 && (
+                                                                <div className="w-full lg:flex-1 lg:min-w-0 space-y-5">
+                                                                    <OrderStatusColumn
+                                                                        statuses={['confirmed']}
+                                                                        {...sharedOrderColumnProps}
+                                                                    />
                                                                 </div>
-                                                                <div className="grid grid-cols-1 gap-4">
-                                                                    {previousActiveOrders.map(order => (
-                                                                        <OrderCard
-                                                                            key={order.id}
-                                                                            order={order}
-                                                                            availableDeliveries={availableDeliveries}
-                                                                            onStatusChange={handleStatusChange}
-                                                                            onDeliveryAssign={handleDeliveryAssignment}
-                                                                            onPaymentEdit={handlePaymentClick}
-                                                                            onWhatsAppDelivery={handleSendWhatsAppToDelivery}
-                                                                            onPrint={handlePrint}
-                                                                            onDeliveryStatusClick={handleDeliveryStatusClick}
-                                                                            onEdit={handleEditOrder}
-                                                                            onDelete={handleDeleteOrder}
-                                                                            onCustomerClick={handleCustomerClick}
-                                                                            onPreparationTimeChange={handleUpdatePreparationTime}
-                                                                            businessPhone={business?.phone}
-                                                                            canChangeDelivery={canChangeDelivery}
-                                                                            canDeleteOrders={canDeleteOrders}
-                                                                            deliveryTimeMinutes={currentDeliveryTime}
-                                                                            autoPrintOnConfirm={business?.notificationSettings?.autoPrintOnConfirm ?? true}
-                                                                            customerNote={clientsWithNotes[order.customer?.phone || '']}
-                                                                        />
-                                                                    ))}
-                                                                </div>
-                                                            </CollapsibleSection>
+                                                            )}
+
+                                                            {/* Columna 3: Resumen (cuando no hay chat abierto) + Resto de estados */}
+                                                            <div className={`${showCol3 || todayOrders.length > 0 ? 'block' : 'hidden'} w-full lg:flex-1 lg:min-w-0 space-y-5`}>
+                                                                {!showChatEmbeddedInDesktop && desktopSummaryCard}
+                                                                <OrderStatusColumn
+                                                                    statuses={[
+                                                                        'preparing',
+                                                                        { key: 'delivered-group', title: 'Entregado', statuses: ['ready', 'on_way', 'delivered'], statusColor: 'delivered', countStatus: 'delivered', defaultExpanded: false },
+                                                                        'cancelled'
+                                                                    ]}
+                                                                    {...sharedOrderColumnProps}
+                                                                />
+                                                                {previousActiveOrders.length > 0 && (
+                                                                    <div className="border-t-2 border-dashed border-amber-200/80 pt-4">
+                                                                        <CollapsibleSection
+                                                                            title="Órdenes anteriores pendientes"
+                                                                            count={previousActiveOrders.length}
+                                                                            status="borrador"
+                                                                            defaultExpanded={false}
+                                                                        >
+                                                                            <div className="mb-3 px-1">
+                                                                                <p className="text-xs text-amber-800 bg-amber-50/80 border border-amber-200 rounded-lg p-2.5 flex items-center gap-2">
+                                                                                    <i className="bi bi-info-circle-fill text-amber-600 text-sm shrink-0"></i>
+                                                                                    <span>Estos pedidos fueron creados o programados en días anteriores y continúan activos sin haberse marcado como entregados o cancelados.</span>
+                                                                                </p>
+                                                                            </div>
+                                                                            <div className="grid grid-cols-1 gap-4">
+                                                                                {previousActiveOrders.map(order => (
+                                                                                    <OrderCard
+                                                                                        key={order.id}
+                                                                                        order={order}
+                                                                                        availableDeliveries={availableDeliveries}
+                                                                                        onStatusChange={handleStatusChange}
+                                                                                        onDeliveryAssign={handleDeliveryAssignment}
+                                                                                        onPaymentEdit={handlePaymentClick}
+                                                                                        onWhatsAppDelivery={handleSendWhatsAppToDelivery}
+                                                                                        onPrint={handlePrint}
+                                                                                        onDeliveryStatusClick={handleDeliveryStatusClick}
+                                                                                        onEdit={handleEditOrder}
+                                                                                        onDelete={handleDeleteOrder}
+                                                                                        onCustomerClick={handleCustomerClick}
+                                                                                        onPreparationTimeChange={handleUpdatePreparationTime}
+                                                                                        businessPhone={business?.phone}
+                                                                                        canChangeDelivery={canChangeDelivery}
+                                                                                        canDeleteOrders={canDeleteOrders}
+                                                                                        deliveryTimeMinutes={currentDeliveryTime}
+                                                                                        autoPrintOnConfirm={business?.notificationSettings?.autoPrintOnConfirm ?? true}
+                                                                                        customerNote={clientsWithNotes[order.customer?.phone || '']}
+                                                                                    />
+                                                                                ))}
+                                                                            </div>
+                                                                        </CollapsibleSection>
+                                                                    </div>
+                                                                )}
+                                                            </div>
                                                         </div>
-                                                    )}
-                                                </div>
+                                                    )
+                                                })()}
                                             </div>
                                         </>
                                     )}
@@ -4141,6 +4145,17 @@ export default function TodayOrdersPage() {
                         setActiveTab={setActiveTab}
                         setProfileSubTab={setProfileSubTab}
                     />
+
+                    {business && (
+                        <StoreStatusAndScheduleModal
+                            isOpen={storeStatusModalOpen}
+                            onClose={() => setStoreStatusModalOpen(false)}
+                            business={business}
+                            updatingStoreStatus={updatingStoreStatus}
+                            onToggleStoreStatus={handleToggleStoreStatus}
+                            onSaveSchedule={handleSaveStoreSchedule}
+                        />
+                    )}
 
 
                     {/* Toast Notification */}

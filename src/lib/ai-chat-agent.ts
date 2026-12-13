@@ -323,6 +323,7 @@ export interface AiPreorderState {
   notas?: string
   targetOrderId?: string | null
   isNewSeparateOrder?: boolean
+  unresolvedItemsCount?: number
   updatedAtMillis?: number
 }
 
@@ -443,9 +444,11 @@ export async function createOrderFromAiPreorder(params: {
   const conversation = existing.data() || {}
 
   // Resolver si existe una orden objetivo a actualizar:
-  // 1) Si Iris indicó explícitamente targetOrderId (updateOrderId).
-  // 2) Si no se indicó explícitamente un segundo pedido separado (isNewSeparateOrder !== true)
-  //    y la conversación ya tiene una orden activa en curso (confirmedOrderId).
+  // SOLO se permite modificar una orden existente cuando Iris indicó explícitamente
+  // `targetOrderId` (updateOrderId). Si la conversación ya tiene una orden activa
+  // (`confirmedOrderId`) y NO se pidió ni modificarla explícitamente ni crear una orden
+  // separada (`isNewSeparateOrder`), se omite la operación para evitar que un comprobante
+  // o saludo sobrescriba o corrompa una orden previa (p. ej. creada desde checkout).
   const explicitTargetOrderId = String(rawState.targetOrderId || '').trim()
   const isExplicitSeparateOrder = rawState.isNewSeparateOrder === true && !explicitTargetOrderId
   const convConfirmedOrderId = String(conversation.confirmedOrderId || '').trim()
@@ -467,19 +470,41 @@ export async function createOrderFromAiPreorder(params: {
     if (convOrderSnap?.exists) {
       const convOrderData = convOrderSnap.data() || {}
       if (String(convOrderData.businessId || '') === params.businessId) {
-        precheckExistingOrderId = convOrderSnap.id
-        precheckExistingOrder = convOrderData
+        const activeStatus = String(convOrderData.status || '').trim().toLowerCase()
+        if (NON_TERMINAL_ORDER_STATUSES.has(activeStatus)) {
+          console.log(
+            `[AI Agent] Omitiendo preorden sin updateOrderId explícito porque ya existe orden activa ${convOrderSnap.id} (${activeStatus}) en conv=${params.conversationId}`
+          )
+          if (conversation.preorderState) {
+            await conversationRef.set({ preorderState: null }, { merge: true }).catch(() => {})
+          }
+          return null
+        }
       }
     }
   }
 
   const precheckOrderStatus = String(precheckExistingOrder?.status || '').trim().toLowerCase()
   const precheckCanUpdateExisting = Boolean(
-    precheckExistingOrderId &&
+    explicitTargetOrderId &&
+      precheckExistingOrderId &&
       precheckExistingOrder &&
       EDITABLE_ORDER_STATUSES.has(precheckOrderStatus) &&
       !isExplicitSeparateOrder
   )
+
+  // Si se intenta modificar una orden existente pero hubo ítems que no pudieron resolverse
+  // en el catálogo actual (ej. productos agotados, premios o variantes inválidas), abortar
+  // para jamás mutilar ni bajar el total de la orden.
+  if (precheckCanUpdateExisting && Number(rawState.unresolvedItemsCount || 0) > 0) {
+    console.warn(
+      `[AI Agent] Abortando actualización de orden ${precheckExistingOrderId}: ${rawState.unresolvedItemsCount} ítem(s) no se resolvieron en el catálogo actual (conv=${params.conversationId})`
+    )
+    if (conversation.preorderState) {
+      await conversationRef.set({ preorderState: null }, { merge: true }).catch(() => {})
+    }
+    return null
+  }
 
   // Si el cliente intenta modificar explícitamente una orden que ya está en cocina/camino,
   // no crear una segunda orden ni sobrescribirla silenciosamente.
@@ -975,11 +1000,26 @@ export async function createOrderFromAiPreorder(params: {
 
     const freshExistingStatus = String(freshExistingOrder?.status || '').trim().toLowerCase()
     const canUpdateExisting = Boolean(
-      freshExistingOrderRef &&
+      explicitTargetOrderId &&
+        freshExistingOrderRef &&
         freshExistingOrder &&
         EDITABLE_ORDER_STATUSES.has(freshExistingStatus) &&
         !isExplicitSeparateOrder
     )
+
+    // Si NO hay updateOrderId explícito pero la conversación ya tiene una orden activa no terminal,
+    // no crear duplicado ni sobrescribir la orden existente.
+    if (
+      !explicitTargetOrderId &&
+      !isExplicitSeparateOrder &&
+      freshExistingOrder &&
+      NON_TERMINAL_ORDER_STATUSES.has(freshExistingStatus)
+    ) {
+      if (freshData.preorderState) {
+        tx.set(conversationRef, { preorderState: null }, { merge: true })
+      }
+      return null
+    }
 
     // Si apuntaba explícitamente a una orden activa ya en cocina/camino, abortar sin duplicar
     if (
@@ -1060,8 +1100,23 @@ export async function createOrderFromAiPreorder(params: {
         delete mergedDelivery.assignedDeliveryId
       }
 
+      // Preservar premios automáticos/QR ($0) que ya existían en la orden (ej. pedidos desde checkout)
+      const existingRewardItems = Array.isArray(freshExistingOrder.items)
+        ? freshExistingOrder.items.filter(
+            (it: any) =>
+              it?.esPremio === true ||
+              Boolean(it?.qrCodeId) ||
+              it?.id === 'premio-especial-auto' ||
+              it?.productId === 'premio-especial-auto'
+          )
+        : []
+      const mergedItems =
+        existingRewardItems.length > 0
+          ? [...baseOrder.items, ...existingRewardItems]
+          : baseOrder.items
+
       const updatePayload: Record<string, any> = {
-        items: baseOrder.items,
+        items: mergedItems,
         delivery: mergedDelivery,
         timing: baseOrder.timing,
         subtotal,
@@ -2885,7 +2940,7 @@ function buildSystemPrompt(params: {
       '- SEPARACIÓN ESTRICTA ENTRE DIRECCIÓN Y NOTAS: "customLocationInput" y "customLocationReference" son EXCLUSIVAMENTE para la dirección física, enlace/coordenadas de Google Maps y referencias visuales del domicilio (ej. "casa blanca con portón negro"). NUNCA pongas dedicatorias, notitas de regalo, mensajes de cumpleaños ni instrucciones del pedido en "customLocationInput" ni en "customLocationReference".',
       '- REFERENCIA SIEMPRE COMPLETA PARA EL REPARTIDOR: En "customLocationReference" escribe siempre el lugar principal MÁS el punto exacto para que el repartidor entienda sin ambigüedad a dónde ir (ej. "Hospital, entrada principal" o "Shopping, local 12", NUNCA pongas solo "Entrada principal" sin mencionar el hospital/lugar). Además, si el cliente elige una ubicación YA GUARDADA ("selectedLocationId") pero en el chat aporta datos extra o una referencia más clara/completa para esa misma dirección, mantén "selectedLocationId" Y escribe la referencia completa actualizada en "customLocationReference" para enriquecerla automáticamente.',
       '- Coloca en "notas" cualquier dedicatoria o tarjeta (ej. "Notita: Feliz cumple..."), instrucciones especiales de cocina (ej. "sin cebolla", "extra salsa") o indicaciones adicionales del pedido (ej. "avisar cuando esté afuera"). Si no hay notas, déjalo vacío "".',
-      '- Si el cliente SOLO preguntó por un producto, horario, precio o por el estado de una orden que YA tiene activa/confirmada, O si ya tiene un pedido confirmado en este chat y su último mensaje es solo un agradecimiento/confirmación breve ("Ok gracias", "Listo", "Perfecto"), su nombre o un comprobante de pago sin pedir un pedido NUEVO, NO agregues el bloque <PREORDER_JSON> (o pon "hasOrderIntent":false).',
+      '- Si el cliente SOLO preguntó por un producto, horario, precio o por el estado de una orden que YA tiene activa/confirmada, O si ya tiene un pedido confirmado (incluyendo pedidos realizados en la app/web/checkout) y su mensaje es solo un aviso ("acabo de hacer un pedido por el aplicativo"), un comprobante de pago, un saludo, su nombre o un agradecimiento ("Ok gracias", "Listo", "Perfecto") sin pedir explícitamente cambiar productos/cantidades/dirección/hora/pago, PROHIBIDO agregar <PREORDER_JSON> ni usar "updateOrderId".',
       '- Si la tienda está CERRADA y el cliente hizo un pedido NUEVO sin confirmar todavía que lo quiere agendar para la próxima apertura, NO asumas "timingType":"scheduled" ni fecha futura todavía; espera a que confirme si desea agendarlo.',
       '- SOLO cuando el cliente esté armando o modificando un pedido nuevo/pendiente, incluye el estado ACTUAL COMPLETO de ese pedido reflejando ÚNICAMENTE la decisión final más reciente.',
       '- Si el cliente elige pago mixto ("mixed"), asegúrate de confirmar cuánto pagará en efectivo y cuánto por transferencia (la suma de ambos debe ser exactamente igual al total del pedido incluyendo envío si aplica) y coloca esos valores en cashAmount y transferAmount.',
@@ -3024,6 +3079,7 @@ function parseAndResolvePreorderFromReply(
     }
 
     const items: AiPreorderItem[] = []
+    let unresolvedItemsCount = 0
     if (Array.isArray(parsed.items)) {
       for (const rawItem of parsed.items) {
         const qty = Math.max(1, Math.min(99, Math.round(Number(rawItem?.quantity || 1))))
@@ -3035,7 +3091,10 @@ function parseAndResolvePreorderFromReply(
           const targetName = String(rawItem.name).trim().toLowerCase()
           prod = catalogProducts.find((p) => p.name.toLowerCase() === targetName)
         }
-        if (!prod) continue
+        if (!prod) {
+          unresolvedItemsCount++
+          continue
+        }
 
         let matchedVariant =
           vNameInput && prod.variants.length > 0
@@ -3047,6 +3106,13 @@ function parseAndResolvePreorderFromReply(
             : undefined
         if (!matchedVariant && prod.variants.length === 1) {
           matchedVariant = prod.variants[0]
+        }
+
+        // Si el producto tiene múltiples variantes y no se logró identificar una variante válida,
+        // NO degradar silenciosamente al precio base sin variante (evita ítems corruptos/inventados).
+        if (!matchedVariant && prod.variants.length > 1) {
+          unresolvedItemsCount++
+          continue
         }
 
         const finalPrice = matchedVariant ? matchedVariant.price : prod.price
@@ -3188,6 +3254,7 @@ function parseAndResolvePreorderFromReply(
         ...(notas ? { notas } : {}),
         ...(targetOrderId ? { targetOrderId } : {}),
         ...(isNewSeparateOrder ? { isNewSeparateOrder: true } : {}),
+        ...(unresolvedItemsCount > 0 ? { unresolvedItemsCount } : {}),
         updatedAtMillis: Date.now(),
       },
     }

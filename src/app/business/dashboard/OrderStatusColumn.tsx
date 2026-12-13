@@ -26,6 +26,7 @@ interface OrderStatusColumnProps {
     deliveryTimeMinutes: number
     autoPrintOnConfirm: boolean
     clientsWithNotes: Record<string, string>
+    singleColumn?: boolean
 }
 
 export function OrderStatusColumn({
@@ -47,7 +48,8 @@ export function OrderStatusColumn({
     canDeleteOrders,
     deliveryTimeMinutes,
     autoPrintOnConfirm,
-    clientsWithNotes
+    clientsWithNotes,
+    singleColumn = false
 }: OrderStatusColumnProps) {
     return (
         <>
@@ -75,7 +77,11 @@ export function OrderStatusColumn({
                         count={sectionCount}
                         status={sectionStatusColor}
                         defaultExpanded={sectionDefaultExpanded}
-                        contentClassName="space-y-3 lg:space-y-0 lg:grid lg:grid-cols-[repeat(auto-fill,minmax(300px,1fr))] lg:gap-3 lg:items-start"
+                        contentClassName={
+                            singleColumn
+                                ? 'flex flex-col gap-3'
+                                : 'space-y-3 lg:space-y-0 lg:grid lg:grid-cols-[repeat(auto-fill,minmax(min(100%,280px),1fr))] lg:gap-3 lg:items-start'
+                        }
                     >
                         {statusOrders.map((order: any) => (
                             <OrderCard

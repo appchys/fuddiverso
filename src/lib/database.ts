@@ -247,8 +247,12 @@ function cleanObject(obj: any): any {
     return null
   }
 
-  // Preserve Date and Timestamp objects
-  if (obj instanceof Date || (obj && obj.constructor && obj.constructor.name === 'Timestamp')) {
+  // Preserve Date, Timestamp and Firestore FieldValue sentinels (serverTimestamp, increment, deleteField, etc.)
+  if (
+    obj instanceof Date ||
+    (obj && obj.constructor && obj.constructor.name === 'Timestamp') ||
+    (typeof obj === 'object' && typeof obj._methodName === 'string')
+  ) {
     return obj
   }
 
@@ -596,7 +600,7 @@ export function getCachedBusinessByUsername(username: string): Business | null {
       const stored = sessionStorage.getItem(`fuddi_biz_${lower}`)
       if (stored) {
         const parsed = JSON.parse(stored)
-        if (parsed?.business) {
+        if (parsed?.business && parsed?.timestamp && (Date.now() - parsed.timestamp < getEffectiveCacheTTL())) {
           businessByUsernameCache.set(lower, parsed)
           return parsed.business
         }
@@ -648,7 +652,7 @@ export function getCachedProductsByBusiness(businessId: string): Product[] | nul
       const stored = sessionStorage.getItem(`fuddi_prods_${businessId}`)
       if (stored) {
         const parsed = JSON.parse(stored)
-        if (parsed && Array.isArray(parsed.products)) {
+        if (parsed && Array.isArray(parsed.products) && parsed.timestamp && (Date.now() - parsed.timestamp < getEffectiveCacheTTL())) {
           productsByBusinessCache.set(businessId, parsed)
           return parsed.products
         }
@@ -5610,7 +5614,8 @@ export async function saveIngredientStockConfig(
         const ingredientId = `ing_${normalize(ingredientName).replace(/\s+/g, '_')}`
         const today = new Date().toISOString().split('T')[0]
 
-        // Se pasa skipLibraryStockUpdate: true porque el valor fijo directo ya se actualizó en la biblioteca
+        // Se pasa skipLibraryStockUpdate y skipProductStockSync porque el stock se actualiza arriba
+        // y la sincronización de productos se ejecuta una sola vez al final de saveIngredientStockConfig.
         movementPromise = recordStockMovement({
           ingredientId,
           ingredientName: ingredientName.trim(),
@@ -5619,7 +5624,8 @@ export async function saveIngredientStockConfig(
           date: today,
           notes: `Configuración de stock inicial (${config.targetStock})`,
           businessId,
-          skipLibraryStockUpdate: true
+          skipLibraryStockUpdate: true,
+          skipProductStockSync: true
         })
       }
     }
@@ -8343,10 +8349,13 @@ export interface IngredientStockSummary {
  * Registrar un movimiento de stock (entrada, venta o ajuste)
  */
 export async function recordStockMovement(
-  movement: Omit<IngredientStockMovement, 'id' | 'createdAt'> & { skipLibraryStockUpdate?: boolean }
+  movement: Omit<IngredientStockMovement, 'id' | 'createdAt'> & {
+    skipLibraryStockUpdate?: boolean
+    skipProductStockSync?: boolean
+  }
 ): Promise<string> {
   try {
-    const { skipLibraryStockUpdate, ...cleanMovement } = movement as any
+    const { skipLibraryStockUpdate, skipProductStockSync, ...cleanMovement } = movement as any
     const movementData = cleanObject({
       ...cleanMovement,
       createdAt: serverTimestamp()
@@ -8357,6 +8366,7 @@ export async function recordStockMovement(
     )
 
     // Si no se pide omitir, actualizar el stock fijo en ingredientLibrary de forma atómica
+    // y ESPERAR a que termine antes de sincronizar isStockAvailable en los productos (evita race condition).
     if (!skipLibraryStockUpdate) {
       let delta = 0
       if (movement.type === 'entry' || movement.type === 'adjustment') {
@@ -8366,14 +8376,16 @@ export async function recordStockMovement(
       }
 
       if (delta !== 0) {
-        updateIngredientStockInLibrary(
-          movement.businessId,
-          movement.ingredientName,
-          delta,
-          movement.type === 'entry' ? movement.unitCost : undefined
-        ).catch(err => {
+        try {
+          await updateIngredientStockInLibrary(
+            movement.businessId,
+            movement.ingredientName,
+            delta,
+            movement.type === 'entry' ? movement.unitCost : undefined
+          )
+        } catch (err) {
           console.warn('Error no crítico al actualizar stock en biblioteca de ingredientes:', err)
-        })
+        }
       }
     } else {
       // Registrar en la biblioteca de ingredientes en segundo plano para no bloquear
@@ -8387,9 +8399,12 @@ export async function recordStockMovement(
     }
 
     // Sincronizar en segundo plano la disponibilidad de stock de los productos del negocio
-    void syncProductsStockAvailability(movement.businessId).catch(err => {
-      console.warn('Error en syncProductsStockAvailability tras movimiento:', err)
-    })
+    // solo cuando el llamador no vaya a ejecutar un sync agrupado al final (ej. registerOrderConsumption).
+    if (!skipProductStockSync) {
+      void syncProductsStockAvailability(movement.businessId).catch(err => {
+        console.warn('Error en syncProductsStockAvailability tras movimiento:', err)
+      })
+    }
 
     return docRef.id
   } catch (error) {
@@ -8881,6 +8896,7 @@ export async function registerOrderConsumption(
     }
 
     // 2. Procesar cada item vendido
+    const affectedBusinessIds = new Set<string>()
     for (const item of items) {
       const rawId = item.productId || item.product?.id || item.id || ''
       const prodId = (typeof rawId === 'string' && rawId.includes('-combo-'))
@@ -8909,12 +8925,23 @@ export async function registerOrderConsumption(
             date: dateForMovement,
             notes: `Venta automática - Orden: ${orderId || 'Manual'}`,
             businessId: targetBusinessId,
-            orderId: orderId
+            orderId: orderId,
+            skipProductStockSync: true
           })
+          if (targetBusinessId) {
+            affectedBusinessIds.add(targetBusinessId)
+          }
         } catch (error) {
           console.error(`Error procesando ingrediente ${ingredient.name}:`, error)
         }
       }
+    }
+
+    // 4. Sincronizar una sola vez por negocio después de que todos los ingredientes fueron descontados
+    for (const bizId of affectedBusinessIds) {
+      void syncProductsStockAvailability(bizId).catch(err => {
+        console.warn(`Error en syncProductsStockAvailability tras orden ${orderId}:`, err)
+      })
     }
   } catch (error) {
     console.error('Error global en registro de consumo:', error)

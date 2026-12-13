@@ -17,7 +17,6 @@ import {
 } from 'firebase/firestore'
 import { auth, db, googleProvider } from '@/lib/firebase'
 import { getAllBusinesses, normalizeWhatsAppConversationPhone } from '@/lib/database'
-import { isConversationAiPaused } from '@/lib/ai-pause'
 import { WhatsAppBaileysModal, type BaileysStatus } from '@/components/WhatsAppBaileysModal'
 import { AdminAiAgentPanel } from '@/components/AdminAiAgentPanel'
 import {
@@ -27,7 +26,6 @@ import {
 } from '@/components/WhatsAppChatPreorderView'
 import type {
   PendingWhatsAppConversation,
-  ExcludedWhatsAppContact,
 } from '@/components/WhatsAppPendingModal'
 
 const WhatsAppPendingModal = dynamic(() => import('@/components/WhatsAppPendingModal'), { ssr: false })
@@ -117,10 +115,7 @@ function mapConversation(id: string, data: Record<string, any>): PendingWhatsApp
     labels: Array.isArray(data.labels)
       ? data.labels.filter((l: any) => typeof l === 'string' && l.trim()).map((l: string) => l.trim())
       : [],
-    aiPaused: isConversationAiPaused(data),
-    aiPausedAtMillis: typeof data.aiPausedAtMillis === 'number' ? data.aiPausedAtMillis : null,
-    aiPausedUntilMillis: typeof data.aiPausedUntilMillis === 'number' ? data.aiPausedUntilMillis : null,
-    aiPausedBy: typeof data.aiPausedBy === 'string' ? data.aiPausedBy : null,
+    aiPaused: Boolean(data.aiPaused),
   } as PendingWhatsAppConversation
 }
 
@@ -148,7 +143,6 @@ function AdminWhatsAppHubContent() {
   const [access, setAccess] = useState<AccessState>('checking')
   const [accessError, setAccessError] = useState('')
   const [conversations, setConversations] = useState<PendingWhatsAppConversation[]>([])
-  const [excludedContacts, setExcludedContacts] = useState<ExcludedWhatsAppContact[]>([])
   const [storeNamesByPhone, setStoreNamesByPhone] = useState<Map<string, string[]>>(new Map())
   const [activeChat, setActiveChat] = useState<ActiveChat | null>(null)
   const [showWaModal, setShowWaModal] = useState(false)
@@ -311,38 +305,7 @@ function AdminWhatsAppHubContent() {
     return () => unsub()
   }, [access])
 
-  // 5. Contactos excluidos
-  useEffect(() => {
-    if (access !== 'granted') return
-    const q = query(
-      collection(db, 'businesses', ADMIN_INBOX_ID, 'whatsappExcluded'),
-      orderBy('excludedAtMillis', 'desc')
-    )
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        setExcludedContacts(
-          snap.docs.map((d) => {
-            const data = d.data() || {}
-            return {
-              docId: d.id,
-              id: data.id || d.id,
-              channel: 'whatsapp',
-              instagramSenderId: '',
-              instagramUsername: null,
-              phone: data.phone || '',
-              displayName: data.displayName || '',
-              excludedAtMillis: typeof data.excludedAtMillis === 'number' ? data.excludedAtMillis : Date.now(),
-            } as ExcludedWhatsAppContact
-          })
-        )
-      },
-      (err) => console.error('Error escuchando excluidos admin:', err)
-    )
-    return () => unsub()
-  }, [access])
-
-  // 6. Índice de teléfonos de tiendas para identificar automáticamente cada chat como tienda
+  // 5. Índice de teléfonos de tiendas para identificar automáticamente cada chat como tienda
   useEffect(() => {
     if (access !== 'granted') return
     let cancelled = false
@@ -412,32 +375,6 @@ function AdminWhatsAppHubContent() {
     await deleteDoc(convRef(docId)).catch((err) => console.error('Error eliminando conversación:', err))
   }, [])
 
-  const handleExclude = useCallback(async (conv: PendingWhatsAppConversation) => {
-    if (!conv) return
-    try {
-      const normPhone = normalizeWhatsAppConversationPhone(conv.phone || conv.rawPhone)
-      const excludedId = normPhone.length >= 9 ? `phone:${normPhone}` : conv.id
-      const docId = excludedId.replace(/[^a-zA-Z0-9_:-]/g, '_')
-      await setDoc(doc(db, 'businesses', ADMIN_INBOX_ID, 'whatsappExcluded', docId), {
-        id: excludedId,
-        phone: normPhone || conv.phone || '',
-        displayName: conv.effectiveName || conv.fuddiClientName || conv.displayName || '',
-        excludedAtMillis: Date.now(),
-      })
-      if (conv.docId) await deleteDoc(convRef(conv.docId))
-      setActiveChat((prev) => (prev?.docId === conv.docId ? null : prev))
-    } catch (err) {
-      console.error('Error excluyendo contacto:', err)
-    }
-  }, [])
-
-  const handleUnexclude = useCallback(async (docId: string) => {
-    if (!docId) return
-    await deleteDoc(doc(db, 'businesses', ADMIN_INBOX_ID, 'whatsappExcluded', docId)).catch((err) =>
-      console.error('Error quitando exclusión:', err)
-    )
-  }, [])
-
   const handleClearAll = useCallback(async () => {
     const pending = conversations.filter((c) => (c.status || 'pending') === 'pending')
     if (pending.length === 0) return
@@ -493,19 +430,6 @@ function AdminWhatsAppHubContent() {
       }
     })
   }, [conversations, storeNamesByPhone])
-
-  const enrichedExcludedContacts = useMemo(() => {
-    if (storeNamesByPhone.size === 0) return excludedContacts
-    return excludedContacts.map((c) => {
-      const key = phoneLast9(c.phone)
-      const storeNames = key ? storeNamesByPhone.get(key) : undefined
-      if (!storeNames || storeNames.length === 0) return c
-      return {
-        ...c,
-        displayName: storeNames.join(' · '),
-      }
-    })
-  }, [excludedContacts, storeNamesByPhone])
 
   const pendingCount = useMemo(
     () => enrichedConversations.filter((c) => (c.status || 'pending') === 'pending').length,
@@ -697,14 +621,11 @@ function AdminWhatsAppHubContent() {
               headerAction={settingsControl}
               businessId={ADMIN_INBOX_ID}
               conversations={enrichedConversations}
-              excludedContacts={enrichedExcludedContacts}
               orders={[]}
               onClose={() => {}}
               onOpenChatView={openChat}
               onSelectConversation={(conv) => openChat(conv)}
               onCloseConversation={handleClose}
-              onExcludeConversation={handleExclude}
-              onUnexcludeContact={handleUnexclude}
               onReopenConversation={handleReopen}
               onRemoveConversation={handleRemove}
               onClearAll={handleClearAll}
@@ -734,7 +655,6 @@ function AdminWhatsAppHubContent() {
                   void handleClose(docId)
                   setActiveChat(null)
                 }}
-                onExcludeConversation={handleExclude}
               />
             ) : activeChat ? (
               <div className="flex flex-1 items-center justify-center bg-slate-50">

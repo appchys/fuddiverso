@@ -823,7 +823,7 @@ export function CheckoutContent({
 
     const businessId = embeddedBusinessId || searchParams?.get('businessId')
     if (businessId) {
-      getProductsByBusiness(businessId)
+      getProductsByBusiness(businessId, true)
         .then((fetched) => setAllProducts(fetched))
         .catch((e) => console.error('Error fetching products in CheckoutContent:', e))
     }
@@ -2284,12 +2284,41 @@ export function CheckoutContent({
   const handleSubmit = async () => {
     if (!validateStep(currentStep)) return
 
-    // Validar disponibilidad fresca (manual + stock) antes de procesar
-    if (allProducts.length > 0) {
-      const unavailableDbItems = cartItems.filter((item: any) => !isCartItemEffectivelyAvailable(item, allProducts, stockMap))
+    // Validar disponibilidad fresca (manual + stock en tiempo real desde Firestore) antes de crear la orden
+    const targetBusinessId = embeddedBusinessId || searchParams?.get('businessId') || business?.id
+    let productsForValidation = allProducts
+    let stockMapForValidation = stockMap
+
+    if (targetBusinessId) {
+      try {
+        const [freshProducts, freshStockSummary] = await Promise.all([
+          getProductsByBusiness(targetBusinessId, true),
+          getIngredientStockSummary(targetBusinessId)
+        ])
+        if (freshProducts.length > 0) {
+          productsForValidation = freshProducts
+          setAllProducts(freshProducts)
+        }
+        const freshMap = new Map<string, IngredientStockSummary>()
+        freshStockSummary.forEach((item) => {
+          if (item.ingredientName) {
+            freshMap.set(item.ingredientName.toLowerCase().trim(), item)
+          }
+        })
+        stockMapForValidation = freshMap
+        setStockMap(freshMap)
+      } catch (stockCheckErr) {
+        console.warn('No se pudo refrescar stock antes de confirmar; usando estado local:', stockCheckErr)
+      }
+    }
+
+    if (productsForValidation.length > 0) {
+      const unavailableDbItems = cartItems.filter(
+        (item: any) => !isCartItemEffectivelyAvailable(item, productsForValidation, stockMapForValidation)
+      )
 
       if (unavailableDbItems.length > 0) {
-        alert('Tu carrito contiene productos que ya no están disponibles. Por favor regresa al carrito y elimínalos para continuar.')
+        alert('Tu carrito contiene productos que ya no están disponibles o se agotaron. Por favor regresa al carrito y elimínalos para continuar.')
         return
       }
     }

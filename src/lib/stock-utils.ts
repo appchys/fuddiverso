@@ -289,24 +289,126 @@ export function evaluateProductStock(
 }
 
 /**
+ * Determina si una variante está controlada por stock automático
+ * (ya sea por configuración propia o heredada del producto padre).
+ */
+export function isVariantAutoHideByStock(
+  product: Pick<Product, 'autoHideByStock'>,
+  variant: Pick<ProductVariant, 'autoHideByStock'>
+): boolean {
+  return Boolean(product.autoHideByStock || variant.autoHideByStock)
+}
+
+/**
+ * Determina si una variante está disponible usando los campos persistidos en Firestore.
+ */
+export function isVariantPersistedAvailable(
+  product: Pick<Product, 'autoHideByStock'>,
+  variant: ProductVariant
+): boolean {
+  if (!variant) return false
+  if (variant.isAvailable === false || (variant as any).isAvailable === 'false') return false
+  if (isVariantAutoHideByStock(product, variant) && variant.isStockAvailable === false) {
+    return false
+  }
+  return true
+}
+
+/**
+ * Determina si un producto debe estar visible en la tienda del cliente.
+ * Si se provee `stockMap`, evalúa en tiempo real; si no, usa los campos `isStockAvailable` persistidos.
+ */
+export function isProductVisibleInStore(
+  product: Product,
+  stockMap?: Map<string, IngredientStockSummary>
+): boolean {
+  if (!product) return false
+  if (product.isAvailable === false || (product as any).isAvailable === 'false') return false
+
+  if (stockMap && stockMap.size > 0) {
+    if (product.autoHideByStock) {
+      return evaluateProductStock(product, stockMap).isAvailableByStock
+    }
+    if (product.variants && product.variants.length > 0) {
+      const evaluation = evaluateProductStock(product, stockMap)
+      const hasAnyAvailable = product.variants.some(v => {
+        if (v.isAvailable === false || (v as any).isAvailable === 'false') return false
+        if (!v.autoHideByStock) return true
+        return evaluation.availableVariants.some(av => av.id === v.id || av.name === v.name)
+      })
+      if (!hasAnyAvailable) return false
+    }
+    return true
+  }
+
+  // Modo rápido usando estado persistido en Firestore
+  if (product.autoHideByStock && product.isStockAvailable === false) {
+    return false
+  }
+
+  if (product.variants && product.variants.length > 0) {
+    const availableVariants = product.variants.filter(v => isVariantPersistedAvailable(product, v))
+    const minRequired = product.isCombo ? (product.minComboItems || 1) : 1
+    if (availableVariants.length < minRequired) {
+      return false
+    }
+  }
+
+  return true
+}
+
+/**
+ * Filtra una lista de productos y sus variantes disponibles para mostrar al cliente.
+ * Fuente única de verdad para StorePageClient, páginas de producto y listas públicas.
+ */
+export function filterAvailableStoreProducts(
+  products: Product[],
+  stockMap?: Map<string, IngredientStockSummary>
+): Product[] {
+  const hasStockMap = Boolean(stockMap && stockMap.size > 0)
+
+  return products
+    .filter(product => isProductVisibleInStore(product, stockMap))
+    .map(product => {
+      if (!product.variants || product.variants.length === 0) {
+        return product
+      }
+
+      let availableVariants: ProductVariant[]
+      if (hasStockMap) {
+        const evaluation = evaluateProductStock(product, stockMap!)
+        availableVariants = product.variants.filter(v => {
+          if (v.isAvailable === false || (v as any).isAvailable === 'false') return false
+          if (!isVariantAutoHideByStock(product, v)) return true
+          return evaluation.availableVariants.some(av => av.id === v.id || av.name === v.name)
+        })
+      } else {
+        availableVariants = product.variants.filter(v => isVariantPersistedAvailable(product, v))
+      }
+
+      return {
+        ...product,
+        variants: availableVariants
+      }
+    })
+    .filter(product => {
+      const original = products.find(p => p.id === product.id)
+      if (original?.variants && original.variants.length > 0) {
+        const minRequired = product.isCombo ? (product.minComboItems || 1) : 1
+        return Boolean(product.variants && product.variants.length >= minRequired)
+      }
+      return true
+    })
+}
+
+/**
  * Determina si un producto debe estar visible considerando su configuración autoHideByStock
  */
 export function isProductEffectivelyAvailable(
   product: Product,
   stockMap?: Map<string, IngredientStockSummary>
 ): boolean {
-  if (product.isAvailable === false) return false
-  if (product.autoHideByStock) {
-    if (stockMap && stockMap.size > 0) {
-      const evaluation = evaluateProductStock(product, stockMap)
-      return evaluation.isAvailableByStock
-    }
-    // Si ya existe el dato persistido en Firebase, usarlo directamente sin recalcular
-    if (product.isStockAvailable !== undefined) {
-      return product.isStockAvailable
-    }
-  }
-  return true
+  return isProductVisibleInStore(product, stockMap)
 }
 
 /**
@@ -381,14 +483,13 @@ export function isCartItemEffectivelyAvailable(
       if (variant) {
         if (variant.isAvailable === false) return false
 
-        if (stockMap && stockMap.size > 0) {
-          const isVariantAutoHide = variant.autoHideByStock !== undefined
-            ? variant.autoHideByStock
-            : (dbProduct.autoHideByStock ?? false)
-
-          if (isVariantAutoHide) {
+        const isVariantAutoHide = isVariantAutoHideByStock(dbProduct, variant)
+        if (isVariantAutoHide) {
+          if (stockMap && stockMap.size > 0) {
             const variantStock = checkVariantStockAvailability(dbProduct, variant, stockMap)
             if (!variantStock.isAvailableByStock) return false
+          } else if (variant.isStockAvailable === false || dbProduct.isStockAvailable === false) {
+            return false
           }
         }
         return true
@@ -414,9 +515,13 @@ export function isCartItemEffectivelyAvailable(
   }
 
   // 3. Evaluar producto base o combo
-  if (stockMap && stockMap.size > 0 && dbProduct.autoHideByStock) {
-    const evaluation = evaluateProductStock(dbProduct, stockMap)
-    if (!evaluation.isAvailableByStock) return false
+  if (dbProduct.autoHideByStock) {
+    if (stockMap && stockMap.size > 0) {
+      const evaluation = evaluateProductStock(dbProduct, stockMap)
+      if (!evaluation.isAvailableByStock) return false
+    } else if (dbProduct.isStockAvailable === false) {
+      return false
+    }
   }
 
   return true

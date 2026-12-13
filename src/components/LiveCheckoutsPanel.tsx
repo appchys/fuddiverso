@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { collection, query, where, onSnapshot, orderBy, limit, doc, updateDoc } from 'firebase/firestore';
+import { collection, query, where, onSnapshot, orderBy, limit, doc, getDoc, updateDoc } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { formatDistanceToNow } from 'date-fns';
 import { es } from 'date-fns/locale';
@@ -9,7 +9,6 @@ import { searchClientByPhone, getClientLocations, createClient, type ClientLocat
 import { ClientLocationsModal } from '@/components/ClientLocationsModal';
 import type { Business, Product } from '@/types';
 import { getManualOrderStorePrice, getPriceMetadata } from '@/lib/price-utils';
-import { getLastStoreCloseMillis } from '@/lib/store-utils';
 import { Motorbike } from 'lucide-react';
 import { usePersistedPreorderState, buildBasePreorderState } from '@/hooks/usePersistedPreorderState';
 import { WhatsAppBaileysModal, type BaileysStatus } from '@/components/WhatsAppBaileysModal';
@@ -123,6 +122,7 @@ interface LiveCheckoutsPanelProps {
     onPrintOrder?: (order: any) => void;
     whatsappPendingCount?: number;
     whatsappConversations?: PendingWhatsAppConversation[];
+    whatsappLoading?: boolean;
     onOpenWhatsApp?: () => void;
     onOpenWhatsAppChat?: (
         conv: PendingWhatsAppConversation,
@@ -132,7 +132,6 @@ interface LiveCheckoutsPanelProps {
     ) => void;
     onSelectWhatsAppConversation?: (conv: PendingWhatsAppConversation, draft?: WhatsAppPreorderDraft) => void;
     onCloseWhatsAppConversation?: (docId: string) => void;
-    onExcludeWhatsAppConversation?: (conv: PendingWhatsAppConversation) => void;
     renderOrderCard?: (order: any) => React.ReactNode;
     isVisible?: boolean | null;
     fullScreen?: boolean;
@@ -152,18 +151,17 @@ export function LiveCheckoutsPanel({
     onPrintOrder,
     whatsappPendingCount = 0,
     whatsappConversations = [],
+    whatsappLoading = false,
     onOpenWhatsApp,
     onOpenWhatsAppChat,
     onSelectWhatsAppConversation,
     onCloseWhatsAppConversation,
-    onExcludeWhatsAppConversation,
     renderOrderCard,
     isVisible = null,
     fullScreen = false,
     onBack,
 }: LiveCheckoutsPanelProps) {
     const [rawCheckouts, setRawCheckouts] = useState<CheckoutSession[]>([]);
-    const [rawCheckoutsFromServer, setRawCheckoutsFromServer] = useState(false);
     const [dismissedCheckoutIds, setDismissedCheckoutIds] = useState<Set<string>>(new Set());
     const [loading, setLoading] = useState(true);
     const [isExpanded, setIsExpanded] = useState(true);
@@ -204,8 +202,6 @@ export function LiveCheckoutsPanel({
     }, [businessId]);
     const [baileysStatus, setBaileysStatus] = useState<BaileysStatus>('disconnected');
     const [nowMillis, setNowMillis] = useState<number>(() => Date.now());
-    const autoClosedCheckoutIdsRef = useRef<Set<string>>(new Set());
-    const autoClosedWhatsAppIdsRef = useRef<Set<string>>(new Set());
     const touchStartRef = useRef<{ x: number; y: number } | null>(null);
     const closedByPopStateRef = useRef(false);
     const onBackRef = useRef(onBack);
@@ -231,7 +227,7 @@ export function LiveCheckoutsPanel({
         };
     }, [fullScreen]);
 
-    // Reloj reactivo cada 30s para detectar el instante exacto de cierre de la tienda
+    // Reloj reactivo cada 30s para detectar el cambio de día a medianoche
     useEffect(() => {
         const interval = setInterval(() => {
             setNowMillis(Date.now());
@@ -239,10 +235,11 @@ export function LiveCheckoutsPanel({
         return () => clearInterval(interval);
     }, []);
 
-    const lastStoreCloseMillis = useMemo(
-        () => getLastStoreCloseMillis(business, new Date(nowMillis)),
-        [business, nowMillis]
-    );
+    const startOfTodayMillis = useMemo(() => {
+        const d = new Date(nowMillis);
+        d.setHours(0, 0, 0, 0);
+        return d.getTime();
+    }, [nowMillis]);
 
     const handleCloseCheckout = async (session: CheckoutSession, linkedConv?: PendingWhatsAppConversation) => {
         setDismissedCheckoutIds(prev => {
@@ -293,7 +290,6 @@ export function LiveCheckoutsPanel({
             );
 
             setRawCheckouts(filtered);
-            setRawCheckoutsFromServer(!snapshot.metadata.fromCache);
             setLoading(false);
         }, (error) => {
             console.error('[LiveCheckouts] Snapshot error:', error);
@@ -302,54 +298,6 @@ export function LiveCheckoutsPanel({
 
         return () => unsubscribe();
     }, [businessId]);
-
-    // Auto-cerrar en Firestore todos los checkouts y mensajes de WhatsApp anteriores al último cierre de la tienda
-    useEffect(() => {
-        if (lastStoreCloseMillis === null) return;
-
-        if (rawCheckoutsFromServer) {
-            const expiredCheckouts = rawCheckouts.filter(c => {
-                if (autoClosedCheckoutIdsRef.current.has(c.id)) return false;
-                return getSessionUpdatedDate(c).getTime() <= lastStoreCloseMillis;
-            });
-
-            if (expiredCheckouts.length > 0) {
-                expiredCheckouts.forEach(c => {
-                    autoClosedCheckoutIdsRef.current.add(c.id);
-                    updateDoc(doc(db, 'checkoutProgress', c.id), {
-                        status: 'abandoned',
-                        closedAtMillis: lastStoreCloseMillis,
-                    }).catch((err: any) => {
-                        if (err?.code === 'not-found') {
-                            // El documento ya fue eliminado en el servidor; no reintentar
-                            return;
-                        }
-                        autoClosedCheckoutIdsRef.current.delete(c.id);
-                        console.error('[LiveCheckouts] Error auto-closing expired checkout:', err);
-                    });
-                });
-                setDismissedCheckoutIds(prev => {
-                    const next = new Set(prev);
-                    expiredCheckouts.forEach(c => next.add(c.id));
-                    return next;
-                });
-            }
-        }
-
-        if (onCloseWhatsAppConversation) {
-            const expiredWhatsApp = whatsappConversations.filter(c => {
-                if ((c.status || 'pending') === 'closed') return false;
-                if (!c.docId || autoClosedWhatsAppIdsRef.current.has(c.docId)) return false;
-                const effectiveTs = getConversationActivityMillis(c);
-                return effectiveTs > 0 && effectiveTs <= lastStoreCloseMillis;
-            });
-
-            expiredWhatsApp.forEach(c => {
-                autoClosedWhatsAppIdsRef.current.add(c.docId);
-                onCloseWhatsAppConversation(c.docId);
-            });
-        }
-    }, [rawCheckouts, rawCheckoutsFromServer, whatsappConversations, lastStoreCloseMillis, onCloseWhatsAppConversation]);
 
     const activeOrdersIndex = useMemo(() => {
         const byOrderId = new Map<string, any>();
@@ -400,27 +348,23 @@ export function LiveCheckoutsPanel({
 
         return rawCheckouts.filter(c => {
             if (dismissedCheckoutIds.has(c.id)) return false;
-            if (lastStoreCloseMillis !== null && getSessionUpdatedDate(c).getTime() <= lastStoreCloseMillis) {
+            if (getSessionUpdatedDate(c).getTime() < startOfTodayMillis) {
                 return false;
             }
             const sessionPhone = c.customerData?.phone;
             return !(sessionPhone && orderPhones.has(sessionPhone));
         });
-    }, [rawCheckouts, orders, dismissedCheckoutIds, lastStoreCloseMillis]);
+    }, [rawCheckouts, orders, dismissedCheckoutIds, startOfTodayMillis]);
 
-    // Conversaciones visibles: pendientes y confirmadas (la tarjeta sigue viva tras crear el pedido,
-    // porque el cliente puede seguir escribiendo). Solo desaparecen al archivarse o al cierre de la tienda.
+    // Vista principal: solo conversaciones de hoy (no archivadas). Los demás días pasan a Historial.
     const activeWhatsAppConversations = useMemo(
         () =>
             whatsappConversations.filter(c => {
                 if ((c.status || 'pending') === 'closed') return false;
-                if (lastStoreCloseMillis !== null) {
-                    const effectiveTs = getConversationActivityMillis(c);
-                    if (effectiveTs > 0 && effectiveTs <= lastStoreCloseMillis) return false;
-                }
-                return true;
+                const effectiveTs = getConversationActivityMillis(c);
+                return effectiveTs >= startOfTodayMillis;
             }),
-        [whatsappConversations, lastStoreCloseMillis]
+        [whatsappConversations, startOfTodayMillis]
     );
 
     const [resolvedClientsByConvKey, setResolvedClientsByConvKey] = useState<Record<string, ResolvedWhatsAppClientProfile>>({});
@@ -458,7 +402,21 @@ export function LiveCheckoutsPanel({
                     let clientNotes = (conv.fuddiClientNotes || '').trim();
                     let isRegistered = Boolean(conv.isRegisteredClient && clientId);
 
-                    if (!clientId && candidatePhone.replace(/\D/g, '').length >= 9) {
+                    if (clientId) {
+                        const clientSnap = await getDoc(doc(db, 'clients', clientId));
+                        if (clientSnap.exists()) {
+                            const found = clientSnap.data() || {};
+                            const freshName = String(found.nombres || '').trim();
+                            const freshPhone = String(found.celular || '').trim();
+                            const freshEmail = String(found.email || '').trim();
+                            const freshNotes = String(found.notas || '').trim();
+                            if (freshName) clientName = freshName;
+                            if (freshPhone) clientPhone = freshPhone;
+                            clientEmail = freshEmail || clientEmail;
+                            clientNotes = freshNotes || clientNotes;
+                            isRegistered = true;
+                        }
+                    } else if (candidatePhone.replace(/\D/g, '').length >= 9) {
                         const found = await searchClientByPhone(candidatePhone);
                         if (found) {
                             clientId = found.id;
@@ -467,18 +425,26 @@ export function LiveCheckoutsPanel({
                             clientEmail = (found.email || '').trim() || clientEmail;
                             clientNotes = (found.notas || '').trim() || clientNotes;
                             isRegistered = true;
+                        }
+                    }
 
-                            // Sincronizar enriquecimiento en Firestore si aún no estaba guardado
-                            if (businessId && conv.docId && (!conv.fuddiClientId || !conv.isRegisteredClient)) {
-                                updateDoc(doc(db, 'businesses', businessId, 'whatsappPending', conv.docId), {
-                                    fuddiClientId: clientId,
-                                    fuddiClientName: clientName,
-                                    effectiveName: clientName || conv.effectiveName || conv.displayName || '',
-                                    fuddiClientEmail: clientEmail,
-                                    fuddiClientNotes: clientNotes,
-                                    isRegisteredClient: true,
-                                }).catch(() => {});
-                            }
+                    // Sincronizar nombre y datos actualizados del cliente en Firestore si cambiaron
+                    if (businessId && conv.docId && clientId && isRegistered) {
+                        const needsSync =
+                            !conv.fuddiClientId ||
+                            !conv.isRegisteredClient ||
+                            (clientName && clientName !== (conv.fuddiClientName || '').trim()) ||
+                            (clientName && clientName !== (conv.effectiveName || '').trim()) ||
+                            (clientEmail && clientEmail !== (conv.fuddiClientEmail || '').trim()) ||
+                            (clientNotes && clientNotes !== (conv.fuddiClientNotes || '').trim());
+                        if (needsSync) {
+                            updateDoc(doc(db, 'businesses', businessId, 'whatsappPending', conv.docId), {
+                                fuddiClientId: clientId,
+                                ...(clientName ? { fuddiClientName: clientName, effectiveName: clientName, displayName: clientName } : {}),
+                                fuddiClientEmail: clientEmail,
+                                fuddiClientNotes: clientNotes,
+                                isRegisteredClient: true,
+                            }).catch(() => {});
                         }
                     }
 
@@ -612,7 +578,6 @@ export function LiveCheckoutsPanel({
                 products={products}
                 onSelect={onSelectWhatsAppConversation}
                 onClose={onCloseWhatsAppConversation}
-                onExclude={onExcludeWhatsAppConversation}
                 aiAgentEnabled={aiAgentEnabled}
                 aiPauseMinutes={aiPauseMinutes}
                 nowMillis={nowMillis}
@@ -793,17 +758,45 @@ export function LiveCheckoutsPanel({
                 <div className="flex-1 overflow-y-auto">
                     <div className="max-w-3xl mx-auto w-full p-3 sm:p-5 space-y-3 pb-24">
                         {entriesListNodes}
-                        {unifiedEntries.length === 0 && (
+                        {unifiedEntries.length === 0 && (loading || whatsappLoading) && (
+                            <div className="space-y-3" aria-label="Cargando mensajes">
+                                {[0, 1, 2, 3].map((idx) => (
+                                    <div key={idx} className="bg-white rounded-xl border border-slate-200/70 p-3.5 shadow-2xs animate-pulse">
+                                        <div className="flex items-center gap-3">
+                                            <div className="w-10 h-10 rounded-full bg-slate-200/80 shrink-0" />
+                                            <div className="flex-1 min-w-0 space-y-2">
+                                                <div className="flex items-center justify-between gap-2">
+                                                    <div className="h-3.5 bg-slate-200/80 rounded-md w-32" />
+                                                    <div className="h-3 bg-slate-100 rounded-md w-12" />
+                                                </div>
+                                                <div className="h-3 bg-slate-100 rounded-md w-4/5" />
+                                            </div>
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+                        {unifiedEntries.length === 0 && !loading && !whatsappLoading && (
                             <div className="flex flex-col items-center justify-center py-16 px-4 text-center bg-white rounded-2xl border border-slate-200/80 shadow-2xs">
                                 <div className="w-12 h-12 rounded-2xl bg-blue-50 text-blue-600 flex items-center justify-center mb-3">
                                     <i className="bi bi-chat-dots text-xl"></i>
                                 </div>
                                 <p className="text-sm font-black text-gray-900 tracking-tight mb-1">
-                                    Sin actividad en este momento
+                                    Sin mensajes de hoy
                                 </p>
                                 <p className="text-xs font-medium text-gray-500 max-w-xs leading-relaxed">
-                                    No hay clientes comprando ni mensajes de WhatsApp pendientes en este momento.
+                                    Aquí aparecerán los mensajes y clientes comprando hoy. Los de días anteriores están en Historial.
                                 </p>
+                                {onOpenWhatsApp && (
+                                    <button
+                                        type="button"
+                                        onClick={onOpenWhatsApp}
+                                        className="mt-4 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 transition-colors cursor-pointer"
+                                    >
+                                        <i className="bi bi-clock-history text-xs"></i>
+                                        <span>Ver historial</span>
+                                    </button>
+                                )}
                             </div>
                         )}
                     </div>
@@ -849,7 +842,7 @@ export function LiveCheckoutsPanel({
                 >
                     <i className="bi bi-chat-dots-fill text-blue-600 text-base shrink-0"></i>
                     <h3 className="font-black text-gray-900 text-sm sm:text-base tracking-tight truncate">
-                        Mensajes
+                        Mensajes de hoy
                     </h3>
                     {unifiedEntries.length > 0 && (
                         <span className="shrink-0 bg-blue-600 text-white text-xs font-black px-2 py-0.5 rounded-full shadow-xs">
@@ -977,10 +970,47 @@ export function LiveCheckoutsPanel({
                 <div className="flex-1 min-h-0 flex flex-col bg-gray-50/40 border-t border-blue-100/60 rounded-b-xl">
                     <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 space-y-3">
                         {entriesListNodes}
-                        {unifiedEntries.length === 0 && (
-                            <p className="text-center text-xs text-gray-500 py-2">
-                                No hay clientes comprando ni mensajes de WhatsApp pendientes en este momento.
-                            </p>
+                        {unifiedEntries.length === 0 && (loading || whatsappLoading) && (
+                            <div className="space-y-3" aria-label="Cargando mensajes">
+                                {[0, 1, 2, 3].map((idx) => (
+                                    <div key={idx} className="bg-white rounded-xl border border-slate-200/70 p-3 shadow-2xs animate-pulse">
+                                        <div className="flex items-center gap-2.5">
+                                            <div className="w-9 h-9 rounded-full bg-slate-200/80 shrink-0" />
+                                            <div className="flex-1 min-w-0 space-y-2">
+                                                <div className="flex items-center justify-between gap-2">
+                                                    <div className="h-3 bg-slate-200/80 rounded-md w-28" />
+                                                    <div className="h-2.5 bg-slate-100 rounded-md w-10" />
+                                                </div>
+                                                <div className="h-2.5 bg-slate-100 rounded-md w-4/5" />
+                                            </div>
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+                        {unifiedEntries.length === 0 && !loading && !whatsappLoading && (
+                            <div className="flex flex-col items-center justify-center py-10 px-4 text-center">
+                                <div className="w-10 h-10 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center mb-2.5">
+                                    <i className="bi bi-chat-dots text-base"></i>
+                                </div>
+                                <p className="text-xs font-bold text-gray-700 mb-1">
+                                    Sin mensajes de hoy
+                                </p>
+                                <p className="text-[11px] text-gray-500 leading-relaxed max-w-[220px]">
+                                    Los mensajes de otros días los encuentras en Historial.
+                                </p>
+                                {onOpenWhatsApp && (
+                                    <button
+                                        type="button"
+                                        style={{ minHeight: 0 }}
+                                        onClick={onOpenWhatsApp}
+                                        className="mt-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 transition-colors cursor-pointer"
+                                    >
+                                        <i className="bi bi-clock-history text-xs"></i>
+                                        <span>Ver historial</span>
+                                    </button>
+                                )}
+                            </div>
                         )}
                     </div>
                 </div>
@@ -1326,7 +1356,6 @@ function WhatsAppConversationCard({
     products = [],
     onSelect,
     onClose,
-    onExclude,
     aiAgentEnabled = false,
     aiPauseMinutes = 30,
     nowMillis = Date.now(),
@@ -1352,7 +1381,6 @@ function WhatsAppConversationCard({
     products?: Product[];
     onSelect?: (conv: PendingWhatsAppConversation, draft?: WhatsAppPreorderDraft) => void;
     onClose?: (docId: string) => void;
-    onExclude?: (conv: PendingWhatsAppConversation) => void;
     aiAgentEnabled?: boolean;
     aiPauseMinutes?: number;
     nowMillis?: number;
@@ -1760,17 +1788,17 @@ function WhatsAppConversationCard({
 
     const labelBadgesNode =
         localLabels.length > 0 ? (
-            <>
+            <div className="flex items-center gap-2 flex-wrap mt-0.5">
                 {localLabels.map((lbl) => (
                     <span
                         key={lbl}
-                        className={`shrink-0 inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded-full border leading-none ${getChatLabelBadgeClass(lbl)}`}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 leading-none"
                     >
-                        <i className="bi bi-tag-fill text-[8px]"></i>
-                        <span>{lbl}</span>
+                        <i className="bi bi-tag text-[10px] text-slate-400"></i>
+                        <span className="truncate">{lbl}</span>
                     </span>
                 ))}
-            </>
+            </div>
         ) : null;
 
     const aiRobotBadgeNode = aiAgentEnabled ? (
@@ -1909,32 +1937,34 @@ function WhatsAppConversationCard({
             >
                 {/* Fila superior: Cliente + estado/horario a la izquierda | íconos sutiles + hora a la derecha */}
                 <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 min-w-0 flex-1 flex-wrap">
-                        {conversation.channel === 'instagram' ||
-                        conversation.sourcePackage === 'instagram' ||
-                        conversation.docId?.startsWith('ig:') ? (
-                            <i className="bi bi-instagram text-pink-600 shrink-0 text-sm" title="Instagram DM"></i>
-                        ) : (
-                            <i className="bi bi-whatsapp text-green-600 shrink-0 text-sm" title="WhatsApp"></i>
-                        )}
-                        <span className="text-sm font-black text-amber-950 tracking-tight truncate">
-                            {displayName}
-                        </span>
-                        {timingBadgeText && (
-                            <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-900/90">
-                                <i
-                                    className={`bi ${
-                                        effectiveCreatedOrder.timing?.type === 'scheduled'
-                                            ? 'bi-clock text-amber-700'
-                                            : 'bi-lightning-fill text-amber-600'
-                                    } text-[10px]`}
-                                ></i>
-                                <span>{timingBadgeText}</span>
+                    <div className="flex flex-col min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                            {conversation.channel === 'instagram' ||
+                            conversation.sourcePackage === 'instagram' ||
+                            conversation.docId?.startsWith('ig:') ? (
+                                <i className="bi bi-instagram text-pink-600 shrink-0 text-sm" title="Instagram DM"></i>
+                            ) : (
+                                <i className="bi bi-whatsapp text-green-600 shrink-0 text-sm" title="WhatsApp"></i>
+                            )}
+                            <span className="text-sm font-black text-amber-950 tracking-tight truncate">
+                                {displayName}
                             </span>
-                        )}
-                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-white/80 text-amber-900 border border-[#E8D59C] leading-none">
-                            {orderStatusLabel}
-                        </span>
+                            {timingBadgeText && (
+                                <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-900/90">
+                                    <i
+                                        className={`bi ${
+                                            effectiveCreatedOrder.timing?.type === 'scheduled'
+                                                ? 'bi-clock text-amber-700'
+                                                : 'bi-lightning-fill text-amber-600'
+                                        } text-[10px]`}
+                                    ></i>
+                                    <span>{timingBadgeText}</span>
+                                </span>
+                            )}
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-white/80 text-amber-900 border border-[#E8D59C] leading-none">
+                                {orderStatusLabel}
+                            </span>
+                        </div>
                         {labelBadgesNode}
                     </div>
                     <div className="shrink-0 flex items-center gap-1">
@@ -2100,38 +2130,24 @@ function WhatsAppConversationCard({
                                 </button>
                             </div>
                         ) : (
-                            <>
-                                <span className="text-sm font-black text-gray-900 tracking-tight truncate">
-                                    {displayName}
-                                </span>
-                                {isUnregisteredClient && (
-                                    <button
-                                        type="button"
-                                        style={{ minHeight: 0 }}
-                                        onClick={(e) => {
-                                            e.stopPropagation();
-                                            setIsEditingClientName(true);
-                                            setTimeout(() => clientNameInputRef.current?.focus(), 30);
-                                        }}
-                                        className="shrink-0 inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 transition-all cursor-pointer"
-                                        title="Clic para registrar nombre del cliente en Fuddi"
-                                    >
-                                        <i className="bi bi-person-plus-fill"></i>
-                                        Nuevo
-                                    </button>
-                                )}
-                                {isConfirmedConversation && !activeOrder && (
-                                    <span
-                                        className="shrink-0 inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200"
-                                        title={conversation.confirmedOrderSummary || 'Pedido creado desde esta conversación'}
-                                    >
-                                        <i className="bi bi-check2-all"></i>
-                                        Pedido creado
-                                        {typeof conversation.confirmedOrderTotal === 'number' && ` · $${conversation.confirmedOrderTotal.toFixed(2)}`}
+                            <div className="flex flex-col min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                                    <span className="text-sm font-black text-gray-900 tracking-tight truncate">
+                                        {displayName}
                                     </span>
-                                )}
+                                    {isConfirmedConversation && !activeOrder && (
+                                        <span
+                                            className="shrink-0 inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200"
+                                            title={conversation.confirmedOrderSummary || 'Pedido creado desde esta conversación'}
+                                        >
+                                            <i className="bi bi-check2-all"></i>
+                                            Pedido creado
+                                            {typeof conversation.confirmedOrderTotal === 'number' && ` · $${conversation.confirmedOrderTotal.toFixed(2)}`}
+                                        </span>
+                                    )}
+                                </div>
                                 {labelBadgesNode}
-                            </>
+                            </div>
                         )}
                     </div>
                     {!isEditingClientName && (

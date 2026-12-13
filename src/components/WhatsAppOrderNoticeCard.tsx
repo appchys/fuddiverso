@@ -8,6 +8,7 @@ export interface WhatsAppOrderNoticeCardProps {
   defaultExpanded?: boolean
   expandTrigger?: number
   collapsible?: boolean
+  showCustomerHeader?: boolean
   className?: string
   onAssignDelivery?: (order: any) => void
   onPrintOrder?: (order: any) => void
@@ -54,6 +55,7 @@ export function WhatsAppOrderNoticeCard({
   defaultExpanded = false,
   expandTrigger = 0,
   collapsible = true,
+  showCustomerHeader = false,
   className = '',
   onAssignDelivery,
   onPrintOrder,
@@ -171,6 +173,20 @@ export function WhatsAppOrderNoticeCard({
           )}
         </div>
       </div>
+
+      {showCustomerHeader && (order.customer?.name || order.customerName) && (
+        <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-amber-950 bg-white/55 border border-[#EFE0B0] rounded-lg px-2 py-1">
+          <span className="inline-flex items-center gap-1.5 min-w-0">
+            <i className="bi bi-person-fill text-amber-700 shrink-0"></i>
+            <span className="truncate">{order.customer?.name || order.customerName}</span>
+          </span>
+          {order.customer?.phone && (
+            <span className="text-[10px] font-semibold text-amber-900/75 shrink-0">
+              {order.customer.phone}
+            </span>
+          )}
+        </div>
+      )}
 
       {items.length > 0 ? (
         <div className="space-y-0.5 text-[11px] text-amber-950/90">

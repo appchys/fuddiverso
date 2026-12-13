@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import type {
   AuthenticationCreds,
   AuthenticationState,
@@ -42,6 +43,77 @@ async function loadBaileys(): Promise<BaileysModule> {
 
 export type BaileysConnectionStatus = 'disconnected' | 'connecting' | 'qr' | 'connected'
 
+export type MessageDeliveryStatus = 'pending' | 'sent' | 'delivered' | 'read'
+
+function mapWaStatusToDeliveryStatus(rawStatus: any): MessageDeliveryStatus | null {
+  if (rawStatus === null || rawStatus === undefined) return null
+  if (typeof rawStatus === 'string') {
+    const upper = rawStatus.trim().toUpperCase()
+    if (upper === 'READ' || upper === 'PLAYED') return 'read'
+    if (upper === 'DELIVERY_ACK' || upper === 'DELIVERED') return 'delivered'
+    if (upper === 'SERVER_ACK' || upper === 'SENT') return 'sent'
+    if (upper === 'PENDING') return 'pending'
+  }
+  const num = typeof rawStatus === 'number' ? rawStatus : Number(rawStatus)
+  if (!Number.isFinite(num)) return null
+  if (num >= 4) return 'read' // READ (4) / PLAYED (5)
+  if (num === 3) return 'delivered' // DELIVERY_ACK
+  if (num === 2) return 'sent' // SERVER_ACK
+  if (num === 1) return 'pending' // PENDING
+  return null
+}
+
+function deliveryStatusRank(status?: string | null): number {
+  switch (status) {
+    case 'read':
+      return 4
+    case 'delivered':
+      return 3
+    case 'sent':
+      return 2
+    case 'pending':
+      return 1
+    default:
+      return 0
+  }
+}
+
+function maxDeliveryStatus(
+  a?: string | null,
+  b?: string | null
+): MessageDeliveryStatus | undefined {
+  const ra = deliveryStatusRank(a)
+  const rb = deliveryStatusRank(b)
+  if (ra === 0 && rb === 0) return undefined
+  return (ra >= rb ? a : b) as MessageDeliveryStatus
+}
+
+function rememberWaMsgIdDoc(session: ManagedSession, waMsgId: string, docId: string) {
+  if (!waMsgId || !docId) return
+  session.waMsgIdToDocId.set(waMsgId, docId)
+  if (session.waMsgIdToDocId.size > 600) {
+    const oldestKey = session.waMsgIdToDocId.keys().next().value
+    if (oldestKey) session.waMsgIdToDocId.delete(oldestKey)
+  }
+}
+
+function rememberPendingStatus(
+  session: ManagedSession,
+  waMsgId: string,
+  status: MessageDeliveryStatus
+) {
+  if (!waMsgId) return
+  const prev = session.pendingStatusByWaMsgId.get(waMsgId)
+  const merged = maxDeliveryStatus(prev, status)
+  if (merged) {
+    session.pendingStatusByWaMsgId.set(waMsgId, merged)
+  }
+  if (session.pendingStatusByWaMsgId.size > 600) {
+    const oldestKey = session.pendingStatusByWaMsgId.keys().next().value
+    if (oldestKey) session.pendingStatusByWaMsgId.delete(oldestKey)
+  }
+}
+
 /** ID reservado para la sesión de WhatsApp del Administrador (/admin) que notifica pedidos a las tiendas */
 export const ADMIN_WHATSAPP_SESSION_ID = '__fuddi_admin__'
 
@@ -81,6 +153,8 @@ interface ManagedSession {
   excludedPhones: Set<string>
   processedReplyIds: Set<string>
   sentByBridgeMsgIds: Set<string>
+  waMsgIdToDocId: Map<string, string>
+  pendingStatusByWaMsgId: Map<string, MessageDeliveryStatus>
   baileysHistoryByDoc: Map<string, any[]>
   repairingDocIds: Set<string>
   knownContactJids: Set<string>
@@ -216,8 +290,112 @@ interface ExtractedRichContent {
   text: string
   locationLink: string | null
   mediaUrl?: string | null
-  mediaType?: 'image' | 'document' | 'audio' | 'sticker' | 'order' | 'contact' | 'location' | null
+  mediaType?: 'image' | 'document' | 'audio' | 'sticker' | 'video' | 'gif' | 'order' | 'contact' | 'location' | null
   fileName?: string | null
+}
+
+function detectStickerMediaInfo(
+  buffer: Buffer,
+  rawMime?: string | null,
+  protoAnimated?: boolean | null,
+  protoLottie?: boolean | null
+): { contentType: string; ext: string; isAnimated: boolean; isLottie: boolean } {
+  const isWebp =
+    buffer.length >= 12 &&
+    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+  const isGif =
+    buffer.length >= 6 &&
+    (buffer.subarray(0, 6).toString('ascii') === 'GIF87a' ||
+      buffer.subarray(0, 6).toString('ascii') === 'GIF89a')
+  const isPng =
+    buffer.length >= 8 &&
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47
+  const isZip =
+    buffer.length >= 4 &&
+    buffer[0] === 0x50 &&
+    buffer[1] === 0x4b &&
+    buffer[2] === 0x03 &&
+    buffer[3] === 0x04
+
+  const isLottie = Boolean(protoLottie) || isZip || String(rawMime || '').includes('application/was')
+  if (isLottie) {
+    return { contentType: 'application/was', ext: 'was', isAnimated: true, isLottie: true }
+  }
+  if (isWebp) {
+    const hasAnimChunk =
+      buffer.includes(Buffer.from('ANIM')) || buffer.includes(Buffer.from('ANMF'))
+    return {
+      contentType: 'image/webp',
+      ext: 'webp',
+      isAnimated: Boolean(protoAnimated) || hasAnimChunk,
+      isLottie: false,
+    }
+  }
+  if (isGif) {
+    return { contentType: 'image/gif', ext: 'gif', isAnimated: true, isLottie: false }
+  }
+  if (isPng) {
+    return { contentType: 'image/png', ext: 'png', isAnimated: Boolean(protoAnimated), isLottie: false }
+  }
+  const fallbackMime = String(rawMime || 'image/webp').split(';')[0].trim() || 'image/webp'
+  const ext = fallbackMime.includes('png') ? 'png' : fallbackMime.includes('gif') ? 'gif' : 'webp'
+  return {
+    contentType: fallbackMime,
+    ext,
+    isAnimated: Boolean(protoAnimated),
+    isLottie: false,
+  }
+}
+
+async function saveStickerToBusinessLibrary(
+  businessId: string,
+  params: {
+    stickerHash: string
+    url: string
+    mimetype: string
+    isAnimated: boolean
+    isLottie: boolean
+    source: 'incoming' | 'outgoing'
+  }
+): Promise<void> {
+  if (!params.url || params.isLottie) return
+  const db = ensureAdminDb()
+  if (!db) return
+  try {
+    const { FieldValue } = await import('firebase-admin/firestore')
+    const now = Date.now()
+    const docRef = db
+      .collection('businesses')
+      .doc(toSafeFirestoreDocId(businessId))
+      .collection('savedStickers')
+      .doc(params.stickerHash)
+    const snap = await docRef.get()
+    if (snap.exists) {
+      await docRef.update({
+        lastUsedAtMillis: now,
+        useCount: FieldValue.increment(1),
+        ...(params.isAnimated ? { isAnimated: true } : {}),
+      })
+    } else {
+      await docRef.set({
+        id: params.stickerHash,
+        url: params.url,
+        mimetype: params.mimetype,
+        isAnimated: params.isAnimated,
+        isLottie: params.isLottie,
+        source: params.source,
+        createdAtMillis: now,
+        lastUsedAtMillis: now,
+        useCount: 1,
+      })
+    }
+  } catch (err) {
+    console.warn('[Baileys] Error guardando sticker en biblioteca:', err)
+  }
 }
 
 const WA_CATALOG_GRAPHQL_URL = 'https://graph.whatsapp.com/graphql/catalog'
@@ -491,9 +669,11 @@ function mergeWithBaileysRichHistory(
     if (!existing) {
       byId.set(key, bItem)
     } else {
+      const mergedDeliveryStatus = maxDeliveryStatus(existing.deliveryStatus, bItem.deliveryStatus)
       byId.set(key, {
         ...existing,
         ...bItem,
+        ...(mergedDeliveryStatus ? { deliveryStatus: mergedDeliveryStatus } : {}),
         ...(existing.audioTranscription || bItem.audioTranscription
           ? { audioTranscription: existing.audioTranscription || bItem.audioTranscription }
           : {}),
@@ -891,12 +1071,51 @@ async function extractRichMessageContent(
     }
   }
 
-  // 7. Videos y Stickers
-  if (inner.videoMessage) {
-    const caption = String(inner.videoMessage.caption || '').trim()
+  // 7. Videos, GIFs y Stickers
+  const videoMsg = inner.videoMessage || (inner as any).ptvMessage
+  if (videoMsg) {
+    const isGif = Boolean(videoMsg.gifPlayback)
+    const caption = String(videoMsg.caption || '').trim()
+    const msgId = msg.key?.id || `vid_${Date.now()}`
+    const fileLengthNum = Number(videoMsg.fileLength || 0)
+    const MAX_VIDEO_BYTES = 20 * 1024 * 1024 // 20 MB
+    let mediaUrl: string | null = null
+
+    if (!fileLengthNum || fileLengthNum <= MAX_VIDEO_BYTES) {
+      try {
+        const { downloadMediaMessage } = await loadBaileys()
+        const buffer = (await downloadMediaMessage(
+          msg as any,
+          'buffer',
+          {},
+          {
+            logger,
+            reuploadRequest: session.socket
+              ? session.socket.updateMediaMessage
+              : (async (m: any) => m),
+          }
+        )) as Buffer
+        if (buffer && buffer.length > 0 && buffer.length <= MAX_VIDEO_BYTES) {
+          const rawMime = String(videoMsg.mimetype || 'video/mp4').split(';')[0].trim()
+          const ext = rawMime.includes('webm') ? 'webm' : 'mp4'
+          mediaUrl = await uploadWhatsAppMediaToStorage({
+            businessId: session.businessId,
+            fileName: `${msgId}.${ext}`,
+            buffer,
+            contentType: rawMime || 'video/mp4',
+          })
+        }
+      } catch (err) {
+        console.warn('[Baileys] Error descargando video/GIF:', err)
+      }
+    }
+
+    const defaultLabel = isGif ? '🎞️ GIF' : '🎥 Video enviado'
     return {
-      text: caption ? `🎥 ${caption}` : '🎥 Video enviado',
+      text: caption ? `${isGif ? '🎞️' : '🎥'} ${caption}` : defaultLabel,
       locationLink: caption ? extractLocationLinkFromText(caption) : null,
+      mediaUrl,
+      mediaType: isGif ? 'gif' : 'video',
     }
   }
 
@@ -918,13 +1137,17 @@ async function extractRichMessageContent(
         }
       )) as Buffer
       if (buffer && buffer.length > 0) {
-        const mime = inner.stickerMessage.mimetype || 'image/webp'
-        const ext = mime.includes('png') ? 'png' : mime.includes('gif') ? 'gif' : 'webp'
+        const info = detectStickerMediaInfo(
+          buffer,
+          inner.stickerMessage.mimetype,
+          (inner.stickerMessage as any).isAnimated,
+          (inner.stickerMessage as any).isLottie
+        )
         mediaUrl = await uploadWhatsAppMediaToStorage({
           businessId: session.businessId,
-          fileName: `${msgId}.${ext}`,
+          fileName: `${msgId}.${info.ext}`,
           buffer,
-          contentType: mime,
+          contentType: info.contentType,
         })
       }
     } catch {
@@ -1414,6 +1637,8 @@ class WhatsAppBaileysManager {
         excludedPhones: new Set(),
         processedReplyIds: new Set(),
         sentByBridgeMsgIds: new Set(),
+        waMsgIdToDocId: new Map(),
+        pendingStatusByWaMsgId: new Map(),
         baileysHistoryByDoc: new Map(),
         repairingDocIds: new Set(),
         knownContactJids: new Set(),
@@ -1912,13 +2137,36 @@ class WhatsAppBaileysManager {
         }
       })
 
-      // Capturar mensajes cuyo contenido llegó diferido tras retry de descifrado Signal
-      // (muy frecuente en el PRIMER mensaje de un cliente nuevo)
+      // Capturar confirmaciones de entrega/lectura (1 check, 2 checks, 2 checks azules)
+      // y mensajes cuyo contenido llegó diferido tras retry de descifrado Signal
       sock.ev.on('messages.update', async (updates) => {
+        const statusUpdates: Array<{
+          remoteJid: string
+          waMsgId: string
+          status: MessageDeliveryStatus
+        }> = []
+
         for (const item of updates) {
           try {
+            const remoteJid = item?.key?.remoteJid
+            const waMsgId = item?.key?.id
+            const mappedStatus = mapWaStatusToDeliveryStatus((item?.update as any)?.status)
+            if (
+              remoteJid &&
+              waMsgId &&
+              mappedStatus &&
+              item?.key?.fromMe !== false &&
+              remoteJid !== 'status@broadcast' &&
+              !remoteJid.endsWith('@g.us') &&
+              !remoteJid.endsWith('@newsletter') &&
+              !remoteJid.endsWith('@broadcast')
+            ) {
+              rememberPendingStatus(session, waMsgId, mappedStatus)
+              statusUpdates.push({ remoteJid, waMsgId, status: mappedStatus })
+            }
+
             const updatedMessage = item?.update?.message
-            if (!updatedMessage || !item?.key?.remoteJid) continue
+            if (!updatedMessage || !remoteJid) continue
             const reconstructed: proto.IWebMessageInfo = {
               key: item.key,
               message: updatedMessage,
@@ -1930,6 +2178,12 @@ class WhatsAppBaileysManager {
           } catch (err) {
             console.warn('[Baileys] Error procesando messages.update:', err)
           }
+        }
+
+        if (statusUpdates.length > 0) {
+          await this.handleMessageStatusUpdates(session, statusUpdates).catch((err) =>
+            console.warn('[Baileys] Error actualizando deliveryStatus:', err)
+          )
         }
       })
 
@@ -2243,6 +2497,144 @@ class WhatsAppBaileysManager {
     }
   }
 
+  private async handleMessageStatusUpdates(
+    session: ManagedSession,
+    updates: Array<{ remoteJid: string; waMsgId: string; status: MessageDeliveryStatus }>
+  ) {
+    const db = ensureAdminDb()
+    if (!db || updates.length === 0) return
+
+    const colRef = db
+      .collection('businesses')
+      .doc(toSafeFirestoreDocId(session.businessId))
+      .collection('whatsappPending')
+
+    // Agrupar actualizaciones por remoteJid para hacer una sola transacción por conversación
+    const byRemoteJid = new Map<string, Map<string, MessageDeliveryStatus>>()
+    for (const u of updates) {
+      let msgMap = byRemoteJid.get(u.remoteJid)
+      if (!msgMap) {
+        msgMap = new Map()
+        byRemoteJid.set(u.remoteJid, msgMap)
+      }
+      const prev = msgMap.get(u.waMsgId)
+      const best = maxDeliveryStatus(prev, u.status)
+      if (best) msgMap.set(u.waMsgId, best)
+    }
+
+    for (const [remoteJid, msgStatusMap] of byRemoteJid.entries()) {
+      const targetWaIds = Array.from(msgStatusMap.keys())
+      let resolvedDocId: string | null = null
+
+      // 1. Búsqueda instantánea por caché en memoria (waMsgId -> docId)
+      for (const waId of targetWaIds) {
+        const cachedDocId = session.waMsgIdToDocId.get(waId)
+        if (cachedDocId) {
+          resolvedDocId = cachedDocId
+          break
+        }
+      }
+
+      // 2. Fallback por teléfono / LID si el worker se reinició
+      if (!resolvedDocId) {
+        const isLid = remoteJid.endsWith('@lid')
+        let phoneSource = remoteJid.split('@')[0]
+        if (isLid) {
+          const mappedPhone = await this.resolvePhoneFromLid(session.businessId, remoteJid)
+          if (mappedPhone) phoneSource = mappedPhone
+        }
+        const normPhone = normalizeEcuadorPhone(phoneSource)
+        if (normPhone.length >= 9) {
+          const colonSnap = await colRef.doc(`phone:${normPhone}`).get()
+          if (colonSnap.exists) {
+            resolvedDocId = colonSnap.id
+          } else {
+            const underscoreSnap = await colRef.doc(`phone_${normPhone}`).get()
+            if (underscoreSnap.exists) {
+              resolvedDocId = underscoreSnap.id
+            }
+          }
+        }
+      }
+
+      // 3. Fallback buscando en conversaciones recientes por whatsappJid o waMsgId
+      if (!resolvedDocId) {
+        const recentSnap = await colRef.orderBy('timestampMillis', 'desc').limit(30).get()
+        const targetSet = new Set(targetWaIds)
+        const matched = recentSnap.docs.find((d) => {
+          const data = d.data() || {}
+          if (data.whatsappJid === remoteJid) return true
+          const hist: any[] = Array.isArray(data.chatHistory) ? data.chatHistory : []
+          return hist.some(
+            (h) => (h?.id && targetSet.has(h.id)) || (h?.waMsgId && targetSet.has(h.waMsgId))
+          )
+        })
+        if (matched) {
+          resolvedDocId = matched.id
+        }
+      }
+
+      if (!resolvedDocId) continue
+      for (const waId of targetWaIds) {
+        rememberWaMsgIdDoc(session, waId, resolvedDocId)
+      }
+
+      const targetDocRef = colRef.doc(resolvedDocId)
+      await db.runTransaction(async (tx) => {
+        const snap = await tx.get(targetDocRef)
+        if (!snap.exists) return
+        const data = snap.data() || {}
+        const currentHistory: any[] = Array.isArray(data.chatHistory) ? data.chatHistory : []
+        if (currentHistory.length === 0) return
+
+        // Si algún mensaje alcanza 'read', hallar el timestamp más reciente leído para
+        // promover también mensajes salientes anteriores en el mismo chat (comportamiento WhatsApp)
+        let latestReadTs = 0
+        for (const h of currentHistory) {
+          if (!h?.fromMe) continue
+          const matchedStatus =
+            (h?.waMsgId ? msgStatusMap.get(h.waMsgId) : undefined) ||
+            (h?.id ? msgStatusMap.get(h.id) : undefined)
+          if (matchedStatus === 'read') {
+            const ts = Number(h?.timestampMillis || 0)
+            if (ts > latestReadTs) latestReadTs = ts
+          }
+        }
+
+        let changed = false
+        const nextHistory = currentHistory.map((h: any) => {
+          if (!h?.fromMe) return h
+          let candidateStatus =
+            (h?.waMsgId ? msgStatusMap.get(h.waMsgId) : undefined) ||
+            (h?.id ? msgStatusMap.get(h.id) : undefined)
+
+          if (
+            !candidateStatus &&
+            latestReadTs > 0 &&
+            Number(h?.timestampMillis || 0) > 0 &&
+            Number(h?.timestampMillis || 0) <= latestReadTs &&
+            deliveryStatusRank(h?.deliveryStatus) < 4
+          ) {
+            candidateStatus = 'read'
+          }
+
+          if (!candidateStatus) return h
+          const nextStatus = maxDeliveryStatus(h?.deliveryStatus, candidateStatus)
+          if (!nextStatus || nextStatus === h?.deliveryStatus) return h
+
+          changed = true
+          const updatedEntry = { ...h, deliveryStatus: nextStatus }
+          recordBaileysHistoryEntry(session, resolvedDocId!, updatedEntry)
+          return updatedEntry
+        })
+
+        if (changed) {
+          tx.set(targetDocRef, { chatHistory: nextHistory }, { merge: true })
+        }
+      })
+    }
+  }
+
   private async handleUpsertedMessage(
     session: ManagedSession,
     msg: proto.IWebMessageInfo,
@@ -2508,6 +2900,14 @@ class WhatsAppBaileysManager {
       const pauseMinutes = Number(aiCfgForPause?.pauseOnHumanReplyMinutes || 0)
       const pauseNowMs = Date.now()
 
+      const bufferedOutgoingStatus = session.pendingStatusByWaMsgId.get(msgId)
+      const initialOutgoingStatus: MessageDeliveryStatus =
+        maxDeliveryStatus(
+          mapWaStatusToDeliveryStatus((msg as any)?.status) || 'sent',
+          bufferedOutgoingStatus
+        ) || 'sent'
+      rememberWaMsgIdDoc(session, msgId, docId)
+
       if (!existing) {
         // Conversación iniciada por la tienda desde el celular: registrar el mensaje humano
         // (en estado 'closed' para no ensuciar la bandeja) para que la pausa automática de Iris
@@ -2515,10 +2915,12 @@ class WhatsAppBaileysManager {
         if (upsertType !== 'notify' || Date.now() - msgMillis > 15 * 60 * 1000) return
         const firstOutgoingEntry = {
           id: msgId,
+          waMsgId: msgId,
           text,
           timestampMillis: msgMillis,
           fromMe: true,
           source: 'whatsapp',
+          deliveryStatus: initialOutgoingStatus,
           ...(mediaUrl ? { mediaUrl } : {}),
           ...(mediaType ? { mediaType } : {}),
           ...(fileName ? { fileName } : {}),
@@ -2557,10 +2959,12 @@ class WhatsAppBaileysManager {
       }
       const outgoingFromPhoneEntry = {
         id: msgId,
+        waMsgId: msgId,
         text,
         timestampMillis: msgMillis,
         fromMe: true,
         source: 'whatsapp',
+        deliveryStatus: initialOutgoingStatus,
         ...(mediaUrl ? { mediaUrl } : {}),
         ...(mediaType ? { mediaType } : {}),
         ...(fileName ? { fileName } : {}),
@@ -2639,7 +3043,23 @@ class WhatsAppBaileysManager {
     let fuddiClientNotes = String(existing?.fuddiClientNotes || '').trim()
     let isRegisteredClient = Boolean(existing?.isRegisteredClient && fuddiClientId)
 
-    if (!fuddiClientId) {
+    if (fuddiClientId) {
+      try {
+        const clientSnap = await db.collection('clients').doc(fuddiClientId).get()
+        if (clientSnap.exists) {
+          const cData = clientSnap.data() || {}
+          const freshName = String(cData.nombres || '').trim()
+          const freshEmail = String(cData.email || '').trim()
+          const freshNotes = String(cData.notas || '').trim()
+          if (freshName) fuddiClientName = freshName
+          if (freshEmail) fuddiClientEmail = freshEmail
+          if (freshNotes) fuddiClientNotes = freshNotes
+          isRegisteredClient = true
+        }
+      } catch {
+        // Mantener datos previos si falla la consulta
+      }
+    } else {
       const client = await this.lookupClientByPhone(normPhone)
       if (client) {
         fuddiClientId = client.id
@@ -3550,9 +3970,11 @@ class WhatsAppBaileysManager {
     text: string,
     replyId = `baileys_${Date.now()}`,
     linkPreview?: LinkPreviewData | null,
-    mediaUrl?: string | null
+    mediaUrl?: string | null,
+    mediaType?: 'image' | 'sticker' | null
   ): Promise<{ ok: boolean; error?: string }> {
-    const cleanText = text.trim()
+    const isStickerSend = mediaType === 'sticker'
+    const cleanText = isStickerSend ? '💟 Sticker' : text.trim()
     const cleanMediaUrl = String(mediaUrl || '').trim()
     if (!cleanText && !cleanMediaUrl) return { ok: false, error: 'Mensaje vacío' }
     if (cleanText.length > MAX_OUTGOING_TEXT_LENGTH) {
@@ -3707,7 +4129,23 @@ class WhatsAppBaileysManager {
         : undefined
 
       let baileysMessagePayload: any
-      if (cleanMediaUrl) {
+      if (cleanMediaUrl && isStickerSend) {
+        let stickerMedia: Buffer | { url: string } = { url: cleanMediaUrl }
+        try {
+          const stkRes = await fetch(cleanMediaUrl, { signal: AbortSignal.timeout(15000) })
+          if (stkRes.ok) {
+            const arrBuf = await stkRes.arrayBuffer()
+            if (arrBuf.byteLength > 0) {
+              stickerMedia = Buffer.from(arrBuf)
+            }
+          }
+        } catch {
+          // Fallback a { url: cleanMediaUrl } si falla la descarga previa
+        }
+        baileysMessagePayload = {
+          sticker: stickerMedia,
+        }
+      } else if (cleanMediaUrl) {
         let imageMedia: Buffer | { url: string } = { url: cleanMediaUrl }
         let mimetype: string | undefined
         try {
@@ -3794,14 +4232,28 @@ class WhatsAppBaileysManager {
           : replyId.startsWith('auto_')
           ? 'auto_reply'
           : 'baileys'
+        const targetDocKey = resolvedDocId || docId
+        const sentWaMsgId = sentMsg?.key?.id ? String(sentMsg.key.id) : ''
+        if (sentWaMsgId) {
+          rememberWaMsgIdDoc(session, sentWaMsgId, targetDocKey)
+        }
+        const bufferedStatus = sentWaMsgId ? session.pendingStatusByWaMsgId.get(sentWaMsgId) : undefined
+        const initialDeliveryStatus: MessageDeliveryStatus =
+          maxDeliveryStatus(
+            mapWaStatusToDeliveryStatus(sentMsg?.status) || 'sent',
+            bufferedStatus
+          ) || 'sent'
         const outgoingEntry: Record<string, any> = {
           id: replyId,
-          ...(sentMsg?.key?.id ? { waMsgId: sentMsg.key.id } : {}),
+          ...(sentWaMsgId ? { waMsgId: sentWaMsgId } : {}),
           text: cleanText,
-          ...(cleanMediaUrl ? { mediaUrl: cleanMediaUrl, mediaType: 'image' } : {}),
+          ...(cleanMediaUrl
+            ? { mediaUrl: cleanMediaUrl, mediaType: isStickerSend ? 'sticker' : 'image' }
+            : {}),
           timestampMillis: nowOut,
           fromMe: true,
           source: resolvedSource,
+          deliveryStatus: initialDeliveryStatus,
         }
         if (resolvedPreview) {
           outgoingEntry.linkPreview = {
@@ -3813,7 +4265,6 @@ class WhatsAppBaileysManager {
             siteName: resolvedPreview.siteName,
           }
         }
-        const targetDocKey = resolvedDocId || docId
         recordBaileysHistoryEntry(session, targetDocKey, outgoingEntry)
 
         const normPhoneForDoc = normalizeEcuadorPhone(rawCandidatePhone)
@@ -3863,7 +4314,7 @@ class WhatsAppBaileysManager {
             chatHistory: nextHistory,
             pendingReply: null,
             canReplyDirectly: true,
-            lastMessage: cleanText || (cleanMediaUrl ? '📷 Imagen' : ''),
+            lastMessage: cleanText || (cleanMediaUrl ? (isStickerSend ? '💟 Sticker' : '📷 Imagen') : ''),
             timestampMillis: Math.max(Number(freshData.timestampMillis || 0), nowOut),
             ...(resolvedSource === 'ai_agent'
               ? { aiLastRepliedAtMillis: nowOut, aiPaused: false, aiPausedUntilMillis: null }
@@ -5205,28 +5656,7 @@ class WhatsAppBaileysManager {
       }
 
       const customerName = String(data.customer?.name || 'el cliente').trim()
-      const itemsArr = Array.isArray(data.items) ? data.items : []
-      const itemsSummary = itemsArr
-        .slice(0, 3)
-        .map((it: any) => {
-          const qty = Number(it?.quantity || 1)
-          const name = String(it?.name || it?.productName || 'Producto').trim()
-          const variant = String(it?.variant || it?.variantName || '').trim()
-          return `${qty}x ${name}${variant ? ` (${variant})` : ''}`
-        })
-        .join(', ')
-        .concat(itemsArr.length > 3 ? ` +${itemsArr.length - 3} más` : '')
-
-      const totalNum = Number(data.total ?? data.subtotal ?? 0)
-      const totalLabel = Number.isFinite(totalNum) && totalNum > 0 ? ` por *$${totalNum.toFixed(2)}*` : ''
-
-      const followUpText = [
-        `⏰ *[${businessName || 'Fuddi'}]* Seguimiento de pedido pendiente`,
-        '',
-        `Han pasado 7 minutos desde que llegó el pedido de *${customerName}*${totalLabel}${itemsSummary ? ` (${itemsSummary})` : ''} y aún figura sin confirmar.`,
-        '',
-        '¿Pudieron revisarlo o necesitan alguna ayuda? Puedes responderme por aquí para confirmarlo o avisarme si falta algún producto.',
-      ].join('\n')
+      const followUpText = `¿Me podrías confirmar el pedido de *${customerName}*?`
 
       let sentAny = false
       for (const targetPhone of notifiedPhones) {

@@ -126,6 +126,10 @@ const server = http.createServer(async (req, res) => {
           const phone = String(body?.phone || '').trim()
           const text = String(body?.text || '').trim()
           const mediaUrl = String(body?.mediaUrl || '').trim() || undefined
+          const mediaType =
+            body?.mediaType === 'sticker' || body?.mediaType === 'image'
+              ? (body.mediaType as 'sticker' | 'image')
+              : undefined
           const replyId = String(body?.replyId || `web_${Date.now()}`).trim()
           const linkPreview =
             body && Object.prototype.hasOwnProperty.call(body, 'linkPreview')
@@ -139,7 +143,8 @@ const server = http.createServer(async (req, res) => {
             text,
             replyId,
             linkPreview,
-            mediaUrl
+            mediaUrl,
+            mediaType
           )
           return sendJson(res, 200, result)
         }
@@ -263,7 +268,6 @@ const watchdog = setInterval(() => {
     return
   }
   void manager.reconnectIdleSessions()
-  void manager.reactivateInactivePausedChats()
 }, 60_000)
 
 function shutdown(signal: string) {

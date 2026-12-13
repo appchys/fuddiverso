@@ -3832,9 +3832,7 @@ export default function ProductList({
                                         {variant.name}
                                       </p>
                                       {(() => {
-                                        const isVariantAutoHide = variant.autoHideByStock !== undefined
-                                          ? variant.autoHideByStock
-                                          : (formData.autoHideByStock ?? false)
+                                        const isVariantAutoHide = Boolean(variant.autoHideByStock || formData.autoHideByStock)
 
                                         if (isVariantAutoHide) {
                                           return (

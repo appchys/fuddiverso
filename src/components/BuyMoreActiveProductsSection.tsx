@@ -6,6 +6,7 @@ import { ArrowRight, ChevronDown, Plus, Store } from 'lucide-react'
 import { getAllBusinesses, getProductsByBusinessesBatch } from '@/lib/database'
 import { isStoreOpen } from '@/lib/store-utils'
 import { formatPrice, getProductPublicPrice } from '@/lib/price-utils'
+import { isProductVisibleInStore } from '@/lib/stock-utils'
 import type { Business, Product } from '@/types'
 
 interface ActiveProductItem {
@@ -29,8 +30,7 @@ function interleaveProductsByBusiness(
   activeBusinesses.forEach((b) => grouped.set(b.id, []))
 
   for (const product of products) {
-    if (product.isAvailable === false) continue
-    if (product.autoHideByStock && product.isStockAvailable === false) continue
+    if (!isProductVisibleInStore(product)) continue
     const list = grouped.get(product.businessId)
     if (list) {
       list.push(product)
