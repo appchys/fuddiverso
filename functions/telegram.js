@@ -1265,8 +1265,21 @@ async function handleStoreWebhook(req, res) {
                         const businessDoc = await admin.firestore().collection('businesses').doc(entityId).get();
 
                         if (businessDoc.exists) {
+                            const chatIdStr = chatId.toString();
+                            const chatInfo = update.message.chat || {};
+                            const fromInfo = update.message.from || {};
+                            const accountMeta = {
+                                chatId: chatIdStr,
+                                firstName: chatInfo.first_name || fromInfo.first_name || '',
+                                lastName: chatInfo.last_name || fromInfo.last_name || '',
+                                username: chatInfo.username || fromInfo.username || '',
+                                title: chatInfo.title || '',
+                                type: chatInfo.type || 'private',
+                                linkedAt: new Date().toISOString()
+                            };
                             await admin.firestore().collection('businesses').doc(entityId).update({
-                                telegramChatIds: admin.firestore.FieldValue.arrayUnion(chatId.toString())
+                                telegramChatIds: admin.firestore.FieldValue.arrayUnion(chatIdStr),
+                                [`telegramAccounts.${chatIdStr}`]: accountMeta
                             });
                             const businessName = businessDoc.data().name || 'Tu tienda';
                             await sendStoreTelegramMessage(chatId, `✅ <b>¡Vinculación Exitosa!</b>\n\n<b>${businessName}</b> ahora enviará notificaciones de nuevos pedidos a este chat.\n\n(Puedes vincular múltiples cuentas usando el mismo link)`);

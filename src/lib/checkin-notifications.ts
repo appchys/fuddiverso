@@ -156,6 +156,14 @@ export async function sendTelegramCheckIn(
     return { success: false, sentCount: 0 }
   }
 
+  if (
+    business.notificationSettings?.telegramEnabled === false ||
+    business.notificationSettings?.telegramDailyCheckIn === false
+  ) {
+    console.log(`[Telegram Check-in] Notificaciones de check-in por Telegram desactivadas para "${business.name}" (${business.id}).`)
+    return { success: false, sentCount: 0 }
+  }
+
   // Recopilar IDs de chat de Telegram asignados al negocio
   const chatIds = new Set<string>()
   if (business.telegramChatIds && Array.isArray(business.telegramChatIds)) {

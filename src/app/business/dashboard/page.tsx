@@ -47,6 +47,7 @@ import { auth } from '@/lib/firebase'
 import { usePushNotifications } from '@/hooks/usePushNotifications'
 import { useStockAlertMonitor } from '@/hooks/useStockAlertMonitor'
 import DashboardSidebar from '@/components/DashboardSidebar'
+import TelegramIntegrationView from '@/components/TelegramIntegrationView'
 import { optimizeImage } from '@/lib/image-utils'
 import { logDebug } from '@/lib/debug-log'
 import {
@@ -280,7 +281,8 @@ export default function TodayOrdersPage() {
     } = pushNotifications || {} as any
 
     // Sidebar State
-    const [activeTab, setActiveTab] = useState<'orders' | 'profile' | 'admins' | 'reports' | 'inventory' | 'qrcodes' | 'stats' | 'wallet' | 'checklist' | 'expenses'>('orders')
+    const [activeTab, setActiveTab] = useState<'orders' | 'profile' | 'admins' | 'reports' | 'inventory' | 'qrcodes' | 'stats' | 'wallet' | 'checklist' | 'expenses' | 'integrations'>('orders')
+    const [integrationsSubTab, setIntegrationsSubTab] = useState<'telegram'>('telegram')
     const [profileSubTab, setProfileSubTab] = useState<'general' | 'products' | 'fidelizacion' | 'notifications' | 'admins' | 'configuracion' | 'sucursales'>('general')
     const [reportsSubTab, setReportsSubTab] = useState<'general' | 'costs'>('general')
     const [isTiendaMenuOpen, setIsTiendaMenuOpen] = useState(false)
@@ -708,8 +710,10 @@ export default function TodayOrdersPage() {
         try {
             await updateBusiness(business.id, { [field]: value })
             setBusiness(prev => prev ? { ...prev, [field]: value } : null)
+            setEditedBusiness(prev => prev ? { ...prev, [field]: value } : prev)
         } catch (error) {
             console.error("Error updating business", error)
+            throw error
         }
     }
 
@@ -772,7 +776,7 @@ export default function TodayOrdersPage() {
     // Redirigir a orders si atencion_cliente intenta acceder a rutas restringidas
     useEffect(() => {
         if (userRole === 'atencion_cliente') {
-            const restrictedTabs = ['stats', 'wallet', 'expenses', 'inventory', 'reports', 'admins']
+            const restrictedTabs = ['stats', 'wallet', 'expenses', 'inventory', 'reports', 'admins', 'integrations']
             const restrictedProfileSubTabs = ['general', 'configuracion', 'sucursales', 'admins', 'fidelizacion']
             if (restrictedTabs.includes(activeTab)) {
                 setActiveTab('orders')
@@ -3111,6 +3115,8 @@ export default function TodayOrdersPage() {
                     setSidebarOpen={setSidebarOpen}
                     activeTab={activeTab}
                     setActiveTab={setActiveTab}
+                    integrationsSubTab={integrationsSubTab}
+                    setIntegrationsSubTab={setIntegrationsSubTab}
                     profileSubTab={profileSubTab}
                     setProfileSubTab={setProfileSubTab}
                     reportsSubTab={reportsSubTab}
@@ -3499,6 +3505,15 @@ export default function TodayOrdersPage() {
                         <div className="p-4 sm:p-6">
                             <CostReports key={reportsSubTab} business={business} initialReportType={reportsSubTab as any} />
                         </div>
+                    ) : activeTab === 'integrations' ? (
+                        <div className="p-4 sm:p-6">
+                            {business && integrationsSubTab === 'telegram' && (
+                                <TelegramIntegrationView
+                                    business={business}
+                                    onDirectUpdate={handleDirectUpdate}
+                                />
+                            )}
+                        </div>
                     ) : activeTab === 'qrcodes' ? (
                         <div className="p-4 sm:p-6">
                             <QRCodesContent businessId={businessId} />
@@ -3551,6 +3566,10 @@ export default function TodayOrdersPage() {
                                     userRole={userRole}
                                     printMode={printMode}
                                     onTogglePrintMode={togglePrintMode}
+                                    onNavigateToTelegram={() => {
+                                        setActiveTab('integrations')
+                                        setIntegrationsSubTab('telegram')
+                                    }}
                                 />
                             )}
                         </div>

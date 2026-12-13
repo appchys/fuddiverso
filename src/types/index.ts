@@ -100,12 +100,24 @@ export interface Business {
     emailOrderClient: boolean // Notificaciones de pedidios hechos por cliente
     emailOrderManual: boolean // Notificaciones de pedidos manuales
     emailCheckoutProgress: boolean // Notificaciones cuando un cliente inicia checkout
+    telegramEnabled?: boolean // Interruptor maestro para notificaciones por Telegram (default true)
+    telegramOrderClient?: boolean // Notificaciones de pedidos de clientes por Telegram (default true)
     telegramOrderManual?: boolean // Notificaciones de pedidos manuales por Telegram
+    telegramDailyCheckIn?: boolean // Recordatorio diario de apertura por Telegram (default true)
     autoPrintOnConfirm?: boolean // Imprimir automáticamente al confirmar
     groupItemsByProduct?: boolean // Agrupar ítems por producto en el ticket
   }
   telegramChatIds?: string[] // IDs de chat de Telegram para notificaciones a la tienda
   telegramChatId?: string // ID antiguo (para migración)
+  telegramAccounts?: Record<string, {
+    chatId: string
+    firstName?: string
+    lastName?: string
+    username?: string
+    title?: string
+    type?: string
+    linkedAt?: string
+  }> // Metadatos de cuentas de Telegram vinculadas (indexado por chatId)
   freeDeliveryCampaign?: FreeDeliveryCampaign // Campaña de delivery gratis asumida por el restaurante
   favoriteIngredients?: string[] // IDs de ingredientes favoritos
   defaultCommissionType?: CommissionType // Trato por defecto para nuevos productos

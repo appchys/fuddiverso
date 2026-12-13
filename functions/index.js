@@ -424,12 +424,24 @@ async function notifyBusinessTelegramOnOrderCreation(orderData, orderId) {
 
     const businessData = businessDoc.data();
 
-    // Solo notificar si la orden NO fue creada por un admin (es decir, fue creada por un cliente)
+    // Verificar si las notificaciones de Telegram están activadas para la tienda
+    if (businessData.notificationSettings?.telegramEnabled === false) {
+      console.log(`ℹ️ Notificaciones de Telegram desactivadas para tienda ${businessData.name || orderData.businessId}, omitiendo.`);
+      return;
+    }
+
+    // Solo notificar si la orden NO fue creada por un admin (es decir, fue creada por un cliente) y tiene activo telegramOrderClient
     // O si fue creada por admin pero la tienda tiene habilitada la configuración de notificaciones para pedidos manuales por Telegram
+    const notifyClient = businessData.notificationSettings?.telegramOrderClient !== false;
     const notifyManual = businessData.notificationSettings?.telegramOrderManual === true;
 
     if (orderData.createdByAdmin && !notifyManual) {
       console.log(`ℹ️ Orden ${orderId} creada por admin y notificación manual desactivada, omitiendo.`);
+      return;
+    }
+
+    if (!orderData.createdByAdmin && !notifyClient) {
+      console.log(`ℹ️ Orden ${orderId} de cliente y notificación Telegram de pedidos de clientes desactivada, omitiendo.`);
       return;
     }
 
@@ -1454,13 +1466,18 @@ exports.sendDailyCheckInReminders = onSchedule({
       const subject = `☀️ ${storeName}, ¿Listo para abrir?`;
       const bodyText = `${formattedDateStr} ${openingLabel}, confirma tu apertura para empezar a recibir pedidos!`;
 
-      // 1. Enviar Telegram
+      // 1. Enviar Telegram (solo si está habilitado en configuración)
+      const telegramEnabled = business.notificationSettings?.telegramEnabled !== false;
+      const telegramDailyCheckIn = business.notificationSettings?.telegramDailyCheckIn !== false;
+
       const chatIds = new Set();
-      if (business.telegramChatIds && Array.isArray(business.telegramChatIds)) {
-        business.telegramChatIds.forEach(id => id && chatIds.add(id));
-      }
-      if (business.telegramChatId) {
-        chatIds.add(business.telegramChatId);
+      if (telegramEnabled && telegramDailyCheckIn) {
+        if (business.telegramChatIds && Array.isArray(business.telegramChatIds)) {
+          business.telegramChatIds.forEach(id => id && chatIds.add(id));
+        }
+        if (business.telegramChatId) {
+          chatIds.add(business.telegramChatId);
+        }
       }
 
       if (chatIds.size > 0) {

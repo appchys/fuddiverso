@@ -6,136 +6,256 @@ import { Business } from '@/types'
 interface PrintSettingsProps {
     business: Business
     onBusinessFieldChange: (field: keyof Business, value: any) => void
+    onDirectUpdate?: (field: keyof Business, value: any) => Promise<void>
     printMode?: 'standard' | 'bluetooth'
     onTogglePrintMode?: () => void
+    embedded?: boolean
+}
+
+function ToggleSwitch({
+    checked,
+    onChange,
+    label,
+}: {
+    checked: boolean
+    onChange: () => void
+    label: string
+}) {
+    return (
+        <button
+            type="button"
+            role="switch"
+            aria-checked={checked}
+            aria-label={label}
+            onClick={onChange}
+            className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-[#C11640]/30 ${
+                checked ? 'bg-[#465945]' : 'bg-[#E8E1D3]'
+            }`}
+        >
+            <span
+                className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform duration-200 ${
+                    checked ? 'translate-x-6' : 'translate-x-1'
+                }`}
+            />
+        </button>
+    )
 }
 
 export default function PrintSettings({
     business,
     onBusinessFieldChange,
+    onDirectUpdate,
     printMode = 'bluetooth',
-    onTogglePrintMode
+    onTogglePrintMode,
+    embedded = false,
 }: PrintSettingsProps) {
-
-    // Inicializar estado local con los valores del negocio o defaults
-    const [localSettings, setLocalSettings] = useState({
-        autoPrintOnConfirm: true,
-        groupItemsByProduct: true,
-        ...business.notificationSettings
+    const buildSettings = (ns?: Business['notificationSettings']) => ({
+        emailOrderClient: ns?.emailOrderClient ?? true,
+        emailOrderManual: ns?.emailOrderManual ?? false,
+        emailCheckoutProgress: ns?.emailCheckoutProgress ?? false,
+        telegramEnabled: ns?.telegramEnabled ?? true,
+        telegramOrderClient: ns?.telegramOrderClient ?? true,
+        telegramOrderManual: ns?.telegramOrderManual ?? false,
+        telegramDailyCheckIn: ns?.telegramDailyCheckIn ?? true,
+        autoPrintOnConfirm: ns?.autoPrintOnConfirm ?? true,
+        groupItemsByProduct: ns?.groupItemsByProduct ?? true,
+        ...ns,
     })
 
-    // Sincronizar estado local si cambian las props
-    useEffect(() => {
-        if (business.notificationSettings) {
-            setLocalSettings(prev => ({
-                ...prev,
-                ...business.notificationSettings
-            }))
-        }
-    }, [business.notificationSettings])
+    const [localSettings, setLocalSettings] = useState(() =>
+        buildSettings(business.notificationSettings)
+    )
+    const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle')
 
-    const handleToggle = (key: keyof typeof localSettings) => {
+    useEffect(() => {
+        setLocalSettings(buildSettings(business.notificationSettings))
+    }, [business.id, business.notificationSettings])
+
+    const handleToggle = async (key: 'autoPrintOnConfirm' | 'groupItemsByProduct') => {
+        const previous = localSettings
         const newSettings = {
             ...localSettings,
-            [key]: !localSettings[key]
+            [key]: !localSettings[key],
         }
 
-        // Actualización optimista inmediata
         setLocalSettings(newSettings)
+        setSaveState('saving')
 
-        // Persistir cambios
-        onBusinessFieldChange('notificationSettings', newSettings)
+        try {
+            if (onDirectUpdate) {
+                await onDirectUpdate('notificationSettings', newSettings)
+            } else {
+                await Promise.resolve(onBusinessFieldChange('notificationSettings', newSettings))
+            }
+            setSaveState('saved')
+            window.setTimeout(() => {
+                setSaveState((curr) => (curr === 'saved' ? 'idle' : curr))
+            }, 2200)
+        } catch (err) {
+            console.error('Error guardando configuración de impresión:', err)
+            setLocalSettings(previous)
+            setSaveState('error')
+        }
     }
 
+    const saveBadge = (
+        <div className="min-h-[26px] flex items-center">
+            {saveState === 'saving' && (
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#6E655D] bg-[#F2ECE0] px-3 py-1 rounded-full">
+                    <i className="bi bi-arrow-repeat animate-spin text-xs" />
+                    Guardando...
+                </span>
+            )}
+            {saveState === 'saved' && (
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#465945] bg-[#465945]/10 px-3 py-1 rounded-full">
+                    <i className="bi bi-check-circle-fill text-xs" />
+                    Guardado
+                </span>
+            )}
+            {saveState === 'error' && (
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#C11640] bg-[#C11640]/10 px-3 py-1 rounded-full">
+                    <i className="bi bi-exclamation-circle-fill text-xs" />
+                    No se pudo guardar
+                </span>
+            )}
+        </div>
+    )
+
     return (
-        <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-6 max-w-4xl mx-auto space-y-6">
-            {/* Header de la sección Configuración */}
-            <div className="flex items-center gap-3 border-b border-gray-100 pb-5">
-                <div className="w-10 h-10 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center text-xl font-bold">
-                    <i className="bi bi-printer"></i>
+        <div className={embedded ? 'space-y-5' : 'space-y-7'}>
+            {/* Encabezado de sección + indicador de guardado */}
+            {!embedded ? (
+                <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#E8E1D3]">
+                    <div>
+                        <h3 className="text-base font-extrabold text-[#1F1A17] tracking-tight">
+                            Preferencias de impresión
+                        </h3>
+                        <p className="text-xs font-medium text-[#6E655D] mt-0.5 leading-relaxed">
+                            Administra el modo de impresión, la auto-impresión de comandas y el formato de tickets.
+                        </p>
+                    </div>
+                    {saveBadge}
                 </div>
-                <div>
-                    <h3 className="text-xl font-black text-gray-900 tracking-tight">Configuración</h3>
-                    <p className="text-xs font-medium text-gray-500">
-                        Administra el formato de impresión, auto-impresión de comandas y preferencias de tickets.
+            ) : (
+                saveState !== 'idle' && (
+                    <div className="flex justify-end">
+                        {saveBadge}
+                    </div>
+                )
+            )}
+
+            {/* Modo de impresión */}
+            <div>
+                <p className="text-[11px] font-bold uppercase tracking-wider text-[#6E655D] mb-1">
+                    Dispositivo de salida
+                </p>
+                <p className="text-xs font-medium text-[#6E655D] mb-3">
+                    Selecciona cómo deseas emitir los tickets de tus pedidos en este dispositivo.
+                </p>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <button
+                        type="button"
+                        onClick={() => printMode === 'bluetooth' && onTogglePrintMode?.()}
+                        className={`flex items-center gap-3.5 p-4 rounded-2xl border text-left transition-all ${
+                            printMode === 'standard'
+                                ? 'bg-[#F9F5E9] border-[#465945] text-[#1F1A17] ring-1 ring-[#465945]/20'
+                                : 'bg-white border-[#E8E1D3] text-[#6E655D] hover:bg-[#F9F5E9]/60'
+                        }`}
+                    >
+                        <span
+                            className={`w-10 h-10 rounded-xl flex items-center justify-center text-lg shrink-0 ${
+                                printMode === 'standard'
+                                    ? 'bg-[#465945] text-white'
+                                    : 'bg-[#F2ECE0] text-[#6E655D]'
+                            }`}
+                        >
+                            <i className="bi bi-file-earmark-pdf" />
+                        </span>
+                        <div className="min-w-0">
+                            <p className="text-xs font-extrabold text-[#1F1A17]">Navegador (PDF)</p>
+                            <p className="text-[11px] font-medium text-[#6E655D] mt-0.5">
+                                Impresión estándar del sistema
+                            </p>
+                        </div>
+                    </button>
+
+                    <button
+                        type="button"
+                        onClick={() => printMode === 'standard' && onTogglePrintMode?.()}
+                        className={`flex items-center gap-3.5 p-4 rounded-2xl border text-left transition-all ${
+                            printMode === 'bluetooth'
+                                ? 'bg-[#F9F5E9] border-[#465945] text-[#1F1A17] ring-1 ring-[#465945]/20'
+                                : 'bg-white border-[#E8E1D3] text-[#6E655D] hover:bg-[#F9F5E9]/60'
+                        }`}
+                    >
+                        <span
+                            className={`w-10 h-10 rounded-xl flex items-center justify-center text-lg shrink-0 ${
+                                printMode === 'bluetooth'
+                                    ? 'bg-[#465945] text-white'
+                                    : 'bg-[#F2ECE0] text-[#6E655D]'
+                            }`}
+                        >
+                            <i className="bi bi-bluetooth" />
+                        </span>
+                        <div className="min-w-0">
+                            <p className="text-xs font-extrabold text-[#1F1A17]">Bluetooth Térmica</p>
+                            <p className="text-[11px] font-medium text-[#6E655D] mt-0.5">
+                                Impresoras MPT-II y compatibles
+                            </p>
+                        </div>
+                    </button>
+                </div>
+
+                {printMode === 'bluetooth' && (
+                    <p className="mt-3 text-xs font-medium text-[#6E655D] flex items-start gap-2 leading-relaxed">
+                        <i className="bi bi-info-circle text-[#465945] mt-0.5 shrink-0" />
+                        <span>
+                            Al confirmar un pedido, el ticket se enviará directamente a tu impresora térmica conectada.
+                        </span>
                     </p>
-                </div>
+                )}
             </div>
 
-            {/* Opciones de Impresión */}
-            <div className="space-y-6">
-                <div className="bg-gray-50/80 rounded-2xl border border-gray-100 p-5 space-y-6">
-                    
-                    {/* Auto-impresión */}
-                    <div className="flex items-center justify-between">
-                        <div>
-                            <h5 className="font-bold text-gray-900 text-sm">Auto-impresión de comandas</h5>
-                            <p className="text-xs text-gray-500 mt-0.5">
-                                Imprimir el ticket automáticamente al presionar el botón "Confirmar pedido".
+            {/* Comportamiento y formato del ticket */}
+            <div className="pt-2 border-t border-[#E8E1D3]">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-[#6E655D] mt-4 mb-1">
+                    Comandas y formato
+                </p>
+
+                <div className="divide-y divide-[#E8E1D3]/70">
+                    <div className="py-4 flex items-center justify-between gap-4">
+                        <div className="min-w-0">
+                            <h4 className="text-sm font-bold text-[#1F1A17]">
+                                Auto-impresión de comandas
+                            </h4>
+                            <p className="text-xs font-medium text-[#6E655D] mt-0.5 leading-relaxed">
+                                Imprimir el ticket automáticamente al presionar &ldquo;Confirmar pedido&rdquo;.
                             </p>
                         </div>
-                        <div
-                            className={`relative inline-block w-12 h-6 rounded-full cursor-pointer transition-colors duration-200 ${localSettings.autoPrintOnConfirm ? 'bg-rose-500' : 'bg-gray-200'}`}
-                            onClick={() => handleToggle('autoPrintOnConfirm' as any)}
-                        >
-                            <div className={`absolute top-1 left-1 w-4 h-4 bg-white rounded-full transition-transform duration-200 shadow-sm ${localSettings.autoPrintOnConfirm ? 'translate-x-6' : ''}`}></div>
-                        </div>
+                        <ToggleSwitch
+                            checked={Boolean(localSettings.autoPrintOnConfirm)}
+                            onChange={() => void handleToggle('autoPrintOnConfirm')}
+                            label="Auto-impresión de comandas"
+                        />
                     </div>
 
-                    {/* Modo de Impresión */}
-                    <div className="pt-4 border-t border-gray-200/60">
-                        <div className="mb-3">
-                            <h5 className="font-bold text-gray-900 text-sm">Modo de Impresión</h5>
-                            <p className="text-xs text-gray-500 mt-0.5">
-                                Selecciona cómo deseas emitir los tickets de tus pedidos.
-                            </p>
-                        </div>
-
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                            <button
-                                onClick={() => printMode === 'bluetooth' && onTogglePrintMode?.()}
-                                className={`flex flex-col items-center gap-2 p-4 rounded-xl border-2 transition-all ${printMode === 'standard' ? 'bg-rose-50/80 border-rose-500 text-rose-700 shadow-sm' : 'bg-white border-gray-200 text-gray-500 hover:border-gray-300'}`}
-                            >
-                                <i className="bi bi-file-earmark-pdf text-2xl"></i>
-                                <span className="text-xs font-bold uppercase tracking-wider">Navegador (PDF estándar)</span>
-                            </button>
-                            <button
-                                onClick={() => printMode === 'standard' && onTogglePrintMode?.()}
-                                className={`flex flex-col items-center gap-2 p-4 rounded-xl border-2 transition-all ${printMode === 'bluetooth' ? 'bg-blue-50/80 border-blue-500 text-blue-700 shadow-sm' : 'bg-white border-gray-200 text-gray-500 hover:border-gray-300'}`}
-                            >
-                                <i className="bi bi-bluetooth text-2xl"></i>
-                                <span className="text-xs font-bold uppercase tracking-wider">Bluetooth (Impresora Térmica)</span>
-                            </button>
-                        </div>
-
-                        {printMode === 'bluetooth' && (
-                            <div className="mt-4 p-3 bg-blue-50 rounded-xl border border-blue-100 text-xs text-blue-800 flex items-start gap-2">
-                                <i className="bi bi-info-circle-fill text-blue-600 mt-0.5"></i>
-                                <span>Optimizado para impresoras térmicas MPT-II y similares. Al confirmar un pedido se enviará directo a la impresora activa.</span>
-                            </div>
-                        )}
-                    </div>
-
-                    {/* Agrupar productos */}
-                    <div className="pt-4 border-t border-gray-200/60 flex items-center justify-between">
-                        <div>
-                            <h5 className="font-bold text-gray-900 text-sm">Agrupar productos en ticket</h5>
-                            <p className="text-xs text-gray-500 mt-0.5">
+                    <div className="py-4 flex items-center justify-between gap-4">
+                        <div className="min-w-0">
+                            <h4 className="text-sm font-bold text-[#1F1A17]">
+                                Agrupar productos en ticket
+                            </h4>
+                            <p className="text-xs font-medium text-[#6E655D] mt-0.5 leading-relaxed">
                                 Agrupar variantes e ítems idénticos bajo el mismo encabezado de producto.
                             </p>
                         </div>
-                        <div
-                            className={`relative inline-block w-12 h-6 rounded-full cursor-pointer transition-colors duration-200 ${localSettings.groupItemsByProduct ? 'bg-rose-500' : 'bg-gray-200'}`}
-                            onClick={() => handleToggle('groupItemsByProduct' as any)}
-                        >
-                            <div className={`absolute top-1 left-1 w-4 h-4 bg-white rounded-full transition-transform duration-200 shadow-sm ${localSettings.groupItemsByProduct ? 'translate-x-6' : ''}`}></div>
-                        </div>
+                        <ToggleSwitch
+                            checked={Boolean(localSettings.groupItemsByProduct)}
+                            onChange={() => void handleToggle('groupItemsByProduct')}
+                            label="Agrupar productos en ticket"
+                        />
                     </div>
                 </div>
-            </div>
-
-            <div className="text-xs text-gray-400 text-center font-medium pt-2">
-                <p>Nota: Todos los cambios guardados se aplican de forma inmediata.</p>
             </div>
         </div>
     )

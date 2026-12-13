@@ -1,267 +1,391 @@
+'use client'
+
 import React, { useState, useEffect } from 'react'
 import { Business } from '@/types'
+import TelegramIntegrationView from './TelegramIntegrationView'
+import PrintSettings from './PrintSettings'
 
 interface NotificationSettingsProps {
     business: Business
     onBusinessFieldChange: (field: keyof Business, value: any) => void
+    onDirectUpdate?: (field: keyof Business, value: any) => Promise<void>
     printMode?: 'standard' | 'bluetooth'
     onTogglePrintMode?: () => void
+    onNavigateToTelegram?: () => void
+    initialOpenSection?: 'email' | 'telegram' | 'print' | null
+}
+
+function ToggleSwitch({
+    checked,
+    onChange,
+    label,
+}: {
+    checked: boolean
+    onChange: () => void
+    label: string
+}) {
+    return (
+        <button
+            type="button"
+            role="switch"
+            aria-checked={checked}
+            aria-label={label}
+            onClick={onChange}
+            className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-[#C11640]/30 ${
+                checked ? 'bg-[#465945]' : 'bg-[#E8E1D3]'
+            }`}
+        >
+            <span
+                className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform duration-200 ${
+                    checked ? 'translate-x-6' : 'translate-x-1'
+                }`}
+            />
+        </button>
+    )
 }
 
 export default function NotificationSettings({
     business,
     onBusinessFieldChange,
+    onDirectUpdate,
     printMode = 'bluetooth',
-    onTogglePrintMode
+    onTogglePrintMode,
+    initialOpenSection = null,
 }: NotificationSettingsProps) {
-
-    // Inicializar estado local con los valores del negocio o defaults
-    const [localSettings, setLocalSettings] = useState({
-        emailOrderClient: true,
-        emailOrderManual: false,
-        emailCheckoutProgress: false,
-        telegramOrderManual: false,
-        autoPrintOnConfirm: true,
-        groupItemsByProduct: true,
-        ...business.notificationSettings
+    const buildSettings = (ns?: Business['notificationSettings']) => ({
+        emailOrderClient: ns?.emailOrderClient ?? true,
+        emailOrderManual: ns?.emailOrderManual ?? false,
+        emailCheckoutProgress: ns?.emailCheckoutProgress ?? false,
+        telegramEnabled: ns?.telegramEnabled ?? true,
+        telegramOrderClient: ns?.telegramOrderClient ?? true,
+        telegramOrderManual: ns?.telegramOrderManual ?? false,
+        telegramDailyCheckIn: ns?.telegramDailyCheckIn ?? true,
+        autoPrintOnConfirm: ns?.autoPrintOnConfirm ?? true,
+        groupItemsByProduct: ns?.groupItemsByProduct ?? true,
+        ...ns,
     })
 
-    const [telegramChatIds, setTelegramChatIds] = useState<string[]>(business.telegramChatIds || [])
-    const [linkCopied, setLinkCopied] = useState(false)
+    const [localSettings, setLocalSettings] = useState(() =>
+        buildSettings(business.notificationSettings)
+    )
+    const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle')
+    const [openSection, setOpenSection] = useState<'email' | 'telegram' | 'print' | null>(initialOpenSection)
 
-    // Sincronizar estado local si cambian las props
     useEffect(() => {
-        if (business.notificationSettings) {
-            setLocalSettings(prev => ({
-                ...prev,
-                ...business.notificationSettings
-            }))
-        }
+        setLocalSettings(buildSettings(business.notificationSettings))
+    }, [business.id, business.notificationSettings])
 
-        // Unificar IDs nuevos y antiguos para la visualización
-        let ids = business.telegramChatIds || []
-        if (business.telegramChatId && !ids.includes(business.telegramChatId)) {
-            ids = [...ids, business.telegramChatId]
+    const handleDirectUpdate = async (field: keyof Business, value: any) => {
+        if (onDirectUpdate) {
+            await onDirectUpdate(field, value)
+        } else {
+            await Promise.resolve(onBusinessFieldChange(field, value))
         }
-        setTelegramChatIds(ids)
-    }, [business.notificationSettings, business.telegramChatIds, business.telegramChatId])
+    }
 
-    const handleToggle = (key: keyof typeof localSettings) => {
+    const handleToggle = async (
+        key: 'emailOrderClient' | 'emailOrderManual' | 'emailCheckoutProgress'
+    ) => {
+        const previous = localSettings
         const newSettings = {
             ...localSettings,
-            [key]: !localSettings[key]
+            [key]: !localSettings[key],
         }
 
         // Actualización optimista inmediata
         setLocalSettings(newSettings)
+        setSaveState('saving')
 
-        // Persistir cambios
-        onBusinessFieldChange('notificationSettings', newSettings)
-    }
-
-    const handleUnlinkTelegram = () => {
-        if (confirm('¿Estás seguro de que quieres desvincular TODAS las cuentas de Telegram de esta tienda?')) {
-            setTelegramChatIds([])
-            // Limpiamos ambos campos para resetear completamente
-            onBusinessFieldChange('telegramChatIds', [])
-            onBusinessFieldChange('telegramChatId', '')
-        }
-    }
-
-    const handleCopyLink = async () => {
-        const link = `https://t.me/${TELEGRAM_BOT_USERNAME}?start=${business.id}`
         try {
-            await navigator.clipboard.writeText(link)
-            setLinkCopied(true)
-            setTimeout(() => setLinkCopied(false), 2000)
+            await handleDirectUpdate('notificationSettings', newSettings)
+            setSaveState('saved')
+            window.setTimeout(() => {
+                setSaveState((curr) => (curr === 'saved' ? 'idle' : curr))
+            }, 2200)
         } catch (err) {
-            console.error('Error copiando link:', err)
+            console.error('Error guardando configuración de notificaciones:', err)
+            setLocalSettings(previous)
+            setSaveState('error')
         }
     }
 
-    const TELEGRAM_BOT_USERNAME = 'pedidosfuddibot'
+    const toggleSection = (section: 'email' | 'telegram' | 'print') => {
+        setOpenSection((prev) => (prev === section ? null : section))
+    }
+
+    // Resumen de Correo
+    const activeEmailAlerts = [
+        localSettings.emailOrderClient,
+        localSettings.emailOrderManual,
+        localSettings.emailCheckoutProgress,
+    ].filter(Boolean).length
+
+    // Resumen de Telegram
+    const telegramChatCount = (() => {
+        const ids = new Set<string>()
+        if (Array.isArray(business.telegramChatIds)) {
+            business.telegramChatIds.forEach((id) => id && ids.add(String(id)))
+        }
+        if (business.telegramChatId) {
+            ids.add(String(business.telegramChatId))
+        }
+        return ids.size
+    })()
+
+    const isTelegramPaused = business.notificationSettings?.telegramEnabled === false
+    const isEmailOpen = openSection === 'email'
+    const isTelegramOpen = openSection === 'telegram'
+    const isPrintOpen = openSection === 'print'
 
     return (
-        <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6">
-            <div className="max-w-2xl mx-auto">
-                <div className="mb-6">
-                    <h3 className="text-lg font-semibold text-gray-900">Configuración de Notificaciones</h3>
-                    <p className="text-sm text-gray-500">Controla cómo recibes las notificaciones de tu tienda.</p>
-                </div>
+        <div className="space-y-3 sm:space-y-4">
+            {/* Encabezado limpio */}
+            <div className="pb-3.5 sm:pb-4 border-b border-[#E8E1D3]">
+                <h3 className="text-base font-extrabold text-[#1F1A17] tracking-tight">
+                    Preferencias de la tienda
+                </h3>
+                <p className="text-xs font-medium text-[#6E655D] mt-0.5 leading-relaxed">
+                    Selecciona una opción para configurar tus alertas y preferencias. Los cambios se guardan al instante.
+                </p>
+            </div>
 
-                {/* Sección de Telegram */}
-                <div className="mb-8">
-                    <h4 className="text-md font-semibold text-gray-900 mb-4 flex items-center gap-2">
-                        <i className="bi bi-telegram text-blue-500 text-xl"></i>
-                        Notificaciones por Telegram
-                    </h4>
-
-                    {telegramChatIds.length > 0 ? (
-                        // Telegram vinculado
-                        <div className="p-4 bg-green-50 rounded-lg border border-green-200">
-                            <div className="flex items-start justify-between">
-                                <div className="flex items-start gap-3">
-                                    <div className="w-10 h-10 bg-green-100 rounded-full flex items-center justify-center flex-shrink-0">
-                                        <i className="bi bi-check-circle-fill text-green-600 text-xl"></i>
-                                    </div>
-                                    <div>
-                                        <h5 className="font-medium text-green-900">Telegram Vinculado</h5>
-                                        <p className="text-sm text-green-700 mt-1">
-                                            {telegramChatIds.length} {telegramChatIds.length === 1 ? 'cuenta recibe' : 'cuentas reciben'} notificaciones de nuevos pedidos.
-                                        </p>
-                                        <div className="mt-3 flex flex-wrap gap-2">
-                                            <a
-                                                href={`https://t.me/${TELEGRAM_BOT_USERNAME}?start=${business.id}`}
-                                                target="_blank"
-                                                rel="noopener noreferrer"
-                                                className="px-3 py-1 text-xs font-medium bg-white text-blue-600 border border-blue-200 rounded-full hover:bg-blue-50 transition-colors flex items-center gap-1"
-                                            >
-                                                <i className="bi bi-plus-lg"></i>
-                                                Vincular otra
-                                            </a>
-                                            <button
-                                                onClick={handleCopyLink}
-                                                className="px-3 py-1 text-xs font-medium bg-white text-gray-600 border border-gray-200 rounded-full hover:bg-gray-50 transition-colors flex items-center gap-1"
-                                            >
-                                                <i className={`bi ${linkCopied ? 'bi-check' : 'bi-clipboard'}`}></i>
-                                                {linkCopied ? 'Copiado' : 'Copiar link'}
-                                            </button>
-                                        </div>
-                                    </div>
+            <div className="divide-y divide-[#E8E1D3]">
+                {/* Fila desplegable: Correo */}
+                <div className="py-1">
+                    <button
+                        type="button"
+                        onClick={() => toggleSection('email')}
+                        aria-expanded={isEmailOpen}
+                        className="w-full py-3.5 px-2 -mx-2 rounded-xl flex items-center justify-between gap-3 text-left group hover:bg-[#F9F5E9]/70 transition-colors cursor-pointer"
+                    >
+                        <div className="flex items-center gap-3 min-w-0 flex-1">
+                            <span className="w-10 h-10 rounded-xl bg-[#C11640]/10 text-[#C11640] inline-flex items-center justify-center text-base shrink-0">
+                                <i className="bi bi-envelope-fill" />
+                            </span>
+                            <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+                                    <h4 className="text-sm font-bold text-[#1F1A17]">Correo</h4>
+                                    {activeEmailAlerts > 0 ? (
+                                        <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#465945]/10 text-[#465945]">
+                                            {activeEmailAlerts} {activeEmailAlerts === 1 ? 'alerta activa' : 'alertas activas'}
+                                        </span>
+                                    ) : (
+                                        <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#F2ECE0] text-[#6E655D]">
+                                            Sin alertas activas
+                                        </span>
+                                    )}
                                 </div>
-                                <button
-                                    onClick={handleUnlinkTelegram}
-                                    className="px-3 py-1.5 text-sm font-medium text-red-600 hover:text-red-700 hover:bg-red-50 rounded-lg transition-colors"
-                                >
-                                    Limpiar todos
-                                </button>
+                                <p className="text-xs font-medium text-[#6E655D] mt-0.5 leading-relaxed">
+                                    Elige qué eventos envían un correo electrónico a tu tienda.
+                                </p>
                             </div>
                         </div>
-                    ) : (
-                        // Telegram no vinculado
-                        <div className="p-4 bg-blue-50 rounded-lg border border-blue-200">
-                            <div className="flex items-start gap-3 mb-4">
-                                <div className="w-10 h-10 bg-blue-100 rounded-full flex items-center justify-center flex-shrink-0">
-                                    <i className="bi bi-telegram text-blue-600 text-xl"></i>
+
+                        <span className="w-8 h-8 rounded-full bg-[#F9F5E9] group-hover:bg-[#F2ECE0] text-[#6E655D] inline-flex items-center justify-center shrink-0 transition-colors">
+                            <i
+                                className={`bi bi-chevron-down text-xs transition-transform duration-200 ${
+                                    isEmailOpen ? 'rotate-180 text-[#1F1A17]' : ''
+                                }`}
+                            />
+                        </span>
+                    </button>
+
+                    {isEmailOpen && (
+                        <div className="pt-3 pb-5 border-t border-[#E8E1D3]/60 space-y-5">
+                            {saveState !== 'idle' && (
+                                <div className="flex justify-end">
+                                    {saveState === 'saving' && (
+                                        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#6E655D] bg-[#F2ECE0] px-3 py-1 rounded-full">
+                                            <i className="bi bi-arrow-repeat animate-spin text-xs" />
+                                            Guardando...
+                                        </span>
+                                    )}
+                                    {saveState === 'saved' && (
+                                        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#465945] bg-[#465945]/10 px-3 py-1 rounded-full">
+                                            <i className="bi bi-check-circle-fill text-xs" />
+                                            Guardado
+                                        </span>
+                                    )}
+                                    {saveState === 'error' && (
+                                        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#C11640] bg-[#C11640]/10 px-3 py-1 rounded-full">
+                                            <i className="bi bi-exclamation-circle-fill text-xs" />
+                                            No se pudo guardar
+                                        </span>
+                                    )}
                                 </div>
-                                <div className="flex-1">
-                                    <h5 className="font-medium text-blue-900">Vincular con Telegram</h5>
-                                    <p className="text-sm text-blue-700 mt-1">
-                                        Recibe notificaciones instantáneas de nuevos pedidos en tu Telegram.
-                                    </p>
+                            )}
+
+                            {/* Grupo 1: Pedidos */}
+                            <div>
+                                <p className="text-[11px] font-bold uppercase tracking-wider text-[#6E655D] mb-1">
+                                    Pedidos
+                                </p>
+                                <div className="divide-y divide-[#E8E1D3]/70">
+                                    <div className="py-3.5 flex items-center justify-between gap-4">
+                                        <div className="min-w-0">
+                                            <h4 className="text-sm font-bold text-[#1F1A17]">
+                                                Pedidos de clientes
+                                            </h4>
+                                            <p className="text-xs font-medium text-[#6E655D] mt-0.5 leading-relaxed">
+                                                Recibe un correo cuando un cliente realiza un pedido desde la tienda web.
+                                            </p>
+                                        </div>
+                                        <ToggleSwitch
+                                            checked={Boolean(localSettings.emailOrderClient)}
+                                            onChange={() => void handleToggle('emailOrderClient')}
+                                            label="Notificaciones por correo de pedidos de clientes"
+                                        />
+                                    </div>
+
+                                    <div className="py-3.5 flex items-center justify-between gap-4">
+                                        <div className="min-w-0">
+                                            <h4 className="text-sm font-bold text-[#1F1A17]">
+                                                Pedidos manuales
+                                            </h4>
+                                            <p className="text-xs font-medium text-[#6E655D] mt-0.5 leading-relaxed">
+                                                Recibe un correo cuando la tienda registra un pedido manualmente desde el panel.
+                                            </p>
+                                        </div>
+                                        <ToggleSwitch
+                                            checked={Boolean(localSettings.emailOrderManual)}
+                                            onChange={() => void handleToggle('emailOrderManual')}
+                                            label="Notificaciones por correo de pedidos manuales"
+                                        />
+                                    </div>
                                 </div>
                             </div>
 
-                            <div className="grid grid-cols-2 gap-3">
-                                <a
-                                    href={`https://t.me/${TELEGRAM_BOT_USERNAME}?start=${business.id}`}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-medium rounded-lg transition-colors flex items-center justify-center gap-2"
-                                >
-                                    <i className="bi bi-telegram text-xl"></i>
-                                    Vincular
-                                </a>
-
-                                <button
-                                    onClick={handleCopyLink}
-                                    className="px-4 py-2.5 bg-white hover:bg-gray-50 text-blue-600 font-medium rounded-lg transition-colors flex items-center justify-center gap-2 border-2 border-blue-600"
-                                >
-                                    <i className={`bi ${linkCopied ? 'bi-check-lg' : 'bi-clipboard'} text-lg`}></i>
-                                    {linkCopied ? 'Copiado' : 'Copiar Link'}
-                                </button>
+                            {/* Grupo 2: Actividad de compra */}
+                            <div>
+                                <p className="text-[11px] font-bold uppercase tracking-wider text-[#6E655D] mb-1">
+                                    Actividad de compra
+                                </p>
+                                <div className="divide-y divide-[#E8E1D3]/70">
+                                    <div className="py-3.5 flex items-center justify-between gap-4">
+                                        <div className="min-w-0">
+                                            <h4 className="text-sm font-bold text-[#1F1A17]">
+                                                Checkout en progreso
+                                            </h4>
+                                            <p className="text-xs font-medium text-[#6E655D] mt-0.5 leading-relaxed">
+                                                Recibe un correo cuando un cliente inicia el proceso de pago en tu tienda.
+                                            </p>
+                                        </div>
+                                        <ToggleSwitch
+                                            checked={Boolean(localSettings.emailCheckoutProgress)}
+                                            onChange={() => void handleToggle('emailCheckoutProgress')}
+                                            label="Notificaciones por correo de checkout en progreso"
+                                        />
+                                    </div>
+                                </div>
                             </div>
-
-                            <p className="text-xs text-blue-700 mt-3 flex items-start gap-2">
-                                <i className="bi bi-info-circle flex-shrink-0 mt-0.5"></i>
-                                <span>Después de hacer clic en "Vincular", presiona el botón <strong>"Start"</strong> o <strong>"Iniciar"</strong> en Telegram para completar la vinculación.</span>
-                            </p>
                         </div>
                     )}
                 </div>
 
-                {/* Preferencias de Notificación */}
-                <div>
-                    <h4 className="text-md font-semibold text-gray-900 mb-4 flex items-center gap-2">
-                        <i className="bi bi-bell text-gray-600 text-xl"></i>
-                        Preferencias de Notificación
-                    </h4>
-
-                    <div className="space-y-4">
-
-                        {/* Notificaciones de Pedidos de Clientes */}
-                        <div className="flex items-center justify-between p-4 bg-gray-50 rounded-lg border border-gray-100">
-                            <div>
-                                <h4 className="font-medium text-gray-900">Pedidos de Clientes</h4>
-                                <p className="text-sm text-gray-500">
-                                    Recibir correo cuando un cliente realiza un pedido desde la web.
+                {/* Fila desplegable: Telegram */}
+                <div className="py-1">
+                    <button
+                        type="button"
+                        onClick={() => toggleSection('telegram')}
+                        aria-expanded={isTelegramOpen}
+                        className="w-full py-3.5 px-2 -mx-2 rounded-xl flex items-center justify-between gap-3 text-left group hover:bg-[#F9F5E9]/70 transition-colors cursor-pointer"
+                    >
+                        <div className="flex items-center gap-3 min-w-0 flex-1">
+                            <span className="w-10 h-10 rounded-xl bg-[#229ED9]/12 text-[#229ED9] inline-flex items-center justify-center text-base shrink-0">
+                                <i className="bi bi-telegram" />
+                            </span>
+                            <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+                                    <h4 className="text-sm font-bold text-[#1F1A17]">Telegram</h4>
+                                    {telegramChatCount > 0 ? (
+                                        isTelegramPaused ? (
+                                            <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#D57713]/12 text-[#A85D0E]">
+                                                Pausado
+                                            </span>
+                                        ) : (
+                                            <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#465945]/10 text-[#465945]">
+                                                {telegramChatCount} {telegramChatCount === 1 ? 'cuenta conectada' : 'cuentas conectadas'}
+                                            </span>
+                                        )
+                                    ) : (
+                                        <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#F2ECE0] text-[#6E655D]">
+                                            Sin vincular
+                                        </span>
+                                    )}
+                                </div>
+                                <p className="text-xs font-medium text-[#6E655D] mt-0.5 leading-relaxed">
+                                    Administra las cuentas vinculadas y decide qué notificaciones llegan a tu Telegram.
                                 </p>
-                            </div>
-                            <div
-                                className={`relative inline-block w-12 h-6 rounded-full cursor-pointer transition-colors duration-200 ${localSettings.emailOrderClient ? 'bg-red-500' : 'bg-gray-200'}`}
-                                onClick={() => handleToggle('emailOrderClient')}
-                            >
-                                <div className={`absolute top-1 left-1 w-4 h-4 bg-white rounded-full transition-transform duration-200 shadow-sm ${localSettings.emailOrderClient ? 'translate-x-6' : ''}`}></div>
                             </div>
                         </div>
 
-                        {/* Notificaciones de Pedidos Manuales */}
-                        <div className="flex items-center justify-between p-4 bg-gray-50 rounded-lg border border-gray-100">
-                            <div>
-                                <h4 className="font-medium text-gray-900">Pedidos Manuales</h4>
-                                <p className="text-sm text-gray-500">
-                                    Recibir correo cuando la tienda registra un pedido manualmente.
-                                </p>
-                            </div>
-                            <div
-                                className={`relative inline-block w-12 h-6 rounded-full cursor-pointer transition-colors duration-200 ${localSettings.emailOrderManual ? 'bg-red-500' : 'bg-gray-200'}`}
-                                onClick={() => handleToggle('emailOrderManual')}
-                            >
-                                <div className={`absolute top-1 left-1 w-4 h-4 bg-white rounded-full transition-transform duration-200 shadow-sm ${localSettings.emailOrderManual ? 'translate-x-6' : ''}`}></div>
-                            </div>
-                        </div>
+                        <span className="w-8 h-8 rounded-full bg-[#F9F5E9] group-hover:bg-[#F2ECE0] text-[#6E655D] inline-flex items-center justify-center shrink-0 transition-colors">
+                            <i
+                                className={`bi bi-chevron-down text-xs transition-transform duration-200 ${
+                                    isTelegramOpen ? 'rotate-180 text-[#1F1A17]' : ''
+                                }`}
+                            />
+                        </span>
+                    </button>
 
-                        {/* Telegram Pedidos Manuales */}
-                        <div className="flex items-center justify-between p-4 bg-blue-50/50 rounded-lg border border-blue-100">
-                            <div>
-                                <h4 className="font-medium text-blue-900 flex items-center gap-2">
-                                    <i className="bi bi-telegram"></i>
-                                    Pedidos Manuales (Telegram)
-                                </h4>
-                                <p className="text-sm text-blue-700">
-                                    Recibir notificación por Telegram cuando la tienda registra un pedido manualmente.
-                                </p>
-                            </div>
-                            <div
-                                className={`relative inline-block w-12 h-6 rounded-full cursor-pointer transition-colors duration-200 ${localSettings.telegramOrderManual ? 'bg-blue-500' : 'bg-gray-200'}`}
-                                onClick={() => handleToggle('telegramOrderManual' as any)}
-                            >
-                                <div className={`absolute top-1 left-1 w-4 h-4 bg-white rounded-full transition-transform duration-200 shadow-sm ${localSettings.telegramOrderManual ? 'translate-x-6' : ''}`}></div>
-                            </div>
+                    {isTelegramOpen && (
+                        <div className="pt-2 pb-4 border-t border-[#E8E1D3]/60">
+                            <TelegramIntegrationView
+                                business={business}
+                                onDirectUpdate={handleDirectUpdate}
+                                embedded
+                            />
                         </div>
-
-                        {/* Notificaciones de Checkout en Progreso */}
-                        <div className="flex items-center justify-between p-4 bg-gray-50 rounded-lg border border-gray-100">
-                            <div>
-                                <h4 className="font-medium text-gray-900">Checkout en Progreso</h4>
-                                <p className="text-sm text-gray-500">
-                                    Recibir correo cuando un cliente inicia el proceso de checkout.
-                                </p>
-                            </div>
-                            <div
-                                className={`relative inline-block w-12 h-6 rounded-full cursor-pointer transition-colors duration-200 ${localSettings.emailCheckoutProgress ? 'bg-red-500' : 'bg-gray-200'}`}
-                                onClick={() => handleToggle('emailCheckoutProgress')}
-                            >
-                                <div className={`absolute top-1 left-1 w-4 h-4 bg-white rounded-full transition-transform duration-200 shadow-sm ${localSettings.emailCheckoutProgress ? 'translate-x-6' : ''}`}></div>
-                            </div>
-                        </div>
-                    </div>
+                    )}
                 </div>
 
-                <div className="mt-6 text-xs text-gray-400 text-center">
-                    <p>Nota: Los cambios en las notificaciones se guardan automáticamente.</p>
-                </div>
+                {/* Fila desplegable: Impresión */}
+                <div className="py-1">
+                    <button
+                        type="button"
+                        onClick={() => toggleSection('print')}
+                        aria-expanded={isPrintOpen}
+                        className="w-full py-3.5 px-2 -mx-2 rounded-xl flex items-center justify-between gap-3 text-left group hover:bg-[#F9F5E9]/70 transition-colors cursor-pointer"
+                    >
+                        <div className="flex items-center gap-3 min-w-0 flex-1">
+                            <span className="w-10 h-10 rounded-xl bg-[#465945]/12 text-[#465945] inline-flex items-center justify-center text-base shrink-0">
+                                <i className="bi bi-printer-fill" />
+                            </span>
+                            <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+                                    <h4 className="text-sm font-bold text-[#1F1A17]">Impresión</h4>
+                                    <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#465945]/10 text-[#465945]">
+                                        {printMode === 'bluetooth' ? 'Bluetooth Térmica' : 'Navegador (PDF)'}
+                                    </span>
+                                </div>
+                                <p className="text-xs font-medium text-[#6E655D] mt-0.5 leading-relaxed">
+                                    Administra el modo de impresión, la auto-impresión de comandas y el formato de tickets.
+                                </p>
+                            </div>
+                        </div>
 
+                        <span className="w-8 h-8 rounded-full bg-[#F9F5E9] group-hover:bg-[#F2ECE0] text-[#6E655D] inline-flex items-center justify-center shrink-0 transition-colors">
+                            <i
+                                className={`bi bi-chevron-down text-xs transition-transform duration-200 ${
+                                    isPrintOpen ? 'rotate-180 text-[#1F1A17]' : ''
+                                }`}
+                            />
+                        </span>
+                    </button>
+
+                    {isPrintOpen && (
+                        <div className="pt-4 pb-4 border-t border-[#E8E1D3]/60">
+                            <PrintSettings
+                                business={business}
+                                onBusinessFieldChange={onBusinessFieldChange}
+                                onDirectUpdate={onDirectUpdate}
+                                printMode={printMode}
+                                onTogglePrintMode={onTogglePrintMode}
+                                embedded
+                            />
+                        </div>
+                    )}
+                </div>
             </div>
         </div>
     )
