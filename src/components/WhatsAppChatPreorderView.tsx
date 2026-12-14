@@ -6600,6 +6600,7 @@ export function WhatsAppChatPreorderView({
 
         <div className="max-w-3xl mx-auto px-3 sm:px-6 py-2.5 space-y-2.5">
           {/* Barra compacta de pasos de preorden (arriba de la barra de mensajes) */}
+          {businessId !== 'fuddi_admin' && (
           <div className="flex items-center justify-end gap-1.5">
             {showPreorderIndicators && (
               <>
@@ -6673,6 +6674,7 @@ export function WhatsAppChatPreorderView({
               )
             })()}
           </div>
+          )}
 
           {/* Vista previa de enlace en vivo al escribir una URL (igual que WhatsApp) */}
           {draftMediaAttachment && (

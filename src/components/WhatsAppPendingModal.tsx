@@ -927,43 +927,6 @@ export default function WhatsAppPendingModal({
                           ))}
                         </div>
                         <div className="shrink-0 flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                          {aiChannelActive && (
-                            <button
-                              type="button"
-                              style={{ minHeight: 0, minWidth: 0 }}
-                              disabled={togglingAiDocId === docKey || aiPauseState.pausedByLabel}
-                              onClick={(e) =>
-                                void handleToggleConversationAiPause(
-                                  e,
-                                  conv,
-                                  aiPauseState.isPaused,
-                                  aiPauseState.pausedByLabel
-                                )
-                              }
-                              title={
-                                aiPauseState.pausedByLabel
-                                  ? `Iris pausada porque este chat está etiquetado como "${aiPauseState.matchedPauseLabel}"`
-                                  : !aiPauseState.isPaused
-                                    ? 'Iris activa en este chat · Clic para pausar'
-                                    : 'Iris pausada en este chat · Clic para reactivar'
-                              }
-                              aria-label={!aiPauseState.isPaused ? 'Iris activa' : 'Iris pausada'}
-                              className={`relative w-6 h-6 min-h-0 min-w-0 p-0 shrink-0 rounded-full border inline-flex items-center justify-center transition-colors cursor-pointer disabled:opacity-50 ${
-                                !aiPauseState.isPaused
-                                  ? 'bg-violet-50 hover:bg-violet-100 text-violet-700 border-violet-300'
-                                  : 'bg-slate-100 hover:bg-slate-200 text-slate-400 border-slate-200'
-                              }`}
-                            >
-                              <i className="bi bi-robot text-[11px]"></i>
-                              {!aiPauseState.isPaused ? (
-                                <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-emerald-500 ring-1 ring-white animate-pulse" />
-                              ) : (
-                                <span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-amber-400 text-white ring-1 ring-white inline-flex items-center justify-center">
-                                  <i className="bi bi-pause-fill text-[7px] leading-none"></i>
-                                </span>
-                              )}
-                            </button>
-                          )}
                           {timeLabel && (
                             <span className="text-[11px] font-medium text-gray-400 shrink-0">
                               {timeLabel}
@@ -1120,19 +1083,41 @@ export default function WhatsAppPendingModal({
 
                         <div className="shrink-0 flex items-center gap-1.5">
                           {activeSection === 'active' ? (
-                            onCloseConversation && (
+                            aiChannelActive && (
                               <button
                                 type="button"
                                 style={{ minHeight: 0, minWidth: 0 }}
-                                onClick={(e) => {
-                                  e.stopPropagation()
-                                  onCloseConversation(conv.docId)
-                                }}
-                                className="w-8 h-8 min-h-0 min-w-0 p-0 inline-flex items-center justify-center bg-gray-50 hover:bg-slate-200 text-gray-500 hover:text-slate-800 border border-gray-200/90 rounded-full transition-all shrink-0 cursor-pointer"
-                                title="Archivar conversación"
-                                aria-label="Archivar conversación"
+                                disabled={togglingAiDocId === docKey || aiPauseState.pausedByLabel}
+                                onClick={(e) =>
+                                  void handleToggleConversationAiPause(
+                                    e,
+                                    conv,
+                                    aiPauseState.isPaused,
+                                    aiPauseState.pausedByLabel
+                                  )
+                                }
+                                title={
+                                  aiPauseState.pausedByLabel
+                                    ? `Iris pausada porque este chat está etiquetado como "${aiPauseState.matchedPauseLabel}"`
+                                    : !aiPauseState.isPaused
+                                      ? 'Iris activa en este chat · Clic para pausar'
+                                      : 'Iris pausada en este chat · Clic para reactivar'
+                                }
+                                aria-label={!aiPauseState.isPaused ? 'Iris activa' : 'Iris pausada'}
+                                className={`relative w-8 h-8 min-h-0 min-w-0 p-0 shrink-0 rounded-full border inline-flex items-center justify-center transition-colors cursor-pointer disabled:opacity-50 ${
+                                  !aiPauseState.isPaused
+                                    ? 'bg-violet-50 hover:bg-violet-100 text-violet-700 border-violet-300'
+                                    : 'bg-slate-100 hover:bg-slate-200 text-slate-400 border-slate-200'
+                                }`}
                               >
-                                <i className="bi bi-archive text-xs"></i>
+                                <i className="bi bi-robot text-xs"></i>
+                                {!aiPauseState.isPaused ? (
+                                  <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-500 ring-2 ring-white animate-pulse" />
+                                ) : (
+                                  <span className="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full bg-amber-400 text-white ring-1 ring-white inline-flex items-center justify-center">
+                                    <i className="bi bi-pause-fill text-[8px] leading-none"></i>
+                                  </span>
+                                )}
                               </button>
                             )
                           ) : (
