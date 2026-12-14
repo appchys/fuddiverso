@@ -16,6 +16,7 @@ import {
 import { getEcuadorDate, isStoreOpen } from '@/lib/store-utils'
 import { createOrderFromAiPreorder, evaluateAndGenerateAutoAiReply, getAiAgentConfig } from '@/lib/ai-chat-agent'
 import { updateAiAgentLogOutcome } from '@/lib/ai-agent-logs'
+import { evaluateChatAiPause } from '@/lib/ai-pause-utils'
 import {
   looksLikeTrainingCommand,
   trainerPhoneMatchKey,
@@ -5530,7 +5531,21 @@ class WhatsAppBaileysManager {
           colRef.doc(`phone:${pausedKey}`).get(),
           colRef.doc(`phone_${pausedKey}`).get(),
         ])
-        if (colonSnap.data()?.aiPaused === true || underscoreSnap.data()?.aiPaused === true) {
+        const colonData = colonSnap.data()
+        const underscoreData = underscoreSnap.data()
+        const colonPaused = evaluateChatAiPause({
+          labels: colonData?.labels,
+          aiPaused: colonData?.aiPaused === true,
+          aiPausedUntilMillis:
+            typeof colonData?.aiPausedUntilMillis === 'number' ? colonData.aiPausedUntilMillis : null,
+        })
+        const underscorePaused = evaluateChatAiPause({
+          labels: underscoreData?.labels,
+          aiPaused: underscoreData?.aiPaused === true,
+          aiPausedUntilMillis:
+            typeof underscoreData?.aiPausedUntilMillis === 'number' ? underscoreData.aiPausedUntilMillis : null,
+        })
+        if (colonPaused.isPaused || underscorePaused.isPaused) {
           console.log(`[Baileys Admin Assistant] Agente pausado para ${pausedKey}, no se responde`)
           return
         }

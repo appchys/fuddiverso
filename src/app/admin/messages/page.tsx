@@ -117,6 +117,7 @@ function mapConversation(id: string, data: Record<string, any>): PendingWhatsApp
       ? data.labels.filter((l: any) => typeof l === 'string' && l.trim()).map((l: string) => l.trim())
       : [],
     aiPaused: Boolean(data.aiPaused),
+    aiPausedUntilMillis: typeof data.aiPausedUntilMillis === 'number' ? data.aiPausedUntilMillis : null,
   } as PendingWhatsAppConversation
 }
 

@@ -6,6 +6,7 @@ import { db } from '@/lib/firebase'
 import { formatWhatsAppMessageText } from '@/lib/whatsapp-format'
 import { ChatAvatar } from '@/components/ChatAvatar'
 import type { CheckoutSession } from '@/components/LiveCheckoutsPanel'
+import { evaluateChatAiPause } from '@/lib/ai-pause-utils'
 
 export type WhatsAppConversationStatus = 'pending' | 'confirmed' | 'closed'
 
@@ -258,6 +259,174 @@ export default function WhatsAppPendingModal({
   const [labelPickerDocId, setLabelPickerDocId] = useState<string | null>(null)
   const [customLabelByDocId, setCustomLabelByDocId] = useState<Record<string, string>>({})
   const [localLabelsByDocId, setLocalLabelsByDocId] = useState<Record<string, string[]>>({})
+  const [aiAutoReplyConfig, setAiAutoReplyConfig] = useState<{
+    enabled: boolean
+    whatsappEnabled: boolean
+    instagramEnabled: boolean
+    pauseMinutes: number
+    ignoredLabels: string[]
+  }>({
+    enabled: false,
+    whatsappEnabled: true,
+    instagramEnabled: true,
+    pauseMinutes: 30,
+    ignoredLabels: [],
+  })
+  const [localAiPauseByDocId, setLocalAiPauseByDocId] = useState<
+    Record<string, { aiPaused: boolean; aiPausedUntilMillis: number | null }>
+  >({})
+  const [togglingAiDocId, setTogglingAiDocId] = useState<string | null>(null)
+  const [aiPauseClockMs, setAiPauseClockMs] = useState<number>(() => Date.now())
+
+  useEffect(() => {
+    if (!isOpen || !businessId) {
+      setAiAutoReplyConfig({
+        enabled: false,
+        whatsappEnabled: true,
+        instagramEnabled: true,
+        pauseMinutes: 30,
+        ignoredLabels: [],
+      })
+      return
+    }
+
+    let cancelled = false
+    let unsubConfig: (() => void) | null = null
+
+    if (businessId === 'fuddi_admin') {
+      void fetch('/api/ai-agent/global-config', {
+        headers: { 'x-fuddi-admin': 'authenticated' },
+        cache: 'no-store',
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (cancelled) return
+          setAiAutoReplyConfig({
+            enabled: Boolean(data?.storeAssistantConfig?.enabled),
+            whatsappEnabled: true,
+            instagramEnabled: true,
+            pauseMinutes: 0,
+            ignoredLabels: [],
+          })
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setAiAutoReplyConfig((prev) => ({ ...prev, enabled: false }))
+          }
+        })
+    } else {
+      unsubConfig = onSnapshot(
+        doc(db, 'businesses', businessId, 'aiAgentConfig', 'settings'),
+        (snap) => {
+          if (!snap.exists()) {
+            setAiAutoReplyConfig((prev) => ({ ...prev, enabled: false }))
+            return
+          }
+          const data = snap.data() || {}
+          const rawPause = Number(data.pauseOnHumanReplyMinutes)
+          setAiAutoReplyConfig({
+            enabled: Boolean(data.enabled && data.mode === 'auto_reply'),
+            whatsappEnabled: data.channels?.whatsapp !== false,
+            instagramEnabled: data.channels?.instagram !== false,
+            pauseMinutes: Number.isFinite(rawPause) ? Math.max(0, Math.min(1440, rawPause)) : 30,
+            ignoredLabels: Array.isArray(data.ignoredLabels)
+              ? data.ignoredLabels.map((l: unknown) => String(l || '').trim()).filter(Boolean)
+              : [],
+          })
+        },
+        () => {
+          setAiAutoReplyConfig((prev) => ({ ...prev, enabled: false }))
+        }
+      )
+    }
+
+    return () => {
+      cancelled = true
+      unsubConfig?.()
+    }
+  }, [isOpen, businessId])
+
+  useEffect(() => {
+    setLocalAiPauseByDocId({})
+    setAiPauseClockMs(Date.now())
+  }, [conversations])
+
+  useEffect(() => {
+    if (!isOpen || !aiAutoReplyConfig.enabled) return
+    const now = Date.now()
+    let soonestMs: number | null = null
+    for (const conv of conversations) {
+      const docKey = conv.docId || conv.id
+      const override = localAiPauseByDocId[docKey]
+      const isPausedFlag = override ? override.aiPaused : Boolean(conv.aiPaused)
+      const untilMs = override
+        ? override.aiPausedUntilMillis
+        : typeof conv.aiPausedUntilMillis === 'number'
+          ? conv.aiPausedUntilMillis
+          : null
+      if (isPausedFlag && untilMs && untilMs > now) {
+        if (soonestMs === null || untilMs < soonestMs) {
+          soonestMs = untilMs
+        }
+      }
+    }
+    if (soonestMs === null) return
+    const remainingMs = soonestMs - now
+    const timer = window.setTimeout(() => {
+      setAiPauseClockMs(Date.now())
+    }, Math.min(remainingMs + 250, 2_147_483_647))
+    return () => window.clearTimeout(timer)
+  }, [isOpen, aiAutoReplyConfig.enabled, conversations, localAiPauseByDocId])
+
+  const handleToggleConversationAiPause = async (
+    e: React.MouseEvent,
+    conv: PendingWhatsAppConversation,
+    currentlyPaused: boolean,
+    pausedByLabel: boolean
+  ) => {
+    e.stopPropagation()
+    const docKey = conv.docId || conv.id
+    if (!businessId || !conv.docId || togglingAiDocId || pausedByLabel) return
+    const nextPaused = !currentlyPaused
+    const nowMs = Date.now()
+    const pausedUntil =
+      nextPaused && aiAutoReplyConfig.pauseMinutes > 0
+        ? nowMs + aiAutoReplyConfig.pauseMinutes * 60_000
+        : null
+    const previousOverride = localAiPauseByDocId[docKey]
+    setLocalAiPauseByDocId((prev) => ({
+      ...prev,
+      [docKey]: { aiPaused: nextPaused, aiPausedUntilMillis: pausedUntil },
+    }))
+    setTogglingAiDocId(docKey)
+    try {
+      await updateDoc(
+        doc(db, 'businesses', businessId, 'whatsappPending', conv.docId),
+        nextPaused
+          ? {
+              aiPaused: true,
+              aiPausedUntilMillis: pausedUntil,
+              aiPausedAtMillis: nowMs,
+              aiPausedBy: 'human_reply',
+            }
+          : {
+              aiPaused: false,
+              aiPausedUntilMillis: null,
+              aiResumedAtMillis: nowMs,
+            }
+      )
+    } catch (err) {
+      console.error('[WhatsAppPendingModal] Error alternando pausa de IA:', err)
+      setLocalAiPauseByDocId((prev) => {
+        const next = { ...prev }
+        if (previousOverride) next[docKey] = previousOverride
+        else delete next[docKey]
+        return next
+      })
+    } finally {
+      setTogglingAiDocId((prev) => (prev === docKey ? null : prev))
+    }
+  }
 
   const handleToggleHistoryLabel = async (conv: PendingWhatsAppConversation, rawLabel: string) => {
     const clean = rawLabel.trim().slice(0, 40)
@@ -699,6 +868,25 @@ export default function WhatsAppPendingModal({
                   conv.docId?.startsWith('ig:')
                     ? 'instagram'
                     : 'whatsapp'
+                const convLabels =
+                  localLabelsByDocId[docKey] ?? (Array.isArray(conv.labels) ? conv.labels : [])
+                const aiChannelActive =
+                  aiAutoReplyConfig.enabled &&
+                  (convChannel === 'instagram'
+                    ? aiAutoReplyConfig.instagramEnabled
+                    : aiAutoReplyConfig.whatsappEnabled)
+                const localPauseOverride = localAiPauseByDocId[docKey]
+                const aiPauseState = evaluateChatAiPause({
+                  labels: convLabels,
+                  ignoredLabels: aiAutoReplyConfig.ignoredLabels,
+                  aiPaused: localPauseOverride ? localPauseOverride.aiPaused : Boolean(conv.aiPaused),
+                  aiPausedUntilMillis: localPauseOverride
+                    ? localPauseOverride.aiPausedUntilMillis
+                    : typeof conv.aiPausedUntilMillis === 'number'
+                      ? conv.aiPausedUntilMillis
+                      : null,
+                  nowMillis: aiPauseClockMs,
+                })
 
                 return (
                   <div
@@ -739,6 +927,43 @@ export default function WhatsAppPendingModal({
                           ))}
                         </div>
                         <div className="shrink-0 flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                          {aiChannelActive && (
+                            <button
+                              type="button"
+                              style={{ minHeight: 0, minWidth: 0 }}
+                              disabled={togglingAiDocId === docKey || aiPauseState.pausedByLabel}
+                              onClick={(e) =>
+                                void handleToggleConversationAiPause(
+                                  e,
+                                  conv,
+                                  aiPauseState.isPaused,
+                                  aiPauseState.pausedByLabel
+                                )
+                              }
+                              title={
+                                aiPauseState.pausedByLabel
+                                  ? `Iris pausada porque este chat está etiquetado como "${aiPauseState.matchedPauseLabel}"`
+                                  : !aiPauseState.isPaused
+                                    ? 'Iris activa en este chat · Clic para pausar'
+                                    : 'Iris pausada en este chat · Clic para reactivar'
+                              }
+                              aria-label={!aiPauseState.isPaused ? 'Iris activa' : 'Iris pausada'}
+                              className={`relative w-6 h-6 min-h-0 min-w-0 p-0 shrink-0 rounded-full border inline-flex items-center justify-center transition-colors cursor-pointer disabled:opacity-50 ${
+                                !aiPauseState.isPaused
+                                  ? 'bg-violet-50 hover:bg-violet-100 text-violet-700 border-violet-300'
+                                  : 'bg-slate-100 hover:bg-slate-200 text-slate-400 border-slate-200'
+                              }`}
+                            >
+                              <i className="bi bi-robot text-[11px]"></i>
+                              {!aiPauseState.isPaused ? (
+                                <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-emerald-500 ring-1 ring-white animate-pulse" />
+                              ) : (
+                                <span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-amber-400 text-white ring-1 ring-white inline-flex items-center justify-center">
+                                  <i className="bi bi-pause-fill text-[7px] leading-none"></i>
+                                </span>
+                              )}
+                            </button>
+                          )}
                           {timeLabel && (
                             <span className="text-[11px] font-medium text-gray-400 shrink-0">
                               {timeLabel}

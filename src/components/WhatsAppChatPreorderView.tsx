@@ -1091,34 +1091,55 @@ export function WhatsAppChatPreorderView({
       setAiStoreAutoReplyActive(false)
       return
     }
-    const unsubConfig = onSnapshot(
-      doc(db, 'businesses', businessId, 'aiAgentConfig', 'settings'),
-      (snap) => {
-        if (!snap.exists()) {
+
+    let cancelled = false
+    let unsubConfig: (() => void) | null = null
+
+    if (businessId === 'fuddi_admin') {
+      setAiPauseMinutes(0)
+      setAiIgnoredLabels([])
+      void fetch('/api/ai-agent/global-config', {
+        headers: { 'x-fuddi-admin': 'authenticated' },
+        cache: 'no-store',
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (cancelled) return
+          setAiStoreAutoReplyActive(Boolean(data?.storeAssistantConfig?.enabled))
+        })
+        .catch(() => {
+          if (!cancelled) setAiStoreAutoReplyActive(false)
+        })
+    } else {
+      unsubConfig = onSnapshot(
+        doc(db, 'businesses', businessId, 'aiAgentConfig', 'settings'),
+        (snap) => {
+          if (!snap.exists()) {
+            setAiStoreAutoReplyActive(false)
+            return
+          }
+          const data = snap.data() || {}
+          const isInstagramConv =
+            conversation.channel === 'instagram' ||
+            conversation.sourcePackage === 'instagram' ||
+            conversation.docId?.startsWith('ig:')
+          const channelEnabled = isInstagramConv
+            ? data.channels?.instagram !== false
+            : data.channels?.whatsapp !== false
+          setAiStoreAutoReplyActive(Boolean(data.enabled && data.mode === 'auto_reply' && channelEnabled))
+          const rawPause = Number(data.pauseOnHumanReplyMinutes)
+          setAiPauseMinutes(Number.isFinite(rawPause) ? Math.max(0, Math.min(1440, rawPause)) : 30)
+          setAiIgnoredLabels(
+            Array.isArray(data.ignoredLabels)
+              ? data.ignoredLabels.map((l: unknown) => String(l || '').trim()).filter(Boolean)
+              : []
+          )
+        },
+        () => {
           setAiStoreAutoReplyActive(false)
-          return
         }
-        const data = snap.data() || {}
-        const isInstagramConv =
-          conversation.channel === 'instagram' ||
-          conversation.sourcePackage === 'instagram' ||
-          conversation.docId?.startsWith('ig:')
-        const channelEnabled = isInstagramConv
-          ? data.channels?.instagram !== false
-          : data.channels?.whatsapp !== false
-        setAiStoreAutoReplyActive(Boolean(data.enabled && data.mode === 'auto_reply' && channelEnabled))
-        const rawPause = Number(data.pauseOnHumanReplyMinutes)
-        setAiPauseMinutes(Number.isFinite(rawPause) ? Math.max(0, Math.min(1440, rawPause)) : 30)
-        setAiIgnoredLabels(
-          Array.isArray(data.ignoredLabels)
-            ? data.ignoredLabels.map((l: unknown) => String(l || '').trim()).filter(Boolean)
-            : []
-        )
-      },
-      () => {
-        setAiStoreAutoReplyActive(false)
-      }
-    )
+      )
+    }
 
     const unsubConv = conversation.docId
       ? onSnapshot(
@@ -1196,7 +1217,8 @@ export function WhatsAppChatPreorderView({
       : undefined
 
     return () => {
-      unsubConfig()
+      cancelled = true
+      unsubConfig?.()
       unsubConv?.()
     }
   }, [businessId, conversation.channel, conversation.sourcePackage, conversation.docId])
