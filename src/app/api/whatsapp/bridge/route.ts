@@ -20,6 +20,7 @@ const ALLOWED_ACTIONS = new Set([
   'mark-read',
   'notify-store-order',
   'publish-status',
+  'refresh-profile-pic',
 ])
 const MAX_MESSAGE_LENGTH = 4000
 
@@ -374,6 +375,22 @@ export async function POST(req: NextRequest) {
         linkPreview,
         backgroundColor,
         font,
+      })
+      return NextResponse.json(result)
+    }
+
+    if (action === 'refresh-profile-pic') {
+      const docId = String(body?.docId || '').trim()
+      const phone = String(body?.phone || '').trim() || undefined
+      const force = Boolean(body?.force)
+      if (!docId) {
+        return NextResponse.json({ error: 'docId es requerido' }, { status: 400 })
+      }
+      const result = await manager.refreshConversationProfilePicture({
+        businessId,
+        docId,
+        phone,
+        force,
       })
       return NextResponse.json(result)
     }

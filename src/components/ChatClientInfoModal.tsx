@@ -4,11 +4,14 @@ import React, { useEffect, useMemo, useState } from 'react'
 import { doc, getDoc } from 'firebase/firestore'
 import { db } from '@/lib/firebase'
 import type { ClientLocation } from '@/lib/database'
+import { ChatAvatar } from '@/components/ChatAvatar'
 
 export interface ChatClientInfoModalProps {
   isOpen: boolean
   onClose: () => void
   displayName: string
+  profilePictureUrl?: string | null
+  channel?: 'whatsapp' | 'instagram'
   phone?: string
   clientId?: string
   email?: string
@@ -87,6 +90,8 @@ export function ChatClientInfoModal({
   isOpen,
   onClose,
   displayName,
+  profilePictureUrl,
+  channel = 'whatsapp',
   phone,
   clientId,
   email,
@@ -219,15 +224,24 @@ export function ChatClientInfoModal({
           {/* Tarjeta de perfil */}
           <div className="bg-white rounded-2xl border border-slate-200/80 p-4 shadow-xs">
             <div className="flex items-center gap-3.5 min-w-0">
-              <div
-                className={`w-12 h-12 rounded-2xl shrink-0 flex items-center justify-center text-base font-black tracking-tight shadow-xs ${
-                  isRegistered
-                    ? 'bg-gradient-to-br from-emerald-500 to-teal-600 text-white'
-                    : 'bg-gradient-to-br from-amber-400 to-orange-500 text-white'
-                }`}
-              >
-                {getInitials(displayName)}
-              </div>
+              {profilePictureUrl ? (
+                <ChatAvatar
+                  src={profilePictureUrl}
+                  name={displayName}
+                  channel={channel}
+                  size="lg"
+                />
+              ) : (
+                <div
+                  className={`w-12 h-12 rounded-2xl shrink-0 flex items-center justify-center text-base font-black tracking-tight shadow-xs ${
+                    isRegistered
+                      ? 'bg-gradient-to-br from-emerald-500 to-teal-600 text-white'
+                      : 'bg-gradient-to-br from-amber-400 to-orange-500 text-white'
+                  }`}
+                >
+                  {getInitials(displayName)}
+                </div>
+              )}
               <div className="min-w-0 flex-1">
                 <h4 className="text-base sm:text-lg font-black text-gray-900 tracking-tight leading-tight truncate">
                   {displayName}

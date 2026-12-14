@@ -9,6 +9,7 @@ import type { PendingWhatsAppConversation } from '@/components/WhatsAppPendingMo
 import { searchClientByPhone, getClientLocations, createClient, createClientLocation, createOrder, updateOrder, generateProductSlug, getDeliveryDetailsForLocation, type ClientLocation } from '@/lib/database'
 import { ClientLocationsModal } from '@/components/ClientLocationsModal'
 import { ChatClientInfoModal } from '@/components/ChatClientInfoModal'
+import { ChatAvatar } from '@/components/ChatAvatar'
 import { GOOGLE_MAPS_API_KEY } from '@/components/GoogleMap'
 import { getDistanceMeters, parseLatLong } from '@/lib/location-utils'
 import { getManualOrderStorePrice, getPriceMetadata } from '@/lib/price-utils'
@@ -19,6 +20,8 @@ import { formatWhatsAppMessageText } from '@/lib/whatsapp-format'
 import { evaluateChatAiPause } from '@/lib/ai-pause-utils'
 import { normalizeBankName, resolveMatchingBankAccount } from '@/lib/bank-utils'
 import { WhatsAppOrderNoticeCard } from '@/components/WhatsAppOrderNoticeCard'
+
+const profilePicRefreshedDocs = new Set<string>()
 
 export type PreorderTabKey = 'client' | 'products' | 'timing' | 'delivery' | 'payment'
 
@@ -3138,6 +3141,64 @@ export function WhatsAppChatPreorderView({
     resolvedProfile?.clientPhone,
   ])
 
+  // Si la conversación aún no tiene foto de perfil almacenada, solicitarla una sola vez en segundo plano
+  useEffect(() => {
+    if (!businessId || !conversation.docId || conversation.profilePictureUrl) return
+    const cacheKey = `${businessId}:${conversation.docId}`
+    if (profilePicRefreshedDocs.has(cacheKey)) return
+    profilePicRefreshedDocs.add(cacheKey)
+
+    const isInstagram =
+      conversation.channel === 'instagram' ||
+      conversation.sourcePackage === 'instagram' ||
+      conversation.docId.startsWith('ig:')
+
+    ;(async () => {
+      try {
+        if (isInstagram) {
+          await fetch('/api/instagram/profile-picture', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              businessId,
+              docId: conversation.docId,
+              igUserId: conversation.instagramSenderId || conversation.docId.replace(/^ig:/, ''),
+            }),
+          })
+        } else {
+          const idToken = await auth.currentUser?.getIdToken()
+          const targetPhone =
+            resolvedProfile?.clientPhone || conversation.phone || conversation.rawPhone || ''
+          await fetch('/api/whatsapp/bridge', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+            },
+            body: JSON.stringify({
+              action: 'refresh-profile-pic',
+              businessId,
+              docId: conversation.docId,
+              phone: targetPhone,
+            }),
+          })
+        }
+      } catch {
+        // Silencioso: se mostrará el fallback con iniciales
+      }
+    })()
+  }, [
+    businessId,
+    conversation.docId,
+    conversation.profilePictureUrl,
+    conversation.channel,
+    conversation.sourcePackage,
+    conversation.instagramSenderId,
+    conversation.phone,
+    conversation.rawPhone,
+    resolvedProfile?.clientPhone,
+  ])
+
   const customLocationPreview = useMemo(
     () => extractLocationPreviewFromMessage(customLocationInput),
     [customLocationInput]
@@ -3990,13 +4051,18 @@ export function WhatsAppChatPreorderView({
               <i className="bi bi-chevron-left text-base"></i>
             </button>
 
-            {conversation.channel === 'instagram' ||
-            conversation.sourcePackage === 'instagram' ||
-            conversation.docId?.startsWith('ig:') ? (
-              <i className="bi bi-instagram text-pink-600 shrink-0 text-base" title="Instagram DM"></i>
-            ) : (
-              <i className="bi bi-whatsapp text-green-600 shrink-0 text-base" title="WhatsApp"></i>
-            )}
+            <ChatAvatar
+              src={conversation.profilePictureUrl}
+              name={displayName}
+              channel={
+                conversation.channel === 'instagram' ||
+                conversation.sourcePackage === 'instagram' ||
+                conversation.docId?.startsWith('ig:')
+                  ? 'instagram'
+                  : 'whatsapp'
+              }
+              size="sm"
+            />
 
             {isEditingClientName ? (
               <div className="flex items-center gap-1 flex-1 min-w-0">
@@ -7372,6 +7438,14 @@ export function WhatsAppChatPreorderView({
         isOpen={showClientInfoModal}
         onClose={() => setShowClientInfoModal(false)}
         displayName={displayName}
+        profilePictureUrl={conversation.profilePictureUrl}
+        channel={
+          conversation.channel === 'instagram' ||
+          conversation.sourcePackage === 'instagram' ||
+          conversation.docId?.startsWith('ig:')
+            ? 'instagram'
+            : 'whatsapp'
+        }
         phone={resolvedProfile?.clientPhone || conversation.phone || conversation.rawPhone}
         clientId={extractClientIdString(resolvedProfile?.clientId || conversation.fuddiClientId) || undefined}
         email={resolvedProfile?.clientEmail || conversation.fuddiClientEmail}

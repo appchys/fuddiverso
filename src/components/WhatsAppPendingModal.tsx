@@ -4,6 +4,7 @@ import React, { useEffect, useMemo, useState } from 'react'
 import { collection, doc, limit, onSnapshot, orderBy, query, updateDoc, where } from 'firebase/firestore'
 import { db } from '@/lib/firebase'
 import { formatWhatsAppMessageText } from '@/lib/whatsapp-format'
+import { ChatAvatar } from '@/components/ChatAvatar'
 import type { CheckoutSession } from '@/components/LiveCheckoutsPanel'
 
 export type WhatsAppConversationStatus = 'pending' | 'confirmed' | 'closed'
@@ -15,6 +16,7 @@ export interface PendingWhatsAppConversation {
   sourcePackage?: string
   instagramSenderId?: string
   instagramUsername?: string | null
+  profilePictureUrl?: string | null
   phone: string
   rawPhone?: string
   displayName?: string
@@ -108,6 +110,7 @@ interface WhatsAppPendingModalProps {
   isOpen: boolean
   asPage?: boolean
   embedded?: boolean
+  flushEmbedded?: boolean
   showActiveTab?: boolean
   showCloseButton?: boolean
   headerAction?: React.ReactNode
@@ -230,6 +233,7 @@ function getPreviewMessages(conv: PendingWhatsAppConversation): Array<{ text: st
 export default function WhatsAppPendingModal({
   isOpen,
   embedded = false,
+  flushEmbedded = false,
   showActiveTab = false,
   showCloseButton = true,
   headerAction,
@@ -446,7 +450,9 @@ export default function WhatsAppPendingModal({
     <div
       className={
         embedded
-          ? 'h-full w-full flex flex-col bg-slate-50 overflow-hidden rounded-xl shadow-sm border border-blue-100/80'
+          ? `h-full w-full flex flex-col bg-slate-50 overflow-hidden ${
+              flushEmbedded ? '' : 'rounded-xl shadow-sm border border-blue-100/80'
+            }`
           : 'fixed inset-0 z-50 h-[100dvh] w-full flex flex-col bg-slate-50 overflow-hidden animate-in fade-in slide-in-from-right-3 duration-150'
       }
       onClick={() => {
@@ -533,10 +539,10 @@ export default function WhatsAppPendingModal({
       </div>
 
       {/* Scrollable Content */}
-      <div className="flex-1 overflow-y-auto">
-        <div className={`${embedded ? 'w-full' : 'max-w-3xl mx-auto w-full'} p-3 sm:p-5 space-y-3 pb-24`}>
+      <div className="flex-1 overflow-y-auto bg-white">
+        <div className={`${embedded ? 'w-full' : 'max-w-3xl mx-auto w-full'} divide-y divide-gray-100 pb-24`}>
           {unifiedHistoryItems.length === 0 ? (
-              <div className="flex flex-col items-center justify-center py-16 px-4 text-center bg-white rounded-2xl border border-slate-200/80 shadow-2xs">
+              <div className="flex flex-col items-center justify-center py-16 px-4 text-center bg-white">
                 <div className="w-12 h-12 rounded-2xl bg-slate-100 text-slate-500 flex items-center justify-center mb-3">
                   <i className={`bi ${activeSection === 'active' ? 'bi-chat-dots' : 'bi-archive'} text-xl`}></i>
                 </div>
@@ -578,9 +584,9 @@ export default function WhatsAppPendingModal({
                   return (
                     <div
                       key={docKey}
-                      className="bg-white rounded-xl shadow-xs border border-gray-200/90 transition-all hover:border-blue-300"
+                      className="bg-white transition-colors hover:bg-gray-50/80"
                     >
-                      <div className="p-3 sm:p-3.5 bg-white rounded-xl space-y-2">
+                      <div className="px-3.5 py-3 bg-white space-y-1.5">
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex items-center gap-1.5 min-w-0 flex-1">
                             <i className="bi bi-cart-check-fill text-blue-600 text-sm shrink-0"></i>
@@ -687,14 +693,20 @@ export default function WhatsAppPendingModal({
                 const isOrderExpanded = Boolean(expandedOrderDocIds[docKey])
                 const timeLabel = formatWhatsAppTime(conv.timestampMillis)
                 const isMenuOpen = openMenuDocId === docKey
+                const convChannel: 'whatsapp' | 'instagram' =
+                  conv.channel === 'instagram' ||
+                  conv.sourcePackage === 'instagram' ||
+                  conv.docId?.startsWith('ig:')
+                    ? 'instagram'
+                    : 'whatsapp'
 
                 return (
                   <div
                     key={docKey}
-                    className="bg-white rounded-xl shadow-xs border border-gray-200/90 transition-all hover:border-slate-300"
+                    className="bg-white transition-colors"
                   >
                     <div
-                      className="p-3 sm:p-3.5 bg-white rounded-xl cursor-pointer hover:bg-slate-50/70 transition-colors space-y-2"
+                      className="px-3.5 py-3 bg-white cursor-pointer hover:bg-gray-50/80 transition-colors flex items-center gap-3"
                       onClick={() => {
                         if (onOpenChatView) {
                           onOpenChatView(conv, undefined, undefined, activeOrder)
@@ -703,11 +715,17 @@ export default function WhatsAppPendingModal({
                         }
                       }}
                     >
+                      <ChatAvatar
+                        src={conv.profilePictureUrl}
+                        name={displayName}
+                        channel={convChannel}
+                        size="lg"
+                      />
+                      <div className="flex-1 min-w-0 space-y-1">
                       {/* Top row: Name + labels + time + 3-dots menu */}
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5 min-w-0 flex-1 flex-wrap">
-                          <i className="bi bi-whatsapp text-green-600 text-sm shrink-0"></i>
-                          <span className="font-bold text-sm text-gray-900 truncate">
+                          <span className="font-bold text-[15px] text-gray-900 truncate">
                             {displayName}
                           </span>
                           {(localLabelsByDocId[docKey] ?? (Array.isArray(conv.labels) ? conv.labels : [])).map((lbl) => (
@@ -941,6 +959,7 @@ export default function WhatsAppPendingModal({
                             </button>
                           )}
                         </div>
+                      </div>
                       </div>
                     </div>
 

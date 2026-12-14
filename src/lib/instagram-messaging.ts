@@ -1,5 +1,5 @@
 import crypto from 'crypto'
-import { ensureAdminDb } from '@/lib/firebase-admin'
+import { cacheExternalProfilePictureToStorage, ensureAdminDb } from '@/lib/firebase-admin'
 import { getEcuadorDate, isStoreOpen } from '@/lib/store-utils'
 import { createOrderFromAiPreorder, evaluateAndGenerateAutoAiReply } from '@/lib/ai-chat-agent'
 import { updateAiAgentLogOutcome } from '@/lib/ai-agent-logs'
@@ -72,24 +72,106 @@ function isWithinAutoReplySchedule(
   return false
 }
 
+const PROFILE_PIC_REFRESH_MS = 24 * 60 * 60 * 1000
+const PROFILE_PIC_RETRY_EMPTY_MS = 6 * 60 * 60 * 1000
+
 export async function fetchInstagramUserProfile(
   igUserId: string,
   accessToken: string
-): Promise<{ name?: string; username?: string } | null> {
+): Promise<{ name?: string; username?: string; profilePic?: string } | null> {
   try {
     const url = `https://graph.instagram.com/v21.0/${encodeURIComponent(
       igUserId
-    )}?fields=name,username&access_token=${encodeURIComponent(accessToken)}`
+    )}?fields=name,username,profile_pic&access_token=${encodeURIComponent(accessToken)}`
     const res = await fetch(url, { cache: 'no-store' })
     if (!res.ok) return null
     const data = await res.json()
     return {
       name: typeof data?.name === 'string' ? data.name : undefined,
       username: typeof data?.username === 'string' ? data.username : undefined,
+      profilePic: typeof data?.profile_pic === 'string' && data.profile_pic.trim()
+        ? data.profile_pic.trim()
+        : undefined,
     }
   } catch {
     return null
   }
+}
+
+export async function refreshInstagramConversationProfilePicture(params: {
+  businessId: string
+  docId: string
+  igUserId?: string
+  force?: boolean
+}): Promise<{ ok: boolean; profilePictureUrl?: string | null }> {
+  const { businessId, docId, force = false } = params
+  const db = ensureAdminDb()
+  if (!db || !businessId || !docId) return { ok: false }
+
+  const docRef = db
+    .collection('businesses')
+    .doc(businessId)
+    .collection('whatsappPending')
+    .doc(docId)
+
+  const [connSnap, convSnap] = await Promise.all([
+    db.collection('businesses').doc(businessId).collection('instagramConnection').doc('status').get(),
+    docRef.get(),
+  ])
+
+  const accessToken = String(connSnap.data()?.accessToken || '').trim()
+  if (!accessToken || connSnap.data()?.status !== 'connected') {
+    return { ok: false }
+  }
+
+  const existing = convSnap.exists ? convSnap.data() || {} : {}
+  const existingPic = typeof existing.profilePictureUrl === 'string' && existing.profilePictureUrl.trim()
+    ? existing.profilePictureUrl.trim()
+    : null
+  const lastUpdated = Number(existing.profilePictureUpdatedAtMillis || 0)
+  const ttl = existingPic ? PROFILE_PIC_REFRESH_MS : PROFILE_PIC_RETRY_EMPTY_MS
+
+  if (!force && lastUpdated > 0 && Date.now() - lastUpdated < ttl) {
+    return { ok: true, profilePictureUrl: existingPic }
+  }
+
+  const cleanIgUserId = String(
+    params.igUserId || existing.instagramSenderId || docId.replace(/^ig:/, '')
+  )
+    .replace(/^ig:/, '')
+    .trim()
+  if (!cleanIgUserId) return { ok: false }
+
+  const profile = await fetchInstagramUserProfile(cleanIgUserId, accessToken)
+  const nowMs = Date.now()
+  let storedUrl: string | null = existingPic
+
+  if (profile?.profilePic) {
+    const uploaded = await cacheExternalProfilePictureToStorage({
+      businessId,
+      docId,
+      sourceUrl: profile.profilePic,
+    })
+    if (uploaded) {
+      storedUrl = uploaded
+    }
+  }
+
+  const updatePayload: Record<string, any> = {
+    profilePictureUpdatedAtMillis: nowMs,
+  }
+  if (storedUrl) {
+    updatePayload.profilePictureUrl = storedUrl
+  }
+  if (profile?.username && !existing.instagramUsername) {
+    updatePayload.instagramUsername = profile.username
+  }
+  if (profile?.name && !existing.displayName) {
+    updatePayload.displayName = profile.name
+  }
+
+  await docRef.set(updatePayload, { merge: true }).catch(() => {})
+  return { ok: true, profilePictureUrl: storedUrl }
 }
 
 export async function sendInstagramDirectMessage(params: {
@@ -396,13 +478,23 @@ export async function processIncomingInstagramWebhook(body: any): Promise<{ proc
       const existingSnap = await docRef.get().catch(() => null)
       const existing = existingSnap?.exists ? existingSnap.data() || {} : {}
 
-      // Resolver perfil (nombre / @username) si aún no está guardado
+      // Resolver perfil (nombre / @username / foto) si aún no está guardado o requiere actualización
       let igUsername = String(existing.instagramUsername || '').trim()
       let displayName = String(existing.displayName || '').trim()
-      if (!igUsername && accessToken) {
+      const existingPicUrl =
+        typeof existing.profilePictureUrl === 'string' && existing.profilePictureUrl.trim()
+          ? existing.profilePictureUrl.trim()
+          : ''
+      const lastPicUpdateMs = Number(existing.profilePictureUpdatedAtMillis || 0)
+      const picTtlMs = existingPicUrl ? PROFILE_PIC_REFRESH_MS : PROFILE_PIC_RETRY_EMPTY_MS
+      const needsProfilePicCheck = Date.now() - lastPicUpdateMs >= picTtlMs
+
+      let fetchedProfilePicUrl: string | undefined
+      if ((!igUsername || needsProfilePicCheck) && accessToken) {
         const profile = await fetchInstagramUserProfile(customerIgId, accessToken)
         if (profile?.username) igUsername = profile.username
         if (profile?.name) displayName = profile.name
+        if (profile?.profilePic) fetchedProfilePicUrl = profile.profilePic
       }
       const effectiveName =
         displayName || (igUsername ? `@${igUsername}` : `Instagram ${customerIgId.slice(-4)}`)
@@ -458,9 +550,31 @@ export async function processIncomingInstagramWebhook(body: any): Promise<{ proc
           unreadCount: isEcho ? 0 : prevUnread + 1,
           canReplyDirectly: true,
           status: 'pending',
+          ...(needsProfilePicCheck && !fetchedProfilePicUrl
+            ? { profilePictureUpdatedAtMillis: Date.now() }
+            : {}),
         },
         { merge: true }
       )
+
+      if (needsProfilePicCheck && fetchedProfilePicUrl) {
+        void (async () => {
+          const uploadedUrl = await cacheExternalProfilePictureToStorage({
+            businessId,
+            docId,
+            sourceUrl: fetchedProfilePicUrl!,
+          }).catch(() => null)
+          await docRef
+            .set(
+              {
+                ...(uploadedUrl ? { profilePictureUrl: uploadedUrl } : {}),
+                profilePictureUpdatedAtMillis: Date.now(),
+              },
+              { merge: true }
+            )
+            .catch(() => {})
+        })()
+      }
 
       processed++
 

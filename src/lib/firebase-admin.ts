@@ -124,3 +124,80 @@ export async function uploadWhatsAppMediaToStorage(params: {
     return null
   }
 }
+
+export async function uploadChatProfilePictureToStorage(params: {
+  businessId: string
+  docId: string
+  buffer: Buffer
+  contentType: string
+}): Promise<string | null> {
+  try {
+    const app = ensureAdminApp()
+    if (!app) return null
+    const bucket = getStorage(app).bucket(STORAGE_BUCKET_NAME)
+    const safeBiz = params.businessId.replace(/[^a-zA-Z0-9_-]/g, '_')
+    const safeDoc = params.docId.replace(/[^a-zA-Z0-9_-]/g, '_')
+    const objectPath = `chat_avatars/${safeBiz}/${safeDoc}`
+    const token = crypto.randomUUID()
+    const file = bucket.file(objectPath)
+    await file.save(params.buffer, {
+      resumable: false,
+      contentType: params.contentType,
+      metadata: {
+        cacheControl: 'public, max-age=86400',
+        metadata: {
+          firebaseStorageDownloadTokens: token,
+        },
+      },
+    })
+    return `https://firebasestorage.googleapis.com/v0/b/${STORAGE_BUCKET_NAME}/o/${encodeURIComponent(
+      objectPath
+    )}?alt=media&token=${token}`
+  } catch (err) {
+    console.warn('[Firebase Admin Storage] Error subiendo foto de perfil de chat:', err)
+    return null
+  }
+}
+
+export async function cacheExternalProfilePictureToStorage(params: {
+  businessId: string
+  docId: string
+  sourceUrl: string
+}): Promise<string | null> {
+  const cleanUrl = String(params.sourceUrl || '').trim()
+  if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) return null
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 8000)
+
+  try {
+    const res = await fetch(cleanUrl, {
+      cache: 'no-store',
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; FuddiBot/1.0)',
+      },
+    })
+    if (!res.ok) return null
+
+    const rawContentType = String(res.headers.get('content-type') || '').toLowerCase()
+    const contentType = rawContentType.split(';')[0].trim() || 'image/jpeg'
+    if (!contentType.startsWith('image/')) return null
+
+    const arrayBuffer = await res.arrayBuffer()
+    if (!arrayBuffer.byteLength || arrayBuffer.byteLength > 3 * 1024 * 1024) {
+      return null
+    }
+
+    return await uploadChatProfilePictureToStorage({
+      businessId: params.businessId,
+      docId: params.docId,
+      buffer: Buffer.from(arrayBuffer),
+      contentType,
+    })
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
+}

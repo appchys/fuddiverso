@@ -2104,6 +2104,7 @@ export default function TodayOrdersPage() {
                     channel: (data.channel === 'instagram' || data.sourcePackage === 'instagram' || d.id.startsWith('ig:')) ? 'instagram' : 'whatsapp',
                     instagramSenderId: data.instagramSenderId || '',
                     instagramUsername: data.instagramUsername || null,
+                    profilePictureUrl: typeof data.profilePictureUrl === 'string' && data.profilePictureUrl.trim() ? data.profilePictureUrl.trim() : null,
                     phone: data.phone || '',
                     rawPhone: data.rawPhone || '',
                     displayName: data.displayName || '',
@@ -3016,6 +3017,7 @@ export default function TodayOrdersPage() {
         return (
             <WhatsAppChatPreorderView
                 embedded={embedded}
+                flushEmbedded={embedded}
                 key={activeWhatsAppChatView.docId}
                 businessId={business?.id}
                 conversation={liveConv}
@@ -3046,6 +3048,7 @@ export default function TodayOrdersPage() {
             isOpen={true}
             asPage={!embedded}
             embedded={embedded}
+            flushEmbedded={embedded && showChatEmbeddedInDesktop}
             businessId={business?.id}
             conversations={whatsappPendingConversations}
             orders={[...todayOrders, ...orders, ...allUpcomingOrders, ...historicalOrders]}
@@ -3771,14 +3774,20 @@ export default function TodayOrdersPage() {
                                                 <div className="flex flex-col lg:flex-row gap-4 items-start">
                                                 {/* Columna Izquierda en PC: Lista de mensajes (siempre visible) + Chat abierto al lado */}
                                                 {businessId && (
-                                                    <>
+                                                    <div
+                                                        className={`hidden lg:flex relative lg:shrink-0 lg:sticky lg:top-16 ${
+                                                            showChatEmbeddedInDesktop
+                                                                ? 'overflow-hidden rounded-xl border border-blue-100/80 shadow-sm bg-white'
+                                                                : ''
+                                                        }`}
+                                                        style={{ height: 'calc(100dvh - 6rem)' }}
+                                                    >
                                                         <div
-                                                            className={`hidden lg:block relative lg:shrink-0 lg:sticky lg:top-16 overflow-hidden transition-[width] duration-200 ease-out ${
+                                                            className={`relative h-full overflow-hidden transition-[width] duration-200 ease-out ${
                                                                 showChatEmbeddedInDesktop
-                                                                    ? 'lg:w-[290px] xl:w-[320px]'
+                                                                    ? 'lg:w-[290px] xl:w-[320px] lg:shrink-0 border-r border-blue-100/80'
                                                                     : 'lg:w-[360px] xl:w-[400px]'
                                                             }`}
-                                                            style={{ height: 'calc(100dvh - 6rem)' }}
                                                         >
                                                             <div
                                                                 className={`absolute inset-0 transition-all duration-200 ease-out ${
@@ -3800,6 +3809,7 @@ export default function TodayOrdersPage() {
                                                             >
                                                                 <LiveCheckoutsPanel
                                                                 fullScreen={false}
+                                                                flush={showChatEmbeddedInDesktop}
                                                                 isVisible={true}
                                                                 businessId={businessId}
                                                                 business={business}
@@ -3848,14 +3858,11 @@ export default function TodayOrdersPage() {
                                                         </div>
 
                                                         {showChatEmbeddedInDesktop && activeWhatsAppChatView && (
-                                                            <div
-                                                                className="hidden lg:block relative lg:w-[330px] xl:w-[380px] lg:shrink-0 lg:sticky lg:top-16 overflow-hidden animate-in fade-in slide-in-from-left-2 duration-150"
-                                                                style={{ height: 'calc(100dvh - 6rem)' }}
-                                                            >
+                                                            <div className="relative lg:w-[330px] xl:w-[380px] lg:shrink-0 h-full overflow-hidden animate-in fade-in slide-in-from-left-2 duration-150">
                                                                 {renderActiveWhatsAppChat(true)}
                                                             </div>
                                                         )}
-                                                    </>
+                                                    </div>
                                                 )}
 
                                                 {/* Sección Derecha: Pedidos de hoy + Resumen */}

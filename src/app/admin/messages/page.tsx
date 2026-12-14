@@ -81,9 +81,10 @@ function mapConversation(id: string, data: Record<string, any>): PendingWhatsApp
   return {
     docId: id,
     id: data.id || id,
-    channel: 'whatsapp',
-    instagramSenderId: '',
-    instagramUsername: null,
+    channel: (data.channel === 'instagram' || data.sourcePackage === 'instagram' || id.startsWith('ig:')) ? 'instagram' : 'whatsapp',
+    instagramSenderId: data.instagramSenderId || '',
+    instagramUsername: data.instagramUsername || null,
+    profilePictureUrl: typeof data.profilePictureUrl === 'string' && data.profilePictureUrl.trim() ? data.profilePictureUrl.trim() : null,
     phone: data.phone || '',
     rawPhone: data.rawPhone || '',
     displayName: data.displayName || '',

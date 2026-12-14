@@ -5,6 +5,7 @@ import { formatDistanceToNow } from 'date-fns';
 import { es } from 'date-fns/locale';
 import { GOOGLE_MAPS_API_KEY } from '@/components/GoogleMap';
 import type { PendingWhatsAppConversation } from '@/components/WhatsAppPendingModal';
+import { ChatAvatar } from '@/components/ChatAvatar';
 import { searchClientByPhone, getClientLocations, createClient, type ClientLocation } from '@/lib/database';
 import { ClientLocationsModal } from '@/components/ClientLocationsModal';
 import type { Business, Product } from '@/types';
@@ -137,6 +138,8 @@ interface LiveCheckoutsPanelProps {
     isVisible?: boolean | null;
     fullScreen?: boolean;
     onBack?: () => void;
+    /** Sin marco propio: para pegarse al chat embebido. */
+    flush?: boolean;
 }
 
 export function LiveCheckoutsPanel({
@@ -161,6 +164,7 @@ export function LiveCheckoutsPanel({
     isVisible = null,
     fullScreen = false,
     onBack,
+    flush = false,
 }: LiveCheckoutsPanelProps) {
     const [rawCheckouts, setRawCheckouts] = useState<CheckoutSession[]>([]);
     const [dismissedCheckoutIds, setDismissedCheckoutIds] = useState<Set<string>>(new Set());
@@ -786,8 +790,8 @@ export function LiveCheckoutsPanel({
                     </div>
                 </div>
 
-                <div className="flex-1 overflow-y-auto">
-                    <div className="max-w-3xl mx-auto w-full p-3 sm:p-5 space-y-3 pb-24">
+                <div className="flex-1 overflow-y-auto bg-white">
+                    <div className="max-w-3xl mx-auto w-full divide-y divide-gray-100 pb-24">
                         {entriesListNodes}
                         {unifiedEntries.length === 0 && (loading || whatsappLoading) && (
                             <div className="space-y-3" aria-label="Cargando mensajes">
@@ -864,8 +868,8 @@ export function LiveCheckoutsPanel({
     if (isVisible === null && !hasWhatsAppActivity && (loading || checkouts.length === 0)) return null;
 
     return (
-        <div className={`bg-white rounded-xl shadow-sm border border-blue-100/80 mb-6 lg:mb-0 transition-all flex flex-col ${isExpanded ? 'flex-1 h-full min-h-0' : ''}`}>
-            <div className="shrink-0 w-full px-4 py-3 flex justify-between items-center bg-gradient-to-r from-blue-50/80 to-indigo-50/50 hover:from-blue-100/70 hover:to-indigo-100/60 transition-colors rounded-t-xl">
+        <div className={`bg-white transition-all flex flex-col ${flush ? 'h-full min-h-0 rounded-none shadow-none border-0 mb-0' : `rounded-xl shadow-sm border border-blue-100/80 mb-6 lg:mb-0 ${isExpanded ? 'flex-1 h-full min-h-0' : ''}`}`}>
+            <div className={`shrink-0 w-full px-4 py-3 flex justify-between items-center bg-gradient-to-r from-blue-50/80 to-indigo-50/50 hover:from-blue-100/70 hover:to-indigo-100/60 transition-colors ${flush ? '' : 'rounded-t-xl'}`}>
                 <button
                     type="button"
                     onClick={() => setIsExpanded(!isExpanded)}
@@ -998,8 +1002,8 @@ export function LiveCheckoutsPanel({
             </div>
 
             {isExpanded && (
-                <div className="flex-1 min-h-0 flex flex-col bg-gray-50/40 border-t border-blue-100/60 rounded-b-xl">
-                    <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 space-y-3">
+                <div className={`flex-1 min-h-0 flex flex-col bg-white border-t border-blue-100/60 ${flush ? '' : 'rounded-b-xl'}`}>
+                    <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-gray-100">
                         {entriesListNodes}
                         {unifiedEntries.length === 0 && (loading || whatsappLoading) && (
                             <div className="space-y-3" aria-label="Cargando mensajes">
@@ -1842,17 +1846,17 @@ function WhatsAppConversationCard({
 
     const labelBadgesNode =
         localLabels.length > 0 ? (
-            <div className="flex items-center gap-2 flex-wrap mt-0.5">
+            <>
                 {localLabels.map((lbl) => (
                     <span
                         key={lbl}
-                        className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 leading-none"
+                        className="shrink-0 inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-600 leading-none"
                     >
-                        <i className="bi bi-tag text-[10px] text-slate-400"></i>
-                        <span className="truncate">{lbl}</span>
+                        <i className="bi bi-tag text-[9px] text-slate-400"></i>
+                        <span className="truncate max-w-[90px]">{lbl}</span>
                     </span>
                 ))}
-            </div>
+            </>
         ) : null;
 
     const aiRobotBadgeNode = aiAgentEnabled ? (
@@ -1989,39 +1993,45 @@ function WhatsAppConversationCard({
                         onInspectOrder(activeOrder);
                     }
                 }}
-                className="bg-[#FFF4D2] rounded-xl shadow-xs border border-[#EFE0B0] transition-all hover:bg-[#FDECC0]/80 hover:border-[#E2CA82] hover:shadow-sm cursor-pointer p-3 sm:p-3.5 space-y-1.5"
+                className="bg-[#FFF4D2]/85 transition-colors hover:bg-[#FDECC0]/80 cursor-pointer px-3.5 py-3"
             >
-                {/* Fila superior: Cliente + estado/horario a la izquierda | íconos sutiles + hora a la derecha */}
-                <div className="flex items-center justify-between gap-2">
-                    <div className="flex flex-col min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
-                            {conversation.channel === 'instagram' ||
+                <div className="flex items-center gap-3">
+                    <ChatAvatar
+                        src={conversation.profilePictureUrl}
+                        name={displayName}
+                        channel={
+                            conversation.channel === 'instagram' ||
                             conversation.sourcePackage === 'instagram' ||
-                            conversation.docId?.startsWith('ig:') ? (
-                                <i className="bi bi-instagram text-pink-600 shrink-0 text-sm" title="Instagram DM"></i>
-                            ) : (
-                                <i className="bi bi-whatsapp text-green-600 shrink-0 text-sm" title="WhatsApp"></i>
-                            )}
-                            <span className="text-sm font-black text-amber-950 tracking-tight truncate">
-                                {displayName}
-                            </span>
-                            {timingBadgeText && (
-                                <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-900/90">
-                                    <i
-                                        className={`bi ${
-                                            effectiveCreatedOrder.timing?.type === 'scheduled'
-                                                ? 'bi-clock text-amber-700'
-                                                : 'bi-lightning-fill text-amber-600'
-                                        } text-[10px]`}
-                                    ></i>
-                                    <span>{timingBadgeText}</span>
-                                </span>
-                            )}
-                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-white/80 text-amber-900 border border-[#E8D59C] leading-none">
-                                {orderStatusLabel}
-                            </span>
-                        </div>
+                            conversation.docId?.startsWith('ig:')
+                                ? 'instagram'
+                                : 'whatsapp'
+                        }
+                        size="lg"
+                        badgeRingClass="ring-[#FFF4D2]"
+                    />
+                    <div className="flex-1 min-w-0 space-y-1">
+                {/* Fila superior: Cliente + etiquetas + estado/horario a la izquierda | íconos sutiles + hora a la derecha */}
+                <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0 flex-1 flex-wrap">
+                        <span className="text-[15px] font-bold text-amber-950 tracking-tight truncate">
+                            {displayName}
+                        </span>
                         {labelBadgesNode}
+                        {timingBadgeText && (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-900/90">
+                                <i
+                                    className={`bi ${
+                                        effectiveCreatedOrder.timing?.type === 'scheduled'
+                                            ? 'bi-clock text-amber-700'
+                                            : 'bi-lightning-fill text-amber-600'
+                                    } text-[10px]`}
+                                ></i>
+                                <span>{timingBadgeText}</span>
+                            </span>
+                        )}
+                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-white/80 text-amber-900 border border-[#E8D59C] leading-none">
+                            {orderStatusLabel}
+                        </span>
                     </div>
                     <div className="shrink-0 flex items-center gap-1">
                         {activeOrder && !isPickupOrder && onAssignDelivery && (
@@ -2107,15 +2117,24 @@ function WhatsAppConversationCard({
                         </p>
                     )}
                 </div>
+                    </div>
+                </div>
             </div>
         );
     }
 
+    const cardChannel: 'whatsapp' | 'instagram' =
+        conversation.channel === 'instagram' ||
+        conversation.sourcePackage === 'instagram' ||
+        conversation.docId?.startsWith('ig:')
+            ? 'instagram'
+            : 'whatsapp';
+
     return (
-        <div className="bg-white rounded-xl shadow-xs border border-gray-200/90 transition-all hover:border-green-300 hover:shadow-sm">
+        <div className="bg-white transition-colors">
             {/* Header: Click to open dedicated chat view (or fallback accordion) */}
             <div
-                className="p-3 sm:p-3.5 bg-white rounded-xl cursor-pointer hover:bg-green-50/30 transition-colors space-y-2"
+                className="px-3.5 py-3 bg-white cursor-pointer hover:bg-gray-50/80 transition-colors"
                 onClick={() => {
                     if (onOpenChatView) {
                         onOpenChatView(enrichedConversation, undefined, resolvedProfile, activeOrder);
@@ -2124,16 +2143,17 @@ function WhatsAppConversationCard({
                     }
                 }}
             >
-                {/* Top row: Name (or inline name editor) left, WhatsApp-style time top-right */}
+                <div className="flex items-center gap-3">
+                    <ChatAvatar
+                        src={conversation.profilePictureUrl}
+                        name={displayName}
+                        channel={cardChannel}
+                        size="lg"
+                    />
+                    <div className="flex-1 min-w-0 space-y-1">
+                {/* Top row: Name + labels (or inline name editor) left, WhatsApp-style time top-right */}
                 <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                        {conversation.channel === 'instagram' ||
-                        conversation.sourcePackage === 'instagram' ||
-                        conversation.docId?.startsWith('ig:') ? (
-                            <i className="bi bi-instagram text-pink-600 shrink-0 text-sm" title="Instagram DM"></i>
-                        ) : (
-                            <i className="bi bi-whatsapp text-green-600 shrink-0 text-sm" title="WhatsApp"></i>
-                        )}
                         {isEditingClientName ? (
                             <div
                                 className="flex items-center gap-1 flex-1 min-w-0"
@@ -2186,23 +2206,21 @@ function WhatsAppConversationCard({
                                 </button>
                             </div>
                         ) : (
-                            <div className="flex flex-col min-w-0 flex-1">
-                                <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
-                                    <span className="text-sm font-black text-gray-900 tracking-tight truncate">
-                                        {displayName}
-                                    </span>
-                                    {isConfirmedConversation && !activeOrder && (
-                                        <span
-                                            className="shrink-0 inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200"
-                                            title={conversation.confirmedOrderSummary || 'Pedido creado desde esta conversación'}
-                                        >
-                                            <i className="bi bi-check2-all"></i>
-                                            Pedido creado
-                                            {typeof conversation.confirmedOrderTotal === 'number' && ` · $${conversation.confirmedOrderTotal.toFixed(2)}`}
-                                        </span>
-                                    )}
-                                </div>
+                            <div className="flex items-center gap-1.5 min-w-0 flex-1 flex-wrap">
+                                <span className="text-[15px] font-bold text-gray-900 tracking-tight truncate">
+                                    {displayName}
+                                </span>
                                 {labelBadgesNode}
+                                {isConfirmedConversation && !activeOrder && (
+                                    <span
+                                        className="shrink-0 inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200"
+                                        title={conversation.confirmedOrderSummary || 'Pedido creado desde esta conversación'}
+                                    >
+                                        <i className="bi bi-check2-all"></i>
+                                        Pedido creado
+                                        {typeof conversation.confirmedOrderTotal === 'number' && ` · $${conversation.confirmedOrderTotal.toFixed(2)}`}
+                                    </span>
+                                )}
                             </div>
                         )}
                     </div>
@@ -2349,6 +2367,8 @@ function WhatsAppConversationCard({
                             </button>
                         )}
                         {aiRobotBadgeNode}
+                    </div>
+                </div>
                     </div>
                 </div>
 

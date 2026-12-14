@@ -216,6 +216,22 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 200, result)
         }
 
+        if (action === 'refresh-profile-pic') {
+          const docId = String(body?.docId || '').trim()
+          const phone = String(body?.phone || '').trim() || undefined
+          const force = Boolean(body?.force)
+          if (!docId) {
+            return sendJson(res, 400, { error: 'docId es requerido' })
+          }
+          const result = await manager.refreshConversationProfilePicture({
+            businessId,
+            docId,
+            phone,
+            force,
+          })
+          return sendJson(res, 200, result)
+        }
+
         return sendJson(res, 400, { error: 'Acción no soportada' })
       }
     }

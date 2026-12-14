@@ -8,7 +8,11 @@ import type {
 } from '@whiskeysockets/baileys'
 import pino from 'pino'
 import QRCode from 'qrcode'
-import { ensureAdminDb, uploadWhatsAppMediaToStorage } from '@/lib/firebase-admin'
+import {
+  cacheExternalProfilePictureToStorage,
+  ensureAdminDb,
+  uploadWhatsAppMediaToStorage,
+} from '@/lib/firebase-admin'
 import { getEcuadorDate, isStoreOpen } from '@/lib/store-utils'
 import { createOrderFromAiPreorder, evaluateAndGenerateAutoAiReply, getAiAgentConfig } from '@/lib/ai-chat-agent'
 import { updateAiAgentLogOutcome } from '@/lib/ai-agent-logs'
@@ -1441,8 +1445,194 @@ class WhatsAppBaileysManager {
   private lidToPhoneCache = new Map<string, string>()
   private phoneToLidCache = new Map<string, string>()
   private processedAdminMsgIds = new Set<string>()
+  private profilePicCheckedAt = new Map<string, number>()
+  private profilePicInFlight = new Set<string>()
   private logger = pino({ level: 'warn' })
   private cachedWaVersion: { version: [number, number, number]; fetchedAt: number } | null = null
+
+  private async fetchAndStoreProfilePictureForJid(params: {
+    session: ManagedSession
+    docRef: FirebaseFirestore.DocumentReference
+    docId: string
+    candidateJids: Array<string | null | undefined>
+    existingData?: Record<string, any> | null
+    force?: boolean
+  }): Promise<string | null> {
+    const { session, docRef, docId, candidateJids, existingData, force = false } = params
+    const sock = session.socket
+    if (!sock || session.state.status !== 'connected') return null
+
+    const safeBizId = toSafeFirestoreDocId(session.businessId)
+    const cacheKey = `${safeBizId}:${docId}`
+    if (this.profilePicInFlight.has(cacheKey)) return null
+
+    const existingUrl =
+      typeof existingData?.profilePictureUrl === 'string' && existingData.profilePictureUrl.trim()
+        ? existingData.profilePictureUrl.trim()
+        : null
+    const persistedCheckedAt = Number(existingData?.profilePictureUpdatedAtMillis || 0)
+    const memCheckedAt = this.profilePicCheckedAt.get(cacheKey) || 0
+    const lastCheckedAt = Math.max(persistedCheckedAt, memCheckedAt)
+    const ttlMs = existingUrl ? 24 * 60 * 60 * 1000 : 6 * 60 * 60 * 1000
+
+    if (!force && lastCheckedAt > 0 && Date.now() - lastCheckedAt < ttlMs) {
+      return existingUrl
+    }
+
+    const jids = Array.from(
+      new Set(
+        candidateJids
+          .map((j) => String(j || '').trim())
+          .filter(
+            (j) =>
+              Boolean(j) &&
+              (j.endsWith('@s.whatsapp.net') || j.endsWith('@lid')) &&
+              j !== 'status@broadcast'
+          )
+      )
+    )
+    if (jids.length === 0) return existingUrl
+
+    this.profilePicInFlight.add(cacheKey)
+    this.profilePicCheckedAt.set(cacheKey, Date.now())
+
+    try {
+      let rawWaPicUrl: string | null = null
+      for (const jid of jids) {
+        try {
+          const url = await sock.profilePictureUrl(jid, 'image')
+          if (typeof url === 'string' && url.trim()) {
+            rawWaPicUrl = url.trim()
+            break
+          }
+        } catch {
+          try {
+            const previewUrl = await sock.profilePictureUrl(jid, 'preview')
+            if (typeof previewUrl === 'string' && previewUrl.trim()) {
+              rawWaPicUrl = previewUrl.trim()
+              break
+            }
+          } catch {
+            // Contacto sin foto o privacidad activada; intentar siguiente JID si hay
+          }
+        }
+      }
+
+      const nowMs = Date.now()
+      let storedUrl: string | null = existingUrl
+
+      if (rawWaPicUrl) {
+        const uploaded = await cacheExternalProfilePictureToStorage({
+          businessId: safeBizId,
+          docId,
+          sourceUrl: rawWaPicUrl,
+        })
+        if (uploaded) {
+          storedUrl = uploaded
+        }
+      }
+
+      const updatePayload: Record<string, any> = {
+        profilePictureUpdatedAtMillis: nowMs,
+      }
+      if (storedUrl) {
+        updatePayload.profilePictureUrl = storedUrl
+      }
+      await docRef.set(updatePayload, { merge: true }).catch(() => {})
+      return storedUrl
+    } finally {
+      this.profilePicInFlight.delete(cacheKey)
+    }
+  }
+
+  public async refreshConversationProfilePicture(params: {
+    businessId: string
+    docId: string
+    phone?: string
+    force?: boolean
+  }): Promise<{ ok: boolean; profilePictureUrl?: string | null }> {
+    const { businessId, docId, phone, force = false } = params
+    const session = this.getOrCreateSession(businessId)
+    if (!session.socket || session.state.status !== 'connected') {
+      return { ok: false }
+    }
+    const db = ensureAdminDb()
+    if (!db) return { ok: false }
+
+    const safeBizId = toSafeFirestoreDocId(businessId)
+    const docRef = db
+      .collection('businesses')
+      .doc(safeBizId)
+      .collection('whatsappPending')
+      .doc(docId)
+
+    const snap = await docRef.get().catch(() => null)
+    const data = snap?.exists ? snap.data() || {} : {}
+    if (data.channel === 'instagram' || docId.startsWith('ig:')) {
+      return { ok: false }
+    }
+
+    const candidateJids: Array<string | null> = [
+      typeof data.whatsappJid === 'string' ? data.whatsappJid : null,
+      ecuadorPhoneToJid(phone || data.phone || data.rawPhone || '', null),
+    ]
+
+    const url = await this.fetchAndStoreProfilePictureForJid({
+      session,
+      docRef,
+      docId,
+      candidateJids,
+      existingData: data,
+      force,
+    })
+    return { ok: true, profilePictureUrl: url }
+  }
+
+  private async backfillMissingProfilePictures(session: ManagedSession): Promise<void> {
+    try {
+      const db = ensureAdminDb()
+      if (!db || !session.socket || session.state.status !== 'connected') return
+
+      const safeBizId = toSafeFirestoreDocId(session.businessId)
+      const colRef = db
+        .collection('businesses')
+        .doc(safeBizId)
+        .collection('whatsappPending')
+
+      const snap = await colRef.orderBy('timestampMillis', 'desc').limit(25).get()
+      for (const docSnap of snap.docs) {
+        if (!session.socket || session.state.status !== 'connected') break
+        const data = docSnap.data() || {}
+        if (data.channel === 'instagram' || data.sourcePackage === 'instagram' || docSnap.id.startsWith('ig:')) {
+          continue
+        }
+        const existingUrl =
+          typeof data.profilePictureUrl === 'string' && data.profilePictureUrl.trim()
+            ? data.profilePictureUrl.trim()
+            : ''
+        const lastChecked = Number(data.profilePictureUpdatedAtMillis || 0)
+        const ttl = existingUrl ? 24 * 60 * 60 * 1000 : 6 * 60 * 60 * 1000
+        if (lastChecked > 0 && Date.now() - lastChecked < ttl) continue
+
+        const candidateJids: Array<string | null> = [
+          typeof data.whatsappJid === 'string' ? data.whatsappJid : null,
+          ecuadorPhoneToJid(String(data.phone || data.rawPhone || ''), null),
+        ]
+
+        await this.fetchAndStoreProfilePictureForJid({
+          session,
+          docRef: docSnap.ref,
+          docId: docSnap.id,
+          candidateJids,
+          existingData: data,
+        }).catch(() => {})
+
+        await new Promise((resolve) => setTimeout(resolve, 350))
+      }
+    } catch {
+      // Ignorar errores en backfill en segundo plano
+    }
+  }
 
   private async resolveLatestWaVersion(
     baileys: BaileysModule,
@@ -2042,6 +2232,7 @@ class WhatsAppBaileysManager {
           await this.persistConnectionState(session)
           await this.markAllConversationsDirectReplyReady(businessId, true)
           this.startDeliveredOrdersWatcher(session)
+          void this.backfillMissingProfilePictures(session)
         }
 
         if (connection === 'close') {
@@ -3027,6 +3218,13 @@ class WhatsAppBaileysManager {
           { merge: true }
         )
       })
+      void this.fetchAndStoreProfilePictureForJid({
+        session,
+        docRef,
+        docId,
+        candidateJids: [remoteJid, ecuadorPhoneToJid(normPhone, null)],
+        existingData: existing,
+      }).catch(() => {})
       return
     }
     const prevRecent: string[] = Array.isArray(existing?.recentMessages)
@@ -3169,6 +3367,14 @@ class WhatsAppBaileysManager {
     console.log(
       `[Baileys] Mensaje entrante guardado business=${session.businessId} doc=${docId} phone=${normPhone} media=${mediaType || 'text'}`
     )
+
+    void this.fetchAndStoreProfilePictureForJid({
+      session,
+      docRef,
+      docId,
+      candidateJids: [remoteJid, ecuadorPhoneToJid(normPhone, null)],
+      existingData: existing,
+    }).catch(() => {})
 
     // La sesión del Administrador tiene su propio asistente (handleAdminIncomingMessage):
     // no ejecutar comprobantes, mensajes automáticos ni el Agente de pedidos de tiendas.
