@@ -1,6 +1,7 @@
 'use client'
 
 import React, { useEffect, useState, useCallback, useRef } from 'react'
+import { onAuthStateChanged } from 'firebase/auth'
 import { doc, onSnapshot } from 'firebase/firestore'
 import { auth, db } from '@/lib/firebase'
 
@@ -121,9 +122,18 @@ export function WhatsAppBaileysModal({
     }
   }, [isOpen, businessId, buildBridgeHeaders, applyApiData])
 
+  const [authUid, setAuthUid] = useState<string | null>(() => auth.currentUser?.uid ?? null)
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (u) => {
+      setAuthUid(u?.uid ?? null)
+    })
+    return () => unsub()
+  }, [])
+
   // Escuchar cambios en tiempo real desde Firestore
   useEffect(() => {
-    if (!businessId) return
+    if (!businessId || !authUid) return
     const firestoreBusinessId =
       businessId === '__fuddi_admin__' ? 'fuddi_admin' : businessId
     const unsub = onSnapshot(
@@ -151,7 +161,7 @@ export function WhatsAppBaileysModal({
       () => {}
     )
     return () => unsub()
-  }, [businessId])
+  }, [businessId, authUid])
 
   // Mantener vivo el socket en Vercel únicamente mientras el modal está abierto esperando QR o código de vinculación
   useEffect(() => {

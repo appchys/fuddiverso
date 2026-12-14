@@ -1,8 +1,9 @@
 'use client'
 
 import React, { useEffect, useMemo, useState } from 'react'
+import { onAuthStateChanged } from 'firebase/auth'
 import { collection, doc, limit, onSnapshot, orderBy, query, updateDoc, where } from 'firebase/firestore'
-import { db } from '@/lib/firebase'
+import { auth, db } from '@/lib/firebase'
 import { formatWhatsAppMessageText } from '@/lib/whatsapp-format'
 import { ChatAvatar } from '@/components/ChatAvatar'
 import type { CheckoutSession } from '@/components/LiveCheckoutsPanel'
@@ -277,6 +278,14 @@ export default function WhatsAppPendingModal({
   >({})
   const [togglingAiDocId, setTogglingAiDocId] = useState<string | null>(null)
   const [aiPauseClockMs, setAiPauseClockMs] = useState<number>(() => Date.now())
+  const [authUid, setAuthUid] = useState<string | null>(() => auth.currentUser?.uid ?? null)
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (u) => {
+      setAuthUid(u?.uid ?? null)
+    })
+    return () => unsub()
+  }, [])
 
   useEffect(() => {
     if (!isOpen || !businessId) {
@@ -314,7 +323,7 @@ export default function WhatsAppPendingModal({
             setAiAutoReplyConfig((prev) => ({ ...prev, enabled: false }))
           }
         })
-    } else {
+    } else if (authUid) {
       unsubConfig = onSnapshot(
         doc(db, 'businesses', businessId, 'aiAgentConfig', 'settings'),
         (snap) => {
@@ -344,7 +353,7 @@ export default function WhatsAppPendingModal({
       cancelled = true
       unsubConfig?.()
     }
-  }, [isOpen, businessId])
+  }, [isOpen, businessId, authUid])
 
   useEffect(() => {
     setLocalAiPauseByDocId({})

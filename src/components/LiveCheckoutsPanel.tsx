@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { onAuthStateChanged } from 'firebase/auth';
 import { collection, query, where, onSnapshot, orderBy, limit, doc, getDoc, updateDoc } from 'firebase/firestore';
-import { db } from '@/lib/firebase';
+import { auth, db } from '@/lib/firebase';
 import { formatDistanceToNow } from 'date-fns';
 import { es } from 'date-fns/locale';
 import { GOOGLE_MAPS_API_KEY } from '@/components/GoogleMap';
@@ -179,9 +180,17 @@ export function LiveCheckoutsPanel({
     const [showInstagramModal, setShowInstagramModal] = useState(false);
     const [instagramConnected, setInstagramConnected] = useState(false);
     const [showSettingsMenu, setShowSettingsMenu] = useState(false);
+    const [authUid, setAuthUid] = useState<string | null>(() => auth.currentUser?.uid ?? null);
 
     useEffect(() => {
-        if (!businessId) return;
+        const unsub = onAuthStateChanged(auth, (u) => {
+            setAuthUid(u?.uid ?? null);
+        });
+        return () => unsub();
+    }, []);
+
+    useEffect(() => {
+        if (!businessId || !authUid) return;
         const unsub = onSnapshot(
             doc(db, 'businesses', businessId, 'instagramConnection', 'status'),
             (snap) => {
@@ -190,10 +199,10 @@ export function LiveCheckoutsPanel({
             () => {}
         );
         return () => unsub();
-    }, [businessId]);
+    }, [businessId, authUid]);
 
     useEffect(() => {
-        if (!businessId) return;
+        if (!businessId || !authUid) return;
         const unsub = onSnapshot(
             doc(db, 'businesses', businessId, 'aiAgentConfig', 'settings'),
             (snap) => {
@@ -210,7 +219,7 @@ export function LiveCheckoutsPanel({
             () => {}
         );
         return () => unsub();
-    }, [businessId]);
+    }, [businessId, authUid]);
     const [baileysStatus, setBaileysStatus] = useState<BaileysStatus>('disconnected');
     const [nowMillis, setNowMillis] = useState<number>(() => Date.now());
     const touchStartRef = useRef<{ x: number; y: number } | null>(null);

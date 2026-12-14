@@ -2062,6 +2062,18 @@ export default function TodayOrdersPage() {
             setWhatsappLoading(false)
             return
         }
+        // Esperar a que Firebase Auth termine de restaurar la sesión antes de suscribir a whatsappPending
+        // (protegido por isBusinessMember en firestore.rules). De lo contrario, el primer render con
+        // businessId desde localStorage falla con permission-denied y mata el onSnapshot permanentemente.
+        if (!user?.uid) {
+            if (!authLoading) {
+                setWhatsappPendingConversations([])
+                setWhatsappLoading(false)
+            } else {
+                setWhatsappLoading(true)
+            }
+            return
+        }
         setWhatsappLoading(true)
         let isFirstWhatsAppSnapshot = true
         const prevConvMeta = new Map<string, { unreadCount: number; lastIncomingTs: number }>()
@@ -2206,7 +2218,7 @@ export default function TodayOrdersPage() {
             setWhatsappLoading(false)
         })
         return () => unsub()
-    }, [business?.id, businessId])
+    }, [business?.id, businessId, user?.uid, authLoading])
 
     const whatsappActivePendingCount = useMemo(() => {
         const startOfToday = new Date()
