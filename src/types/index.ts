@@ -33,6 +33,7 @@ export interface Business {
     lat: number
     lng: number
   }
+  googlePlaceId?: string // ID de Google Places vinculado para cruce exacto en el escáner
   bankAccount?: {
     bankName: string
     accountType: string

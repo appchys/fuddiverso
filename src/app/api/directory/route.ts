@@ -1,0 +1,52 @@
+import { NextResponse } from 'next/server'
+import { ensureAdminDb } from '@/lib/firebase-admin'
+
+export async function GET() {
+  const adminDb = ensureAdminDb()
+  if (!adminDb) {
+    return NextResponse.json({ ok: true, profiles: [] }, { status: 200 })
+  }
+
+  try {
+    const snap = await adminDb
+      .collection('restaurantPreProfiles')
+      .where('published', '==', true)
+      .get()
+
+    const profiles = snap.docs
+      .map((docSnap) => {
+        const data = docSnap.data() || {}
+        return {
+          id: docSnap.id,
+          name: String(data.name || '').trim(),
+          category: String(data.category || 'Restaurante').trim(),
+          sector: String(data.sector || '').trim(),
+          address: String(data.address || '').trim(),
+          phone: String(data.phone || '').trim(),
+          image: String(data.image || '').trim(),
+          location:
+            data.location &&
+            typeof data.location.lat === 'number' &&
+            typeof data.location.lng === 'number'
+              ? { lat: data.location.lat, lng: data.location.lng }
+              : null,
+          source: data.source === 'openstreetmap' ? 'openstreetmap' : 'manual',
+          googlePlaceId: String(data.googlePlaceId || ''),
+        }
+      })
+      .filter((p) => Boolean(p.name))
+      .sort((a, b) => a.name.localeCompare(b.name, 'es'))
+
+    return NextResponse.json(
+      { ok: true, profiles },
+      {
+        headers: {
+          'Cache-Control': 'public, s-maxage=60, stale-while-revalidate=300',
+        },
+      }
+    )
+  } catch (err) {
+    console.error('[API /api/directory] GET Error:', err)
+    return NextResponse.json({ ok: true, profiles: [] }, { status: 200 })
+  }
+}
