@@ -49,7 +49,18 @@ interface SavedPreProfile {
   sector: string
   address: string
   phone: string
+  whatsapp?: string
   email: string
+  website?: string
+  instagram?: string
+  facebook?: string
+  description?: string
+  openingHours?: string[]
+  priceLevel?: string
+  services?: string[]
+  googleMapsUri?: string
+  rating?: number | null
+  userRatingCount?: number | null
   image: string
   location: { lat: number; lng: number } | null
   source: 'manual' | 'openstreetmap'
@@ -221,6 +232,8 @@ export default function AdminRestaurantScannerPage() {
   const [modalOpen, setModalOpen] = useState(false)
   const [modalInitialData, setModalInitialData] = useState<PreProfileFormData | null>(null)
   const [savingModal, setSavingModal] = useState(false)
+  const [enrichingModal, setEnrichingModal] = useState(false)
+  const [enrichmentSources, setEnrichmentSources] = useState<string[]>([])
 
   const [listSearch, setListSearch] = useState('')
   const [activeFilter, setActiveFilter] = useState<ListFilter>('all')
@@ -909,24 +922,296 @@ export default function AdminRestaurantScannerPage() {
     }
   }
 
-  const handleOpenNewManualModal = (googlePlaceId = '') => {
-    setModalInitialData({
-      name: '',
-      category: 'Restaurante',
-      sector: defaultSector,
-      address: '',
-      phone: '',
-      email: '',
+  const fetchClientSidePlaceDetails = async (googlePlaceId: string) => {
+    try {
+      if (!googlePlaceId || !window.google?.maps?.importLibrary) return null
+      const placesLib = await window.google.maps.importLibrary('places')
+      const Place = placesLib?.Place
+      if (!Place) return null
+      const place = new Place({ id: googlePlaceId.replace(/^places\//, '') })
+      await place.fetchFields({
+        fields: [
+          'displayName',
+          'formattedAddress',
+          'addressComponents',
+          'location',
+          'nationalPhoneNumber',
+          'internationalPhoneNumber',
+          'websiteURI',
+          'googleMapsURI',
+          'rating',
+          'userRatingCount',
+          'primaryTypeDisplayName',
+          'types',
+          'editorialSummary',
+          'regularOpeningHours',
+          'priceLevel',
+          'hasDelivery',
+          'hasTakeout',
+          'hasDineIn',
+          'isReservable',
+          'servesBreakfast',
+          'servesLunch',
+          'servesDinner',
+          'servesCoffee',
+          'servesVegetarianFood',
+          'hasOutdoorSeating',
+          'isGoodForGroups',
+          'isGoodForChildren',
+          'parkingOptions',
+          'paymentOptions',
+        ],
+      })
+
+      const services: string[] = []
+      if (place.hasDelivery === true) services.push('Delivery')
+      if (place.hasTakeout === true) services.push('Para llevar')
+      if (place.hasDineIn === true) services.push('Consumo en local')
+      if (place.isReservable === true) services.push('Reservas')
+      if (place.servesBreakfast === true) services.push('Desayunos')
+      if (place.servesLunch === true) services.push('Almuerzos')
+      if (place.servesDinner === true) services.push('Cenas')
+      if (place.servesCoffee === true) services.push('Café')
+      if (place.servesVegetarianFood === true) services.push('Opciones vegetarianas')
+      if (place.hasOutdoorSeating === true) services.push('Terraza / Aire libre')
+      if (place.isGoodForGroups === true) services.push('Ideal para grupos')
+      if (place.isGoodForChildren === true) services.push('Apto para niños')
+      if (
+        place.parkingOptions &&
+        (place.parkingOptions.hasFreeParkingLot ||
+          place.parkingOptions.hasFreeStreetParking ||
+          place.parkingOptions.hasPaidParkingLot ||
+          place.parkingOptions.hasValetParking)
+      ) {
+        services.push('Parqueadero')
+      }
+      if (
+        place.paymentOptions &&
+        (place.paymentOptions.acceptsCreditCards || place.paymentOptions.acceptsDebitCards)
+      ) {
+        services.push('Acepta tarjeta')
+      }
+
+      const priceMap: Record<string, string> = {
+        FREE: '$',
+        INEXPENSIVE: '$',
+        MODERATE: '$$',
+        EXPENSIVE: '$$$',
+        VERY_EXPENSIVE: '$$$$',
+        PRICE_LEVEL_FREE: '$',
+        PRICE_LEVEL_INEXPENSIVE: '$',
+        PRICE_LEVEL_MODERATE: '$$',
+        PRICE_LEVEL_EXPENSIVE: '$$$',
+        PRICE_LEVEL_VERY_EXPENSIVE: '$$$$',
+      }
+
+      const comps: any[] = Array.isArray(place.addressComponents) ? place.addressComponents : []
+      const findComp = (types: string[]) => {
+        for (const t of types) {
+          const found = comps.find((c) => Array.isArray(c?.types) && c.types.includes(t))
+          if (found?.longText || found?.shortText) return String(found.longText || found.shortText).trim()
+        }
+        return ''
+      }
+      const sub = findComp(['neighborhood', 'sublocality_level_1', 'sublocality'])
+      const city = findComp(['locality', 'administrative_area_level_2'])
+      const sector = sub && city && sub.toLowerCase() !== city.toLowerCase() ? `${sub}, ${city}` : sub || city
+
+      return {
+        name: place.displayName ? String(place.displayName).trim() : '',
+        address: place.formattedAddress ? String(place.formattedAddress).trim() : '',
+        sector,
+        phone: String(place.nationalPhoneNumber || place.internationalPhoneNumber || '').trim(),
+        website: place.websiteURI ? String(place.websiteURI).trim() : '',
+        googleMapsUri: place.googleMapsURI ? String(place.googleMapsURI).trim() : '',
+        description: place.editorialSummary ? String(place.editorialSummary).trim() : '',
+        openingHours: Array.isArray(place.regularOpeningHours?.weekdayDescriptions)
+          ? place.regularOpeningHours.weekdayDescriptions.map((l: any) => String(l).trim()).filter(Boolean)
+          : [],
+        priceLevel: priceMap[String(place.priceLevel || '')] || '',
+        services,
+        rating: typeof place.rating === 'number' ? place.rating : null,
+        userRatingCount: typeof place.userRatingCount === 'number' ? place.userRatingCount : null,
+      }
+    } catch {
+      return null
+    }
+  }
+
+  const enrichPreProfileData = async (seed: PreProfileFormData) => {
+    setEnrichingModal(true)
+    try {
+      const user = auth.currentUser
+      if (!user) return
+      const idToken = await user.getIdToken()
+      const res = await fetch('/api/admin/restaurant-scanner/enrich', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          googlePlaceId: seed.googlePlaceId || '',
+          name: seed.name || '',
+          lat: seed.location?.lat,
+          lng: seed.location?.lng,
+          address: seed.address || '',
+          phone: seed.phone || '',
+          websiteUri: seed.website || '',
+          category: seed.category || '',
+        }),
+      })
+      const data = await res.json().catch(() => null)
+      const srv = data?.ok && data?.enriched ? data.enriched : null
+      const sources: string[] = Array.isArray(data?.sources) ? [...data.sources] : []
+
+      let clientDetails: Awaited<ReturnType<typeof fetchClientSidePlaceDetails>> = null
+      if (data?.needsClientPlaceDetails && seed.googlePlaceId) {
+        clientDetails = await fetchClientSidePlaceDetails(seed.googlePlaceId)
+        if (clientDetails) {
+          sources.unshift('Google Places')
+        }
+      }
+
+      if (sources.length > 0) {
+        setEnrichmentSources(Array.from(new Set(sources)))
+      }
+
+      if (srv || clientDetails) {
+        setModalInitialData((prev) => {
+          if (!prev) return prev
+          const mergedServices = Array.from(
+            new Set([
+              ...(prev.services || []),
+              ...(srv?.services || []),
+              ...(clientDetails?.services || []),
+            ])
+          )
+          const mergedHours =
+            (clientDetails?.openingHours && clientDetails.openingHours.length > 0
+              ? clientDetails.openingHours
+              : srv?.openingHours && srv.openingHours.length > 0
+                ? srv.openingHours
+                : prev.openingHours) || []
+
+          const isPlusCode = (val: string) =>
+            !val || /^[A-Z0-9]{4,8}\+[A-Z0-9]{2,4}(\s*,.*)?$/i.test(val.trim())
+          const resolvedAddress =
+            (srv?.address && !isPlusCode(srv.address) ? srv.address : '') ||
+            (clientDetails?.address && !isPlusCode(clientDetails.address) ? clientDetails.address : '') ||
+            srv?.address ||
+            clientDetails?.address ||
+            prev.address
+
+          return {
+            ...prev,
+            name: prev.name || clientDetails?.name || srv?.name || '',
+            category: srv?.category || prev.category || 'Restaurante',
+            sector: srv?.sector || clientDetails?.sector || prev.sector || '',
+            address: resolvedAddress,
+            phone: prev.phone || clientDetails?.phone || srv?.phone || '',
+            whatsapp: srv?.whatsapp || prev.whatsapp || '',
+            email: srv?.email || prev.email || '',
+            website: srv?.website || clientDetails?.website || prev.website || '',
+            instagram: srv?.instagram || prev.instagram || '',
+            facebook: srv?.facebook || prev.facebook || '',
+            description: clientDetails?.description || srv?.description || prev.description || '',
+            openingHours: mergedHours,
+            priceLevel: clientDetails?.priceLevel || srv?.priceLevel || prev.priceLevel || '',
+            services: mergedServices,
+            googleMapsUri: clientDetails?.googleMapsUri || srv?.googleMapsUri || prev.googleMapsUri || '',
+            rating: clientDetails?.rating ?? srv?.rating ?? prev.rating ?? null,
+            userRatingCount: clientDetails?.userRatingCount ?? srv?.userRatingCount ?? prev.userRatingCount ?? null,
+            image: prev.image || srv?.image || '',
+            osmId: prev.osmId || srv?.osmId || '',
+            location: srv?.location || prev.location,
+          }
+        })
+      }
+    } finally {
+      setEnrichingModal(false)
+    }
+  }
+
+  const handleOpenNewManualModal = (restaurant?: EnrichedRestaurant) => {
+    setEnrichmentSources([])
+    if (!restaurant) {
+      setModalInitialData({
+        name: '',
+        category: 'Restaurante',
+        sector: defaultSector,
+        address: '',
+        phone: '',
+        whatsapp: '',
+        email: '',
+        website: '',
+        instagram: '',
+        facebook: '',
+        description: '',
+        openingHours: [],
+        priceLevel: '',
+        services: [],
+        googleMapsUri: '',
+        rating: null,
+        userRatingCount: null,
+        image: '',
+        location: { lat: centerLat, lng: centerLng },
+        source: 'manual',
+        googlePlaceId: '',
+        published: true,
+      })
+      setModalOpen(true)
+      return
+    }
+
+    const phoneDigits = (restaurant.phone || restaurant.internationalPhone || '').replace(/\D/g, '')
+    const guessedWhatsapp =
+      phoneDigits.startsWith('5939') && phoneDigits.length >= 12
+        ? `0${phoneDigits.slice(3, 12)}`
+        : phoneDigits.startsWith('09') && phoneDigits.length === 10
+          ? phoneDigits
+          : ''
+
+    const webUri = restaurant.websiteUri || ''
+    const isIg = /instagram\.com/i.test(webUri)
+    const isFb = /facebook\.com/i.test(webUri)
+
+    const initial: PreProfileFormData = {
+      name: restaurant.name || '',
+      category: restaurant.category || 'Restaurante',
+      sector: restaurant.sector || defaultSector,
+      address: restaurant.address || restaurant.shortAddress || '',
+      phone: restaurant.phone || restaurant.internationalPhone || '',
+      whatsapp: guessedWhatsapp,
+      email: restaurant.email || '',
+      website: !isIg && !isFb ? webUri : '',
+      instagram: isIg ? webUri : '',
+      facebook: isFb ? webUri : '',
+      description: '',
+      openingHours: [],
+      priceLevel: '',
+      services: [],
+      googleMapsUri: restaurant.googleMapsUri || '',
+      rating: restaurant.rating ?? null,
+      userRatingCount: restaurant.userRatingCount ?? null,
       image: '',
-      location: { lat: centerLat, lng: centerLng },
+      location:
+        restaurant.location && (restaurant.location.lat || restaurant.location.lng)
+          ? restaurant.location
+          : { lat: centerLat, lng: centerLng },
       source: 'manual',
-      googlePlaceId,
+      osmId: restaurant.osmId || '',
+      googlePlaceId: restaurant.id.startsWith('osm_') ? '' : restaurant.id,
       published: true,
-    })
+    }
+
+    setModalInitialData(initial)
     setModalOpen(true)
+    void enrichPreProfileData(initial)
   }
 
   const handleOpenEditModal = (profile: SavedPreProfile) => {
+    setEnrichmentSources([])
     setModalInitialData({
       id: profile.id,
       name: profile.name,
@@ -934,7 +1219,18 @@ export default function AdminRestaurantScannerPage() {
       sector: profile.sector,
       address: profile.address,
       phone: profile.phone,
+      whatsapp: profile.whatsapp || '',
       email: profile.email,
+      website: profile.website || '',
+      instagram: profile.instagram || '',
+      facebook: profile.facebook || '',
+      description: profile.description || '',
+      openingHours: profile.openingHours || [],
+      priceLevel: profile.priceLevel || '',
+      services: profile.services || [],
+      googleMapsUri: profile.googleMapsUri || '',
+      rating: profile.rating ?? null,
+      userRatingCount: profile.userRatingCount ?? null,
       image: profile.image,
       location: profile.location,
       source: profile.source,
@@ -2021,7 +2317,7 @@ export default function AdminRestaurantScannerPage() {
                                     {activeTab === 'google' && !restaurant.isSavedAsPreProfile && (
                                       <button
                                         type="button"
-                                        onClick={() => handleOpenNewManualModal(restaurant.id)}
+                                        onClick={() => handleOpenNewManualModal(restaurant)}
                                         className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-white hover:bg-[#F2ECE0] border border-[#E8E1D3] text-[#1F1A17] text-xs font-bold"
                                       >
                                         <i className="bi bi-plus-circle"></i>
@@ -2107,9 +2403,13 @@ export default function AdminRestaurantScannerPage() {
         isOpen={modalOpen}
         initialData={modalInitialData}
         saving={savingModal}
+        enriching={enrichingModal}
+        enrichmentSources={enrichmentSources}
+        onEnrich={enrichPreProfileData}
         onClose={() => {
           setModalOpen(false)
           setModalInitialData(null)
+          setEnrichmentSources([])
         }}
         onSave={handleSaveModalPreProfile}
       />

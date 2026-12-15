@@ -23,6 +23,21 @@ export async function GET() {
           sector: String(data.sector || '').trim(),
           address: String(data.address || '').trim(),
           phone: String(data.phone || '').trim(),
+          whatsapp: String(data.whatsapp || '').trim(),
+          website: String(data.website || '').trim(),
+          instagram: String(data.instagram || '').trim(),
+          facebook: String(data.facebook || '').trim(),
+          description: String(data.description || '').trim(),
+          openingHours: Array.isArray(data.openingHours)
+            ? data.openingHours.filter((v: unknown): v is string => typeof v === 'string' && v.trim().length > 0)
+            : [],
+          priceLevel: String(data.priceLevel || '').trim(),
+          services: Array.isArray(data.services)
+            ? data.services.filter((v: unknown): v is string => typeof v === 'string' && v.trim().length > 0)
+            : [],
+          googleMapsUri: String(data.googleMapsUri || '').trim(),
+          rating: typeof data.rating === 'number' ? data.rating : null,
+          userRatingCount: typeof data.userRatingCount === 'number' ? data.userRatingCount : null,
           image: String(data.image || '').trim(),
           location:
             data.location &&

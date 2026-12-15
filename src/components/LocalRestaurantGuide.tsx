@@ -13,6 +13,17 @@ interface DirectoryPreProfile {
   sector: string
   address: string
   phone: string
+  whatsapp?: string
+  website?: string
+  instagram?: string
+  facebook?: string
+  description?: string
+  openingHours?: string[]
+  priceLevel?: string
+  services?: string[]
+  googleMapsUri?: string
+  rating?: number | null
+  userRatingCount?: number | null
   image: string
   location: { lat: number; lng: number } | null
   source: 'manual' | 'openstreetmap'
@@ -378,6 +389,11 @@ export default function LocalRestaurantGuide({ businesses }: LocalRestaurantGuid
                         <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-[#F2ECE0] text-[#6E655D] text-[10px] font-bold">
                           {profile.category}
                         </span>
+                        {profile.priceLevel && (
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded-full bg-[#F9F5E9] border border-[#E8E1D3] text-[#1F1A17] text-[10px] font-bold">
+                            {profile.priceLevel}
+                          </span>
+                        )}
                         {profile.sector && (
                           <span className="text-[10px] font-bold text-[#6E655D]">
                             · {profile.sector}
@@ -389,11 +405,30 @@ export default function LocalRestaurantGuide({ businesses }: LocalRestaurantGuid
                         {profile.name}
                       </h3>
 
+                      {profile.description && (
+                        <p className="text-xs font-medium text-[#6E655D] leading-relaxed line-clamp-2 mt-1">
+                          {profile.description}
+                        </p>
+                      )}
+
                       {profile.address && (
                         <p className="text-xs font-medium text-[#6E655D] leading-relaxed line-clamp-2 mt-1 flex items-start gap-1">
                           <i className="bi bi-geo-alt text-[#C11640] mt-0.5 shrink-0"></i>
                           <span>{profile.address}</span>
                         </p>
+                      )}
+
+                      {profile.services && profile.services.length > 0 && (
+                        <div className="flex flex-wrap gap-1 mt-2">
+                          {profile.services.slice(0, 4).map((srv) => (
+                            <span
+                              key={srv}
+                              className="px-2 py-0.5 rounded-full bg-[#F9F5E9] border border-[#E8E1D3] text-[#6E655D] text-[10px] font-semibold"
+                            >
+                              {srv}
+                            </span>
+                          ))}
+                        </div>
                       )}
                     </div>
                   </div>
@@ -408,17 +443,41 @@ export default function LocalRestaurantGuide({ businesses }: LocalRestaurantGuid
                       ¿Es tu local? Únete a Fuddi
                     </a>
 
-                    {mapHref && (
-                      <a
-                        href={mapHref}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-[#F9F5E9] hover:bg-[#F2ECE0] border border-[#E8E1D3] text-[11px] font-bold text-[#1F1A17]"
-                      >
-                        <i className="bi bi-map"></i>
-                        <span>Ubicación</span>
-                      </a>
-                    )}
+                    <div className="flex items-center gap-1.5">
+                      {profile.instagram && (
+                        <a
+                          href={profile.instagram}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          aria-label="Instagram"
+                          className="w-7 h-7 rounded-full bg-[#F9F5E9] hover:bg-[#F2ECE0] border border-[#E8E1D3] text-[#1F1A17] flex items-center justify-center text-xs"
+                        >
+                          <i className="bi bi-instagram"></i>
+                        </a>
+                      )}
+                      {profile.website && (
+                        <a
+                          href={profile.website}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          aria-label="Sitio web"
+                          className="w-7 h-7 rounded-full bg-[#F9F5E9] hover:bg-[#F2ECE0] border border-[#E8E1D3] text-[#1F1A17] flex items-center justify-center text-xs"
+                        >
+                          <i className="bi bi-globe2"></i>
+                        </a>
+                      )}
+                      {mapHref && (
+                        <a
+                          href={mapHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-[#F9F5E9] hover:bg-[#F2ECE0] border border-[#E8E1D3] text-[11px] font-bold text-[#1F1A17]"
+                        >
+                          <i className="bi bi-map"></i>
+                          <span>Ubicación</span>
+                        </a>
+                      )}
+                    </div>
                   </div>
                 </div>
               )

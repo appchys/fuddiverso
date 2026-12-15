@@ -12,7 +12,18 @@ export interface RestaurantPreProfile {
   sector: string
   address: string
   phone: string
+  whatsapp?: string
   email: string
+  website?: string
+  instagram?: string
+  facebook?: string
+  description?: string
+  openingHours?: string[]
+  priceLevel?: string
+  services?: string[]
+  googleMapsUri?: string
+  rating?: number | null
+  userRatingCount?: number | null
   image: string
   location: { lat: number; lng: number } | null
   source: 'manual' | 'openstreetmap'
@@ -24,6 +35,21 @@ export interface RestaurantPreProfile {
 
 function sanitizeString(val: unknown, maxLen = 240): string {
   return typeof val === 'string' ? val.trim().slice(0, maxLen) : ''
+}
+
+function sanitizeStringArray(val: unknown, maxItems = 20, maxItemLen = 120): string[] {
+  if (!Array.isArray(val)) return []
+  return val
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .map((v) => v.trim().slice(0, maxItemLen))
+    .slice(0, maxItems)
+}
+
+function sanitizeNumberOrNull(val: unknown, min = 0, max = 1000000): number | null {
+  if (val === null || val === undefined || val === '') return null
+  const n = Number(val)
+  if (!Number.isFinite(n) || n < min || n > max) return null
+  return n
 }
 
 function sanitizeLocation(raw: any): { lat: number; lng: number } | null {
@@ -51,7 +77,18 @@ function docToPreProfile(id: string, data: Record<string, any>): RestaurantPrePr
     sector: String(data.sector || ''),
     address: String(data.address || ''),
     phone: String(data.phone || ''),
+    whatsapp: String(data.whatsapp || ''),
     email: String(data.email || ''),
+    website: String(data.website || ''),
+    instagram: String(data.instagram || ''),
+    facebook: String(data.facebook || ''),
+    description: String(data.description || ''),
+    openingHours: sanitizeStringArray(data.openingHours, 14, 140),
+    priceLevel: String(data.priceLevel || ''),
+    services: sanitizeStringArray(data.services, 20, 60),
+    googleMapsUri: String(data.googleMapsUri || ''),
+    rating: sanitizeNumberOrNull(data.rating, 0, 5),
+    userRatingCount: sanitizeNumberOrNull(data.userRatingCount, 0, 10000000),
     image: String(data.image || ''),
     location: sanitizeLocation(data.location),
     source: data.source === 'openstreetmap' ? 'openstreetmap' : 'manual',
@@ -135,7 +172,18 @@ export async function POST(req: NextRequest) {
         sector: sanitizeString(item?.sector, 80),
         address: sanitizeString(item?.address, 240),
         phone: sanitizeString(item?.phone, 40),
+        whatsapp: sanitizeString(item?.whatsapp, 40),
         email: sanitizeString(item?.email, 120),
+        website: sanitizeString(item?.website, 300),
+        instagram: sanitizeString(item?.instagram, 200),
+        facebook: sanitizeString(item?.facebook, 200),
+        description: sanitizeString(item?.description, 500),
+        openingHours: sanitizeStringArray(item?.openingHours, 14, 140),
+        priceLevel: sanitizeString(item?.priceLevel, 10),
+        services: sanitizeStringArray(item?.services, 20, 60),
+        googleMapsUri: sanitizeString(item?.googleMapsUri, 400),
+        rating: sanitizeNumberOrNull(item?.rating, 0, 5),
+        userRatingCount: sanitizeNumberOrNull(item?.userRatingCount, 0, 10000000),
         image: sanitizeString(item?.image, 500),
         location: sanitizeLocation(item?.location),
         source,
@@ -200,7 +248,18 @@ export async function PATCH(req: NextRequest) {
   if (typeof body.sector === 'string') updateData.sector = sanitizeString(body.sector, 80)
   if (typeof body.address === 'string') updateData.address = sanitizeString(body.address, 240)
   if (typeof body.phone === 'string') updateData.phone = sanitizeString(body.phone, 40)
+  if (typeof body.whatsapp === 'string') updateData.whatsapp = sanitizeString(body.whatsapp, 40)
   if (typeof body.email === 'string') updateData.email = sanitizeString(body.email, 120)
+  if (typeof body.website === 'string') updateData.website = sanitizeString(body.website, 300)
+  if (typeof body.instagram === 'string') updateData.instagram = sanitizeString(body.instagram, 200)
+  if (typeof body.facebook === 'string') updateData.facebook = sanitizeString(body.facebook, 200)
+  if (typeof body.description === 'string') updateData.description = sanitizeString(body.description, 500)
+  if (Array.isArray(body.openingHours)) updateData.openingHours = sanitizeStringArray(body.openingHours, 14, 140)
+  if (typeof body.priceLevel === 'string') updateData.priceLevel = sanitizeString(body.priceLevel, 10)
+  if (Array.isArray(body.services)) updateData.services = sanitizeStringArray(body.services, 20, 60)
+  if (typeof body.googleMapsUri === 'string') updateData.googleMapsUri = sanitizeString(body.googleMapsUri, 400)
+  if (body.rating !== undefined) updateData.rating = sanitizeNumberOrNull(body.rating, 0, 5)
+  if (body.userRatingCount !== undefined) updateData.userRatingCount = sanitizeNumberOrNull(body.userRatingCount, 0, 10000000)
   if (typeof body.image === 'string') updateData.image = sanitizeString(body.image, 500)
   if (body.location !== undefined) updateData.location = sanitizeLocation(body.location)
 

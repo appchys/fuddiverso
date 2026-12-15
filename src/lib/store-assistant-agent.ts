@@ -2145,8 +2145,11 @@ async function executeStoreAssistantActions(
               const cDoc = clientSnap.docs[0]
               const cData = cDoc.data() || {}
               customerId = cDoc.id
-              if (!customerName && cData.nombres) {
-                customerName = String(cData.nombres).trim()
+              const dbClientName = String(
+                cData.nombres || cData.name || cData.nombre || ''
+              ).trim()
+              if (dbClientName) {
+                customerName = dbClientName
               }
               if (cData.celular) {
                 customerPhone = String(cData.celular).trim()
@@ -2419,20 +2422,36 @@ async function executeStoreAssistantActions(
 
         // 6. Resolver horario (inmediato o agendado en hora Ecuador)
         const baseDeliveryMinutes = Math.max(5, Number(bizData.deliveryTime) || 30)
-        const isScheduled =
-          action.timingType === 'scheduled' &&
-          Boolean(String(action.scheduledDate || '').trim())
         const rawSchedDate = String(action.scheduledDate || '').trim()
         const rawSchedTime = String(action.scheduledTime || '').trim()
+        let resolvedDateKey = ''
+        if (/^\d{4}-\d{2}-\d{2}/.test(rawSchedDate)) {
+          resolvedDateKey = rawSchedDate.slice(0, 10)
+        } else {
+          const dmyMatch = rawSchedDate.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})$/)
+          if (dmyMatch) {
+            resolvedDateKey = `${dmyMatch[3]}-${dmyMatch[2].padStart(2, '0')}-${dmyMatch[1].padStart(2, '0')}`
+          }
+        }
         const normTimeTuple = normalizeHHMM(rawSchedTime)
+        const isScheduled =
+          action.timingType === 'scheduled' ||
+          Boolean(resolvedDateKey) ||
+          Boolean(normTimeTuple)
         const defaultEtaDate = new Date(now.getTime() + (baseDeliveryMinutes + 1) * 60 * 1000)
         const defaultEtaParts = toEcuadorDateParts(defaultEtaDate)
-        const resolvedScheduledTime = normTimeTuple
-          ? `${String(normTimeTuple[0]).padStart(2, '0')}:${String(normTimeTuple[1]).padStart(2, '0')}`
+        const targetDateKey = resolvedDateKey || toEcuadorDateParts(now).dateKey
+        const resolvedScheduledTime = isScheduled
+          ? normTimeTuple
+            ? `${String(normTimeTuple[0]).padStart(2, '0')}:${String(normTimeTuple[1]).padStart(2, '0')}`
+            : 'Por confirmar'
           : defaultEtaParts.timeStr
         let scheduledDate = now
-        if (isScheduled && /^\d{4}-\d{2}-\d{2}$/.test(rawSchedDate)) {
-          const parsedSched = new Date(`${rawSchedDate}T${resolvedScheduledTime}:00-05:00`)
+        if (isScheduled) {
+          const timeForDate = normTimeTuple
+            ? `${String(normTimeTuple[0]).padStart(2, '0')}:${String(normTimeTuple[1]).padStart(2, '0')}`
+            : '12:00'
+          const parsedSched = new Date(`${targetDateKey}T${timeForDate}:00-05:00`)
           if (!Number.isNaN(parsedSched.getTime())) {
             scheduledDate = parsedSched
           }
@@ -2532,7 +2551,7 @@ async function executeStoreAssistantActions(
           `💳 *Pago:* ${payMethodLabel} (${payStatusLabel})`,
           `💰 *Total:* ${formatMoney(total)}`,
           ...(assignedDriverName ? [`🛵 *Repartidor asignado:* ${assignedDriverName}`] : []),
-          ...(isScheduled ? [`📅 *Agendado:* ${rawSchedDate} ${resolvedScheduledTime}`] : []),
+          ...(isScheduled ? [`📅 *Agendado:* ${targetDateKey} (${resolvedScheduledTime})`] : []),
           ...(notas ? [`📝 *Notas:* ${notas}`] : []),
           ...(unresolvedLabels.length > 0
             ? [`⚠️ *No encontrados en catálogo:* ${unresolvedLabels.join(', ')}`]
@@ -3811,12 +3830,20 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     globalRulesContext = globalLines.join('\n')
   }
 
+  const upcomingDaysCalendar = Array.from({ length: 7 }, (_, i) => {
+    const d = new Date(now.getTime() + i * 24 * 60 * 60 * 1000)
+    const p = toEcuadorDateParts(d)
+    const label = i === 0 ? 'Hoy' : i === 1 ? 'Mañana' : DAY_NAMES_ES[p.dayOfWeek]
+    return `${label} (${DAY_NAMES_ES[p.dayOfWeek]}): ${p.dateKey}`
+  }).join(' | ')
+
   const systemPrompt = [
     isSuperAdmin
       ? 'Eres el Asistente SUPER-ADMIN de Fuddi por WhatsApp. Quien te escribe es el Super-Administrador principal con acceso TOTAL para consultar y administrar TODAS las tiendas de Fuddi.'
       : 'Eres el Asistente de Fuddi por WhatsApp para dueños y administradores de tiendas.',
     `Tu tono debe ser ${describeTone(config.tone)}.`,
     `Fecha y hora actual en Ecuador: ${dayName} ${ecParts.dateKey}, ${ecParts.timeStr}.`,
+    `Calendario de próximos días (usa estas fechas exactas YYYY-MM-DD al agendar pedidos): ${upcomingDaysCalendar}.`,
     params.senderName ? `Persona que escribe: ${params.senderName}.` : '',
     ...(isSuperAdmin
       ? [
@@ -3868,11 +3895,12 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     '2. Cambiar tiempo estimado de entrega (en minutos, 5-180):',
     '   {"type":"set_store_delivery_time","businessId":"ID_TIENDA","minutes":45}',
     '2b. Registrar / crear un pedido nuevo directamente en Fuddi (con opción de asignar repartidor en el mismo paso):',
-    '   {"type":"create_order","businessId":"ID_TIENDA","customerPhone":"0991234567","customerName":"Opcional si ya dio el teléfono","items":[{"productId":"ID_PROD","productName":"Nombre exacto","variantName":"Opcional: nombre exacto de variante","quantity":1}],"deliveryType":"delivery","deliveryReferences":"Dirección o referencia","deliveryCost":1.25,"paymentMethod":"transfer","paymentStatus":"pending","deliveryId":"Opcional ID de [DELIVERY:ID]","deliveryName":"Opcional nombre del repartidor","timingType":"immediate","notas":"Opcional"}',
+    '   {"type":"create_order","businessId":"ID_TIENDA","customerPhone":"0991234567","customerName":"Solo si NO hay teléfono o cliente nuevo","items":[{"productId":"ID_PROD","productName":"Nombre exacto","variantName":"Opcional: nombre exacto de variante","quantity":1}],"deliveryType":"delivery","deliveryReferences":"Dirección o referencia","deliveryCost":1.25,"paymentMethod":"transfer","paymentStatus":"pending","deliveryId":"Opcional ID de [DELIVERY:ID]","deliveryName":"Opcional nombre del repartidor","timingType":"immediate | scheduled","scheduledDate":"YYYY-MM-DD (obligatorio si timingType es scheduled)","scheduledTime":"HH:mm (opcional; omitir si la hora está por confirmar)","notas":"Opcional"}',
     '   Reglas para create_order:',
     '   • Usa los IDs reales de [PRODUCTOS DE LA TIENDA] ([PROD:ID]) y [REPARTIDORES DISPONIBLES] ([DELIVERY:ID]).',
     '   • IMPORTANTE SOBRE VARIANTES: Si el producto en el catálogo tiene variantes por cantidad/presentación (ej. "Wantancitos" con variante "x20" o "20 unidades") y el dueño pide "20 wantancitos", elige esa variante con "variantName" exacto y "quantity": 1 (NO pongas quantity: 20 salvo que el producto se venda por unidad suelta sin variante de 20).',
-    '   • Si el dueño solo dio el teléfono del cliente (sin nombre), igual registra el pedido: el sistema buscará automáticamente el nombre y ubicación del cliente en Fuddi.',
+    '   • IMPORTANTE SOBRE CLIENTE POR TELÉFONO: Siempre que el dueño dé el teléfono del cliente ("customerPhone"), el sistema buscará automáticamente al cliente en la base de datos de Fuddi y usará su nombre completo y ubicaciones registradas. Omite "customerName" cuando ya tienes el teléfono (o déjalo solo como respaldo por si el número no existe en la base); NUNCA reemplaces el nombre real de la base por un nombre corto o inventado.',
+    '   • IMPORTANTE SOBRE FECHA Y HORA (PEDIDOS AGENDADOS): Si el dueño indica otro día o una hora específica (ej. "para mañana", "para el viernes", "para el sábado", "para hoy a las 15:00", "hora por confirmar"), DEBES usar "timingType":"scheduled" y colocar la fecha exacta en "scheduledDate":"YYYY-MM-DD" consultando el calendario de próximos días de arriba. Si dio hora, colócala en "scheduledTime":"HH:mm" (24h); si dijo "hora por confirmar" o no dio hora, omite "scheduledTime" (el sistema guardará "Por confirmar") y anótalo en "notas". NUNCA registres un pedido para otro día como "immediate" ni con la fecha de hoy.',
     '   • Si el dueño NO menciona costo de envío, omite "deliveryCost" para que el sistema use la tarifa de la ubicación guardada o la tarifa estándar.',
     '   • Si el dueño NO especifica método de pago, usa "cash" solo si es claro; si faltan datos críticos como qué productos son o a qué cliente corresponde, pregunta antes de emitir create_order.',
     '   • Si el dueño también pide asignar un repartidor (ej. "asigna como delivery a Pedro"), incluye "deliveryId" (y/o "deliveryName") directamente dentro de create_order.',
