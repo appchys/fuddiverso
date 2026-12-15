@@ -1103,13 +1103,15 @@ async function buildBusinessMetricsContext(
   const currentlyOpen = isStoreOpen(bizData as any)
   const manualStatusRaw = bizData?.manualStoreStatus
   const manualExpiryDate = parseFirestoreDate(bizData?.manualStatusExpiry)
+  const manualCloseReason =
+    typeof bizData?.manualCloseReason === 'string' ? bizData.manualCloseReason.trim() : ''
   const isManualActive =
     (manualStatusRaw === 'open' || manualStatusRaw === 'closed') &&
     (!manualExpiryDate || manualExpiryDate.getTime() > now.getTime())
   const manualLabel = isManualActive
     ? manualStatusRaw === 'open'
       ? `Abierta manualmente${manualExpiryDate ? ` (hasta ${toEcuadorDateParts(manualExpiryDate).dateKey} ${toEcuadorDateParts(manualExpiryDate).timeStr})` : ''}`
-      : `Cerrada manualmente${manualExpiryDate ? ` (hasta ${toEcuadorDateParts(manualExpiryDate).dateKey} ${toEcuadorDateParts(manualExpiryDate).timeStr})` : ''}`
+      : `Cerrada manualmente${manualExpiryDate ? ` (hasta ${toEcuadorDateParts(manualExpiryDate).dateKey} ${toEcuadorDateParts(manualExpiryDate).timeStr})` : ''}${manualCloseReason ? ` — Motivo: ${manualCloseReason}` : ''}`
     : 'Automático (según horario)'
   const deliveryTimeMin = Number(bizData?.deliveryTime || bizData?.defaultDeliveryTime || 0)
 
@@ -1616,6 +1618,7 @@ type StoreAssistantAction =
       type: 'set_store_status'
       businessId: string
       mode: 'open' | 'closed' | 'auto'
+      reason?: string
     }
   | {
       type: 'set_store_delivery_time'
@@ -2050,8 +2053,10 @@ async function executeStoreAssistantActions(
           await bizRef.update({
             manualStoreStatus: null,
             manualStatusExpiry: null,
+            manualCloseReason: null,
             updatedAt: FieldValue.serverTimestamp(),
           })
+          cachedBusinessPhoneIndex = null
           results.push({
             action,
             ok: true,
@@ -2059,18 +2064,24 @@ async function executeStoreAssistantActions(
           })
         } else {
           const expiry = calculateManualStatusExpiryEcuador(bizData.schedule, now)
+          const cleanReason =
+            mode === 'closed' && typeof action.reason === 'string' && action.reason.trim().length > 0
+              ? action.reason.trim().slice(0, 240)
+              : null
           await bizRef.update({
             manualStoreStatus: mode,
             manualStatusExpiry: expiry,
+            manualCloseReason: cleanReason,
             updatedAt: FieldValue.serverTimestamp(),
           })
+          cachedBusinessPhoneIndex = null
           const expParts = toEcuadorDateParts(expiry)
           results.push({
             action,
             ok: true,
             summary:
               mode === 'closed'
-                ? `Tienda cerrada manualmente (hasta ${expParts.dateKey} ${expParts.timeStr})`
+                ? `Tienda cerrada manualmente (hasta ${expParts.dateKey} ${expParts.timeStr})${cleanReason ? ` — Motivo: ${cleanReason}` : ''}`
                 : `Tienda abierta manualmente (hasta ${expParts.dateKey} ${expParts.timeStr})`,
           })
         }
@@ -3851,8 +3862,9 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     '<FUDDI_ACTIONS>[{"type":"...","businessId":"..."}]</FUDDI_ACTIONS>',
     'Acciones disponibles (usa SIEMPRE los IDs reales que aparecen en los datos de abajo):',
     '1. Abrir, cerrar manualmente o volver a horario automático una tienda:',
-    '   {"type":"set_store_status","businessId":"ID_TIENDA","mode":"closed"} (o "open", o "auto")',
-    '   Ejemplo: si pide "cierra la tienda por hoy" -> mode:"closed"; "abre la tienda" -> mode:"open"; "vuelve al horario normal" -> mode:"auto".',
+    '   {"type":"set_store_status","businessId":"ID_TIENDA","mode":"closed","reason":"Motivo opcional del cierre"} (o "open", o "auto")',
+    '   Ejemplo: si pide "cierra la tienda por hoy" -> mode:"closed" (sin reason); si pide "cierra la tienda porque se nos acabó el pollo" o "cierra por lluvia fuerte" -> mode:"closed","reason":"Se nos acabó el pollo" / "Lluvia fuerte"; "abre la tienda" -> mode:"open"; "vuelve al horario normal" -> mode:"auto".',
+    '   Si el usuario indica un motivo al cerrar la tienda, inclúyelo SIEMPRE en "reason" (claro y apropiado para que Iris pueda informarlo luego a los clientes). El motivo NO es obligatorio: si el usuario no da motivo, cierra directamente sin preguntar por uno.',
     '2. Cambiar tiempo estimado de entrega (en minutos, 5-180):',
     '   {"type":"set_store_delivery_time","businessId":"ID_TIENDA","minutes":45}',
     '2b. Registrar / crear un pedido nuevo directamente en Fuddi (con opción de asignar repartidor en el mismo paso):',

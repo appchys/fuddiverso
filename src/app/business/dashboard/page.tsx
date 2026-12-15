@@ -1129,9 +1129,9 @@ export default function TodayOrdersPage() {
             if (expiry && new Date() >= expiry) {
                 console.log('🧹 [Cleanup] Manual status expired for:', business.name, '- clearing...')
                 try {
-                    await updateBusiness(business.id, { manualStoreStatus: null as any, manualStatusExpiry: null as any })
+                    await updateBusiness(business.id, { manualStoreStatus: null as any, manualStatusExpiry: null as any, manualCloseReason: null as any })
                     console.log('✅ [Cleanup] Manual status cleared for:', business.name)
-                    setBusiness(prev => prev?.id === business.id ? { ...prev, manualStoreStatus: undefined, manualStatusExpiry: undefined } : prev)
+                    setBusiness(prev => prev?.id === business.id ? { ...prev, manualStoreStatus: undefined, manualStatusExpiry: undefined, manualCloseReason: undefined } : prev)
                 } catch (err) {
                     console.error('❌ [Cleanup] Failed to clear expired manual status:', err)
                 }
@@ -1837,51 +1837,42 @@ export default function TodayOrdersPage() {
         setBusinessId(newBusinessId);
     }
 
-    const handleToggleStoreStatus = async () => {
+    const handleSetStoreStatus = async (newStatus: 'open' | 'closed' | null, reason?: string | null) => {
         if (!business?.id) return
         setUpdatingStoreStatus(true)
         try {
-            // Check if current manual status is effectively active or expired
-            let currentStatus = business.manualStoreStatus
-            if (currentStatus) {
-                const now = new Date()
-                const expiry = business.manualStatusExpiry ? toSafeDate(business.manualStatusExpiry) : null
-                if (expiry && now >= expiry) {
-                    console.log('🔄 Toggle: Existing manual status is expired, treating as automatic')
-                    currentStatus = null
-                }
-            }
-
-            let newStatus: 'open' | 'closed' | null = null
-            if (currentStatus === null || currentStatus === undefined) newStatus = 'closed'
-            else if (currentStatus === 'closed') newStatus = 'open'
-            else newStatus = null
-
             // Calculate expiry time for manual control (if needed)
             let expiryTime: Date | null = null
             if (newStatus !== null) {
                 expiryTime = calculateManualStatusExpiry(business)
             }
 
-            console.log('🔄 Store status toggle:', {
+            const cleanedReason =
+                newStatus === 'closed' && typeof reason === 'string' && reason.trim().length > 0
+                    ? reason.trim().slice(0, 240)
+                    : null
+
+            console.log('🔄 Store status update:', {
                 businessId: business.id,
-                currentStatus: currentStatus,
-                newStatus: newStatus,
-                expiryTime: expiryTime?.toLocaleString('es-EC')
+                newStatus,
+                expiryTime: expiryTime?.toLocaleString('es-EC'),
+                manualCloseReason: cleanedReason
             })
 
-            const updateData: any = { 
+            const updateData: any = {
                 manualStoreStatus: newStatus,
-                manualStatusExpiry: expiryTime 
+                manualStatusExpiry: expiryTime,
+                manualCloseReason: cleanedReason
             }
 
             await updateBusiness(business.id, updateData)
-            
+
             console.log('✅ Firebase update completed, updating local state')
-            setBusiness(prev => prev ? { 
-                ...prev, 
+            setBusiness(prev => prev ? {
+                ...prev,
                 manualStoreStatus: newStatus,
-                manualStatusExpiry: expiryTime || undefined
+                manualStatusExpiry: expiryTime || undefined,
+                manualCloseReason: cleanedReason
             } : null)
         } catch (e) {
             console.error('❌ Error updating store status:', e)
@@ -4190,7 +4181,7 @@ export default function TodayOrdersPage() {
                             onClose={() => setStoreStatusModalOpen(false)}
                             business={business}
                             updatingStoreStatus={updatingStoreStatus}
-                            onToggleStoreStatus={handleToggleStoreStatus}
+                            onSetStoreStatus={handleSetStoreStatus}
                             onSaveSchedule={handleSaveStoreSchedule}
                         />
                     )}

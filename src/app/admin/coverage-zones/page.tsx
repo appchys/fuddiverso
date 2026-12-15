@@ -4,7 +4,7 @@ import { useState, useEffect, useCallback, useMemo } from 'react'
 import { GoogleMap, useJsApiLoader, Polygon, Marker } from '@react-google-maps/api'
 import { getCoverageZones, createCoverageZone, updateCoverageZone, deleteCoverageZone, getAllDeliveries, getCoverageGroups, createCoverageGroup } from '@/lib/database'
 import { CoverageZone, Delivery, CoverageGroup } from '@/types'
-import { isDeliveryAvailable } from '@/lib/store-utils'
+import { isDeliveryAvailable, isDeliveryOnRequest, evaluateZoneDeliveryStatus } from '@/lib/store-utils'
 
 // Define libraries as a constant outside the component to prevent reloading
 const GOOGLE_MAPS_LIBRARIES: ("drawing" | "geometry" | "places" | "visualization")[] = ["drawing", "geometry"]
@@ -511,12 +511,9 @@ export default function CoverageZonesPage() {
                         {!isCollapsed && (
                           <div className="space-y-1 animate-in slide-in-from-top-1 duration-200">
                             {group.zones.map((zone) => {
-                              const assignedIds = zone.assignedDeliveryIds || (zone.assignedDeliveryId ? [zone.assignedDeliveryId] : []);
-                              const availableDeliveries = assignedIds.filter(id => {
-                                const d = deliveries.find(del => del.id === id);
-                                return d && isDeliveryAvailable(d);
-                              });
-                              const noAvailable = zone.isActive && availableDeliveries.length === 0;
+                              const zoneEval = evaluateZoneDeliveryStatus(zone, deliveries);
+                              const isOnRequestZone = zone.isActive && zoneEval.status === 'on_request';
+                              const noAvailable = zone.isActive && (zoneEval.status === 'none' || zoneEval.status === 'scheduled_off');
 
                               return (
                                 <div
@@ -524,20 +521,25 @@ export default function CoverageZonesPage() {
                                   className={`group p-3 rounded-lg cursor-pointer transition-all ${selectedZone?.id === zone.id
                                     ? 'bg-red-500/20 border border-red-500/50'
                                     : 'hover:bg-gray-700/50 border border-transparent'
-                                    } ${noAvailable ? 'ring-1 ring-amber-500/30' : ''}`}
+                                    } ${isOnRequestZone ? 'ring-1 ring-purple-500/40' : noAvailable ? 'ring-1 ring-amber-500/30' : ''}`}
                                   onClick={() => editZone(zone)}
                                 >
                                   <div className="flex items-start justify-between">
                                     <div className="flex-1 min-w-0">
                                       <div className="flex items-center justify-between gap-2 mb-1">
                                         <div className="flex items-center gap-2 truncate">
-                                          <div className={`w-3 h-3 rounded-full shrink-0 ${zone.isActive ? 'bg-green-500' : 'bg-gray-500'}`}></div>
+                                          <div className={`w-3 h-3 rounded-full shrink-0 ${!zone.isActive ? 'bg-gray-500' : isOnRequestZone ? 'bg-purple-500' : noAvailable ? 'bg-amber-500' : 'bg-green-500'}`}></div>
                                           <h3 className="font-medium text-white truncate">{zone.name}</h3>
                                         </div>
-                                        {noAvailable && (
+                                        {isOnRequestZone ? (
+                                          <span className="flex items-center gap-1 bg-purple-500/20 text-purple-300 text-[9px] font-bold uppercase px-1.5 py-0.5 rounded-full border border-purple-500/40 shrink-0" title="Requiere confirmar disponibilidad de delivery antes">
+                                            <i className="bi bi-telephone-outbound-fill"></i>
+                                            Por solicitud
+                                          </span>
+                                        ) : noAvailable && (
                                           <span className="flex items-center gap-1 bg-amber-500/20 text-amber-500 text-[9px] font-bold uppercase px-1.5 py-0.5 rounded-full border border-amber-500/30 shrink-0">
                                             <i className="bi bi-exclamation-triangle-fill"></i>
-                                            Sin Repartidores
+                                            {zoneEval.status === 'scheduled_off' ? 'Fuera de horario' : 'Sin Repartidores'}
                                           </span>
                                         )}
                                       </div>
@@ -561,25 +563,26 @@ export default function CoverageZonesPage() {
                                               const delivery = deliveries.find(d => d.id === deliveryId);
                                               if (!delivery) return null;
                                               const available = isDeliveryAvailable(delivery);
+                                              const onRequest = isDeliveryOnRequest(delivery);
                                               return (
                                                 <div
                                                   key={deliveryId}
-                                                  className={`flex items-center gap-1 bg-gray-700/50 rounded px-1.5 py-0.5 border ${available ? 'border-green-500/30' : 'border-red-500/30'
+                                                  className={`flex items-center gap-1 bg-gray-700/50 rounded px-1.5 py-0.5 border ${available ? 'border-green-500/30' : onRequest ? 'border-purple-500/40' : 'border-red-500/30'
                                                     }`}
-                                                  title={available ? 'Disponible' : 'No disponible'}
+                                                  title={available ? 'Disponible' : onRequest ? 'Por solicitud (Confirmar antes)' : 'No disponible'}
                                                 >
                                                   {delivery.fotoUrl ? (
                                                     <img
                                                       src={delivery.fotoUrl}
                                                       alt=""
-                                                      className={`w-4 h-4 rounded-full object-cover ${!available ? 'grayscale opacity-60' : ''}`}
+                                                      className={`w-4 h-4 rounded-full object-cover ${!available && !onRequest ? 'grayscale opacity-60' : ''}`}
                                                     />
                                                   ) : (
                                                     <div className="w-4 h-4 rounded-full bg-gray-600 flex items-center justify-center">
-                                                      <i className={`bi bi-person text-xs ${available ? 'text-green-400' : 'text-gray-400'}`}></i>
+                                                      <i className={`bi bi-person text-xs ${available ? 'text-green-400' : onRequest ? 'text-purple-300' : 'text-gray-400'}`}></i>
                                                     </div>
                                                   )}
-                                                  <span className={`text-[10px] truncate max-w-[60px] ${available ? 'text-gray-200' : 'text-gray-500'}`}>
+                                                  <span className={`text-[10px] truncate max-w-[60px] ${available ? 'text-gray-200' : onRequest ? 'text-purple-200' : 'text-gray-500'}`}>
                                                     {delivery.nombres.split(' ')[0]}
                                                   </span>
                                                 </div>
@@ -669,21 +672,26 @@ export default function CoverageZonesPage() {
             >
               {/* Mostrar todas las zonas existentes */}
               {zones.map((zone) => {
-                const assignedIds = zone.assignedDeliveryIds || (zone.assignedDeliveryId ? [zone.assignedDeliveryId] : []);
-                const isAvailable = assignedIds.some(id => {
-                  const d = deliveries.find(del => del.id === id);
-                  return d && isDeliveryAvailable(d);
-                });
-                const noAvailable = zone.isActive && !isAvailable;
+                const zoneEval = evaluateZoneDeliveryStatus(zone, deliveries);
+                const isOnRequestZone = zone.isActive && zoneEval.status === 'on_request';
+                const noAvailable = zone.isActive && (zoneEval.status === 'none' || zoneEval.status === 'scheduled_off');
+                const zoneColor =
+                  selectedZone?.id === zone.id
+                    ? '#ef4444'
+                    : isOnRequestZone
+                      ? '#8b5cf6'
+                      : noAvailable
+                        ? '#f59e0b'
+                        : '#3b82f6';
 
                 return (
                   <Polygon
                     key={zone.id}
                     paths={zone.polygon}
                     options={{
-                      fillColor: selectedZone?.id === zone.id ? '#ef4444' : (noAvailable ? '#f59e0b' : '#3b82f6'),
-                      fillOpacity: selectedZone?.id === zone.id ? 0.4 : (noAvailable ? 0.35 : 0.2),
-                      strokeColor: selectedZone?.id === zone.id ? '#ef4444' : (noAvailable ? '#f59e0b' : '#3b82f6'),
+                      fillColor: zoneColor,
+                      fillOpacity: selectedZone?.id === zone.id ? 0.4 : (isOnRequestZone || noAvailable ? 0.35 : 0.2),
+                      strokeColor: zoneColor,
                       strokeOpacity: 1,
                       strokeWeight: selectedZone?.id === zone.id ? 3 : 2
                     }}
@@ -1106,9 +1114,9 @@ export default function CoverageZonesPage() {
                               <div className="flex items-center gap-2">
                                 <p className="text-xs text-gray-400">{delivery.celular}</p>
                                 <div className="flex items-center gap-1">
-                                  <div className={`w-1.5 h-1.5 rounded-full ${isDeliveryAvailable(delivery) ? 'bg-green-500 animate-pulse' : 'bg-red-500'}`}></div>
-                                  <span className="text-[10px] text-gray-500 uppercase font-bold tracking-tighter">
-                                    {isDeliveryAvailable(delivery) ? 'Disponible' : 'No disponible'}
+                                  <div className={`w-1.5 h-1.5 rounded-full ${isDeliveryAvailable(delivery) ? 'bg-green-500 animate-pulse' : isDeliveryOnRequest(delivery) ? 'bg-purple-500' : 'bg-red-500'}`}></div>
+                                  <span className={`text-[10px] uppercase font-bold tracking-tighter ${isDeliveryOnRequest(delivery) ? 'text-purple-300' : 'text-gray-500'}`}>
+                                    {isDeliveryAvailable(delivery) ? 'Disponible' : isDeliveryOnRequest(delivery) ? 'Por solicitud' : 'No disponible'}
                                   </span>
                                 </div>
                               </div>

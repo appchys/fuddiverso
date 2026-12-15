@@ -116,6 +116,7 @@ async function handleCheckIn(request: NextRequest) {
     if (targetStatus === 'open' && businessData?.manualStoreStatus === 'closed') {
       updatePayload.manualStoreStatus = null
       updatePayload.manualStatusExpiry = null
+      updatePayload.manualCloseReason = null
     }
 
     await businessRef.update(updatePayload)

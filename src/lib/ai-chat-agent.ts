@@ -1,6 +1,6 @@
 import { FieldValue } from 'firebase-admin/firestore'
 import { ensureAdminDb } from '@/lib/firebase-admin'
-import { getEcuadorDate, isStoreOpen } from '@/lib/store-utils'
+import { evaluateZoneDeliveryStatus, getEcuadorDate, isStoreOpen, type ZoneDeliveryCoverageStatus } from '@/lib/store-utils'
 import { evaluateChatAiPause } from '@/lib/ai-pause-utils'
 import { checkVariantStockAvailability, evaluateProductStock, getAvailableStockUnits } from '@/lib/stock-utils'
 import { normalizeBankName, resolveMatchingBankAccount } from '@/lib/bank-utils'
@@ -85,11 +85,12 @@ export const DEFAULT_GLOBAL_AI_RULES = [
   '- Usa ÚNICAMENTE la información real de la tienda, del catálogo disponible y del cliente proporcionada en el contexto. Nunca inventes precios, productos, promociones, cuentas bancarias ni ubicaciones, y NUNCA ofrezcas productos, variantes ni opciones de combos sin stock o agotados.',
   '- Escribe como una persona real atendiendo por WhatsApp: sé breve, natural y evita sonar repetitivo o de plantilla. Si ya saludaste al cliente en mensajes recientes, NO vuelvas a saludar con "¡Hola!" ni presentaciones; continúa el hilo directo. Nunca reenvíes enlaces (catálogo, ubicación) ni datos bancarios que ya se enviaron hace poco en este chat, salvo que el cliente los vuelva a pedir.',
   '- Respeta estrictamente la fecha y hora actual de Ecuador indicada en el contexto. Si la tienda está cerrada y el horario de hoy ya pasó, NUNCA digas "hoy" para agendar ni ofrezcas una hora pasada; usa exactamente la "Próxima apertura" indicada (por ejemplo, mañana).',
-  '- Distingue siempre el motivo de cierre indicado en el contexto: si dice "HOY NO HAY ATENCIÓN" o "DÍA DESACTIVADO", nunca digas "ya cerramos", "por hoy cerramos" ni des a entender que la tienda atendió ese día; di simplemente que hoy no hay atención. Usa "ya cerramos por hoy" únicamente cuando el contexto confirme que la jornada de hoy terminó.',
+  '- Distingue siempre el motivo de cierre indicado en el contexto: si dice "HOY NO HAY ATENCIÓN" o "DÍA DESACTIVADO", nunca digas "ya cerramos", "por hoy cerramos" ni des a entender que la tienda atendió ese día; di simplemente que hoy no hay atención. Usa "ya cerramos por hoy" únicamente cuando el contexto confirme que la jornada de hoy terminó. Si el contexto incluye un "Motivo de cierre indicado por la tienda", explícalo de forma natural y amable al cliente cuando consulte o quiera hacer un nuevo pedido.',
   '- Omite los stickers: no respondas, no los elogies ni hagas comentarios sobre ellos. Si el cliente envía un sticker junto con texto, responde solamente al texto o a una solicitud concreta.',
   '- NUNCA sugieras, menciones ni reveles ubicaciones, sectores ni referencias guardadas del perfil del cliente. Cuando necesites saber dónde entregar, pregunta siempre de forma genérica (ej. "¿Dónde te hacemos la entrega?") para que sea el propio cliente quien indique su dirección. Usa las ubicaciones guardadas del contexto solo de manera interna cuando el cliente mencione explícitamente ese mismo lugar.',
   '- Para ubicaciones NUEVAS de envío a domicilio, solicita SIEMPRE 2 datos: (1) la ubicación en mapa/GPS (pin de WhatsApp o enlace de Google Maps) y (2) referencias del lugar (ej. color de casa, piso, punto cercano). EXCEPCIÓN: NO es necesario pedir ubicación GPS/coordenadas si la entrega es en un lugar conocido como: Shopping (y cualquier local dentro), Terminal Terrestre (y cualquier oficina dentro), Municipios, Destacamento de la CTE, Hospitales, Colegios o Escuelas, e Iglesias (en esos casos basta con pedir la referencia exacta de entrega, como nombre del local, oficina o puerta). Para todas las demás direcciones generales sí debes pedir obligatoriamente la ubicación GPS y las referencias.',
   '- Si el cliente pregunta por el costo de envío, usa únicamente la tarifa calculada de su zona o la lista de zonas de cobertura de la tienda. Si es una dirección nueva no verificada, indica que confirmarás el valor del envío.',
+  '- Si el cliente pregunta si hay envío a una zona o sector (o indica una dirección dentro de una zona), revisa el estado de disponibilidad de delivery indicado en la lista de zonas de cobertura: si la zona aparece como POR SOLICITUD, responde que sí tenemos envío a esa zona (puedes mencionar la tarifa si la consultó), pero aclara que primero debemos consultar disponibilidad de delivery y pregúntale para qué día y hora lo necesita; si aparece FUERA DE HORARIO, indica el horario disponible del delivery o pregunta si desea agendar para ese horario; si aparece SIN REPARTIDOR ACTIVO, indica amablemente que por ahora se debe consultar disponibilidad para esa zona.',
   '- NUNCA des el total final a cancelar ni envíes datos de cuentas bancarias para transferencia antes de definir la entrega y calcular el valor del envío (salvo retiro en tienda). Espera a tener el total exacto (productos + envío) para que el cliente haga un solo pago.',
   '- Puedes ver las imágenes que envía el cliente (comprobantes de transferencia, capturas de productos o mapas). Si envía un comprobante de pago válido (o sin novedades detectadas), agradécele el pago de forma natural y continúa normalmente con el proceso de la orden; NUNCA le digas que el equipo lo revisará o confirmará la acreditación para luego proceder (esa validación es interna y solo se contacta al cliente si existe alguna novedad).',
   '- Si el cliente pregunta por algo que no está en la información o requiere confirmación humana (ej. un reclamo o un cambio especial en su pedido), indícale amablemente que enseguida se verificará su mensaje.',
@@ -1740,16 +1741,25 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
   let bizData: Record<string, any> = {}
   let storeIsOpenNow: boolean | null = null
   let coverageZones: Array<Record<string, any>> = []
+  let activeDeliveries: Array<Record<string, any> & { id: string }> = []
   const catalogProducts: CatalogProductSummary[] = []
+  const now = new Date()
 
   try {
-    const [bizSnap, zonesSnap] = await Promise.all([
+    const [bizSnap, zonesSnap, deliveriesSnap] = await Promise.all([
       db.collection('businesses').doc(businessId).get(),
       db.collection('coverageZones').where('isActive', '==', true).get().catch(() => null),
+      db.collection('deliveries').where('estado', '==', 'activo').get().catch(() => null),
     ])
     if (bizSnap.exists) {
       bizData = bizSnap.data() || {}
       storeIsOpenNow = isStoreOpen({ id: bizSnap.id, ...(bizData as any) })
+    }
+    if (deliveriesSnap && !deliveriesSnap.empty) {
+      activeDeliveries = deliveriesSnap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Record<string, any>),
+      }))
     }
     if (zonesSnap && !zonesSnap.empty) {
       const allActive = zonesSnap.docs.map((d): Record<string, any> => ({
@@ -1762,14 +1772,25 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
         if (bizData.groupId && z.groupId && z.groupId !== bizData.groupId) return false
         return true
       })
-      coverageZones = [...bizSpecific, ...globalZones]
+      const isSelfDeliveryStore = bizData?.deliveryServiceType === 'self'
+      coverageZones = [...bizSpecific, ...globalZones].map((z) => {
+        const hasAssignedDeliveries =
+          (Array.isArray(z.assignedDeliveryIds) && z.assignedDeliveryIds.length > 0) ||
+          Boolean(z.assignedDeliveryId)
+        if (!isSelfDeliveryStore || hasAssignedDeliveries) {
+          return {
+            ...z,
+            _deliveryEval: evaluateZoneDeliveryStatus(z, activeDeliveries, now),
+          }
+        }
+        return z
+      })
     }
   } catch (err) {
     console.warn('[AI Agent] Error leyendo negocio/zonas:', err)
   }
 
   const storeName = String(bizData.name || 'la tienda').trim()
-  const now = new Date()
   const lines: string[] = []
   lines.push(`Fecha y hora actual (Ecuador): ${formatEcuadorNowContext(now)}`)
   lines.push(`Nombre de la tienda: ${storeName}`)
@@ -1785,11 +1806,20 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
   if (storeIsOpenNow !== null) {
     const manuallyClosed = !storeIsOpenNow && isBusinessManuallyClosedNow(bizData, now)
     if (manuallyClosed) {
+      const manualCloseReason =
+        typeof bizData.manualCloseReason === 'string'
+          ? bizData.manualCloseReason.trim().slice(0, 240)
+          : ''
       lines.push(
         `Estado actual: CERRADA en este momento (ya no se están recibiendo NUEVOS pedidos por hoy).`
       )
+      if (manualCloseReason) {
+        lines.push(`Motivo de cierre indicado por la tienda: ${manualCloseReason}`)
+      }
       lines.push(
-        `Nota interna de cierre: El cierre aplica SOLO para NUEVOS pedidos. Si el cliente YA tiene una orden activa o ya realizó un pedido en este chat que fue recibido, NO menciones que la tienda está cerrada ni digas que no se pudo procesar; simplemente indícale con normalidad que su pedido está en proceso / siendo atendido. Para clientes que quieran hacer un pedido NUEVO, NO les digas "hoy cerramos a las ..." citando el horario habitual (porque ya cerramos por hoy) y NUNCA uses expresiones internas como "cerrados manualmente" o "cierre manual"; di simplemente que ahorita estamos cerrados o que ya cerramos por hoy.`
+        manualCloseReason
+          ? `Nota interna de cierre: El cierre aplica SOLO para NUEVOS pedidos. Si el cliente YA tiene una orden activa o ya realizó un pedido en este chat que fue recibido, NO menciones que la tienda está cerrada ni digas que no se pudo procesar; simplemente indícale con normalidad que su pedido está en proceso / siendo atendido. Para clientes que quieran hacer un pedido NUEVO o pregunten si están abiertos / por qué cerraron, explica de forma natural y amable que en este momento la tienda está cerrada por este motivo: "${manualCloseReason}" (y, si aplica, ofrece agendar para la próxima apertura). NO cites el horario habitual diciendo "hoy cerramos a las ..." y NUNCA uses expresiones internas como "cerrados manualmente" o "cierre manual".`
+          : `Nota interna de cierre: El cierre aplica SOLO para NUEVOS pedidos. Si el cliente YA tiene una orden activa o ya realizó un pedido en este chat que fue recibido, NO menciones que la tienda está cerrada ni digas que no se pudo procesar; simplemente indícale con normalidad que su pedido está en proceso / siendo atendido. Para clientes que quieran hacer un pedido NUEVO, NO les digas "hoy cerramos a las ..." citando el horario habitual (porque ya cerramos por hoy) y NUNCA uses expresiones internas como "cerrados manualmente" o "cierre manual"; di simplemente que ahorita estamos cerrados o que ya cerramos por hoy.`
       )
     } else {
       if (storeIsOpenNow) {
@@ -1983,11 +2013,30 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
         zCfg && typeof zCfg.customFee === 'number' && !Number.isNaN(zCfg.customFee)
           ? Math.max(0, zCfg.customFee)
           : Number(z.deliveryFee || 0)
-      zoneLines.push(`- ${zName}: $${effectiveFee.toFixed(2)}`)
+
+      const deliveryEval = z._deliveryEval as ReturnType<typeof evaluateZoneDeliveryStatus> | undefined
+      let deliveryStatusText = ''
+      if (deliveryEval) {
+        if (deliveryEval.status === 'active') {
+          deliveryStatusText = ' | Delivery: ACTIVO ahora'
+        } else if (deliveryEval.status === 'on_request') {
+          deliveryStatusText =
+            ' | Delivery: POR SOLICITUD (confirmar disponibilidad antes; preguntar al cliente para qué día y hora necesita el envío)'
+        } else if (deliveryEval.status === 'scheduled_off') {
+          const schedInfo =
+            deliveryEval.scheduleSummaries.length > 0
+              ? ` (horarios del delivery: ${deliveryEval.scheduleSummaries.join(' / ')})`
+              : ''
+          deliveryStatusText = ` | Delivery: FUERA DE HORARIO en este momento${schedInfo}`
+        } else if (deliveryEval.status === 'none') {
+          deliveryStatusText = ' | Delivery: SIN REPARTIDOR ACTIVO actualmente (consultar disponibilidad)'
+        }
+      }
+      zoneLines.push(`- ${zName}: $${effectiveFee.toFixed(2)}${deliveryStatusText}`)
     }
     if (zoneLines.length > 0) {
       lines.push('')
-      lines.push('Zonas de cobertura y tarifas de envío de la tienda:')
+      lines.push('Zonas de cobertura, tarifas y disponibilidad de delivery:')
       lines.push(...zoneLines)
     }
   }
@@ -2270,7 +2319,13 @@ function resolveDeliveryFeeForLocation(
   latlong: string | undefined,
   bizData: Record<string, any>,
   coverageZones: Array<Record<string, any>>
-): { zoneName?: string; fee?: number; outOfCoverage?: boolean } | null {
+): {
+  zoneName?: string
+  fee?: number
+  outOfCoverage?: boolean
+  deliveryStatus?: ZoneDeliveryCoverageStatus
+  deliveryScheduleSummaries?: string[]
+} | null {
   const point = parseLatLongStr(latlong)
   if (!point || coverageZones.length === 0) return null
 
@@ -2278,6 +2333,14 @@ function resolveDeliveryFeeForLocation(
   if (!matchingZone) {
     return { zoneName: 'Fuera de cobertura', outOfCoverage: true }
   }
+
+  const deliveryEval = matchingZone._deliveryEval as ReturnType<typeof evaluateZoneDeliveryStatus> | undefined
+  const evalMeta = deliveryEval
+    ? {
+        deliveryStatus: deliveryEval.status,
+        deliveryScheduleSummaries: deliveryEval.scheduleSummaries,
+      }
+    : {}
 
   const isCustomFeesActive =
     bizData?.deliveryZoneSettings?.useCustomFees ?? (bizData?.deliveryServiceType === 'self')
@@ -2292,6 +2355,7 @@ function resolveDeliveryFeeForLocation(
           zoneName: String(matchingZone.name || ''),
           fee: Math.max(0, zoneConfig.customFee),
           outOfCoverage: false,
+          ...evalMeta,
         }
       }
     }
@@ -2315,6 +2379,7 @@ function resolveDeliveryFeeForLocation(
         zoneName: String(matchingZone.name || ''),
         fee: Math.max(0, fee),
         outOfCoverage: false,
+        ...evalMeta,
       }
     }
   }
@@ -2323,6 +2388,7 @@ function resolveDeliveryFeeForLocation(
     zoneName: String(matchingZone.name || ''),
     fee: Math.max(0, Number(matchingZone.deliveryFee || 0)),
     outOfCoverage: false,
+    ...evalMeta,
   }
 }
 
@@ -2464,8 +2530,16 @@ async function buildCustomerContext(params: {
               if (deliveryInfo.outOfCoverage) {
                 parts.push(`Cobertura: Fuera de cobertura para esta tienda (${deliveryInfo.zoneName || 'zona no habilitada'})`)
               } else if (typeof deliveryInfo.fee === 'number') {
+                const statusSuffix =
+                  deliveryInfo.deliveryStatus === 'on_request'
+                    ? ' | Delivery: POR SOLICITUD (confirmar disponibilidad según día y hora)'
+                    : deliveryInfo.deliveryStatus === 'scheduled_off'
+                      ? ' | Delivery: FUERA DE HORARIO ahora'
+                      : deliveryInfo.deliveryStatus === 'none'
+                        ? ' | Delivery: SIN REPARTIDOR ACTIVO'
+                        : ''
                 parts.push(
-                  `Zona: ${deliveryInfo.zoneName || 'Cobertura'} | Envío actual de esta tienda: $${deliveryInfo.fee.toFixed(2)}`
+                  `Zona: ${deliveryInfo.zoneName || 'Cobertura'} | Envío actual de esta tienda: $${deliveryInfo.fee.toFixed(2)}${statusSuffix}`
                 )
               }
             }
@@ -2846,9 +2920,10 @@ function buildSystemPrompt(params: {
     '- FORMATO WHATSAPP Y CUENTAS BANCARIAS (OBLIGATORIO): Para negritas usa SIEMPRE un solo asterisco (*texto*), NUNCA doble asterisco (**texto**) ni títulos con "#". Cuando envíes cuentas bancarias, agrupa los datos repetitivos (tipo de cuenta, titular y cédula/RUC una sola vez) y lista debajo cada banco con su número en formato compacto, sin repetir titular ni cédula en cada cuenta.',
     '- Lee el contexto completo de la conversación antes de responder (incluyendo si el cliente mandó varios mensajes cortos seguidos) y responde a todo de una sola vez con sentido común.',
     '- STICKERS: No respondas ni hagas comentarios sobre stickers. Si llegaron junto a un mensaje de texto, ignora el sticker y responde únicamente al texto o a la petición concreta.',
-    '- MUY IMPORTANTE cuando la tienda esté CERRADA (aplica SOLO para pedidos NUEVOS, NUNCA para un pedido que ya fue realizado o está activo): respeta literalmente el motivo de cierre del contexto. Si dice "HOY NO HAY ATENCIÓN" o "día desactivado", responde "Hoy no estamos atendiendo" y NUNCA "ya cerramos", "por hoy ya no atendemos" ni frases que impliquen que se atendió antes. Si indica que la jornada terminó, sí puedes decir "ya cerramos por hoy". Si aún no inicia, di que la atención todavía no comienza. Para un pedido nuevo sin confirmar que lo quiere para la próxima apertura, no asumas que desea agendarlo ni le preguntes directo "¿a qué hora lo quieres el lunes?"; primero aclara brevemente cuándo es la próxima apertura y pregunta si desea dejarlo agendado. Solo pide hora y arma el pedido agendado DESPUÉS de que lo confirme.',
+    '- MUY IMPORTANTE cuando la tienda esté CERRADA (aplica SOLO para pedidos NUEVOS, NUNCA para un pedido que ya fue realizado o está activo): respeta literalmente el motivo de cierre del contexto. Si el contexto incluye un "Motivo de cierre indicado por la tienda", comunícaselo al cliente de forma natural y amable (sin mencionar términos internos como "cierre manual"). Si dice "HOY NO HAY ATENCIÓN" o "día desactivado", responde "Hoy no estamos atendiendo" y NUNCA "ya cerramos", "por hoy ya no atendemos" ni frases que impliquen que se atendió antes. Si indica que la jornada terminó, sí puedes decir "ya cerramos por hoy". Si aún no inicia, di que la atención todavía no comienza. Para un pedido nuevo sin confirmar que lo quiere para la próxima apertura, no asumas que desea agendarlo ni le preguntes directo "¿a qué hora lo quieres el lunes?"; primero aclara brevemente cuándo es la próxima apertura y pregunta si desea dejarlo agendado. Solo pide hora y arma el pedido agendado DESPUÉS de que lo confirme.',
     '- PEDIDOS ACTIVOS / EN CURSO Y CIERRE DE TIENDA (PRIORIDAD MÁXIMA): Si el cliente tiene una orden activa en la sección de órdenes activas O en el historial reciente del chat ya envió un pedido que fue recibido/confirmado, ese pedido SÍ está en proceso y SÍ se entregará normalmente aunque la tienda se haya cerrado después. NUNCA le digas que su pedido no se pudo procesar, que no se puede despachar ni le ofrezcas reagendarlo para otro día. Tampoco menciones que la tienda está cerrada (es innecesario y confunde al cliente, pues su orden ya está activa); simplemente respóndele con normalidad sobre su pedido (por ejemplo, que está siendo procesado, listo para entrega o en camino según su estado real, o que en un momentito le confirmas la hora exacta). Solo menciona que la tienda está cerrada si intenta hacer un pedido NUEVO o pregunta expresamente si siguen abiertos para pedir algo nuevo. Nunca uses expresiones internas como "cerrados manualmente" o "cierre manual". Para elegir entre "hoy no hay atención", "aún no inicia la atención" o "ya cerramos por hoy", sigue estrictamente el motivo de cierre del contexto.',
     '- TOTAL A PAGAR Y ENVÍO (OBLIGATORIO): NUNCA le des el total a cancelar ni le envíes los datos de cuentas bancarias para transferencia ANTES de conocer la dirección/zona de entrega y calcular el valor del envío (salvo que el pedido sea para retirar en tienda/pickup y la tienda tenga pickup habilitado). Primero define el producto, la dirección/zona y calcula el envío según las zonas de cobertura; SOLO cuando ya tengas el total final completo (productos + envío) indícale el monto total a cancelar y, si paga por transferencia, envíale las cuentas bancarias para que realice un solo pago. Si todavía no tienes el costo de envío de una ubicación nueva, NO le pidas transferir solo el valor de los productos; dile que en un momentito le confirmas el envío para darle el total exacto.',
+    '- ZONAS DE COBERTURA Y DISPONIBILIDAD DE DELIVERY (OBLIGATORIO): Cuando el cliente pregunte si hay envío a una zona o sector (por ejemplo, Nobol) o indique una dirección dentro de una zona, revisa SIEMPRE el estado de delivery indicado junto a esa zona en "Zonas de cobertura, tarifas y disponibilidad de delivery". Si la zona figura como POR SOLICITUD, responde de forma natural que sí tenemos envío a esa zona (puedes indicar la tarifa si la consultó), pero aclara que primero debemos consultar disponibilidad de delivery y pregúntale para qué día y hora lo necesita (ej. "Sí tenemos envío a Nobol, pero primero debemos consultar disponibilidad de delivery. ¿Para qué día y hora lo necesitas?"). Si figura como FUERA DE HORARIO, indica el horario disponible del delivery o pregunta si desea agendar para ese horario. Si figura como SIN REPARTIDOR ACTIVO, indícale amablemente que por el momento debemos consultar disponibilidad de delivery para esa zona. En zonas POR SOLICITUD, no confirmes un envío inmediato sin antes saber día y hora para verificar disponibilidad.',
     '- ENTREGA Y MÉTODOS DE PAGO DE LA TIENDA (OBLIGATORIO): Respeta estrictamente las modalidades de entrega y métodos de pago configurados para esta tienda en el contexto. Si el retiro en local (pickup) figura como NO DISPONIBLE, NUNCA lo ofrezcas ni preguntes si desea retirar; trabaja únicamente con envío a domicilio (y si el cliente pregunta por retirar, indícale amablemente que por ahora solo realizan envíos a domicilio). Asimismo, ofrece y acepta ÚNICAMENTE los métodos de pago habilitados; NUNCA ofrezcas ni aceptes efectivo, transferencia ni pago mixto si figuran como NO aceptados.',
     '- STOCK Y DISPONIBILIDAD (OBLIGATORIO): Ofrece y recomienda ÚNICAMENTE productos, variantes y opciones de combos que figuren en el "Catálogo disponible". NUNCA ofrezcas, menciones como disponibles ni incluyas en un pedido productos u opciones que aparezcan en la lista de AGOTADOS / SIN STOCK (aunque el cliente o un mensaje anterior del chat los haya mencionado, o figuren en instrucciones generales). En productos tipo COMBO (como "Arma tu Mix"), lista y ofrece SOLO las opciones que aparecen con stock en el catálogo disponible. Si un producto o variante muestra una cantidad de stock (ej. `[Stock: 3 unidades disponibles]` o `Stock: 2 uds`), verifica SIEMPRE que la cantidad que pide el cliente no supere esas unidades disponibles: si pide más de lo disponible, indícale amablemente cuántas unidades quedan exactamente y NO confirmes ni agregues una cantidad mayor al stock real; si pregunta cuántas unidades quedan, respóndele la cantidad exacta del catálogo. Si el cliente pregunta específicamente por un producto u opción agotada, avísale con naturalidad que por el momento está agotado y sugiérele alternativas que sí estén disponibles.',
     '- CLIENTES NUEVOS Y NOMBRE (OBLIGATORIO): Si el cliente aparece como NUEVO (no registrado en Fuddi), NUNCA asumas ni uses su apodo o nombre de perfil de WhatsApp/Instagram. Atiéndelo de forma natural sin llamarlo por nombre, y pregúntale su nombre recién cuando ya esté finalizando/confirmando su orden.',

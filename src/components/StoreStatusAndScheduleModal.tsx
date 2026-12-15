@@ -59,7 +59,7 @@ interface StoreStatusAndScheduleModalProps {
     onClose: () => void
     business: Business
     updatingStoreStatus: boolean
-    onToggleStoreStatus: () => Promise<void> | void
+    onSetStoreStatus: (mode: 'open' | 'closed' | null, reason?: string | null) => Promise<void> | void
     onSaveSchedule: (schedule: ScheduleMap) => Promise<void>
 }
 
@@ -68,7 +68,7 @@ export default function StoreStatusAndScheduleModal({
     onClose,
     business,
     updatingStoreStatus,
-    onToggleStoreStatus,
+    onSetStoreStatus,
     onSaveSchedule,
 }: StoreStatusAndScheduleModalProps) {
     const [scheduleDraft, setScheduleDraft] = useState<ScheduleMap>(() =>
@@ -77,14 +77,20 @@ export default function StoreStatusAndScheduleModal({
     const [savingSchedule, setSavingSchedule] = useState(false)
     const [savedFeedback, setSavedFeedback] = useState(false)
     const [errorMessage, setErrorMessage] = useState<string | null>(null)
+    const [showManualCloseForm, setShowManualCloseForm] = useState(false)
+    const [closeReasonDraft, setCloseReasonDraft] = useState('')
+    const [reasonSavedFeedback, setReasonSavedFeedback] = useState(false)
 
     useEffect(() => {
         if (isOpen) {
             setScheduleDraft(buildInitialSchedule(business.schedule))
             setSavedFeedback(false)
             setErrorMessage(null)
+            setShowManualCloseForm(false)
+            setCloseReasonDraft(business.manualCloseReason || '')
+            setReasonSavedFeedback(false)
         }
-    }, [isOpen, business.id, business.schedule])
+    }, [isOpen, business.id, business.schedule, business.manualCloseReason])
 
     const initialScheduleSnapshot = useMemo(
         () => JSON.stringify(buildInitialSchedule(business.schedule)),
@@ -101,8 +107,12 @@ export default function StoreStatusAndScheduleModal({
     const isManualActive = Boolean(
         business.manualStoreStatus && (!expiryDate || new Date() < expiryDate)
     )
+    const isManualClosed = isManualActive && business.manualStoreStatus === 'closed'
+    const isManualOpen = isManualActive && business.manualStoreStatus === 'open'
     const storeCurrentlyOpen = isStoreOpen(business)
     const statusDescription = getStoreStatusDescription(business)
+    const savedReason = (business.manualCloseReason || '').trim()
+    const hasReasonChanged = closeReasonDraft.trim() !== savedReason
 
     const statusIcon = isManualActive
         ? business.manualStoreStatus === 'open'
@@ -111,12 +121,6 @@ export default function StoreStatusAndScheduleModal({
         : storeCurrentlyOpen
             ? 'bi-clock-fill'
             : 'bi-clock'
-
-    const nextModeLabel = !isManualActive
-        ? 'Cerrar manualmente'
-        : business.manualStoreStatus === 'closed'
-            ? 'Abrir manualmente'
-            : 'Volver a horario automático'
 
     const expiryText =
         isManualActive && expiryDate
@@ -128,6 +132,39 @@ export default function StoreStatusAndScheduleModal({
             : !isManualActive
                 ? 'Siguiendo el horario configurado abajo'
                 : 'Control manual activo'
+
+    const handleSelectAuto = async () => {
+        setShowManualCloseForm(false)
+        setReasonSavedFeedback(false)
+        if (!isManualActive) return
+        await onSetStoreStatus(null, null)
+    }
+
+    const handleSelectManualOpen = async () => {
+        setShowManualCloseForm(false)
+        setReasonSavedFeedback(false)
+        if (isManualOpen) return
+        await onSetStoreStatus('open', null)
+    }
+
+    const handleSelectManualClose = () => {
+        setReasonSavedFeedback(false)
+        if (isManualClosed) return
+        setCloseReasonDraft('')
+        setShowManualCloseForm(true)
+    }
+
+    const handleConfirmManualClose = async () => {
+        const clean = closeReasonDraft.trim() || null
+        await onSetStoreStatus('closed', clean)
+        setShowManualCloseForm(false)
+    }
+
+    const handleUpdateCloseReason = async () => {
+        const clean = closeReasonDraft.trim() || null
+        await onSetStoreStatus('closed', clean)
+        setReasonSavedFeedback(true)
+    }
 
     const handleToggleDay = (dayKey: string) => {
         setSavedFeedback(false)
@@ -201,73 +238,186 @@ export default function StoreStatusAndScheduleModal({
 
                 {/* Content */}
                 <div className="flex-1 overflow-y-auto px-5 sm:px-6 py-5 space-y-6">
-                    {/* Sección 1: Selector cíclico de estado */}
+                    {/* Sección 1: Estado de tienda y motivo de cierre manual */}
                     <div>
                         <div className="flex items-center justify-between mb-2.5">
                             <span className="text-xs font-extrabold uppercase tracking-wider text-[#6E655D]">
                                 Estado actual
                             </span>
-                            <span className="text-[11px] font-semibold text-[#6E655D]">
-                                Clic para rotar
-                            </span>
                         </div>
 
-                        <button
-                            type="button"
-                            onClick={onToggleStoreStatus}
-                            disabled={updatingStoreStatus}
-                            className={`w-full flex items-center justify-between gap-3 p-4 rounded-2xl border transition-all text-left disabled:opacity-60 ${
+                        <div
+                            className={`w-full flex items-center gap-3.5 p-4 rounded-2xl border ${
                                 storeCurrentlyOpen
-                                    ? 'bg-emerald-50/70 border-emerald-200 hover:bg-emerald-50'
-                                    : 'bg-rose-50/70 border-rose-200 hover:bg-rose-50'
+                                    ? 'bg-emerald-50/70 border-emerald-200'
+                                    : 'bg-rose-50/70 border-rose-200'
                             }`}
                         >
-                            <div className="flex items-center gap-3.5 min-w-0">
-                                <div
-                                    className={`w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 ${
-                                        storeCurrentlyOpen
-                                            ? 'bg-emerald-600 text-white'
-                                            : 'bg-rose-600 text-white'
+                            <div
+                                className={`w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 ${
+                                    storeCurrentlyOpen
+                                        ? 'bg-emerald-600 text-white'
+                                        : 'bg-rose-600 text-white'
+                                }`}
+                            >
+                                {updatingStoreStatus ? (
+                                    <span className="w-5 h-5 border-2 border-white/40 border-t-white rounded-full animate-spin" />
+                                ) : (
+                                    <i className={`bi ${statusIcon} text-xl`}></i>
+                                )}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                                <span
+                                    className={`text-base font-black tracking-tight block ${
+                                        storeCurrentlyOpen ? 'text-emerald-900' : 'text-rose-900'
                                     }`}
                                 >
-                                    {updatingStoreStatus ? (
-                                        <span className="w-5 h-5 border-2 border-white/40 border-t-white rounded-full animate-spin" />
-                                    ) : (
-                                        <i className={`bi ${statusIcon} text-xl`}></i>
+                                    {statusDescription}
+                                </span>
+                                <p className="text-xs font-medium text-[#6E655D] mt-0.5">
+                                    {expiryText}
+                                </p>
+                                {isManualClosed && savedReason && (
+                                    <p className="text-xs font-semibold text-rose-800 mt-1 break-words">
+                                        Motivo: {savedReason}
+                                    </p>
+                                )}
+                            </div>
+                        </div>
+
+                        {/* Selector directo de modo */}
+                        <div className="grid grid-cols-3 gap-2 mt-3">
+                            <button
+                                type="button"
+                                onClick={handleSelectAuto}
+                                disabled={updatingStoreStatus}
+                                className={`flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-2xl border text-xs font-bold transition-all disabled:opacity-60 ${
+                                    !isManualActive && !showManualCloseForm
+                                        ? 'bg-[#465945] text-white border-[#465945] shadow-sm'
+                                        : 'bg-white text-[#1F1A17] border-[#E8E1D3] hover:bg-[#F9F5E9]'
+                                }`}
+                            >
+                                <i className="bi bi-clock text-sm"></i>
+                                <span>Automático</span>
+                            </button>
+
+                            <button
+                                type="button"
+                                onClick={handleSelectManualClose}
+                                disabled={updatingStoreStatus}
+                                className={`flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-2xl border text-xs font-bold transition-all disabled:opacity-60 ${
+                                    isManualClosed || showManualCloseForm
+                                        ? 'bg-[#C11640] text-white border-[#C11640] shadow-sm'
+                                        : 'bg-white text-[#1F1A17] border-[#E8E1D3] hover:bg-[#F9F5E9]'
+                                }`}
+                            >
+                                <i className="bi bi-lock-fill text-sm"></i>
+                                <span>Cerrar manual</span>
+                            </button>
+
+                            <button
+                                type="button"
+                                onClick={handleSelectManualOpen}
+                                disabled={updatingStoreStatus}
+                                className={`flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-2xl border text-xs font-bold transition-all disabled:opacity-60 ${
+                                    isManualOpen && !showManualCloseForm
+                                        ? 'bg-[#465945] text-white border-[#465945] shadow-sm'
+                                        : 'bg-white text-[#1F1A17] border-[#E8E1D3] hover:bg-[#F9F5E9]'
+                                }`}
+                            >
+                                <i className="bi bi-unlock-fill text-sm"></i>
+                                <span>Abrir manual</span>
+                            </button>
+                        </div>
+
+                        {/* Campo opcional de motivo al elegir cierre manual o mientras está cerrado manualmente */}
+                        {(showManualCloseForm || isManualClosed) && (
+                            <div className="mt-4 space-y-2.5">
+                                <div className="flex items-baseline justify-between gap-2">
+                                    <label
+                                        htmlFor="manual-close-reason-input"
+                                        className="text-xs font-bold text-[#1F1A17]"
+                                    >
+                                        Motivo del cierre{' '}
+                                        <span className="font-medium text-[#6E655D]">(opcional)</span>
+                                    </label>
+                                    {reasonSavedFeedback && !hasReasonChanged && isManualClosed && (
+                                        <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#465945]">
+                                            <i className="bi bi-check-circle-fill"></i>
+                                            Motivo guardado
+                                        </span>
                                     )}
                                 </div>
-                                <div className="min-w-0">
-                                    <div className="flex items-center gap-2">
-                                        <span
-                                            className={`text-base font-black tracking-tight ${
-                                                storeCurrentlyOpen ? 'text-emerald-900' : 'text-rose-900'
-                                            }`}
-                                        >
-                                            {statusDescription}
-                                        </span>
-                                    </div>
-                                    <p className="text-xs font-medium text-[#6E655D] mt-0.5 truncate">
-                                        {expiryText}
-                                    </p>
-                                </div>
-                            </div>
+                                <input
+                                    id="manual-close-reason-input"
+                                    type="text"
+                                    maxLength={240}
+                                    value={closeReasonDraft}
+                                    onChange={(e) => {
+                                        setCloseReasonDraft(e.target.value)
+                                        setReasonSavedFeedback(false)
+                                    }}
+                                    onKeyDown={(e) => {
+                                        if (e.key === 'Enter' && !updatingStoreStatus) {
+                                            e.preventDefault()
+                                            if (showManualCloseForm) {
+                                                handleConfirmManualClose()
+                                            } else if (isManualClosed && hasReasonChanged) {
+                                                handleUpdateCloseReason()
+                                            }
+                                        }
+                                    }}
+                                    placeholder="Ej: Se agotó el producto, lluvia fuerte, mantenimiento..."
+                                    className="w-full px-3.5 py-2.5 rounded-2xl bg-[#F9F5E9] border border-[#E8E1D3] text-sm font-medium text-[#1F1A17] placeholder:text-[#6E655D]/70 focus:outline-none focus:ring-2 focus:ring-[#C11640]/25 focus:border-[#C11640]"
+                                />
+                                <p className="text-[11px] font-medium text-[#6E655D]">
+                                    Si lo escribes, Iris podrá explicar a tus clientes por qué la tienda está cerrada.
+                                </p>
 
-                            <div className="flex flex-col items-end shrink-0">
-                                <span
-                                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold ${
-                                        storeCurrentlyOpen
-                                            ? 'bg-white text-emerald-700 border border-emerald-200'
-                                            : 'bg-white text-rose-700 border border-rose-200'
-                                    }`}
-                                >
-                                    <i className="bi bi-arrow-repeat text-xs"></i>
-                                    Cambiar
-                                </span>
-                                <span className="text-[10px] font-medium text-[#6E655D] mt-1">
-                                    Sig: {nextModeLabel}
-                                </span>
+                                {showManualCloseForm ? (
+                                    <div className="flex items-center justify-end gap-2 pt-1">
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                setShowManualCloseForm(false)
+                                                setCloseReasonDraft(business.manualCloseReason || '')
+                                            }}
+                                            disabled={updatingStoreStatus}
+                                            className="px-4 py-2 rounded-full text-xs font-bold text-[#6E655D] hover:bg-[#F2ECE0] transition-colors"
+                                        >
+                                            Cancelar
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={handleConfirmManualClose}
+                                            disabled={updatingStoreStatus}
+                                            className="px-4 py-2 rounded-full text-xs font-bold text-white bg-[#C11640] hover:bg-[#A31135] disabled:opacity-50 transition-colors shadow-[0_6px_16px_rgba(193,22,64,0.22)] inline-flex items-center gap-1.5"
+                                        >
+                                            {updatingStoreStatus && (
+                                                <span className="w-3.5 h-3.5 border-2 border-white/40 border-t-white rounded-full animate-spin" />
+                                            )}
+                                            Confirmar cierre
+                                        </button>
+                                    </div>
+                                ) : (
+                                    hasReasonChanged && (
+                                        <div className="flex items-center justify-end pt-1">
+                                            <button
+                                                type="button"
+                                                onClick={handleUpdateCloseReason}
+                                                disabled={updatingStoreStatus}
+                                                className="px-4 py-2 rounded-full text-xs font-bold text-white bg-[#C11640] hover:bg-[#A31135] disabled:opacity-50 transition-colors shadow-[0_6px_16px_rgba(193,22,64,0.22)] inline-flex items-center gap-1.5"
+                                            >
+                                                {updatingStoreStatus && (
+                                                    <span className="w-3.5 h-3.5 border-2 border-white/40 border-t-white rounded-full animate-spin" />
+                                                )}
+                                                Guardar motivo
+                                            </button>
+                                        </div>
+                                    )
+                                )}
                             </div>
-                        </button>
+                        )}
                     </div>
 
                     <hr className="border-[#E8E1D3]" />

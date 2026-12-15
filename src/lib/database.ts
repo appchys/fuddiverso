@@ -4996,6 +4996,7 @@ export async function getAllDeliveries(): Promise<Delivery[]> {
         uid: data.uid,
         manualStatus: data.manualStatus ?? null,
         emailNotificationsEnabled: data.emailNotificationsEnabled ?? false,
+        availabilityMode: data.availabilityMode,
         scheduleAvailability: data.scheduleAvailability,
         businessId: data.businessId,
         businessIds: data.businessIds
@@ -5030,6 +5031,7 @@ export async function getDeliveryById(deliveryId: string): Promise<Delivery | nu
         uid: data.uid,
         manualStatus: data.manualStatus ?? null,
         emailNotificationsEnabled: data.emailNotificationsEnabled ?? false,
+        availabilityMode: data.availabilityMode,
         scheduleAvailability: data.scheduleAvailability,
         businessId: data.businessId,
         businessIds: data.businessIds
@@ -5141,6 +5143,7 @@ export async function getDeliveriesByStatus(estado: 'activo' | 'inactivo', bypas
           uid: data.uid,
           manualStatus: data.manualStatus ?? null,
           emailNotificationsEnabled: data.emailNotificationsEnabled ?? false,
+          availabilityMode: data.availabilityMode,
           scheduleAvailability: data.scheduleAvailability,
           businessId: data.businessId,
           businessIds: data.businessIds
@@ -5189,6 +5192,7 @@ export async function searchDeliveryByPhone(phone: string): Promise<Delivery | n
       uid: data.uid,
       manualStatus: data.manualStatus ?? null,
       emailNotificationsEnabled: data.emailNotificationsEnabled ?? false,
+      availabilityMode: data.availabilityMode,
       scheduleAvailability: data.scheduleAvailability,
       businessId: data.businessId,
       businessIds: data.businessIds
@@ -5230,6 +5234,7 @@ export async function getDeliveryByEmail(email: string): Promise<Delivery | null
       uid: data.uid,
       manualStatus: data.manualStatus ?? null,
       emailNotificationsEnabled: data.emailNotificationsEnabled ?? false,
+      availabilityMode: data.availabilityMode,
       scheduleAvailability: data.scheduleAvailability,
       businessId: data.businessId,
       businessIds: data.businessIds
@@ -5271,6 +5276,7 @@ export async function getDeliveriesByBusiness(businessId: string): Promise<Deliv
         uid: data.uid,
         manualStatus: data.manualStatus ?? null,
         emailNotificationsEnabled: data.emailNotificationsEnabled ?? false,
+        availabilityMode: data.availabilityMode,
         scheduleAvailability: data.scheduleAvailability,
         businessId: data.businessId,
         businessIds: data.businessIds || (data.businessId ? [data.businessId] : [])

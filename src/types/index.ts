@@ -55,6 +55,7 @@ export interface Business {
     }
   }
   manualStoreStatus?: 'open' | 'closed' | null // Control manual: open/closed override, null = usar horario
+  manualCloseReason?: string | null // Motivo opcional cuando la tienda se cierra manualmente
   manualStatusExpiry?: Date // Cuándo expira el control manual y vuelve a automático
   requireDailyCheckIn?: boolean // Control si la tienda requiere confirmación diaria (Check-in) para abrir
   dailyCheckInState?: {
@@ -539,6 +540,8 @@ export interface Settlement {
   createdBy: string
 }
 
+export type DeliveryAvailabilityMode = 'auto' | 'schedule' | 'on_request'
+
 export interface Delivery {
   id: string
   liveLocation?: {
@@ -562,6 +565,7 @@ export interface Delivery {
   emailNotificationsEnabled?: boolean // Enable/disable email notifications for assigned orders
   businessId?: string // ID de la tienda a la que está vinculado originalmente el repartidor
   businessIds?: string[] // IDs de tiendas vinculadas a este repartidor
+  availabilityMode?: DeliveryAvailabilityMode // 'auto' = siempre disponible, 'schedule' = horario fijo, 'on_request' = por solicitud (confirmar antes)
   scheduleAvailability?: {
     enabled: boolean
     schedules: {

@@ -2,8 +2,8 @@
 
 import { useState, useEffect, useRef } from 'react'
 import { uploadImage, createDelivery, getAllDeliveries, updateDelivery, deleteDelivery } from '@/lib/database'
-import { Delivery } from '@/types'
-import { isDeliveryAvailable, getDeliveryStatusDescription } from '@/lib/store-utils'
+import { Delivery, DeliveryAvailabilityMode } from '@/types'
+import { isDeliveryAvailable, isDeliveryOnRequest, getDeliveryAvailabilityMode, getDeliveryStatusDescription } from '@/lib/store-utils'
 import AdminDeliveriesLiveMap from '@/components/AdminDeliveriesLiveMap'
 
 // Función para normalizar números de teléfono
@@ -33,6 +33,7 @@ export default function DeliveriesAdmin() {
     celular: '',
     email: '',
     estado: 'activo' as 'activo' | 'inactivo',
+    availabilityMode: 'auto' as DeliveryAvailabilityMode,
     scheduleEnabled: false,
     emailNotificationsEnabled: false,
     schedules: [] as Array<{
@@ -173,11 +174,12 @@ export default function DeliveriesAdmin() {
         celular: normalizePhone(formData.celular.trim()),
         email: formData.email.trim(),
         estado: formData.estado,
+        availabilityMode: formData.availabilityMode,
         emailNotificationsEnabled: formData.emailNotificationsEnabled,
         fechaRegistro: new Date().toISOString()
       }
 
-      if (formData.scheduleEnabled) {
+      if (formData.availabilityMode === 'schedule') {
         deliveryData.scheduleAvailability = {
           enabled: true,
           schedules: formData.schedules
@@ -205,6 +207,7 @@ export default function DeliveriesAdmin() {
         celular: '',
         email: '',
         estado: 'activo',
+        availabilityMode: 'auto',
         scheduleEnabled: false,
         emailNotificationsEnabled: false,
         schedules: []
@@ -267,12 +270,14 @@ export default function DeliveriesAdmin() {
 
   const handleEditDelivery = (delivery: Delivery) => {
     setEditingDelivery(delivery)
+    const effectiveMode = getDeliveryAvailabilityMode(delivery)
     setFormData({
       nombres: delivery.nombres,
       celular: delivery.celular,
       email: delivery.email,
       estado: delivery.estado,
-      scheduleEnabled: delivery.scheduleAvailability?.enabled || false,
+      availabilityMode: effectiveMode,
+      scheduleEnabled: effectiveMode === 'schedule',
       emailNotificationsEnabled: delivery.emailNotificationsEnabled || false,
       schedules: delivery.scheduleAvailability?.schedules || []
     })
@@ -309,8 +314,9 @@ export default function DeliveriesAdmin() {
         celular: normalizePhone(formData.celular),
         email: formData.email.trim(),
         estado: formData.estado,
+        availabilityMode: formData.availabilityMode,
         emailNotificationsEnabled: formData.emailNotificationsEnabled,
-        scheduleAvailability: formData.scheduleEnabled ? {
+        scheduleAvailability: formData.availabilityMode === 'schedule' ? {
           enabled: true,
           schedules: formData.schedules
         } : {
@@ -335,6 +341,7 @@ export default function DeliveriesAdmin() {
         celular: '',
         email: '',
         estado: 'activo',
+        availabilityMode: 'auto',
         scheduleEnabled: false,
         emailNotificationsEnabled: false,
         schedules: []
@@ -379,23 +386,77 @@ export default function DeliveriesAdmin() {
 
   const renderScheduleEditor = () => (
     <div className="pt-4 border-t border-gray-200 mt-4">
-      <div className="flex items-center justify-between mb-4">
-        <div>
-          <h4 className="text-sm font-medium text-gray-900 border-none">Horarios de Disponibilidad</h4>
-          <p className="text-xs text-gray-500">Activa si el repartidor tiene horarios específicos</p>
-        </div>
-        <label className="relative inline-flex items-center cursor-pointer">
-          <input
-            type="checkbox"
-            className="sr-only peer"
-            checked={formData.scheduleEnabled}
-            onChange={(e) => setFormData({ ...formData, scheduleEnabled: e.target.checked })}
-          />
-          <div className="w-11 h-6 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-red-600"></div>
-        </label>
+      <div className="mb-3">
+        <h4 className="text-sm font-medium text-gray-900 border-none">Modalidad de Disponibilidad</h4>
+        <p className="text-xs text-gray-500">Define cómo se gestiona la disponibilidad de este repartidor</p>
       </div>
 
-      {formData.scheduleEnabled && (
+      <div className="grid grid-cols-1 gap-2 mb-4">
+        {[
+          {
+            value: 'auto' as DeliveryAvailabilityMode,
+            title: 'Siempre disponible',
+            desc: 'Sin restricción de horario mientras esté activo',
+            icon: 'bi-check-circle-fill text-green-600'
+          },
+          {
+            value: 'schedule' as DeliveryAvailabilityMode,
+            title: 'Por horario fijo',
+            desc: 'Disponible automáticamente según días y horas',
+            icon: 'bi-clock-fill text-blue-600'
+          },
+          {
+            value: 'on_request' as DeliveryAvailabilityMode,
+            title: 'Por solicitud (Confirmar antes)',
+            desc: 'No tiene horario fijo; se consulta disponibilidad antes de confirmar',
+            icon: 'bi-telephone-outbound-fill text-purple-600'
+          }
+        ].map((option) => {
+          const isSelected = formData.availabilityMode === option.value
+          return (
+            <button
+              key={option.value}
+              type="button"
+              onClick={() =>
+                setFormData({
+                  ...formData,
+                  availabilityMode: option.value,
+                  scheduleEnabled: option.value === 'schedule'
+                })
+              }
+              className={`w-full text-left p-3 rounded-lg border transition-all flex items-start gap-3 ${
+                isSelected
+                  ? 'border-red-500 bg-red-50/50 ring-1 ring-red-500/30'
+                  : 'border-gray-200 bg-white hover:bg-gray-50'
+              }`}
+            >
+              <i className={`bi ${option.icon} mt-0.5 text-base`}></i>
+              <div className="flex-1 min-w-0">
+                <div className="text-sm font-medium text-gray-900">{option.title}</div>
+                <div className="text-xs text-gray-500">{option.desc}</div>
+              </div>
+              <div
+                className={`w-4 h-4 mt-0.5 rounded-full border flex items-center justify-center ${
+                  isSelected ? 'border-red-600 bg-red-600' : 'border-gray-300'
+                }`}
+              >
+                {isSelected && <div className="w-1.5 h-1.5 rounded-full bg-white" />}
+              </div>
+            </button>
+          )
+        })}
+      </div>
+
+      {formData.availabilityMode === 'on_request' && (
+        <div className="p-3 rounded-lg border border-purple-200 bg-purple-50 text-xs text-purple-800 flex items-start gap-2">
+          <i className="bi bi-info-circle-fill text-purple-600 mt-0.5"></i>
+          <div>
+            Las zonas asignadas solo a este repartidor se evaluarán como <strong>Por solicitud</strong>. Cuando un cliente pregunte por envío a esas zonas, el asistente indicará que primero se debe consultar disponibilidad y preguntará para qué día y hora lo necesita.
+          </div>
+        </div>
+      )}
+
+      {formData.availabilityMode === 'schedule' && (
         <div className="p-4 border border-gray-200 rounded-lg bg-gray-50 space-y-4">
           {formData.schedules.length > 0 && (
             <div className="space-y-2">
@@ -499,8 +560,9 @@ export default function DeliveriesAdmin() {
   const sortedDeliveries = [...deliveries].sort((a, b) => {
     const getScore = (d: Delivery) => {
       if (d.estado === 'inactivo') return 0;
-      if (!isDeliveryAvailable(d)) return 1;
-      return 2; // Disponible
+      if (isDeliveryAvailable(d)) return 3; // Disponible
+      if (isDeliveryOnRequest(d)) return 2; // Por solicitud
+      return 1; // No disponible
     };
     const scoreA = getScore(a);
     const scoreB = getScore(b);
@@ -637,19 +699,25 @@ export default function DeliveriesAdmin() {
                         ? 'bg-gray-100 text-gray-500'
                         : isDeliveryAvailable(delivery)
                           ? 'bg-green-100 text-green-800'
-                          : 'bg-red-100 text-red-700'
+                          : isDeliveryOnRequest(delivery)
+                            ? 'bg-purple-100 text-purple-800'
+                            : 'bg-red-100 text-red-700'
                         }`}>
                         <span className={`w-1.5 h-1.5 rounded-full ${delivery.estado === 'inactivo'
                           ? 'bg-gray-400'
                           : isDeliveryAvailable(delivery)
                             ? 'bg-green-500 animate-pulse'
-                            : 'bg-red-500'
+                            : isDeliveryOnRequest(delivery)
+                              ? 'bg-purple-500'
+                              : 'bg-red-500'
                           }`} />
                         {delivery.estado === 'inactivo'
                           ? 'Inactivo'
                           : isDeliveryAvailable(delivery)
                             ? 'Disponible'
-                            : 'No disponible'}
+                            : isDeliveryOnRequest(delivery)
+                              ? 'Por solicitud'
+                              : 'No disponible'}
                       </span>
                       <span className="text-[10px] text-gray-400">{getDeliveryStatusDescription(delivery)}</span>
                     </div>
@@ -778,7 +846,7 @@ export default function DeliveriesAdmin() {
                 <button
                   onClick={() => {
                     setShowAddModal(false)
-                    setFormData({ nombres: '', celular: '', email: '', estado: 'activo', scheduleEnabled: false, emailNotificationsEnabled: false, schedules: [] })
+                    setFormData({ nombres: '', celular: '', email: '', estado: 'activo', availabilityMode: 'auto', scheduleEnabled: false, emailNotificationsEnabled: false, schedules: [] })
                     setSelectedImage(null)
                     setPreviewImage(null)
                     setErrors({})
@@ -938,7 +1006,7 @@ export default function DeliveriesAdmin() {
                     type="button"
                     onClick={() => {
                       setShowAddModal(false)
-                      setFormData({ nombres: '', celular: '', email: '', estado: 'activo', scheduleEnabled: false, emailNotificationsEnabled: false, schedules: [] })
+                      setFormData({ nombres: '', celular: '', email: '', estado: 'activo', availabilityMode: 'auto', scheduleEnabled: false, emailNotificationsEnabled: false, schedules: [] })
                       setSelectedImage(null)
                       setPreviewImage(null)
                       setErrors({})
@@ -985,7 +1053,7 @@ export default function DeliveriesAdmin() {
                   onClick={() => {
                     setShowEditModal(false)
                     setEditingDelivery(null)
-                    setFormData({ nombres: '', celular: '', email: '', estado: 'activo', scheduleEnabled: false, emailNotificationsEnabled: false, schedules: [] })
+                    setFormData({ nombres: '', celular: '', email: '', estado: 'activo', availabilityMode: 'auto', scheduleEnabled: false, emailNotificationsEnabled: false, schedules: [] })
                     setSelectedImage(null)
                     setPreviewImage(null)
                     setErrors({})
@@ -1140,7 +1208,7 @@ export default function DeliveriesAdmin() {
                     onClick={() => {
                       setShowEditModal(false)
                       setEditingDelivery(null)
-                      setFormData({ nombres: '', celular: '', email: '', estado: 'activo', scheduleEnabled: false, emailNotificationsEnabled: false, schedules: [] })
+                      setFormData({ nombres: '', celular: '', email: '', estado: 'activo', availabilityMode: 'auto', scheduleEnabled: false, emailNotificationsEnabled: false, schedules: [] })
                       setSelectedImage(null)
                       setPreviewImage(null)
                       setErrors({})

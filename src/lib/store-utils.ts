@@ -1,4 +1,4 @@
-import { Business, Delivery } from '@/types'
+import { Business, CoverageZone, Delivery, DeliveryAvailabilityMode } from '@/types'
 
 /**
  * Determina si la tienda está abierta considerando:
@@ -552,50 +552,119 @@ export function getNextOpeningMessage(business: Business | null): string | null 
 
 // ─── Delivery Availability Utilities ─────────────────────────────────────────
 
+const ECUADOR_TIMEZONE = 'America/Guayaquil'
+
+const DAY_NAMES_ES: Record<string, string> = {
+    Monday: 'Lun',
+    Mon: 'Lun',
+    Tuesday: 'Mar',
+    Tue: 'Mar',
+    Wednesday: 'Mié',
+    Wed: 'Mié',
+    Thursday: 'Jue',
+    Thu: 'Jue',
+    Friday: 'Vie',
+    Fri: 'Vie',
+    Saturday: 'Sáb',
+    Sat: 'Sáb',
+    Sunday: 'Dom',
+    Sun: 'Dom',
+}
+
+function getEcuadorDayAndTime(now: Date = new Date()): { currentDay: string; currentTime: string } {
+    try {
+        const weekdayFormatter = new Intl.DateTimeFormat('en-US', {
+            timeZone: ECUADOR_TIMEZONE,
+            weekday: 'long',
+        })
+        const timeFormatter = new Intl.DateTimeFormat('en-GB', {
+            timeZone: ECUADOR_TIMEZONE,
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false,
+        })
+        const currentDay = weekdayFormatter.format(now)
+        const rawTime = timeFormatter.format(now)
+        const currentTime = rawTime.startsWith('24:') ? `00:${rawTime.slice(3)}` : rawTime
+        return { currentDay, currentTime }
+    } catch {
+        const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+        const currentDay = dayNames[now.getDay()]
+        const currentTime = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
+        return { currentDay, currentTime }
+    }
+}
+
 /**
- * Determina si un repartidor está disponible considerando:
- * 1. Control manual (prioridad máxima)
- * 2. Si tiene horarios configurados y activados, verifica si el momento
- *    actual está dentro de alguno de esos bloques.
- * 3. Si no hay horario configurado/activado y está en estado 'activo', disponible.
+ * Devuelve el modo de disponibilidad efectivo de un repartidor (con retrocompatibilidad):
+ * - 'on_request': no tiene horario fijo, requiere confirmar disponibilidad antes de aceptar
+ * - 'schedule': trabaja bajo bloques de horario definidos
+ * - 'auto': disponible siempre que su estado sea 'activo'
+ */
+export function getDeliveryAvailabilityMode(delivery: Partial<Delivery> | null | undefined): DeliveryAvailabilityMode {
+    if (!delivery) return 'auto'
+    if (delivery.availabilityMode === 'on_request') return 'on_request'
+    if (delivery.availabilityMode === 'schedule') return 'schedule'
+    if (delivery.availabilityMode === 'auto') return 'auto'
+    return delivery.scheduleAvailability?.enabled ? 'schedule' : 'auto'
+}
+
+/**
+ * Indica si un repartidor opera actualmente bajo modalidad "por solicitud"
+ * (requiere confirmar disponibilidad antes, sin override manual activo/inactivo).
+ */
+export function isDeliveryOnRequest(delivery: Partial<Delivery> | null | undefined): boolean {
+    if (!delivery) return false
+    if (delivery.estado === 'inactivo') return false
+    if (delivery.manualStatus === 'active' || delivery.manualStatus === 'inactive') return false
+    return getDeliveryAvailabilityMode(delivery) === 'on_request'
+}
+
+/**
+ * Determina si un repartidor está disponible de forma inmediata considerando:
+ * 1. Estado global ('activo' vs 'inactivo')
+ * 2. Control manual (prioridad máxima)
+ * 3. Modo 'on_request' (por solicitud: requiere confirmación previa, no está disponible automáticamente)
+ * 4. Modo 'schedule': verifica si el momento actual (hora Ecuador) está dentro de algún bloque
+ * 5. Modo 'auto': disponible si estado es 'activo'
  *
  * @param delivery - Objeto repartidor
- * @returns true si el delivery está disponible ahora
+ * @param now - Fecha de referencia (opcional, por defecto ahora)
+ * @returns true si el delivery está disponible de forma inmediata ahora
  */
-export function isDeliveryAvailable(delivery: Delivery | null): boolean {
+export function isDeliveryAvailable(delivery: Partial<Delivery> | null | undefined, now: Date = new Date()): boolean {
     if (!delivery) return false
 
     // Si está marcado como inactivo (global), nunca disponible
     if (delivery.estado === 'inactivo') return false
 
-    // 1. Override manual tiene prioridad sobre horario
+    // 1. Override manual tiene prioridad sobre modo/horario
     if (delivery.manualStatus === 'active') return true
     if (delivery.manualStatus === 'inactive') return false
 
-    // 2. Verificar horario automático si está habilitado
+    const mode = getDeliveryAvailabilityMode(delivery)
+
+    // 2. Modo por solicitud: requiere confirmar disponibilidad antes
+    if (mode === 'on_request') return false
+
+    // 3. Verificar horario automático si está habilitado
     const sched = delivery.scheduleAvailability
-    if (sched?.enabled && sched.schedules.length > 0) {
-        const now = new Date()
-        const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
-        const currentDay = dayNames[now.getDay()]
-        const currentTime = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
+    if (mode === 'schedule' && sched?.schedules && sched.schedules.length > 0) {
+        const { currentDay, currentTime } = getEcuadorDayAndTime(now)
+        const shortDay = currentDay.slice(0, 3)
 
         // Está disponible si hay al menos un bloque de horario que cubra ahora
         return sched.schedules.some(block =>
-            block.days.includes(currentDay) &&
+            (block.days.includes(currentDay) || block.days.includes(shortDay)) &&
             currentTime >= block.startTime &&
             currentTime <= block.endTime
         )
     }
 
-    // 3. Sin horario configurado: disponible si estado es 'activo'
+    // 4. Sin horario configurado: disponible si estado es 'activo'
     return delivery.estado === 'activo'
 }
 
-/**
- * Obtiene una descripción del estado actual del repartidor.
- * Ej: "Disponible (Manual)", "No disponible (Horario)", "Disponible (Auto)"
- */
 /**
  * Verifica si al menos un delivery de la lista está disponible ahora.
  * Útil para determinar si la opción de "Domicilio" debe estar habilitada
@@ -608,7 +677,11 @@ export function isAnyDeliveryAvailable(deliveries: Delivery[]): boolean {
     return deliveries.some(d => isDeliveryAvailable(d))
 }
 
-export function getDeliveryStatusDescription(delivery: Delivery | null): string {
+/**
+ * Obtiene una descripción del estado actual del repartidor.
+ * Ej: "Disponible (Manual)", "Por solicitud (Confirmar antes)", "No disponible (Horario)", "Disponible (Auto)"
+ */
+export function getDeliveryStatusDescription(delivery: Partial<Delivery> | null | undefined): string {
     if (!delivery) return 'Desconocido'
 
     if (delivery.estado === 'inactivo') return 'Inactivo'
@@ -616,12 +689,116 @@ export function getDeliveryStatusDescription(delivery: Delivery | null): string 
     if (delivery.manualStatus === 'active') return 'Disponible (Manual)'
     if (delivery.manualStatus === 'inactive') return 'No disponible (Manual)'
 
+    if (isDeliveryOnRequest(delivery)) {
+        return 'Por solicitud (Confirmar antes)'
+    }
+
     const available = isDeliveryAvailable(delivery)
-    const hasSchedule = delivery.scheduleAvailability?.enabled && (delivery.scheduleAvailability.schedules.length ?? 0) > 0
+    const mode = getDeliveryAvailabilityMode(delivery)
+    const hasSchedule = mode === 'schedule' && (delivery.scheduleAvailability?.schedules?.length ?? 0) > 0
     if (hasSchedule) {
         return available ? 'Disponible (Horario)' : 'No disponible (Horario)'
     }
     return 'Disponible (Auto)'
+}
+
+/**
+ * Formatea los bloques de horario de un delivery en texto corto legible.
+ */
+export function formatDeliveryScheduleSummary(delivery: Partial<Delivery> | null | undefined): string {
+    const schedules = delivery?.scheduleAvailability?.schedules
+    if (!Array.isArray(schedules) || schedules.length === 0) return ''
+    return schedules
+        .map(block => {
+            const daysText = (block.days || [])
+                .map(d => DAY_NAMES_ES[d] || d)
+                .join(', ')
+            return daysText ? `${daysText} ${block.startTime}-${block.endTime}` : `${block.startTime}-${block.endTime}`
+        })
+        .filter(Boolean)
+        .join('; ')
+}
+
+export type ZoneDeliveryCoverageStatus = 'active' | 'on_request' | 'scheduled_off' | 'none'
+
+export interface ZoneDeliveryEvaluation {
+    status: ZoneDeliveryCoverageStatus
+    totalAssigned: number
+    availableCount: number
+    onRequestCount: number
+    scheduledOffCount: number
+    scheduleSummaries: string[]
+}
+
+/**
+ * Evalúa la disponibilidad de delivery para una zona de cobertura considerando
+ * los repartidores asignados y su modo (activo ahora, por solicitud o fuera de horario).
+ */
+export function evaluateZoneDeliveryStatus(
+    zone: Partial<CoverageZone> & { assignedDeliveryIds?: string[]; assignedDeliveryId?: string },
+    deliveries: Array<Partial<Delivery> & { id: string }>,
+    now: Date = new Date()
+): ZoneDeliveryEvaluation {
+    const assignedIds =
+        Array.isArray(zone.assignedDeliveryIds) && zone.assignedDeliveryIds.length > 0
+            ? zone.assignedDeliveryIds
+            : zone.assignedDeliveryId
+              ? [zone.assignedDeliveryId]
+              : []
+
+    if (assignedIds.length === 0) {
+        return {
+            status: 'none',
+            totalAssigned: 0,
+            availableCount: 0,
+            onRequestCount: 0,
+            scheduledOffCount: 0,
+            scheduleSummaries: [],
+        }
+    }
+
+    const deliveryById = new Map<string, Partial<Delivery> & { id: string }>()
+    for (const d of deliveries) {
+        if (d?.id) deliveryById.set(d.id, d)
+    }
+
+    let availableCount = 0
+    let onRequestCount = 0
+    let scheduledOffCount = 0
+    const scheduleSummaries: string[] = []
+
+    for (const id of assignedIds) {
+        const d = deliveryById.get(id)
+        if (!d || d.estado === 'inactivo') continue
+
+        if (isDeliveryAvailable(d, now)) {
+            availableCount += 1
+        } else if (isDeliveryOnRequest(d)) {
+            onRequestCount += 1
+        } else {
+            scheduledOffCount += 1
+            const summary = formatDeliveryScheduleSummary(d)
+            if (summary) scheduleSummaries.push(summary)
+        }
+    }
+
+    let status: ZoneDeliveryCoverageStatus = 'none'
+    if (availableCount > 0) {
+        status = 'active'
+    } else if (onRequestCount > 0) {
+        status = 'on_request'
+    } else if (scheduledOffCount > 0) {
+        status = 'scheduled_off'
+    }
+
+    return {
+        status,
+        totalAssigned: assignedIds.length,
+        availableCount,
+        onRequestCount,
+        scheduledOffCount,
+        scheduleSummaries,
+    }
 }
 
 /**
