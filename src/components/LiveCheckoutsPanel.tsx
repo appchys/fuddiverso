@@ -584,12 +584,12 @@ export function LiveCheckoutsPanel({
         return entries;
     }, [checkouts, activeWhatsAppConversations]);
 
-    // Notify parent of count changes (only unread WhatsApp chats + active checkouts)
+    // Notify parent of count changes (only unread WhatsApp chats + active checkouts, excluding Fuddi agent chat)
     const unreadOrCheckoutCount = unifiedEntries.filter(
         (entry) =>
             entry.kind === 'checkout' ||
             Boolean(entry.linkedCheckout) ||
-            (entry.conversation.unreadCount || 0) > 0
+            (!isFuddiAgentConversation(entry.conversation) && (entry.conversation.unreadCount || 0) > 0)
     ).length;
     useEffect(() => {
         onCountChange?.(unreadOrCheckoutCount);

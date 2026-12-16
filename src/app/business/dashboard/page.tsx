@@ -2211,11 +2211,21 @@ export default function TodayOrdersPage() {
         return () => unsub()
     }, [business?.id, businessId, user?.uid, authLoading])
 
+    const isFuddiSupportChat = (c: PendingWhatsAppConversation) => {
+        if (c.channel === 'instagram') return false
+        const toKey = (val?: string) => {
+            const digits = String(val || '').replace(/\D/g, '')
+            return digits.length >= 9 ? digits.slice(-9) : digits
+        }
+        return [toKey(c.rawPhone), toKey(c.phone), toKey(c.docId), toKey(c.id)].includes('995661584')
+    }
+
     const whatsappActivePendingCount = useMemo(() => {
         const startOfToday = new Date()
         startOfToday.setHours(0, 0, 0, 0)
         const startOfTodayMs = startOfToday.getTime()
         return whatsappPendingConversations.filter((c) => {
+            if (isFuddiSupportChat(c)) return false
             if ((c.status || 'pending') !== 'pending') return false
             const activityTs = Math.max(c.timestampMillis || 0, c.reopenedAtMillis || 0, c.confirmedAtMillis || 0)
             return activityTs >= startOfTodayMs
@@ -2227,6 +2237,7 @@ export default function TodayOrdersPage() {
         startOfToday.setHours(0, 0, 0, 0)
         const startOfTodayMs = startOfToday.getTime()
         return whatsappPendingConversations.filter((c) => {
+            if (isFuddiSupportChat(c)) return false
             if ((c.status || 'pending') === 'closed' || (c.unreadCount || 0) <= 0) return false
             const activityTs = Math.max(c.timestampMillis || 0, c.reopenedAtMillis || 0, c.confirmedAtMillis || 0)
             return activityTs >= startOfTodayMs
