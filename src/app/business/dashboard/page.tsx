@@ -2259,9 +2259,15 @@ export default function TodayOrdersPage() {
         const unsub = onSnapshot(
             q,
             (snap) => {
+                const startOfToday = new Date()
+                startOfToday.setHours(0, 0, 0, 0)
+                const startOfTodayMs = startOfToday.getTime()
                 const count = snap.docs.filter((d) => {
                     const data = d.data()
-                    return (data.currentStep || 0) >= 1 && (!data.status || data.status === 'active')
+                    if ((data.currentStep || 0) < 1) return false
+                    if (data.status && data.status !== 'active') return false
+                    const updatedMs = toSafeDate(data.updatedAt || data.createdAt).getTime()
+                    return updatedMs >= startOfTodayMs
                 }).length
                 setActiveCheckoutCount(count)
             },
