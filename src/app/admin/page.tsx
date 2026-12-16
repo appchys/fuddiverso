@@ -5,6 +5,7 @@ import Link from 'next/link'
 import { useSearchParams, useRouter } from 'next/navigation'
 import {
   getAllBusinesses,
+  getAllDeliveries,
   updateBusiness,
   createBusinessFromForm,
   getCoverageGroups,
@@ -12,13 +13,14 @@ import {
 } from '@/lib/database'
 import { isStoreOpen } from '@/lib/store-utils'
 import { normalizeEcuadorianPhone } from '@/lib/validation'
-import { Business } from '@/types'
+import { Business, Delivery } from '@/types'
 import AdminStoresMap, { extractBusinessCoords, StoreCoordinates } from '@/components/AdminStoresMap'
 
 export default function AdminBusinessesPage() {
   const searchParams = useSearchParams()
   const router = useRouter()
   const [businesses, setBusinesses] = useState<Business[]>([])
+  const [deliveries, setDeliveries] = useState<Delivery[]>([])
   const [coverageGroups, setCoverageGroups] = useState<any[]>([])
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
@@ -27,7 +29,12 @@ export default function AdminBusinessesPage() {
   )
   const [searchTerm, setSearchTerm] = useState('')
   const [statusFilter, setStatusFilter] = useState<'all' | 'visible' | 'hidden' | 'open' | 'closed'>('all')
+  const [deliveryFilter, setDeliveryFilter] = useState<'all' | 'fuddi' | 'self'>('all')
   const [groupFilter, setGroupFilter] = useState<string>('all')
+  const [expandedGroups, setExpandedGroups] = useState<{ visible: boolean; hidden: boolean }>({
+    visible: true,
+    hidden: false
+  })
   const [updatingBusinessId, setUpdatingBusinessId] = useState<string | null>(null)
   const [showNewStoreModal, setShowNewStoreModal] = useState(false)
   const [openPopover, setOpenPopover] = useState<{
@@ -65,7 +72,7 @@ export default function AdminBusinessesPage() {
     }, 3200)
   }
 
-  // Carga ultra rápida: sólo negocios y grupos de cobertura
+  // Carga ultra rápida: negocios, deliveries activos y grupos de cobertura
   const loadData = async (isInitial = false) => {
     if (isInitial) setLoading(true)
     else setRefreshing(true)
@@ -75,9 +82,10 @@ export default function AdminBusinessesPage() {
         invalidateBusinessCache()
       }
 
-      const [businessesData, groupsData] = await Promise.all([
+      const [businessesData, groupsData, deliveriesData] = await Promise.all([
         getAllBusinesses(),
-        getCoverageGroups()
+        getCoverageGroups(),
+        getAllDeliveries()
       ])
 
       const validBusinesses = businessesData
@@ -88,8 +96,13 @@ export default function AdminBusinessesPage() {
         }))
         .sort((a, b) => a.name.localeCompare(b.name))
 
+      const activeDeliveries = (deliveriesData || [])
+        .filter(d => d.estado === 'activo')
+        .sort((a, b) => (a.nombres || '').localeCompare(b.nombres || ''))
+
       setBusinesses(validBusinesses)
       setCoverageGroups(groupsData || [])
+      setDeliveries(activeDeliveries)
     } catch (error) {
       console.error('Error al cargar negocios:', error)
       showToast('Error al conectar con la base de datos', 'error')
@@ -469,6 +482,143 @@ export default function AdminBusinessesPage() {
     }
   }
 
+  // Modificar tipo de servicio de delivery (Fuddi / Autogestión)
+  const handleUpdateServiceType = async (business: Business, type: 'fuddi' | 'self') => {
+    if (updatingBusinessId === business.id) return
+    const previousType = business.deliveryServiceType ?? 'fuddi'
+    if (previousType === type) return
+
+    setUpdatingBusinessId(business.id)
+    setBusinesses(prev => prev.map(b => (b.id === business.id ? { ...b, deliveryServiceType: type } : b)))
+
+    try {
+      await updateBusiness(business.id, { deliveryServiceType: type })
+      showToast(
+        type === 'fuddi'
+          ? `🛵 "${business.name}" usa Delivery Fuddi`
+          : `🏪 "${business.name}" usa Autogestión`,
+        'success'
+      )
+    } catch (error) {
+      console.error('Error al actualizar tipo de servicio:', error)
+      setBusinesses(prev => prev.map(b => (b.id === business.id ? { ...b, deliveryServiceType: previousType } : b)))
+      showToast('No se pudo actualizar el tipo de servicio', 'error')
+    } finally {
+      setUpdatingBusinessId(null)
+    }
+  }
+
+  // Modificar repartidor predeterminado
+  const handleUpdateDefaultDelivery = async (business: Business, deliveryId: string) => {
+    if (updatingBusinessId === business.id) return
+    const previousDeliveryId = business.defaultDeliveryId || ''
+    const nextDeliveryId = deliveryId === 'none' ? '' : deliveryId
+    if (previousDeliveryId === nextDeliveryId) return
+
+    setUpdatingBusinessId(business.id)
+    setBusinesses(prev => prev.map(b => (b.id === business.id ? { ...b, defaultDeliveryId: nextDeliveryId } : b)))
+
+    try {
+      await updateBusiness(business.id, { defaultDeliveryId: nextDeliveryId })
+      showToast('Repartidor predeterminado actualizado', 'success')
+    } catch (error) {
+      console.error('Error al actualizar repartidor predeterminado:', error)
+      setBusinesses(prev => prev.map(b => (b.id === business.id ? { ...b, defaultDeliveryId: previousDeliveryId } : b)))
+      showToast('No se pudo actualizar el repartidor', 'error')
+    } finally {
+      setUpdatingBusinessId(null)
+    }
+  }
+
+  // Toggle Check-in Diario obligatorio
+  const handleToggleDailyCheckIn = async (business: Business) => {
+    if (updatingBusinessId === business.id) return
+    const previousValue = !!business.requireDailyCheckIn
+    const nextValue = !previousValue
+
+    setUpdatingBusinessId(business.id)
+    setBusinesses(prev => prev.map(b => (b.id === business.id ? { ...b, requireDailyCheckIn: nextValue } : b)))
+
+    try {
+      await updateBusiness(business.id, { requireDailyCheckIn: nextValue })
+      showToast(
+        nextValue
+          ? `Check-in diario activado en "${business.name}"`
+          : `Check-in diario desactivado en "${business.name}"`,
+        'success'
+      )
+    } catch (error) {
+      console.error('Error al actualizar check-in diario:', error)
+      setBusinesses(prev => prev.map(b => (b.id === business.id ? { ...b, requireDailyCheckIn: previousValue } : b)))
+      showToast('No se pudo actualizar el check-in diario', 'error')
+    } finally {
+      setUpdatingBusinessId(null)
+    }
+  }
+
+  // Toggle Recargo Empaque
+  const handleTogglePackagingFee = async (business: Business) => {
+    if (updatingBusinessId === business.id) return
+    const previousHasFee = !!business.hasPackagingFee
+    const previousFee = business.packagingFee
+    const nextHasFee = !previousHasFee
+    const feeAmount = typeof previousFee === 'number' && previousFee > 0 ? previousFee : 0.50
+
+    setUpdatingBusinessId(business.id)
+    setBusinesses(prev =>
+      prev.map(b => (b.id === business.id ? { ...b, hasPackagingFee: nextHasFee, packagingFee: feeAmount } : b))
+    )
+
+    try {
+      await updateBusiness(business.id, {
+        hasPackagingFee: nextHasFee,
+        packagingFee: feeAmount
+      })
+      showToast(
+        nextHasFee
+          ? `Empaque activado en "${business.name}" ($${feeAmount.toFixed(2)})`
+          : `Empaque desactivado en "${business.name}"`,
+        'success'
+      )
+    } catch (error) {
+      console.error('Error al actualizar recargo por empaque:', error)
+      setBusinesses(prev =>
+        prev.map(b => (b.id === business.id ? { ...b, hasPackagingFee: previousHasFee, packagingFee: previousFee } : b))
+      )
+      showToast('No se pudo actualizar el recargo por empaque', 'error')
+    } finally {
+      setUpdatingBusinessId(null)
+    }
+  }
+
+  // Actualizar monto de Recargo Empaque
+  const handleUpdatePackagingFeeAmount = async (business: Business, amount: number) => {
+    if (updatingBusinessId === business.id) return
+    const validAmount = Math.max(0, amount)
+    const previousFee = business.packagingFee
+
+    setUpdatingBusinessId(business.id)
+    setBusinesses(prev =>
+      prev.map(b => (b.id === business.id ? { ...b, hasPackagingFee: true, packagingFee: validAmount } : b))
+    )
+
+    try {
+      await updateBusiness(business.id, {
+        hasPackagingFee: true,
+        packagingFee: validAmount
+      })
+      showToast(`Empaque de "${business.name}": $${validAmount.toFixed(2)}`, 'success')
+    } catch (error) {
+      console.error('Error al actualizar monto de recargo por empaque:', error)
+      setBusinesses(prev =>
+        prev.map(b => (b.id === business.id ? { ...b, packagingFee: previousFee } : b))
+      )
+      showToast('No se pudo actualizar el monto de empaque', 'error')
+    } finally {
+      setUpdatingBusinessId(null)
+    }
+  }
+
   // Estadísticas para las cards de resumen
   const stats = useMemo(() => {
     const total = businesses.length
@@ -477,6 +627,7 @@ export default function AdminBusinessesPage() {
     const openCount = businesses.filter(b => !b.isHidden && b.isOpen).length
     const closedCount = businesses.filter(b => !b.isHidden && !b.isOpen).length
     const fuddiDeliveryCount = businesses.filter(b => !b.isHidden && (b.deliveryServiceType ?? 'fuddi') === 'fuddi').length
+    const checkInRequiredCount = businesses.filter(b => !!b.requireDailyCheckIn).length
     const withLocationCount = businesses.filter(b => !!extractBusinessCoords(b)).length
     const withoutLocationCount = total - withLocationCount
     return {
@@ -486,6 +637,7 @@ export default function AdminBusinessesPage() {
       openCount,
       closedCount,
       fuddiDeliveryCount,
+      checkInRequiredCount,
       withLocationCount,
       withoutLocationCount
     }
@@ -509,13 +661,61 @@ export default function AdminBusinessesPage() {
         (statusFilter === 'open' && !business.isHidden && business.isOpen) ||
         (statusFilter === 'closed' && !business.isHidden && !business.isOpen)
 
+      const currentServiceType = business.deliveryServiceType ?? 'fuddi'
+      const matchesDelivery =
+        deliveryFilter === 'all' || currentServiceType === deliveryFilter
+
       const matchesGroup =
         groupFilter === 'all' ||
         (business.groupId || 'external') === groupFilter
 
-      return matchesSearch && matchesStatus && matchesGroup
+      return matchesSearch && matchesStatus && matchesDelivery && matchesGroup
     })
-  }, [businesses, searchTerm, statusFilter, groupFilter])
+  }, [businesses, searchTerm, statusFilter, deliveryFilter, groupFilter])
+
+  // Expandir automáticamente el grupo de Ocultas cuando el usuario elige el filtro "Ocultas"
+  useEffect(() => {
+    if (statusFilter === 'hidden') {
+      setExpandedGroups(prev => (prev.hidden ? prev : { ...prev, hidden: true }))
+    }
+  }, [statusFilter])
+
+  // Agrupar negocios filtrados según visibilidad (Visible / Oculta)
+  const groupedBusinesses = useMemo(() => {
+    const visible: Business[] = []
+    const hidden: Business[] = []
+
+    filteredBusinesses.forEach(business => {
+      if (business.isHidden) hidden.push(business)
+      else visible.push(business)
+    })
+
+    return [
+      {
+        key: 'visible' as const,
+        label: 'Visibles',
+        icon: 'bi-eye-fill',
+        iconColor: 'text-[#465945]',
+        badgeClass: 'bg-[#465945]/10 text-[#465945]',
+        items: visible
+      },
+      {
+        key: 'hidden' as const,
+        label: 'Ocultas',
+        icon: 'bi-eye-slash-fill',
+        iconColor: 'text-amber-600',
+        badgeClass: 'bg-amber-100/80 text-amber-800',
+        items: hidden
+      }
+    ].filter(group => group.items.length > 0)
+  }, [filteredBusinesses])
+
+  const toggleVisibilityGroup = (key: 'visible' | 'hidden') => {
+    setExpandedGroups(prev => ({
+      ...prev,
+      [key]: !prev[key]
+    }))
+  }
 
   // Mapa de nombres de grupos
   const groupNameMap = useMemo(() => {
@@ -527,306 +727,264 @@ export default function AdminBusinessesPage() {
   }, [coverageGroups])
 
   return (
-    <div className="space-y-4 md:space-y-6 animate-fadeIn max-w-6xl mx-auto">
+    <div className="space-y-3 animate-fadeIn w-full">
       {/* Toast Notification */}
       {toast.show && (
-        <div className={`fixed top-4 right-4 z-[90] flex items-center gap-3 px-4 py-3 rounded-2xl shadow-xl border text-xs sm:text-sm font-bold transition-all duration-300 transform animate-in slide-in-from-top-2 ${
+        <div className={`fixed top-4 right-4 z-[90] flex items-center gap-2 px-3.5 py-2 rounded-xl shadow-lg border text-xs font-bold transition-all duration-200 animate-in slide-in-from-top-2 ${
           toast.type === 'success'
             ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
             : 'bg-rose-50 border-rose-200 text-rose-800'
         }`}>
-          <i className={`bi ${toast.type === 'success' ? 'bi-check-circle-fill text-emerald-500' : 'bi-exclamation-triangle-fill text-rose-500'} text-base`}></i>
+          <i className={`bi ${toast.type === 'success' ? 'bi-check-circle-fill text-emerald-500' : 'bi-exclamation-triangle-fill text-rose-500'} text-sm`}></i>
           {toast.message}
         </div>
       )}
 
-      {/* Header Principal */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-2xl sm:text-3xl font-black text-gray-900 tracking-tight leading-tight">
-              Negocios
-            </h1>
-            <span className="bg-blue-50 text-blue-700 text-[11px] font-black px-2.5 py-0.5 rounded-full border border-blue-200/60">
-              {businesses.length}
+      {/* Header Compacto */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 min-w-0">
+          <h1 className="text-xl font-black text-[#1F1A17] tracking-tight leading-tight">
+            Negocios
+          </h1>
+          <div className="flex items-center gap-2 text-xs font-medium text-[#6E655D] tabular-nums">
+            <span>
+              <strong className="font-bold text-[#1F1A17]">{loading ? '-' : stats.total}</strong> total
+            </span>
+            <span className="text-[#E8E1D3]">•</span>
+            <span className="inline-flex items-center gap-1">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+              <strong className="font-bold text-emerald-700">{loading ? '-' : stats.openCount}</strong> abiertas
+            </span>
+            <span className="text-[#E8E1D3] hidden sm:inline">•</span>
+            <span className="hidden sm:inline">
+              <strong className="font-bold text-[#1F1A17]">{loading ? '-' : stats.fuddiDeliveryCount}</strong> Fuddi
+            </span>
+            <span className="text-[#E8E1D3] hidden md:inline">•</span>
+            <span className="hidden md:inline">
+              <strong className="font-bold text-[#1F1A17]">{loading ? '-' : stats.checkInRequiredCount}</strong> check-in
             </span>
           </div>
-          <p className="text-xs sm:text-sm font-medium text-gray-500 mt-0.5 leading-relaxed">
-            Administra apertura, estado en vivo y configuración directa de tus tiendas
-          </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {/* Selector de Vista: Tabla vs Mapa de Ubicaciones */}
-          <div className="inline-flex bg-gray-200/75 p-1 rounded-2xl border border-gray-200/80">
+        <div className="flex items-center gap-1.5">
+          {/* Switch Lista / Mapa compacto */}
+          <div className="inline-flex bg-[#F2ECE0] p-0.5 rounded-lg border border-[#E8E1D3]">
             <button
               type="button"
               onClick={() => handleSwitchViewMode('list')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-black flex items-center gap-1.5 transition-all active:scale-95 ${
+              className={`h-7 px-2.5 rounded-md text-xs font-bold flex items-center gap-1.5 transition-all ${
                 viewMode === 'list'
-                  ? 'bg-white text-gray-900 shadow-xs'
-                  : 'text-gray-600 hover:text-gray-900'
+                  ? 'bg-white text-[#1F1A17] shadow-2xs'
+                  : 'text-[#6E655D] hover:text-[#1F1A17]'
               }`}
             >
-              <i className="bi bi-table text-xs"></i>
+              <i className="bi bi-table text-[11px]"></i>
               <span>Lista</span>
             </button>
 
             <button
               type="button"
               onClick={() => handleSwitchViewMode('map')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-black flex items-center gap-1.5 transition-all active:scale-95 ${
+              className={`h-7 px-2.5 rounded-md text-xs font-bold flex items-center gap-1.5 transition-all ${
                 viewMode === 'map'
-                  ? 'bg-white text-blue-600 shadow-xs'
-                  : 'text-gray-600 hover:text-gray-900'
+                  ? 'bg-white text-[#C11640] shadow-2xs'
+                  : 'text-[#6E655D] hover:text-[#1F1A17]'
               }`}
             >
-              <i className="bi bi-geo-alt-fill text-xs"></i>
+              <i className="bi bi-geo-alt-fill text-[11px]"></i>
               <span>Mapa</span>
               {!loading && stats.withoutLocationCount > 0 && (
                 <span
-                  className="px-1.5 py-0.2 rounded-full text-[10px] font-black bg-amber-100 text-amber-800 border border-amber-200/80"
+                  className="px-1.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 tabular-nums"
                   title={`${stats.withoutLocationCount} tiendas sin ubicación GPS`}
                 >
-                  {stats.withoutLocationCount} sin GPS
+                  {stats.withoutLocationCount}
                 </span>
               )}
             </button>
           </div>
 
           <button
+            type="button"
             onClick={() => loadData(false)}
             disabled={refreshing || loading}
-            className="w-10 h-10 sm:w-auto sm:px-3.5 sm:py-2.5 flex items-center justify-center gap-1.5 bg-white border border-gray-200/80 hover:border-gray-300 text-gray-700 rounded-2xl text-xs font-bold shadow-xs active:scale-95 transition-all disabled:opacity-50"
+            className="h-8 w-8 flex items-center justify-center bg-white border border-[#E8E1D3] hover:bg-[#F9F5E9] text-[#6E655D] hover:text-[#1F1A17] rounded-lg text-xs transition-all active:scale-95 disabled:opacity-50"
             title="Refrescar lista"
+            aria-label="Refrescar lista"
           >
-            <i className={`bi bi-arrow-clockwise text-base ${refreshing ? 'animate-spin text-blue-600' : ''}`}></i>
-            <span className="hidden sm:inline">Refrescar</span>
+            <i className={`bi bi-arrow-clockwise text-sm ${refreshing ? 'animate-spin text-[#C11640]' : ''}`}></i>
           </button>
 
           <button
+            type="button"
             onClick={() => setShowNewStoreModal(true)}
-            className="flex-1 sm:flex-initial flex items-center justify-center gap-2 px-4 py-2.5 bg-gradient-to-r from-blue-600 to-blue-500 hover:from-blue-500 hover:to-blue-400 text-white rounded-2xl text-xs sm:text-sm font-bold shadow-md shadow-blue-600/20 active:scale-95 transition-all"
+            className="h-8 px-3.5 inline-flex items-center justify-center gap-1.5 bg-[#C11640] hover:bg-[#A31135] text-white rounded-full text-xs font-bold shadow-xs active:scale-95 transition-all"
           >
-            <i className="bi bi-plus-lg text-sm"></i>
-            <span>Nuevo Negocio</span>
+            <i className="bi bi-plus-lg text-xs"></i>
+            <span>Nuevo</span>
           </button>
         </div>
       </div>
 
-      {/* Tarjetas de Métricas Rápidas (Grid 2x2 en celular, 4 cols en desktop) */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-4">
-        {/* Total */}
-        <div className="bg-white p-3.5 sm:p-4 rounded-3xl border border-gray-200/70 shadow-xs flex items-center gap-3">
-          <div className="w-10 h-10 rounded-2xl bg-blue-50 text-blue-600 flex items-center justify-center text-lg shrink-0">
-            <i className="bi bi-shop"></i>
-          </div>
-          <div className="min-w-0">
-            <span className="text-[10px] sm:text-xs font-bold text-gray-400 uppercase tracking-wider block truncate">
-              Total Tiendas
-            </span>
-            <span className="text-lg sm:text-2xl font-black text-gray-900 leading-tight">
-              {loading ? '-' : stats.total}
-            </span>
-          </div>
-        </div>
-
-        {/* Abiertas Ahora */}
-        <button
-          onClick={() => setStatusFilter(prev => prev === 'open' ? 'all' : 'open')}
-          className={`p-3.5 sm:p-4 rounded-3xl border text-left transition-all active:scale-95 flex items-center gap-3 ${
-            statusFilter === 'open'
-              ? 'bg-emerald-50/70 border-emerald-300 ring-2 ring-emerald-400/20'
-              : 'bg-white border-gray-200/70 shadow-xs hover:border-emerald-200'
-          }`}
-        >
-          <div className="w-10 h-10 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center text-lg shrink-0 relative">
-            <i className="bi bi-door-open-fill"></i>
-            <span className="absolute top-1 right-1 w-2.5 h-2.5 bg-emerald-500 rounded-full animate-ping"></span>
-            <span className="absolute top-1 right-1 w-2.5 h-2.5 bg-emerald-500 rounded-full"></span>
-          </div>
-          <div className="min-w-0">
-            <span className="text-[10px] sm:text-xs font-bold text-emerald-700 uppercase tracking-wider block truncate">
-              Abiertas
-            </span>
-            <span className="text-lg sm:text-2xl font-black text-emerald-800 leading-tight">
-              {loading ? '-' : stats.openCount}
-            </span>
-          </div>
-        </button>
-
-        {/* Cerradas */}
-        <button
-          onClick={() => setStatusFilter(prev => prev === 'closed' ? 'all' : 'closed')}
-          className={`p-3.5 sm:p-4 rounded-3xl border text-left transition-all active:scale-95 flex items-center gap-3 ${
-            statusFilter === 'closed'
-              ? 'bg-slate-100 border-slate-300 ring-2 ring-slate-400/20'
-              : 'bg-white border-gray-200/70 shadow-xs hover:border-gray-300'
-          }`}
-        >
-          <div className="w-10 h-10 rounded-2xl bg-slate-100 text-slate-500 flex items-center justify-center text-lg shrink-0">
-            <i className="bi bi-door-closed-fill"></i>
-          </div>
-          <div className="min-w-0">
-            <span className="text-[10px] sm:text-xs font-bold text-gray-500 uppercase tracking-wider block truncate">
-              Cerradas
-            </span>
-            <span className="text-lg sm:text-2xl font-black text-gray-700 leading-tight">
-              {loading ? '-' : stats.closedCount}
-            </span>
-          </div>
-        </button>
-
-        {/* Delivery Fuddi */}
-        <div className="bg-white p-3.5 sm:p-4 rounded-3xl border border-gray-200/70 shadow-xs flex items-center gap-3">
-          <div className="w-10 h-10 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center text-lg shrink-0">
-            <i className="bi bi-scooter"></i>
-          </div>
-          <div className="min-w-0">
-            <span className="text-[10px] sm:text-xs font-bold text-gray-400 uppercase tracking-wider block truncate">
-              Delivery Fuddi
-            </span>
-            <span className="text-lg sm:text-2xl font-black text-indigo-900 leading-tight">
-              {loading ? '-' : stats.fuddiDeliveryCount}
-            </span>
-          </div>
-        </div>
-      </div>
-
-      {/* Buscador y Píldoras de Filtro (Diseño Móvil Cómodo) */}
-      <div className="bg-white p-3 sm:p-4 rounded-3xl border border-gray-200/80 shadow-xs space-y-3">
-        {/* Input de Búsqueda */}
-        <div className="relative">
-          <i className="bi bi-search absolute left-3.5 top-1/2 -translate-y-1/2 text-gray-400 text-sm"></i>
+      {/* Barra Unificada: Buscador + Filtros + Zona */}
+      <div className="bg-white px-3 py-2 rounded-2xl border border-[#E8E1D3] shadow-[0_2px_10px_rgba(38,30,22,0.03)] flex flex-wrap items-center gap-2">
+        {/* Buscador compacto */}
+        <div className="relative flex-1 min-w-[200px] sm:max-w-xs">
+          <i className="bi bi-search absolute left-2.5 top-1/2 -translate-y-1/2 text-[#6E655D] text-xs"></i>
           <input
             type="text"
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
-            placeholder="Buscar por nombre, @usuario o teléfono..."
-            className="w-full bg-gray-50 border border-gray-200/60 rounded-2xl pl-10 pr-9 py-2.5 text-xs sm:text-sm font-medium text-gray-900 placeholder-gray-400 focus:outline-none focus:bg-white focus:border-blue-500 focus:ring-2 focus:ring-blue-500/10 transition-all"
+            placeholder="Buscar nombre, @usuario o teléfono..."
+            className="w-full h-8 bg-[#F9F5E9]/70 border border-[#E8E1D3] rounded-lg pl-8 pr-7 text-xs font-medium text-[#1F1A17] placeholder-[#6E655D]/70 focus:outline-none focus:bg-white focus:border-[#C11640] focus:ring-2 focus:ring-[#C11640]/15 transition-all"
           />
           {searchTerm && (
             <button
+              type="button"
               onClick={() => setSearchTerm('')}
-              className="absolute right-3 top-1/2 -translate-y-1/2 w-5 h-5 rounded-full bg-gray-200 text-gray-600 flex items-center justify-center text-[10px]"
+              className="absolute right-2 top-1/2 -translate-y-1/2 w-4 h-4 rounded-full bg-[#E8E1D3] text-[#1F1A17] flex items-center justify-center text-[10px]"
+              aria-label="Limpiar búsqueda"
             >
               <i className="bi bi-x"></i>
             </button>
           )}
         </div>
 
-        {/* Píldoras de Filtro Táctiles con Scroll Horizontal Suave */}
-        <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-none text-xs">
+        <div className="hidden md:block h-5 w-px bg-[#E8E1D3]"></div>
+
+        {/* Chips de Filtro compactos */}
+        <div className="flex items-center gap-1 overflow-x-auto scrollbar-none">
           <button
+            type="button"
             onClick={() => setStatusFilter('all')}
-            className={`px-3 py-1.5 rounded-xl font-bold whitespace-nowrap transition-all active:scale-95 ${
+            className={`h-7 px-2.5 rounded-full text-[11px] font-bold whitespace-nowrap border transition-all tabular-nums ${
               statusFilter === 'all'
-                ? 'bg-gray-900 text-white shadow-xs'
-                : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+                ? 'bg-[#465945] border-[#465945] text-white'
+                : 'bg-white border-[#E8E1D3] text-[#6E655D] hover:bg-[#F2ECE0] hover:text-[#1F1A17]'
             }`}
           >
             Todas ({businesses.length})
           </button>
 
           <button
+            type="button"
             onClick={() => setStatusFilter('visible')}
-            className={`px-3 py-1.5 rounded-xl font-bold whitespace-nowrap flex items-center gap-1.5 transition-all active:scale-95 ${
+            className={`h-7 px-2.5 rounded-full text-[11px] font-bold whitespace-nowrap border inline-flex items-center gap-1 transition-all tabular-nums ${
               statusFilter === 'visible'
-                ? 'bg-blue-600 text-white shadow-xs'
-                : 'bg-blue-50 text-blue-700 border border-blue-200/80 hover:bg-blue-100'
+                ? 'bg-[#465945] border-[#465945] text-white'
+                : 'bg-white border-[#E8E1D3] text-[#6E655D] hover:bg-[#F2ECE0] hover:text-[#1F1A17]'
             }`}
           >
-            <i className="bi bi-eye-fill text-[11px]"></i>
-            Visibles ({stats.visibleCount})
+            <i className="bi bi-eye-fill text-[10px]"></i>
+            <span>Visibles ({stats.visibleCount})</span>
           </button>
 
           <button
+            type="button"
             onClick={() => setStatusFilter('hidden')}
-            className={`px-3 py-1.5 rounded-xl font-bold whitespace-nowrap flex items-center gap-1.5 transition-all active:scale-95 ${
+            className={`h-7 px-2.5 rounded-full text-[11px] font-bold whitespace-nowrap border inline-flex items-center gap-1 transition-all tabular-nums ${
               statusFilter === 'hidden'
-                ? 'bg-amber-600 text-white shadow-xs'
-                : 'bg-amber-50 text-amber-700 border border-amber-200/80 hover:bg-amber-100'
+                ? 'bg-[#465945] border-[#465945] text-white'
+                : 'bg-white border-[#E8E1D3] text-[#6E655D] hover:bg-[#F2ECE0] hover:text-[#1F1A17]'
             }`}
           >
-            <i className="bi bi-eye-slash-fill text-[11px]"></i>
-            Ocultas ({stats.hiddenCount})
+            <i className="bi bi-eye-slash-fill text-[10px]"></i>
+            <span>Ocultas ({stats.hiddenCount})</span>
           </button>
 
           <button
+            type="button"
             onClick={() => setStatusFilter('open')}
-            className={`px-3 py-1.5 rounded-xl font-bold whitespace-nowrap flex items-center gap-1.5 transition-all active:scale-95 ${
+            className={`h-7 px-2.5 rounded-full text-[11px] font-bold whitespace-nowrap border inline-flex items-center gap-1 transition-all tabular-nums ${
               statusFilter === 'open'
-                ? 'bg-emerald-600 text-white shadow-xs'
-                : 'bg-emerald-50 text-emerald-700 border border-emerald-200/80 hover:bg-emerald-100'
+                ? 'bg-[#465945] border-[#465945] text-white'
+                : 'bg-white border-[#E8E1D3] text-[#6E655D] hover:bg-[#F2ECE0] hover:text-[#1F1A17]'
             }`}
           >
-            <span className={`w-1.5 h-1.5 rounded-full ${statusFilter === 'open' ? 'bg-white' : 'bg-emerald-500'}`}></span>
-            Abiertas ({stats.openCount})
+            <span className={`w-1.5 h-1.5 rounded-full ${statusFilter === 'open' ? 'bg-emerald-300' : 'bg-emerald-500'}`}></span>
+            <span>Abiertas ({stats.openCount})</span>
           </button>
 
           <button
+            type="button"
             onClick={() => setStatusFilter('closed')}
-            className={`px-3 py-1.5 rounded-xl font-bold whitespace-nowrap flex items-center gap-1.5 transition-all active:scale-95 ${
+            className={`h-7 px-2.5 rounded-full text-[11px] font-bold whitespace-nowrap border inline-flex items-center gap-1 transition-all tabular-nums ${
               statusFilter === 'closed'
-                ? 'bg-slate-700 text-white shadow-xs'
-                : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+                ? 'bg-[#465945] border-[#465945] text-white'
+                : 'bg-white border-[#E8E1D3] text-[#6E655D] hover:bg-[#F2ECE0] hover:text-[#1F1A17]'
             }`}
           >
-            <span className={`w-1.5 h-1.5 rounded-full ${statusFilter === 'closed' ? 'bg-white' : 'bg-gray-400'}`}></span>
-            Cerradas ({stats.closedCount})
+            <span className={`w-1.5 h-1.5 rounded-full ${statusFilter === 'closed' ? 'bg-gray-300' : 'bg-gray-400'}`}></span>
+            <span>Cerradas ({stats.closedCount})</span>
           </button>
+        </div>
 
-          {/* Selector de Ciudad / Grupo */}
+        {/* Selectores de Delivery y Zona */}
+        <div className="ml-auto flex items-center gap-1.5 shrink-0">
+          <select
+            value={deliveryFilter}
+            onChange={(e) => setDeliveryFilter(e.target.value as 'all' | 'fuddi' | 'self')}
+            className="h-7 bg-[#F9F5E9] border border-[#E8E1D3] text-[11px] font-bold text-[#1F1A17] rounded-lg px-2 focus:outline-none focus:border-[#C11640] cursor-pointer"
+            title="Filtrar por tipo de delivery"
+          >
+            <option value="all">Delivery: Todos</option>
+            <option value="fuddi">Delivery Fuddi</option>
+            <option value="self">Autogestión</option>
+          </select>
+
           {coverageGroups.length > 0 && (
-            <div className="ml-auto flex items-center shrink-0">
-              <select
-                value={groupFilter}
-                onChange={(e) => setGroupFilter(e.target.value)}
-                className="bg-gray-100 border-none text-[11px] font-bold text-gray-700 rounded-xl px-2.5 py-1.5 focus:outline-none focus:ring-1 focus:ring-blue-500"
-              >
-                <option value="all">Todas las Zonas</option>
-                {coverageGroups.map(g => (
-                  <option key={g.id} value={g.id}>{g.name}</option>
-                ))}
-                <option value="external">Otras Ubicaciones</option>
-              </select>
-            </div>
+            <select
+              value={groupFilter}
+              onChange={(e) => setGroupFilter(e.target.value)}
+              className="h-7 bg-[#F9F5E9] border border-[#E8E1D3] text-[11px] font-bold text-[#1F1A17] rounded-lg px-2 focus:outline-none focus:border-[#C11640] cursor-pointer"
+              title="Filtrar por zona"
+            >
+              <option value="all">Todas las zonas</option>
+              {coverageGroups.map(g => (
+                <option key={g.id} value={g.id}>{g.name}</option>
+              ))}
+              <option value="external">Otras Ubicaciones</option>
+            </select>
           )}
         </div>
       </div>
 
       {/* Vista de Mapa o Lista de Negocios */}
       {loading ? (
-        <div className="bg-white rounded-3xl border border-gray-200/80 shadow-xs overflow-hidden">
+        <div className="bg-white rounded-2xl border border-[#E8E1D3] overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="border-b border-gray-100 bg-gray-50/70">
-                  <th className="px-4 sm:px-5 py-3.5 text-[11px] font-bold uppercase tracking-wider text-gray-400">Negocio</th>
-                  <th className="px-3.5 py-3.5 text-[11px] font-bold uppercase tracking-wider text-gray-400">Visibilidad</th>
-                  <th className="px-3.5 py-3.5 text-[11px] font-bold uppercase tracking-wider text-gray-400">Estado</th>
-                  <th className="px-3.5 py-3.5 text-[11px] font-bold uppercase tracking-wider text-gray-400">Métodos de Pago</th>
-                  <th className="px-3.5 py-3.5 text-[11px] font-bold uppercase tracking-wider text-gray-400">Zona</th>
-                  <th className="px-4 sm:px-5 py-3.5 text-[11px] font-bold uppercase tracking-wider text-gray-400 text-right">Acciones</th>
+                <tr className="border-b border-[#E8E1D3]/80 bg-[#F9F5E9]/60">
+                  <th className="px-3 py-2 text-[10px] font-extrabold uppercase tracking-wider text-[#6E655D]">Negocio</th>
+                  <th className="px-2 py-2 text-[10px] font-extrabold uppercase tracking-wider text-[#6E655D]">Estado</th>
+                  <th className="px-2 py-2 text-[10px] font-extrabold uppercase tracking-wider text-[#6E655D]">Delivery</th>
+                  <th className="px-2 py-2 text-[10px] font-extrabold uppercase tracking-wider text-[#6E655D]">Empaque</th>
+                  <th className="px-2 py-2 text-[10px] font-extrabold uppercase tracking-wider text-[#6E655D]">Check-in</th>
+                  <th className="px-2 py-2 text-[10px] font-extrabold uppercase tracking-wider text-[#6E655D]">Pagos</th>
+                  <th className="px-2 py-2 text-[10px] font-extrabold uppercase tracking-wider text-[#6E655D]">Zona</th>
+                  <th className="px-3 py-2 text-[10px] font-extrabold uppercase tracking-wider text-[#6E655D] text-right"></th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-gray-100">
+              <tbody className="divide-y divide-[#E8E1D3]/60">
                 {[1, 2, 3, 4, 5, 6].map(idx => (
                   <tr key={idx} className="animate-pulse">
-                    <td className="px-4 sm:px-5 py-3.5">
-                      <div className="flex items-center gap-3">
-                        <div className="w-10 h-10 bg-gray-200 rounded-xl shrink-0"></div>
-                        <div className="space-y-1.5">
-                          <div className="w-32 h-3.5 bg-gray-200 rounded-md"></div>
-                          <div className="w-24 h-2.5 bg-gray-100 rounded-md"></div>
+                    <td className="px-3 py-2">
+                      <div className="flex items-center gap-2.5">
+                        <div className="w-8 h-8 bg-[#F2ECE0] rounded-lg shrink-0"></div>
+                        <div className="space-y-1">
+                          <div className="w-28 h-3 bg-[#F2ECE0] rounded"></div>
+                          <div className="w-20 h-2.5 bg-[#F9F5E9] rounded"></div>
                         </div>
                       </div>
                     </td>
-                    <td className="px-3.5 py-3.5"><div className="w-20 h-6 bg-gray-100 rounded-full"></div></td>
-                    <td className="px-3.5 py-3.5"><div className="w-20 h-6 bg-gray-100 rounded-full"></div></td>
-                    <td className="px-3.5 py-3.5"><div className="w-32 h-6 bg-gray-100 rounded-lg"></div></td>
-                    <td className="px-3.5 py-3.5"><div className="w-28 h-7 bg-gray-100 rounded-xl"></div></td>
-                    <td className="px-4 sm:px-5 py-3.5 text-right"><div className="w-8 h-8 bg-gray-100 rounded-xl ml-auto"></div></td>
+                    <td className="px-2 py-2"><div className="w-20 h-5 bg-[#F2ECE0] rounded-md"></div></td>
+                    <td className="px-2 py-2"><div className="w-28 h-5 bg-[#F2ECE0] rounded-md"></div></td>
+                    <td className="px-2 py-2"><div className="w-16 h-5 bg-[#F2ECE0] rounded-md"></div></td>
+                    <td className="px-2 py-2"><div className="w-14 h-5 bg-[#F2ECE0] rounded-md"></div></td>
+                    <td className="px-2 py-2"><div className="w-24 h-5 bg-[#F2ECE0] rounded-md"></div></td>
+                    <td className="px-2 py-2"><div className="w-20 h-6 bg-[#F2ECE0] rounded-md"></div></td>
+                    <td className="px-3 py-2 text-right"><div className="w-7 h-7 bg-[#F2ECE0] rounded-lg ml-auto"></div></td>
                   </tr>
                 ))}
               </tbody>
@@ -841,260 +999,425 @@ export default function AdminBusinessesPage() {
           onSaveStoreLocation={handleSaveStoreLocation}
         />
       ) : filteredBusinesses.length === 0 ? (
-        <div className="bg-white rounded-3xl p-8 border border-gray-200/80 text-center space-y-3 shadow-xs">
-          <div className="w-14 h-14 rounded-2xl bg-gray-100 text-gray-400 flex items-center justify-center mx-auto text-2xl">
+        <div className="bg-white rounded-2xl p-6 border border-[#E8E1D3] text-center space-y-2">
+          <div className="w-10 h-10 rounded-xl bg-[#F9F5E9] text-[#6E655D] flex items-center justify-center mx-auto text-lg">
             <i className="bi bi-shop"></i>
           </div>
-          <h3 className="text-base font-black text-gray-900 tracking-tight">No se encontraron negocios</h3>
-          <p className="text-xs font-medium text-gray-500 max-w-sm mx-auto">
-            {searchTerm || statusFilter !== 'all' || groupFilter !== 'all'
+          <h3 className="text-sm font-black text-[#1F1A17] tracking-tight">No se encontraron negocios</h3>
+          <p className="text-xs font-medium text-[#6E655D] max-w-sm mx-auto">
+            {searchTerm || statusFilter !== 'all' || deliveryFilter !== 'all' || groupFilter !== 'all'
               ? 'Prueba ajustando los filtros o el término de búsqueda.'
               : 'Aún no tienes ningún negocio registrado en la plataforma.'}
           </p>
-          {(searchTerm || statusFilter !== 'all' || groupFilter !== 'all') && (
+          {(searchTerm || statusFilter !== 'all' || deliveryFilter !== 'all' || groupFilter !== 'all') && (
             <button
+              type="button"
               onClick={() => {
                 setSearchTerm('')
                 setStatusFilter('all')
+                setDeliveryFilter('all')
                 setGroupFilter('all')
               }}
-              className="px-4 py-2 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-xl text-xs font-bold transition-all"
+              className="h-7 px-3 bg-[#F2ECE0] hover:bg-[#E8E1D3] text-[#1F1A17] rounded-full text-xs font-bold transition-all"
             >
               Limpiar filtros
             </button>
           )}
         </div>
       ) : (
-        <div className="bg-white rounded-3xl border border-gray-200/80 shadow-xs overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="border-b border-gray-100 bg-gray-50/70">
-                  <th className="px-4 sm:px-5 py-3.5 text-[11px] font-bold uppercase tracking-wider text-gray-400">Negocio</th>
-                  <th className="px-3.5 py-3.5 text-[11px] font-bold uppercase tracking-wider text-gray-400">Visibilidad</th>
-                  <th className="px-3.5 py-3.5 text-[11px] font-bold uppercase tracking-wider text-gray-400">Estado</th>
-                  <th className="px-3.5 py-3.5 text-[11px] font-bold uppercase tracking-wider text-gray-400">Métodos de Pago</th>
-                  <th className="px-3.5 py-3.5 text-[11px] font-bold uppercase tracking-wider text-gray-400">Zona</th>
-                  <th className="px-4 sm:px-5 py-3.5 text-[11px] font-bold uppercase tracking-wider text-gray-400 text-right">Acciones</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-gray-100">
-                {filteredBusinesses.map(business => {
-                  const isUpdating = updatingBusinessId === business.id
-                  const hasManualOverride = business.manualStoreStatus === 'open' || business.manualStoreStatus === 'closed'
-                  const phoneDigits = business.phone ? normalizeEcuadorianPhone(business.phone) : ''
-                  const isPopoverOpen = openPopover?.businessId === business.id
-                  const acceptsCash = business.paymentMethods?.cash ?? true
-                  const acceptsTransfer = business.paymentMethods?.transfer ?? true
+        <div className="space-y-2.5">
+          {groupedBusinesses.map(group => {
+            const isExpanded = expandedGroups[group.key]
+            const openInGroup = group.items.filter(b => b.isOpen).length
 
-                  return (
-                    <tr
-                      key={business.id}
-                      className={`hover:bg-gray-50/60 transition-colors group ${business.isHidden ? 'bg-gray-50/40' : ''}`}
-                    >
-                      {/* Negocio (Logo + Nombre + Enlace + WhatsApp) */}
-                      <td className="px-4 sm:px-5 py-3">
-                        <div className="flex items-center gap-3 min-w-[210px]">
-                          <div className={`relative w-10 h-10 rounded-xl overflow-hidden bg-gray-100 border border-gray-200/70 shrink-0 aspect-square ${business.isHidden ? 'opacity-60' : ''}`}>
-                            {business.image ? (
-                              <img
-                                src={business.image}
-                                alt={business.name}
-                                className="w-full h-full object-cover aspect-square"
-                                loading="lazy"
-                              />
-                            ) : (
-                              <div className="w-full h-full flex items-center justify-center text-gray-400 text-base bg-gray-50">
-                                <i className="bi bi-shop"></i>
-                              </div>
-                            )}
-                            <span
-                              className={`absolute bottom-0.5 right-0.5 w-2.5 h-2.5 rounded-full border-2 border-white ${
-                                business.isOpen ? 'bg-emerald-500' : 'bg-gray-400'
-                              }`}
-                              title={business.isOpen ? 'Abierta' : 'Cerrada'}
-                            ></span>
-                          </div>
+            return (
+              <div
+                key={group.key}
+                className="bg-white rounded-2xl border border-[#E8E1D3] shadow-[0_2px_10px_rgba(38,30,22,0.03)] overflow-hidden"
+              >
+                <button
+                  type="button"
+                  onClick={() => toggleVisibilityGroup(group.key)}
+                  aria-expanded={isExpanded}
+                  className="w-full px-3.5 py-2 flex items-center justify-between gap-2 bg-[#F9F5E9]/60 hover:bg-[#F2ECE0]/70 transition-colors text-left"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <i
+                      className={`bi bi-chevron-right text-[11px] text-[#6E655D] transition-transform duration-150 ${
+                        isExpanded ? 'rotate-90' : ''
+                      }`}
+                    ></i>
+                    <i className={`bi ${group.icon} text-xs ${group.iconColor}`}></i>
+                    <h2 className="text-xs font-extrabold text-[#1F1A17] uppercase tracking-wider">
+                      {group.label}
+                    </h2>
+                    <span className={`text-[11px] font-black px-1.5 py-0.2 rounded-full tabular-nums ${group.badgeClass}`}>
+                      {group.items.length}
+                    </span>
+                  </div>
 
-                          <div className="min-w-0">
-                            <Link
-                              href={`/admin/stores/${business.id}`}
-                              className={`text-sm font-black tracking-tight leading-tight hover:text-blue-600 transition-colors truncate block max-w-[200px] ${
-                                business.isHidden ? 'text-gray-500' : 'text-gray-900'
-                              }`}
+                  <div className="flex items-center gap-2 text-[11px] font-medium text-[#6E655D] shrink-0 tabular-nums">
+                    {group.key === 'visible' && (
+                      <span className="hidden sm:inline">
+                        {openInGroup} abiertas · {group.items.length - openInGroup} cerradas
+                      </span>
+                    )}
+                    <span className="text-[10px] font-bold text-[#6E655D]/80">
+                      {isExpanded ? 'Ocultar lista' : 'Mostrar lista'}
+                    </span>
+                  </div>
+                </button>
+
+                {isExpanded && (
+                  <div className="overflow-x-auto border-t border-[#E8E1D3]/80">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="border-b border-[#E8E1D3]/70 bg-white">
+                          <th className="px-3 py-2 text-[10px] font-extrabold uppercase tracking-wider text-[#6E655D]">Negocio</th>
+                          <th className="px-2 py-2 text-[10px] font-extrabold uppercase tracking-wider text-[#6E655D]">Estado</th>
+                          <th className="px-2 py-2 text-[10px] font-extrabold uppercase tracking-wider text-[#6E655D]">Delivery</th>
+                          <th className="px-2 py-2 text-[10px] font-extrabold uppercase tracking-wider text-[#6E655D]">Empaque</th>
+                          <th className="px-2 py-2 text-[10px] font-extrabold uppercase tracking-wider text-[#6E655D]">Check-in</th>
+                          <th className="px-2 py-2 text-[10px] font-extrabold uppercase tracking-wider text-[#6E655D]">Pagos</th>
+                          <th className="px-2 py-2 text-[10px] font-extrabold uppercase tracking-wider text-[#6E655D]">Zona</th>
+                          <th className="px-3 py-2 text-[10px] font-extrabold uppercase tracking-wider text-[#6E655D] text-right"></th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#E8E1D3]/50">
+                        {group.items.map(business => {
+                          const isUpdating = updatingBusinessId === business.id
+                          const hasManualOverride = business.manualStoreStatus === 'open' || business.manualStoreStatus === 'closed'
+                          const phoneDigits = business.phone ? normalizeEcuadorianPhone(business.phone) : ''
+                          const isPopoverOpen = openPopover?.businessId === business.id
+                          const acceptsCash = business.paymentMethods?.cash ?? true
+                          const acceptsTransfer = business.paymentMethods?.transfer ?? true
+                          const currentServiceType = business.deliveryServiceType ?? 'fuddi'
+
+                          return (
+                            <tr
+                              key={business.id}
+                              className={`hover:bg-[#F9F5E9]/50 transition-colors group ${business.isHidden ? 'bg-[#F9F5E9]/25' : ''}`}
                             >
-                              {business.name}
-                            </Link>
-                            <div className="flex items-center gap-2 mt-0.5">
-                              {business.username && (
-                                <a
-                                  href={`/${business.username}`}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="text-[11px] font-bold text-blue-600 hover:underline inline-flex items-center gap-0.5 truncate max-w-[140px]"
-                                  title="Abrir tienda pública"
+                              {/* Negocio (Logo + Nombre + Enlace + WhatsApp) */}
+                              <td className="px-3 py-2">
+                                <div className="flex items-center gap-2.5 min-w-[185px]">
+                                  <div className={`relative w-8 h-8 rounded-lg overflow-hidden bg-[#F9F5E9] border border-[#E8E1D3] shrink-0 aspect-square ${business.isHidden ? 'opacity-60' : ''}`}>
+                                    {business.image ? (
+                                      <img
+                                        src={business.image}
+                                        alt={business.name}
+                                        className="w-full h-full object-cover aspect-square"
+                                        loading="lazy"
+                                      />
+                                    ) : (
+                                      <div className="w-full h-full flex items-center justify-center text-[#6E655D] text-xs">
+                                        <i className="bi bi-shop"></i>
+                                      </div>
+                                    )}
+                                    <span
+                                      className={`absolute bottom-0 right-0 w-2 h-2 rounded-full border border-white ${
+                                        business.isOpen ? 'bg-emerald-500' : 'bg-gray-400'
+                                      }`}
+                                      title={business.isOpen ? 'Abierta' : 'Cerrada'}
+                                    ></span>
+                                  </div>
+
+                                  <div className="min-w-0">
+                                    <Link
+                                      href={`/admin/stores/${business.id}`}
+                                      className={`text-[13px] font-extrabold tracking-tight leading-tight hover:text-[#C11640] transition-colors truncate block max-w-[175px] ${
+                                        business.isHidden ? 'text-[#6E655D]' : 'text-[#1F1A17]'
+                                      }`}
+                                    >
+                                      {business.name}
+                                    </Link>
+                                    <div className="flex items-center gap-2 mt-0.5 leading-none">
+                                      {business.username && (
+                                        <a
+                                          href={`/${business.username}`}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="text-[11px] font-semibold text-[#465945] hover:underline inline-flex items-center gap-0.5 truncate max-w-[110px]"
+                                          title="Abrir tienda pública"
+                                        >
+                                          <span className="truncate">@{business.username}</span>
+                                          <i className="bi bi-arrow-up-right text-[9px] shrink-0"></i>
+                                        </a>
+                                      )}
+                                      {business.phone && (
+                                        <a
+                                          href={`https://wa.me/593${phoneDigits.startsWith('0') ? phoneDigits.slice(1) : phoneDigits}`}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-emerald-700 hover:underline shrink-0 tabular-nums"
+                                          title={`WhatsApp: ${business.phone}`}
+                                        >
+                                          <i className="bi bi-whatsapp"></i>
+                                          <span>{business.phone}</span>
+                                        </a>
+                                      )}
+                                    </div>
+                                  </div>
+                                </div>
+                              </td>
+
+                              {/* Estado + Visibilidad compactos */}
+                              <td className="px-2 py-2 whitespace-nowrap">
+                                <div className="flex flex-col gap-1 items-start">
+                                  <div className="flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleToggleStoreStatus(business)}
+                                      disabled={isUpdating}
+                                      className={`h-5 px-1.5 rounded inline-flex items-center gap-1 text-[10px] font-bold border transition-all active:scale-95 ${
+                                        business.isOpen
+                                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200/80 hover:bg-emerald-100'
+                                          : 'bg-[#F2ECE0]/70 text-[#6E655D] border-[#E8E1D3] hover:bg-[#E8E1D3]/70'
+                                      }`}
+                                      title={business.isOpen ? 'Clic para cerrar manualmente' : 'Clic para abrir manualmente'}
+                                    >
+                                      {isUpdating ? (
+                                        <div className="animate-spin rounded-full h-2 w-2 border border-current border-t-transparent"></div>
+                                      ) : (
+                                        <span className={`w-1.5 h-1.5 rounded-full ${business.isOpen ? 'bg-emerald-500' : 'bg-gray-400'}`}></span>
+                                      )}
+                                      <span>{business.isOpen ? 'Abierto' : 'Cerrado'}</span>
+                                    </button>
+
+                                    {hasManualOverride && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleResetToAutomaticSchedule(business)}
+                                        className="h-5 px-1 rounded text-[10px] font-bold text-[#6E655D] hover:text-[#C11640] hover:bg-[#F2ECE0] inline-flex items-center gap-0.5 transition-colors"
+                                        title="Estado manual activo. Clic para volver al horario automático"
+                                      >
+                                        <i className="bi bi-clock-history text-[10px]"></i>
+                                      </button>
+                                    )}
+                                  </div>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleStoreVisibility(business)}
+                                    disabled={isUpdating}
+                                    className={`h-5 px-1.5 rounded inline-flex items-center gap-1 text-[10px] font-bold border transition-all active:scale-95 ${
+                                      business.isHidden
+                                        ? 'bg-amber-50 text-amber-800 border-amber-200/80 hover:bg-amber-100'
+                                        : 'bg-[#465945]/10 text-[#465945] border-[#465945]/20 hover:bg-[#465945]/15'
+                                    }`}
+                                    title={business.isHidden ? 'Clic para mostrar tienda en el inicio' : 'Clic para ocultar tienda del inicio'}
+                                  >
+                                    <i className={`bi ${business.isHidden ? 'bi-eye-slash-fill' : 'bi-eye-fill'} text-[9px]`}></i>
+                                    <span>{business.isHidden ? 'Oculta' : 'Visible'}</span>
+                                  </button>
+                                </div>
+                              </td>
+
+                              {/* Delivery (Tipo Fuddi/Propio + Repartidor predeterminado) */}
+                              <td className="px-2 py-2 whitespace-nowrap">
+                                <div className="flex flex-col gap-1 items-start">
+                                  <div className="inline-flex bg-[#F2ECE0] p-0.5 rounded-md border border-[#E8E1D3]">
+                                    <button
+                                      type="button"
+                                      disabled={isUpdating}
+                                      onClick={() => handleUpdateServiceType(business, 'fuddi')}
+                                      className={`h-4 px-1.5 rounded text-[10px] font-bold transition-all ${
+                                        currentServiceType === 'fuddi'
+                                          ? 'bg-[#465945] text-white'
+                                          : 'text-[#6E655D] hover:text-[#1F1A17]'
+                                      }`}
+                                      title="Red de repartidores Fuddi"
+                                    >
+                                      Fuddi
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isUpdating}
+                                      onClick={() => handleUpdateServiceType(business, 'self')}
+                                      className={`h-4 px-1.5 rounded text-[10px] font-bold transition-all ${
+                                        currentServiceType === 'self'
+                                          ? 'bg-amber-600 text-white'
+                                          : 'text-[#6E655D] hover:text-[#1F1A17]'
+                                      }`}
+                                      title="Autogestión (tienda entrega por su cuenta)"
+                                    >
+                                      Propio
+                                    </button>
+                                  </div>
+
+                                  <select
+                                    disabled={isUpdating}
+                                    value={business.defaultDeliveryId || 'none'}
+                                    onChange={(e) => handleUpdateDefaultDelivery(business, e.target.value)}
+                                    className="h-5 bg-[#F9F5E9]/80 hover:bg-[#F2ECE0] border border-[#E8E1D3] text-[10px] font-semibold text-[#1F1A17] rounded px-1 focus:outline-none focus:border-[#C11640] cursor-pointer disabled:opacity-50 w-[132px]"
+                                    title="Repartidor predeterminado"
+                                  >
+                                    <option value="none">Sin asignar</option>
+                                    {deliveries.map((delivery) => (
+                                      <option key={delivery.id} value={delivery.id}>
+                                        {delivery.nombres}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                              </td>
+
+                              {/* Recargo Empaque */}
+                              <td className="px-2 py-2 whitespace-nowrap">
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    disabled={isUpdating}
+                                    onClick={() => handleTogglePackagingFee(business)}
+                                    className={`h-6 px-1.5 rounded-md inline-flex items-center gap-1 text-[10px] font-bold border transition-all active:scale-95 ${
+                                      business.hasPackagingFee
+                                        ? 'bg-amber-50 text-amber-800 border-amber-200/80 hover:bg-amber-100'
+                                        : 'bg-white text-[#6E655D]/70 border-[#E8E1D3] hover:bg-[#F9F5E9] hover:text-[#1F1A17]'
+                                    }`}
+                                    title={business.hasPackagingFee ? 'Recargo por empaque activo (clic para desactivar)' : 'Sin recargo por empaque (clic para activar)'}
+                                  >
+                                    <i className="bi bi-box-seam text-[10px]"></i>
+                                    {!business.hasPackagingFee && <span>No</span>}
+                                  </button>
+
+                                  {business.hasPackagingFee && (
+                                    <div className="flex items-center h-6 bg-amber-50/70 border border-amber-200 rounded-md px-1">
+                                      <span className="text-[10px] font-bold text-amber-800">$</span>
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        step={0.05}
+                                        disabled={isUpdating}
+                                        key={`${business.id}-${business.packagingFee}`}
+                                        defaultValue={business.packagingFee ?? 0.50}
+                                        onBlur={(e) => {
+                                          const val = parseFloat(e.target.value)
+                                          if (!Number.isNaN(val) && val !== business.packagingFee) {
+                                            handleUpdatePackagingFeeAmount(business, val)
+                                          }
+                                        }}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') {
+                                            e.currentTarget.blur()
+                                          }
+                                        }}
+                                        className="w-11 bg-transparent text-[11px] font-bold text-amber-900 focus:outline-none tabular-nums pl-0.5"
+                                        title="Monto de recargo por empaque"
+                                      />
+                                    </div>
+                                  )}
+                                </div>
+                              </td>
+
+                              {/* Check-in Diario */}
+                              <td className="px-2 py-2 whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  disabled={isUpdating}
+                                  onClick={() => handleToggleDailyCheckIn(business)}
+                                  className={`h-6 px-2 rounded-md inline-flex items-center gap-1 text-[10px] font-bold border transition-all active:scale-95 ${
+                                    business.requireDailyCheckIn
+                                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200/80 hover:bg-emerald-100'
+                                      : 'bg-white text-[#6E655D]/70 border-[#E8E1D3] hover:bg-[#F9F5E9] hover:text-[#1F1A17]'
+                                  }`}
+                                  title={business.requireDailyCheckIn ? 'Requiere confirmación diaria para abrir' : 'Apertura automática por horario'}
                                 >
-                                  <span className="truncate">@{business.username}</span>
-                                  <i className="bi bi-arrow-up-right text-[9px] shrink-0"></i>
-                                </a>
-                              )}
-                              {business.phone && (
-                                <a
-                                  href={`https://wa.me/593${phoneDigits.startsWith('0') ? phoneDigits.slice(1) : phoneDigits}`}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700 hover:underline shrink-0"
-                                  title={`WhatsApp: ${business.phone}`}
+                                  <i className={`bi ${business.requireDailyCheckIn ? 'bi-shield-check' : 'bi-clock'} text-[10px]`}></i>
+                                  <span>{business.requireDailyCheckIn ? 'Req.' : 'Auto'}</span>
+                                </button>
+                              </td>
+
+                              {/* Métodos de Pago (Micro-toggles compactos) */}
+                              <td className="px-2 py-2 whitespace-nowrap">
+                                <div className="flex flex-col gap-1 items-start">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleTogglePaymentMethod(business, 'cash')}
+                                    disabled={isUpdating}
+                                    className={`h-5 px-1.5 rounded inline-flex items-center gap-1 text-[10px] font-bold border transition-all active:scale-95 ${
+                                      acceptsCash
+                                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200/80 hover:bg-emerald-100'
+                                        : 'bg-white text-[#6E655D]/60 border-[#E8E1D3] hover:bg-[#F9F5E9] hover:text-[#1F1A17]'
+                                    }`}
+                                    title={acceptsCash ? 'Efectivo activado (clic para desactivar)' : 'Efectivo desactivado (clic para activar)'}
+                                  >
+                                    <i className="bi bi-cash-coin text-[10px]"></i>
+                                    <span>Efectivo</span>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => handleTogglePaymentMethod(business, 'transfer')}
+                                    disabled={isUpdating}
+                                    className={`h-5 px-1.5 rounded inline-flex items-center gap-1 text-[10px] font-bold border transition-all active:scale-95 ${
+                                      acceptsTransfer
+                                        ? 'bg-indigo-50 text-indigo-700 border-indigo-200/80 hover:bg-indigo-100'
+                                        : 'bg-white text-[#6E655D]/60 border-[#E8E1D3] hover:bg-[#F9F5E9] hover:text-[#1F1A17]'
+                                    }`}
+                                    title={acceptsTransfer ? 'Transferencia activada (clic para desactivar)' : 'Transferencia desactivada (clic para activar)'}
+                                  >
+                                    <i className="bi bi-bank text-[10px]"></i>
+                                    <span>Transf.</span>
+                                  </button>
+                                </div>
+                              </td>
+
+                              {/* Zona / Ciudad */}
+                              <td className="px-2 py-2 whitespace-nowrap">
+                                <select
+                                  value={business.groupId || 'external'}
+                                  disabled={isUpdating}
+                                  onChange={(e) => handleChangeBusinessGroup(business, e.target.value)}
+                                  className="h-6 bg-[#F9F5E9]/80 hover:bg-[#F2ECE0] border border-[#E8E1D3] text-[10px] font-semibold text-[#1F1A17] rounded-md px-1.5 focus:outline-none focus:border-[#C11640] transition-colors cursor-pointer disabled:opacity-50 max-w-[120px]"
+                                  title="Cambiar zona a la que pertenece la tienda"
                                 >
-                                  <i className="bi bi-whatsapp"></i>
-                                  <span>{business.phone}</span>
-                                </a>
-                              )}
-                            </div>
-                          </div>
-                        </div>
-                      </td>
+                                  {coverageGroups.map(g => (
+                                    <option key={g.id} value={g.id}>{g.name}</option>
+                                  ))}
+                                  <option value="external">Otras Ubicaciones</option>
+                                </select>
+                              </td>
 
-                      {/* Visibilidad (Toggle directo Visible / Oculta) */}
-                      <td className="px-3.5 py-3 whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => handleToggleStoreVisibility(business)}
-                          disabled={isUpdating}
-                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-black transition-all active:scale-95 shadow-2xs ${
-                            business.isHidden
-                              ? 'bg-amber-50 text-amber-700 border border-amber-200/80 hover:bg-amber-100'
-                              : 'bg-blue-50 text-blue-700 border border-blue-200/80 hover:bg-blue-100'
-                          }`}
-                          title={business.isHidden ? 'Clic para mostrar tienda en el inicio' : 'Clic para ocultar tienda del inicio'}
-                        >
-                          <i className={`bi ${business.isHidden ? 'bi-eye-slash-fill' : 'bi-eye-fill'} text-[11px]`}></i>
-                          <span>{business.isHidden ? 'Oculta' : 'Visible'}</span>
-                        </button>
-                      </td>
-
-                      {/* Estado (Toggle Manual Abierto / Cerrado + Restablecer Horario) */}
-                      <td className="px-3.5 py-3 whitespace-nowrap">
-                        <div className="flex flex-col items-start gap-0.5">
-                          <button
-                            type="button"
-                            onClick={() => handleToggleStoreStatus(business)}
-                            disabled={isUpdating}
-                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-black transition-all active:scale-95 shadow-2xs ${
-                              business.isOpen
-                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200/80 hover:bg-emerald-100'
-                                : 'bg-slate-100 text-slate-700 border border-slate-200/80 hover:bg-slate-200'
-                            }`}
-                            title={business.isOpen ? 'Clic para cerrar manualmente' : 'Clic para abrir manualmente'}
-                          >
-                            {isUpdating ? (
-                              <div className="animate-spin rounded-full h-3 w-3 border-2 border-current border-t-transparent"></div>
-                            ) : (
-                              <span className={`w-1.5 h-1.5 rounded-full ${business.isOpen ? 'bg-emerald-500 animate-pulse' : 'bg-gray-400'}`}></span>
-                            )}
-                            <span>{business.isOpen ? 'Abierto' : 'Cerrado'}</span>
-                          </button>
-
-                          {hasManualOverride && (
-                            <button
-                              type="button"
-                              onClick={() => handleResetToAutomaticSchedule(business)}
-                              className="text-[10px] text-gray-400 hover:text-blue-600 underline font-medium pl-1"
-                              title="Restablecer al horario programado"
-                            >
-                              Manual • Usar horario
-                            </button>
-                          )}
-                        </div>
-                      </td>
-
-                      {/* Métodos de Pago (Toggles directos de Efectivo y Transferencia) */}
-                      <td className="px-3.5 py-3 whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => handleTogglePaymentMethod(business, 'cash')}
-                            disabled={isUpdating}
-                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-[11px] font-bold border transition-all active:scale-95 ${
-                              acceptsCash
-                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200/80 hover:bg-emerald-100'
-                                : 'bg-gray-50 text-gray-400 border-gray-200/60 hover:bg-gray-100 hover:text-gray-600'
-                            }`}
-                            title={acceptsCash ? 'Efectivo activado (clic para desactivar)' : 'Efectivo desactivado (clic para activar)'}
-                          >
-                            <i className="bi bi-cash-coin text-xs"></i>
-                            <span>Efectivo</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => handleTogglePaymentMethod(business, 'transfer')}
-                            disabled={isUpdating}
-                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-[11px] font-bold border transition-all active:scale-95 ${
-                              acceptsTransfer
-                                ? 'bg-indigo-50 text-indigo-700 border-indigo-200/80 hover:bg-indigo-100'
-                                : 'bg-gray-50 text-gray-400 border-gray-200/60 hover:bg-gray-100 hover:text-gray-600'
-                            }`}
-                            title={acceptsTransfer ? 'Transferencia activada (clic para desactivar)' : 'Transferencia desactivada (clic para activar)'}
-                          >
-                            <i className="bi bi-bank text-xs"></i>
-                            <span>Transf.</span>
-                          </button>
-                        </div>
-                      </td>
-
-                      {/* Zona / Ciudad (Selector directo en la tabla) */}
-                      <td className="px-3.5 py-3 whitespace-nowrap">
-                        <select
-                          value={business.groupId || 'external'}
-                          disabled={isUpdating}
-                          onChange={(e) => handleChangeBusinessGroup(business, e.target.value)}
-                          className="bg-gray-100/90 hover:bg-gray-200/70 border border-gray-200/80 text-[11px] font-bold text-gray-700 rounded-xl px-2.5 py-1.5 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-colors cursor-pointer disabled:opacity-50"
-                          title="Cambiar zona a la que pertenece la tienda"
-                        >
-                          {coverageGroups.map(g => (
-                            <option key={g.id} value={g.id}>{g.name}</option>
-                          ))}
-                          <option value="external">Otras Ubicaciones</option>
-                        </select>
-                      </td>
-
-                      {/* Acciones (Popover de 3 puntos) */}
-                      <td className="px-4 sm:px-5 py-3 whitespace-nowrap text-right">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            if (isPopoverOpen) {
-                              setOpenPopover(null)
-                              return
-                            }
-                            const rect = e.currentTarget.getBoundingClientRect()
-                            const openUpwards = window.innerHeight - rect.bottom < 220
-                            setOpenPopover({
-                              businessId: business.id,
-                              top: openUpwards ? rect.top - 6 : rect.bottom + 6,
-                              right: Math.max(12, window.innerWidth - rect.right),
-                              openUpwards
-                            })
-                          }}
-                          className={`w-8 h-8 rounded-xl inline-flex items-center justify-center transition-all active:scale-95 ${
-                            isPopoverOpen
-                              ? 'bg-gray-900 text-white shadow-xs'
-                              : 'bg-gray-100 hover:bg-gray-200 text-gray-700'
-                          }`}
-                          title="Acciones de la tienda"
-                          aria-label="Acciones de la tienda"
-                        >
-                          <i className="bi bi-three-dots-vertical text-sm"></i>
-                        </button>
-                      </td>
-                    </tr>
-                  )
-                })}
-              </tbody>
-            </table>
-          </div>
+                              {/* Acciones */}
+                              <td className="px-2.5 py-2 whitespace-nowrap text-right">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    if (isPopoverOpen) {
+                                      setOpenPopover(null)
+                                      return
+                                    }
+                                    const rect = e.currentTarget.getBoundingClientRect()
+                                    const openUpwards = window.innerHeight - rect.bottom < 220
+                                    setOpenPopover({
+                                      businessId: business.id,
+                                      top: openUpwards ? rect.top - 6 : rect.bottom + 6,
+                                      right: Math.max(12, window.innerWidth - rect.right),
+                                      openUpwards
+                                    })
+                                  }}
+                                  className={`w-7 h-7 rounded-lg inline-flex items-center justify-center transition-all active:scale-95 ${
+                                    isPopoverOpen
+                                      ? 'bg-[#465945] text-white'
+                                      : 'text-[#6E655D] hover:bg-[#F2ECE0] hover:text-[#1F1A17]'
+                                  }`}
+                                  title="Acciones de la tienda"
+                                  aria-label="Acciones de la tienda"
+                                >
+                                  <i className="bi bi-three-dots-vertical text-xs"></i>
+                                </button>
+                              </td>
+                            </tr>
+                          )
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )
+          })}
         </div>
       )}
 
@@ -1203,29 +1526,29 @@ export default function AdminBusinessesPage() {
 
             <div className="flex items-center justify-between mb-4">
               <div>
-                <h3 className="text-lg font-black text-gray-900 tracking-tight">Crear Nuevo Negocio</h3>
-                <p className="text-xs text-gray-500 font-medium">Registra una tienda en pocos segundos</p>
+                <h3 className="text-base font-black text-[#1F1A17] tracking-tight">Crear Nuevo Negocio</h3>
+                <p className="text-xs text-[#6E655D] font-medium">Registra una tienda en pocos segundos</p>
               </div>
               <button
                 type="button"
                 onClick={() => setShowNewStoreModal(false)}
                 disabled={creatingStore}
-                className="w-8 h-8 rounded-full bg-gray-100 flex items-center justify-center text-gray-500 hover:text-gray-900"
+                className="w-7 h-7 rounded-full bg-[#F2ECE0] flex items-center justify-center text-[#6E655D] hover:text-[#1F1A17]"
               >
                 <i className="bi bi-x-lg text-xs"></i>
               </button>
             </div>
 
             {formError && (
-              <div className="p-3 bg-red-50 border border-red-200 text-red-700 text-xs font-bold rounded-2xl mb-4 flex items-center gap-2">
+              <div className="p-2.5 bg-red-50 border border-red-200 text-red-700 text-xs font-bold rounded-xl mb-3 flex items-center gap-2">
                 <i className="bi bi-exclamation-circle-fill"></i>
                 <span>{formError}</span>
               </div>
             )}
 
-            <form onSubmit={handleCreateBusiness} className="space-y-3.5">
+            <form onSubmit={handleCreateBusiness} className="space-y-3">
               <div>
-                <label className="block text-[11px] font-bold text-gray-700 uppercase tracking-wider mb-1">
+                <label className="block text-[11px] font-bold text-[#6E655D] uppercase tracking-wider mb-1">
                   Nombre del Negocio *
                 </label>
                 <input
@@ -1234,30 +1557,30 @@ export default function AdminBusinessesPage() {
                   value={newStoreData.name}
                   onChange={(e) => handleNameChange(e.target.value)}
                   placeholder="Ej: Burger House Express"
-                  className="w-full bg-gray-50 border border-gray-200 rounded-2xl px-3.5 py-2.5 text-xs sm:text-sm font-medium text-gray-900 focus:bg-white focus:outline-none focus:border-blue-500"
+                  className="w-full bg-white border border-[#E8E1D3] rounded-xl px-3 py-2 text-xs sm:text-sm font-medium text-[#1F1A17] focus:outline-none focus:border-[#C11640] focus:ring-2 focus:ring-[#C11640]/15"
                 />
               </div>
 
               <div>
-                <label className="block text-[11px] font-bold text-gray-700 uppercase tracking-wider mb-1">
+                <label className="block text-[11px] font-bold text-[#6E655D] uppercase tracking-wider mb-1">
                   Usuario / Enlace URL (@slug) *
                 </label>
-                <div className="flex items-center bg-gray-50 border border-gray-200 rounded-2xl px-3.5 py-2.5">
-                  <span className="text-xs font-bold text-gray-400 select-none mr-1">fuddi.shop/</span>
+                <div className="flex items-center bg-white border border-[#E8E1D3] rounded-xl px-3 py-2 focus-within:border-[#C11640] focus-within:ring-2 focus-within:ring-[#C11640]/15">
+                  <span className="text-xs font-bold text-[#6E655D] select-none mr-1">fuddi.shop/</span>
                   <input
                     type="text"
                     required
                     value={newStoreData.username}
                     onChange={(e) => setNewStoreData(prev => ({ ...prev, username: e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '') }))}
                     placeholder="burger-house"
-                    className="w-full bg-transparent text-xs sm:text-sm font-bold text-blue-600 focus:outline-none"
+                    className="w-full bg-transparent text-xs sm:text-sm font-bold text-[#465945] focus:outline-none"
                   />
                 </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[11px] font-bold text-gray-700 uppercase tracking-wider mb-1">
+                  <label className="block text-[11px] font-bold text-[#6E655D] uppercase tracking-wider mb-1">
                     Teléfono Celular *
                   </label>
                   <input
@@ -1266,12 +1589,12 @@ export default function AdminBusinessesPage() {
                     value={newStoreData.phone}
                     onChange={(e) => setNewStoreData(prev => ({ ...prev, phone: e.target.value }))}
                     placeholder="0987654321"
-                    className="w-full bg-gray-50 border border-gray-200 rounded-2xl px-3.5 py-2.5 text-xs sm:text-sm font-medium text-gray-900 focus:bg-white focus:outline-none focus:border-blue-500"
+                    className="w-full bg-white border border-[#E8E1D3] rounded-xl px-3 py-2 text-xs sm:text-sm font-medium text-[#1F1A17] focus:outline-none focus:border-[#C11640] focus:ring-2 focus:ring-[#C11640]/15"
                   />
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-bold text-gray-700 uppercase tracking-wider mb-1">
+                  <label className="block text-[11px] font-bold text-[#6E655D] uppercase tracking-wider mb-1">
                     Email de Contacto
                   </label>
                   <input
@@ -1279,20 +1602,20 @@ export default function AdminBusinessesPage() {
                     value={newStoreData.email}
                     onChange={(e) => setNewStoreData(prev => ({ ...prev, email: e.target.value }))}
                     placeholder="opcional@negocio.com"
-                    className="w-full bg-gray-50 border border-gray-200 rounded-2xl px-3.5 py-2.5 text-xs sm:text-sm font-medium text-gray-900 focus:bg-white focus:outline-none focus:border-blue-500"
+                    className="w-full bg-white border border-[#E8E1D3] rounded-xl px-3 py-2 text-xs sm:text-sm font-medium text-[#1F1A17] focus:outline-none focus:border-[#C11640] focus:ring-2 focus:ring-[#C11640]/15"
                   />
                 </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[11px] font-bold text-gray-700 uppercase tracking-wider mb-1">
+                  <label className="block text-[11px] font-bold text-[#6E655D] uppercase tracking-wider mb-1">
                     Grupo de Cobertura / Ciudad
                   </label>
                   <select
                     value={newStoreData.groupId}
                     onChange={(e) => setNewStoreData(prev => ({ ...prev, groupId: e.target.value }))}
-                    className="w-full bg-gray-50 border border-gray-200 rounded-2xl px-3 py-2.5 text-xs sm:text-sm font-medium text-gray-900 focus:bg-white focus:outline-none focus:border-blue-500"
+                    className="w-full bg-white border border-[#E8E1D3] rounded-xl px-3 py-2 text-xs sm:text-sm font-medium text-[#1F1A17] focus:outline-none focus:border-[#C11640] focus:ring-2 focus:ring-[#C11640]/15"
                   >
                     <option value="">Seleccionar ciudad/grupo</option>
                     {coverageGroups.map(g => (
@@ -1303,13 +1626,13 @@ export default function AdminBusinessesPage() {
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-bold text-gray-700 uppercase tracking-wider mb-1">
+                  <label className="block text-[11px] font-bold text-[#6E655D] uppercase tracking-wider mb-1">
                     Tipo de Entrega
                   </label>
                   <select
                     value={newStoreData.deliveryServiceType}
                     onChange={(e) => setNewStoreData(prev => ({ ...prev, deliveryServiceType: e.target.value as any }))}
-                    className="w-full bg-gray-50 border border-gray-200 rounded-2xl px-3 py-2.5 text-xs sm:text-sm font-medium text-gray-900 focus:bg-white focus:outline-none focus:border-blue-500"
+                    className="w-full bg-white border border-[#E8E1D3] rounded-xl px-3 py-2 text-xs sm:text-sm font-medium text-[#1F1A17] focus:outline-none focus:border-[#C11640] focus:ring-2 focus:ring-[#C11640]/15"
                   >
                     <option value="fuddi">Delivery Fuddi (Red de Repartidores)</option>
                     <option value="self">Autogestión (Tienda entrega por su cuenta)</option>
@@ -1318,7 +1641,7 @@ export default function AdminBusinessesPage() {
               </div>
 
               <div>
-                <label className="block text-[11px] font-bold text-gray-700 uppercase tracking-wider mb-1">
+                <label className="block text-[11px] font-bold text-[#6E655D] uppercase tracking-wider mb-1">
                   Descripción Breve
                 </label>
                 <textarea
@@ -1326,23 +1649,23 @@ export default function AdminBusinessesPage() {
                   value={newStoreData.description}
                   onChange={(e) => setNewStoreData(prev => ({ ...prev, description: e.target.value }))}
                   placeholder="Especialistas en hamburguesas artesanales..."
-                  className="w-full bg-gray-50 border border-gray-200 rounded-2xl px-3.5 py-2 text-xs sm:text-sm font-medium text-gray-900 focus:bg-white focus:outline-none focus:border-blue-500"
+                  className="w-full bg-white border border-[#E8E1D3] rounded-xl px-3 py-2 text-xs sm:text-sm font-medium text-[#1F1A17] focus:outline-none focus:border-[#C11640] focus:ring-2 focus:ring-[#C11640]/15"
                 ></textarea>
               </div>
 
-              <div className="pt-2 flex items-center gap-2">
+              <div className="pt-2 flex items-center justify-end gap-2">
                 <button
                   type="button"
                   onClick={() => setShowNewStoreModal(false)}
                   disabled={creatingStore}
-                  className="flex-1 py-3 rounded-2xl bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-bold transition-all active:scale-95"
+                  className="h-9 px-4 rounded-full bg-[#F2ECE0] hover:bg-[#E8E1D3] text-[#1F1A17] text-xs font-bold transition-all active:scale-95"
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
                   disabled={creatingStore}
-                  className="flex-1 py-3 rounded-2xl bg-gradient-to-r from-blue-600 to-blue-500 hover:from-blue-500 hover:to-blue-400 text-white text-xs font-bold shadow-md shadow-blue-600/30 transition-all active:scale-95 disabled:opacity-50 flex items-center justify-center gap-1.5"
+                  className="h-9 px-5 rounded-full bg-[#C11640] hover:bg-[#A31135] text-white text-xs font-bold shadow-xs transition-all active:scale-95 disabled:opacity-50 flex items-center justify-center gap-1.5"
                 >
                   {creatingStore ? (
                     <>

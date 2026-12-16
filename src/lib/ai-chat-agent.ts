@@ -1241,7 +1241,7 @@ export async function createOrderFromAiPreorder(params: {
 }
 
 const MAX_CATALOG_ITEMS = 60
-const MAX_HISTORY_MESSAGES = 20
+const MAX_HISTORY_MESSAGES = 60
 const MAX_REPLY_CHARS = 1500
 const MAX_IMAGES_PER_REQUEST = 2
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024
@@ -3530,18 +3530,27 @@ function formatConversationMessages(
     }
   }
 
-  // Asegurar que la conversación inicie con rol 'user' si es necesario
-  while (messages.length > 0 && messages[0].role !== 'user') {
-    messages.shift()
+  // Si el historial inicia con mensajes de la tienda, conservarlos (aportan contexto) anteponiendo
+  // un turno 'user' neutro, ya que Gemini exige que la conversación empiece con 'user'.
+  if (messages.length > 0 && messages[0].role !== 'user') {
+    messages.unshift({ role: 'user', content: '[Inicio del historial disponible de la conversación]' })
   }
 
-  // Asegurar que la conversación TERMINE con rol 'user' (Gemini rechaza requests terminando en 'model',
-  // lo cual ocurre cuando una auto-respuesta fija se guardó justo después del mensaje del cliente)
-  while (messages.length > 1 && messages[messages.length - 1].role === 'assistant') {
-    messages.pop()
+  // Si la conversación TERMINA con mensajes de la tienda (p. ej. un humano respondió después de la IA),
+  // NO descartarlos: son el contexto más reciente. Se agrega un turno 'user' interno (Gemini rechaza
+  // requests terminando en 'model') indicando que continúe desde ahí sin repetir lo ya dicho.
+  if (messages.length > 0 && messages[messages.length - 1].role === 'assistant') {
+    messages.push({
+      role: 'user',
+      content:
+        '[Nota interna del sistema, no es un mensaje del cliente: los últimos mensajes de la tienda pudieron ser escritos por una persona del equipo. ' +
+        'Tómalos como parte de la conversación y como información válida (precios, acuerdos, datos confirmados). ' +
+        'Continúa la conversación de forma coherente desde ese punto, sin repetir ni contradecir lo que ya se respondió. ' +
+        'Si no hay nada nuevo que aportar, responde con un breve seguimiento útil para avanzar el pedido.]',
+    })
   }
 
-  if (messages.length === 0 || messages[messages.length - 1].role !== 'user') {
+  if (messages.length === 0) {
     messages.push({ role: 'user', content: 'Hola, necesito información.' })
   }
 

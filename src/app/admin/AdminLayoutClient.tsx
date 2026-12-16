@@ -174,12 +174,10 @@ function AdminLayoutContent({
 
   const navLinks = [
     { href: '/admin', label: 'Negocios', icon: 'bi-shop' },
-    { href: '/admin?tab=map', label: 'Mapa de Tiendas', icon: 'bi-pin-map-fill' },
     { href: '/admin/restaurant-scanner', label: 'Escáner de Restaurantes', icon: 'bi-compass-fill' },
     { href: '/admin/dashboard', label: 'Métricas y Dashboard', icon: 'bi-bar-chart-fill' },
     { href: '/admin/messages', label: 'WhatsApp e Iris', icon: 'bi-whatsapp', isWaHub: true },
     { href: '/admin/deliveries', label: 'Deliveries', icon: 'bi-scooter' },
-    { href: '/admin/stores', label: 'Config. Repartos Tiendas', icon: 'bi-sliders' },
     { href: '/admin/credits', label: 'Gestión de Saldo', icon: 'bi-wallet2' },
     { href: '/admin/clients', label: 'Clientes por Referencia', icon: 'bi-people-fill' },
     { href: '/admin/confirmations', label: 'Origen Confirmaciones', icon: 'bi-check-all' },
@@ -190,10 +188,8 @@ function AdminLayoutContent({
 
   // Rutas secundarias para el menú "Más" en celular
   const secondaryLinks = [
-    { href: '/admin?tab=map', label: 'Mapa de Tiendas', desc: 'Ubicaciones GPS y tiendas sin pin', icon: 'bi-pin-map-fill' },
     { href: '/admin/restaurant-scanner', label: 'Escáner de Restaurantes', desc: 'Explorar restaurantes cercanos en el mapa', icon: 'bi-compass-fill' },
     { href: '/admin/messages', label: 'WhatsApp e Iris', desc: 'WA Admin, buzón de mensajes e Iris IA', icon: 'bi-whatsapp' },
-    { href: '/admin/stores', label: 'Config. Repartos', desc: 'Tarifas, check-in y empaque', icon: 'bi-sliders' },
     { href: '/admin/credits', label: 'Gestión de Saldo', desc: 'Billetera y comisiones', icon: 'bi-wallet2' },
     { href: '/admin/clients', label: 'Clientes por Referencia', desc: 'Directorio y contactos', icon: 'bi-people-fill' },
     { href: '/admin/confirmations', label: 'Confirmaciones WhatsApp', desc: 'Orígenes y mensajes', icon: 'bi-check-all' },
@@ -399,7 +395,7 @@ function AdminLayoutContent({
               const currentPath = pathname ?? ''
               const currentTab = searchParams?.get('tab')
               const isActive = link.href === '/admin'
-                ? currentPath === '/admin' && !currentTab
+                ? currentPath === '/admin'
                 : link.isWaHub
                   ? currentPath === '/admin/messages' || currentPath === '/admin/ai-agent'
                   : link.href.includes('?')

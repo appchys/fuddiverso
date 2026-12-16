@@ -16,7 +16,7 @@ export interface InstagramConnectionInfo {
 }
 
 const MAX_RECENT_MESSAGES = 8
-const MAX_CHAT_HISTORY = 24
+const MAX_CHAT_HISTORY = 60
 
 export function verifyInstagramWebhookSignature(
   rawBody: string,
