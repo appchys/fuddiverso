@@ -39,6 +39,13 @@ export async function GET() {
           rating: typeof data.rating === 'number' ? data.rating : null,
           userRatingCount: typeof data.userRatingCount === 'number' ? data.userRatingCount : null,
           image: String(data.image || '').trim(),
+          photoAttribution:
+            data.photoAttribution && typeof data.photoAttribution === 'object'
+              ? {
+                  displayName: String(data.photoAttribution.displayName || '').trim(),
+                  uri: String(data.photoAttribution.uri || '').trim(),
+                }
+              : null,
           location:
             data.location &&
             typeof data.location.lat === 'number' &&

@@ -44,6 +44,10 @@ interface ScannedRestaurant {
 
 interface SavedPreProfile {
   id: string
+  internationalPhone?: string
+  shortAddress?: string
+  businessStatus?: string
+  photoAttribution?: PhotoAttribution | null
   name: string
   category: string
   sector: string
@@ -80,7 +84,7 @@ type PinTone = 'center' | 'fuddi' | 'lead_phone' | 'lead_no_phone'
 type ListFilter = 'all' | 'without_fuddi' | 'in_fuddi' | 'phone' | 'email'
 type ScannerTab = 'google' | 'osm' | 'saved'
 
-const DEFAULT_CENTER = { lat: -0.180653, lng: -78.467838 } // Quito, Ecuador
+const DEFAULT_CENTER = { lat: -1.862474, lng: -79.978964 }
 
 const RADIUS_PRESETS = [
   { label: '300 m', value: 300 },
@@ -199,7 +203,7 @@ export default function AdminRestaurantScannerPage() {
 
   const [centerLat, setCenterLat] = useState<number>(DEFAULT_CENTER.lat)
   const [centerLng, setCenterLng] = useState<number>(DEFAULT_CENTER.lng)
-  const [radius, setRadius] = useState<number>(1000)
+  const [radius, setRadius] = useState<number>(2000)
   const [selectedTypes, setSelectedTypes] = useState<string[]>(['restaurant'])
   const [rankPreference, setRankPreference] = useState<'POPULARITY' | 'DISTANCE'>('POPULARITY')
   const [extractEmailsEnabled, setExtractEmailsEnabled] = useState<boolean>(true)
@@ -219,6 +223,7 @@ export default function AdminRestaurantScannerPage() {
   const [hasScannedGoogle, setHasScannedGoogle] = useState(false)
   const [hasScannedOsm, setHasScannedOsm] = useState(false)
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [expandedRestaurantIds, setExpandedRestaurantIds] = useState<Set<string>>(new Set())
 
   // Contexto de Fuddi + Pre-perfiles guardados
   const [fuddiStores, setFuddiStores] = useState<FuddiStoreLite[]>([])
@@ -238,6 +243,11 @@ export default function AdminRestaurantScannerPage() {
   const [listSearch, setListSearch] = useState('')
   const [activeFilter, setActiveFilter] = useState<ListFilter>('all')
   const [copiedValue, setCopiedValue] = useState<string | null>(null)
+  const [profileImageFeedback, setProfileImageFeedback] = useState<{
+    profileId: string
+    message: string
+    isError: boolean
+  } | null>(null)
 
   const loadFuddiContextAndProfiles = useCallback(async () => {
     setLoadingFuddiContext(true)
@@ -324,7 +334,7 @@ export default function AdminRestaurantScannerPage() {
         const circle = new window.google.maps.Circle({
           map,
           center: { lat: DEFAULT_CENTER.lat, lng: DEFAULT_CENTER.lng },
-          radius: 1000,
+          radius: 2000,
           fillColor: '#C11640',
           fillOpacity: 0.08,
           strokeColor: '#C11640',
@@ -833,47 +843,6 @@ export default function AdminRestaurantScannerPage() {
     }
   }
 
-  // Guardar 1 restaurante de OpenStreetMap como pre-perfil en Firestore
-  const handleSaveOsmAsPreProfile = async (restaurant: EnrichedRestaurant) => {
-    setSavingPlaceId(restaurant.id)
-    try {
-      const user = auth.currentUser
-      if (!user) return
-      const idToken = await user.getIdToken()
-      const res = await fetch('/api/admin/pre-profiles', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          name: restaurant.name,
-          category: restaurant.category,
-          sector: restaurant.sector || defaultSector,
-          address: restaurant.address,
-          phone: restaurant.phone,
-          email: restaurant.email,
-          image: '',
-          location: restaurant.location,
-          source: 'openstreetmap',
-          osmId: restaurant.osmId || '',
-          published: true,
-        }),
-      })
-      const data = await res.json().catch(() => null)
-      if (res.ok && Array.isArray(data?.profiles)) {
-        setSavedProfiles((prev) => {
-          const incoming: SavedPreProfile[] = data.profiles
-          const map = new Map(prev.map((p) => [p.id, p]))
-          incoming.forEach((p) => map.set(p.id, p))
-          return Array.from(map.values())
-        })
-      }
-    } finally {
-      setSavingPlaceId((curr) => (curr === restaurant.id ? null : curr))
-    }
-  }
-
   // Guardar en lote todos los restaurantes Sin Fuddi escaneados desde OpenStreetMap
   const handleSaveAllOsmLeads = async () => {
     const toSave = enrichedRestaurants.filter(
@@ -1038,6 +1007,82 @@ export default function AdminRestaurantScannerPage() {
     }
   }
 
+  const enrichScannedPreProfile = async (
+    seed: PreProfileFormData,
+    idToken: string
+  ): Promise<{ data: PreProfileFormData; enriched: boolean }> => {
+    const res = await fetch('/api/admin/restaurant-scanner/enrich', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        googlePlaceId: seed.googlePlaceId || '',
+        name: seed.name || '',
+        lat: seed.location?.lat,
+        lng: seed.location?.lng,
+        address: seed.address || '',
+        phone: seed.phone || '',
+        websiteUri: seed.website || '',
+        category: seed.category || '',
+      }),
+    })
+    const data = await res.json().catch(() => null)
+    if (!res.ok) {
+      throw new Error(data?.error || 'No se pudo completar el enriquecimiento.')
+    }
+
+    const srv = data?.ok && data?.enriched ? data.enriched : null
+    let clientDetails: Awaited<ReturnType<typeof fetchClientSidePlaceDetails>> = null
+    if (data?.needsClientPlaceDetails && seed.googlePlaceId) {
+      clientDetails = await fetchClientSidePlaceDetails(seed.googlePlaceId)
+    }
+    const sources: string[] = Array.isArray(data?.sources) ? data.sources : []
+    const isPlusCode = (value: string) =>
+      !value || /^[A-Z0-9]{4,8}\+[A-Z0-9]{2,4}(\s*,.*)?$/i.test(value.trim())
+    const enrichedAddress =
+      (srv?.address && !isPlusCode(srv.address) ? srv.address : '') ||
+      (clientDetails?.address && !isPlusCode(clientDetails.address) ? clientDetails.address : '') ||
+      srv?.address ||
+      clientDetails?.address ||
+      seed.address
+
+    return {
+      enriched: sources.length > 0 || Boolean(clientDetails),
+      data: {
+        ...seed,
+        name: seed.name || clientDetails?.name || srv?.name || '',
+        category: srv?.category || seed.category || 'Restaurante',
+        sector: srv?.sector || clientDetails?.sector || seed.sector || '',
+        address: enrichedAddress,
+        phone: seed.phone || clientDetails?.phone || srv?.phone || '',
+        whatsapp: srv?.whatsapp || seed.whatsapp || '',
+        email: srv?.email || seed.email || '',
+        website: srv?.website || clientDetails?.website || seed.website || '',
+        instagram: srv?.instagram || seed.instagram || '',
+        facebook: srv?.facebook || seed.facebook || '',
+        description: clientDetails?.description || srv?.description || seed.description || '',
+        openingHours:
+          (clientDetails?.openingHours?.length
+            ? clientDetails.openingHours
+            : srv?.openingHours?.length
+              ? srv.openingHours
+              : seed.openingHours) || [],
+        priceLevel: clientDetails?.priceLevel || srv?.priceLevel || seed.priceLevel || '',
+        services: Array.from(
+          new Set([...(seed.services || []), ...(srv?.services || []), ...(clientDetails?.services || [])])
+        ),
+        googleMapsUri: clientDetails?.googleMapsUri || srv?.googleMapsUri || seed.googleMapsUri || '',
+        rating: clientDetails?.rating ?? srv?.rating ?? seed.rating ?? null,
+        userRatingCount: clientDetails?.userRatingCount ?? srv?.userRatingCount ?? seed.userRatingCount ?? null,
+        image: seed.image || srv?.image || '',
+        osmId: seed.osmId || srv?.osmId || '',
+        location: srv?.location || seed.location,
+      },
+    }
+  }
+
   const enrichPreProfileData = async (seed: PreProfileFormData) => {
     setEnrichingModal(true)
     try {
@@ -1133,6 +1178,162 @@ export default function AdminRestaurantScannerPage() {
     }
   }
 
+  const buildPreProfileFromRestaurant = (restaurant: EnrichedRestaurant): PreProfileFormData => {
+    const phoneDigits = (restaurant.phone || restaurant.internationalPhone || '').replace(/\D/g, '')
+    const guessedWhatsapp =
+      phoneDigits.startsWith('5939') && phoneDigits.length >= 12
+        ? `0${phoneDigits.slice(3, 12)}`
+        : phoneDigits.startsWith('09') && phoneDigits.length === 10
+          ? phoneDigits
+          : ''
+
+    const webUri = restaurant.websiteUri || ''
+    const isIg = /instagram\.com/i.test(webUri)
+    const isFb = /facebook\.com/i.test(webUri)
+
+    return {
+      id: restaurant.osmId ? undefined : restaurant.id,
+      name: restaurant.name || '',
+      category: restaurant.category || 'Restaurante',
+      sector: restaurant.sector || defaultSector,
+      address: restaurant.address || restaurant.shortAddress || '',
+      phone: restaurant.phone || restaurant.internationalPhone || '',
+      internationalPhone: restaurant.internationalPhone || '',
+      shortAddress: restaurant.shortAddress || '',
+      businessStatus: restaurant.businessStatus || '',
+      photoAttribution: restaurant.photoAttribution,
+      whatsapp: guessedWhatsapp,
+      email: restaurant.email || '',
+      website: !isIg && !isFb ? webUri : '',
+      instagram: isIg ? webUri : '',
+      facebook: isFb ? webUri : '',
+      description: '',
+      openingHours: [],
+      priceLevel: '',
+      services: [],
+      googleMapsUri: restaurant.googleMapsUri || '',
+      rating: restaurant.rating ?? null,
+      userRatingCount: restaurant.userRatingCount ?? null,
+      image: restaurant.photoUrl || '',
+      location:
+        restaurant.location && (restaurant.location.lat || restaurant.location.lng)
+          ? restaurant.location
+          : { lat: centerLat, lng: centerLng },
+      source: restaurant.osmId ? 'openstreetmap' : 'manual',
+      osmId: restaurant.osmId || '',
+      googlePlaceId: restaurant.osmId ? '' : restaurant.id,
+      published: true,
+    }
+  }
+
+  const mergeScannedImageIntoSavedProfile = (
+    scanned: PreProfileFormData,
+    saved: SavedPreProfile
+  ): PreProfileFormData => ({
+    ...scanned,
+    id: saved.id,
+    name: saved.name || scanned.name,
+    category: saved.category || scanned.category,
+    sector: saved.sector || scanned.sector,
+    address: saved.address || scanned.address,
+    phone: saved.phone || scanned.phone,
+    internationalPhone: saved.internationalPhone || scanned.internationalPhone,
+    shortAddress: saved.shortAddress || scanned.shortAddress,
+    businessStatus: saved.businessStatus || scanned.businessStatus,
+    photoAttribution: saved.photoAttribution || scanned.photoAttribution,
+    whatsapp: saved.whatsapp || scanned.whatsapp,
+    email: saved.email || scanned.email,
+    website: saved.website || scanned.website,
+    instagram: saved.instagram || scanned.instagram,
+    facebook: saved.facebook || scanned.facebook,
+    description: saved.description || scanned.description,
+    openingHours: saved.openingHours?.length ? saved.openingHours : scanned.openingHours,
+    priceLevel: saved.priceLevel || scanned.priceLevel,
+    services: saved.services?.length ? saved.services : scanned.services,
+    googleMapsUri: saved.googleMapsUri || scanned.googleMapsUri,
+    rating: saved.rating ?? scanned.rating,
+    userRatingCount: saved.userRatingCount ?? scanned.userRatingCount,
+    image: scanned.image,
+    location: saved.location || scanned.location,
+    source: saved.source,
+    osmId: saved.osmId || scanned.osmId,
+    googlePlaceId: saved.googlePlaceId || scanned.googlePlaceId,
+    published: saved.published,
+  })
+
+  const handleQuickSavePreProfile = async (restaurant: EnrichedRestaurant) => {
+    setSavingPlaceId(restaurant.id)
+    setScanError('')
+    setScanInfo('')
+    try {
+      const user = auth.currentUser
+      if (!user) {
+        throw new Error('Sesión de administrador no encontrada. Recarga la página.')
+      }
+      const idToken = await user.getIdToken()
+      const savedProfile = savedProfiles.find(
+        (profile) =>
+          profile.googlePlaceId === restaurant.id ||
+          Boolean(restaurant.osmId && profile.osmId === restaurant.osmId)
+      )
+      const scannedProfile = buildPreProfileFromRestaurant(restaurant)
+      const seed = savedProfile
+        ? mergeScannedImageIntoSavedProfile(scannedProfile, savedProfile)
+        : scannedProfile
+      let profileData = seed
+      let enrichmentCompleted = false
+      let enrichmentWarning = ''
+
+      if (!savedProfile) {
+        try {
+          const enrichment = await enrichScannedPreProfile(seed, idToken)
+          profileData = enrichment.data
+          enrichmentCompleted = enrichment.enriched
+        } catch (err) {
+          enrichmentWarning =
+            err instanceof Error ? err.message : 'El enriquecimiento adicional no está disponible.'
+        }
+      }
+
+      const res = await fetch('/api/admin/pre-profiles', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify(profileData),
+      })
+      const data = await res.json().catch(() => null)
+      if (!res.ok || !data?.ok || !Array.isArray(data?.profiles)) {
+        throw new Error(data?.error || 'No se pudo guardar el pre-perfil.')
+      }
+
+      setSavedProfiles((prev) => {
+        const map = new Map(prev.map((profile) => [profile.id, profile]))
+        ;(data.profiles as SavedPreProfile[]).forEach((profile) => map.set(profile.id, profile))
+        return Array.from(map.values())
+      })
+      const imageWarning = data.imageCacheFailed
+        ? ' La imagen no se pudo almacenar permanentemente.'
+        : ''
+      if (savedProfile) {
+        setScanInfo(`${restaurant.name}: se actualizó la imagen del pre-perfil.${imageWarning}`)
+      } else {
+        setScanInfo(
+          enrichmentCompleted
+            ? `${restaurant.name} se guardó como pre-perfil con los datos del escaneo y el enriquecimiento disponible.${imageWarning}`
+            : `${restaurant.name} se guardó como pre-perfil con los datos del escaneo. ${
+                enrichmentWarning || 'No se pudo completar el enriquecimiento adicional.'
+              }${imageWarning}`
+        )
+      }
+    } catch (err) {
+      setScanError(err instanceof Error ? err.message : 'Error al guardar el pre-perfil.')
+    } finally {
+      setSavingPlaceId((current) => (current === restaurant.id ? null : current))
+    }
+  }
+
   const handleOpenNewManualModal = (restaurant?: EnrichedRestaurant) => {
     setEnrichmentSources([])
     if (!restaurant) {
@@ -1164,47 +1365,7 @@ export default function AdminRestaurantScannerPage() {
       return
     }
 
-    const phoneDigits = (restaurant.phone || restaurant.internationalPhone || '').replace(/\D/g, '')
-    const guessedWhatsapp =
-      phoneDigits.startsWith('5939') && phoneDigits.length >= 12
-        ? `0${phoneDigits.slice(3, 12)}`
-        : phoneDigits.startsWith('09') && phoneDigits.length === 10
-          ? phoneDigits
-          : ''
-
-    const webUri = restaurant.websiteUri || ''
-    const isIg = /instagram\.com/i.test(webUri)
-    const isFb = /facebook\.com/i.test(webUri)
-
-    const initial: PreProfileFormData = {
-      name: restaurant.name || '',
-      category: restaurant.category || 'Restaurante',
-      sector: restaurant.sector || defaultSector,
-      address: restaurant.address || restaurant.shortAddress || '',
-      phone: restaurant.phone || restaurant.internationalPhone || '',
-      whatsapp: guessedWhatsapp,
-      email: restaurant.email || '',
-      website: !isIg && !isFb ? webUri : '',
-      instagram: isIg ? webUri : '',
-      facebook: isFb ? webUri : '',
-      description: '',
-      openingHours: [],
-      priceLevel: '',
-      services: [],
-      googleMapsUri: restaurant.googleMapsUri || '',
-      rating: restaurant.rating ?? null,
-      userRatingCount: restaurant.userRatingCount ?? null,
-      image: '',
-      location:
-        restaurant.location && (restaurant.location.lat || restaurant.location.lng)
-          ? restaurant.location
-          : { lat: centerLat, lng: centerLng },
-      source: 'manual',
-      osmId: restaurant.osmId || '',
-      googlePlaceId: restaurant.id.startsWith('osm_') ? '' : restaurant.id,
-      published: true,
-    }
-
+    const initial = buildPreProfileFromRestaurant(restaurant)
     setModalInitialData(initial)
     setModalOpen(true)
     void enrichPreProfileData(initial)
@@ -1214,6 +1375,10 @@ export default function AdminRestaurantScannerPage() {
     setEnrichmentSources([])
     setModalInitialData({
       id: profile.id,
+      internationalPhone: profile.internationalPhone || '',
+      shortAddress: profile.shortAddress || '',
+      businessStatus: profile.businessStatus || '',
+      photoAttribution: profile.photoAttribution || null,
       name: profile.name,
       category: profile.category,
       sector: profile.sector,
@@ -1267,6 +1432,48 @@ export default function AdminRestaurantScannerPage() {
       }
     } finally {
       setSavingModal(false)
+    }
+  }
+
+  const handleRefreshProfileImage = async (profile: SavedPreProfile) => {
+    setSavingPlaceId(profile.id)
+    setProfileImageFeedback(null)
+    try {
+      const user = auth.currentUser
+      if (!user) {
+        throw new Error('Sesión de administrador no encontrada. Recarga la página.')
+      }
+      const idToken = await user.getIdToken()
+      const res = await fetch('/api/admin/pre-profiles', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ action: 'refresh-image', id: profile.id }),
+      })
+      const data = await res.json().catch(() => null)
+      if (!res.ok || !data?.ok || !data?.profile) {
+        throw new Error(data?.error || 'No se pudo actualizar la imagen.')
+      }
+
+      const updatedProfile = data.profile as SavedPreProfile
+      setSavedProfiles((prev) =>
+        prev.map((current) => (current.id === updatedProfile.id ? updatedProfile : current))
+      )
+      setProfileImageFeedback({
+        profileId: profile.id,
+        message: 'Imagen actualizada correctamente.',
+        isError: false,
+      })
+    } catch (err) {
+      setProfileImageFeedback({
+        profileId: profile.id,
+        message: err instanceof Error ? err.message : 'Error al actualizar la imagen.',
+        isError: true,
+      })
+    } finally {
+      setSavingPlaceId((current) => (current === profile.id ? null : current))
     }
   }
 
@@ -1835,8 +2042,29 @@ export default function AdminRestaurantScannerPage() {
                             </div>
 
                             <div className="flex items-center gap-1.5">
+                              {profile.googlePlaceId && (
+                                <button
+                                  type="button"
+                                  disabled={savingPlaceId === profile.id}
+                                  onClick={() => void handleRefreshProfileImage(profile)}
+                                  title="Obtener y guardar una foto actualizada desde Google Places"
+                                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-[#465945]/10 hover:bg-[#465945]/20 border border-[#465945]/20 text-[11px] font-bold text-[#465945] disabled:opacity-60"
+                                >
+                                  <i
+                                    className={`bi ${
+                                      savingPlaceId === profile.id
+                                        ? 'bi-arrow-repeat animate-spin'
+                                        : 'bi-image'
+                                    }`}
+                                  ></i>
+                                  <span>
+                                    {savingPlaceId === profile.id ? 'Actualizando...' : 'Actualizar imagen'}
+                                  </span>
+                                </button>
+                              )}
                               <button
                                 type="button"
+                                disabled={savingPlaceId === profile.id}
                                 onClick={() => void handleTogglePublished(profile)}
                                 className="px-3 py-1.5 rounded-full bg-[#F9F5E9] hover:bg-[#F2ECE0] border border-[#E8E1D3] text-[11px] font-bold text-[#1F1A17]"
                               >
@@ -1844,6 +2072,7 @@ export default function AdminRestaurantScannerPage() {
                               </button>
                               <button
                                 type="button"
+                                disabled={savingPlaceId === profile.id}
                                 onClick={() => handleOpenEditModal(profile)}
                                 className="px-3 py-1.5 rounded-full bg-[#F9F5E9] hover:bg-[#F2ECE0] border border-[#E8E1D3] text-[11px] font-bold text-[#1F1A17]"
                               >
@@ -1851,6 +2080,7 @@ export default function AdminRestaurantScannerPage() {
                               </button>
                               <button
                                 type="button"
+                                disabled={savingPlaceId === profile.id}
                                 onClick={() => void handleDeletePreProfile(profile.id)}
                                 className="w-7 h-7 rounded-full bg-red-50 hover:bg-red-100 text-red-600 flex items-center justify-center text-xs"
                                 title="Eliminar pre-perfil"
@@ -1859,6 +2089,16 @@ export default function AdminRestaurantScannerPage() {
                               </button>
                             </div>
                           </div>
+                          {profileImageFeedback?.profileId === profile.id && (
+                            <p
+                              role={profileImageFeedback.isError ? 'alert' : 'status'}
+                              className={`mt-2 text-[11px] font-semibold ${
+                                profileImageFeedback.isError ? 'text-[#A31135]' : 'text-[#465945]'
+                              }`}
+                            >
+                              {profileImageFeedback.message}
+                            </p>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -2005,6 +2245,7 @@ export default function AdminRestaurantScannerPage() {
                 {!scanning &&
                   filteredRestaurants.map((restaurant, idx) => {
                     const isSelected = selectedId === restaurant.id
+                    const isDetailsExpanded = expandedRestaurantIds.has(restaurant.id)
                     const distanceMeters = haversineDistanceMeters(
                       centerLat,
                       centerLng,
@@ -2014,6 +2255,17 @@ export default function AdminRestaurantScannerPage() {
                     const match = restaurant.fuddiMatch
                     const isConfirmedFuddi = match && match.confidence !== 'possible'
                     const isPossibleFuddi = match && match.confidence === 'possible'
+                    const savedProfile = savedProfiles.find(
+                      (profile) =>
+                        profile.googlePlaceId === restaurant.id ||
+                        Boolean(restaurant.osmId && profile.osmId === restaurant.osmId)
+                    )
+                    const canRefreshSavedImage = Boolean(
+                      savedProfile &&
+                        restaurant.photoUrl &&
+                        (!savedProfile.image ||
+                          savedProfile.image.startsWith('/api/admin/restaurant-scanner/photo'))
+                    )
                     const waLeadUrl = buildWhatsAppUrl(
                       restaurant.internationalPhone || restaurant.phone,
                       restaurant.name
@@ -2302,28 +2554,39 @@ export default function AdminRestaurantScannerPage() {
                                       </span>
                                     )}
 
-                                    {activeTab === 'osm' && !restaurant.isSavedAsPreProfile && (
-                                      <button
-                                        type="button"
-                                        disabled={savingPlaceId === restaurant.id}
-                                        onClick={() => void handleSaveOsmAsPreProfile(restaurant)}
-                                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-[#465945] hover:bg-[#374736] text-white text-xs font-bold disabled:opacity-60"
-                                      >
-                                        <i className="bi bi-bookmark-plus"></i>
-                                        <span>Guardar pre-perfil</span>
-                                      </button>
-                                    )}
+                                    {activeTab === 'osm' &&
+                                      (!restaurant.isSavedAsPreProfile || canRefreshSavedImage) && (
+                                        <button
+                                          type="button"
+                                          disabled={savingPlaceId === restaurant.id}
+                                          onClick={() => void handleQuickSavePreProfile(restaurant)}
+                                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-[#465945] hover:bg-[#374736] text-white text-xs font-bold disabled:opacity-60"
+                                        >
+                                          <i className="bi bi-bookmark-plus"></i>
+                                          <span>
+                                            {savingPlaceId === restaurant.id ? 'Guardando...' : 'Guardar pre-perfil'}
+                                          </span>
+                                        </button>
+                                      )}
 
-                                    {activeTab === 'google' && !restaurant.isSavedAsPreProfile && (
-                                      <button
-                                        type="button"
-                                        onClick={() => handleOpenNewManualModal(restaurant)}
-                                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-white hover:bg-[#F2ECE0] border border-[#E8E1D3] text-[#1F1A17] text-xs font-bold"
-                                      >
-                                        <i className="bi bi-plus-circle"></i>
-                                        <span>Pre-perfil manual</span>
-                                      </button>
-                                    )}
+                                    {activeTab === 'google' &&
+                                      (!restaurant.isSavedAsPreProfile || canRefreshSavedImage) && (
+                                        <button
+                                          type="button"
+                                          disabled={savingPlaceId === restaurant.id}
+                                          onClick={() => void handleQuickSavePreProfile(restaurant)}
+                                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-white hover:bg-[#F2ECE0] border border-[#E8E1D3] text-[#1F1A17] text-xs font-bold disabled:opacity-60"
+                                        >
+                                          <i className="bi bi-plus-circle"></i>
+                                          <span>
+                                            {savingPlaceId === restaurant.id
+                                              ? 'Guardando...'
+                                              : canRefreshSavedImage
+                                                ? 'Actualizar imagen'
+                                                : 'Guardar Pre-perfil manual'}
+                                          </span>
+                                        </button>
+                                      )}
                                   </div>
 
                                   <select
@@ -2350,6 +2613,119 @@ export default function AdminRestaurantScannerPage() {
                                   </select>
                                 </>
                               )}
+                            </div>
+
+                            <div className="mt-2" onClick={(e) => e.stopPropagation()}>
+                              <button
+                                type="button"
+                                aria-expanded={isDetailsExpanded}
+                                aria-controls={`restaurant-details-${restaurant.id}`}
+                                onClick={() =>
+                                  setExpandedRestaurantIds((current) => {
+                                    const next = new Set(current)
+                                    if (next.has(restaurant.id)) {
+                                      next.delete(restaurant.id)
+                                    } else {
+                                      next.add(restaurant.id)
+                                    }
+                                    return next
+                                  })
+                                }
+                                className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold text-[#465945] hover:bg-[#465945]/10 focus:outline-none focus:ring-2 focus:ring-[#C11640]/25"
+                              >
+                                <i className={`bi bi-chevron-${isDetailsExpanded ? 'up' : 'down'}`}></i>
+                                {isDetailsExpanded ? 'Ocultar información' : 'Ver toda la información'}
+                              </button>
+
+                              <div
+                                id={`restaurant-details-${restaurant.id}`}
+                                className={`${isDetailsExpanded ? 'grid' : 'hidden'} mt-2 grid-cols-1 sm:grid-cols-2 gap-2 rounded-xl bg-[#F9F5E9] border border-[#E8E1D3] p-3`}
+                              >
+                                  <div className="min-w-0">
+                                    <p className="text-[10px] font-bold uppercase tracking-wider text-[#6E655D]">
+                                      {restaurant.osmId ? 'Identificador de OpenStreetMap' : 'Identificador de Google'}
+                                    </p>
+                                    <p className="text-xs font-semibold text-[#1F1A17] break-all">
+                                      {restaurant.osmId || restaurant.id || 'No disponible'}
+                                    </p>
+                                  </div>
+
+                                  {restaurant.shortAddress && restaurant.shortAddress !== restaurant.address && (
+                                    <div className="min-w-0">
+                                      <p className="text-[10px] font-bold uppercase tracking-wider text-[#6E655D]">
+                                        Dirección breve
+                                      </p>
+                                      <p className="text-xs font-semibold text-[#1F1A17] break-words">
+                                        {restaurant.shortAddress}
+                                      </p>
+                                    </div>
+                                  )}
+
+                                  {restaurant.sector && (
+                                    <div className="min-w-0">
+                                      <p className="text-[10px] font-bold uppercase tracking-wider text-[#6E655D]">
+                                        Sector
+                                      </p>
+                                      <p className="text-xs font-semibold text-[#1F1A17] break-words">
+                                        {restaurant.sector}
+                                      </p>
+                                    </div>
+                                  )}
+
+                                  {restaurant.internationalPhone &&
+                                    restaurant.internationalPhone !== restaurant.phone && (
+                                      <div className="min-w-0">
+                                        <p className="text-[10px] font-bold uppercase tracking-wider text-[#6E655D]">
+                                          Teléfono internacional
+                                        </p>
+                                        <p className="text-xs font-semibold text-[#1F1A17]">
+                                          {restaurant.internationalPhone}
+                                        </p>
+                                      </div>
+                                    )}
+
+                                  <div className="min-w-0">
+                                    <p className="text-[10px] font-bold uppercase tracking-wider text-[#6E655D]">
+                                      Estado del negocio
+                                    </p>
+                                    <p className="text-xs font-semibold text-[#1F1A17]">
+                                      {restaurant.businessStatus === 'OPERATIONAL'
+                                        ? 'Operativo'
+                                        : restaurant.businessStatus === 'CLOSED_TEMPORARILY'
+                                          ? 'Cerrado temporalmente'
+                                          : restaurant.businessStatus === 'CLOSED_PERMANENTLY'
+                                            ? 'Cerrado permanentemente'
+                                            : restaurant.businessStatus || 'No disponible'}
+                                    </p>
+                                  </div>
+
+                                  <div className="min-w-0">
+                                    <p className="text-[10px] font-bold uppercase tracking-wider text-[#6E655D]">
+                                      Coordenadas
+                                    </p>
+                                    <p className="text-xs font-semibold text-[#1F1A17] tabular-nums">
+                                      {restaurant.location.lat.toFixed(6)}, {restaurant.location.lng.toFixed(6)}
+                                    </p>
+                                  </div>
+
+                                  <div className="min-w-0">
+                                    <p className="text-[10px] font-bold uppercase tracking-wider text-[#6E655D]">
+                                      Sitio web
+                                    </p>
+                                    {restaurant.websiteUri ? (
+                                      <a
+                                        href={restaurant.websiteUri}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="text-xs font-semibold text-[#465945] underline break-all"
+                                      >
+                                        {restaurant.websiteUri}
+                                      </a>
+                                    ) : (
+                                      <p className="text-xs font-medium text-[#6E655D] italic">No publicado</p>
+                                    )}
+                                  </div>
+                              </div>
                             </div>
 
                             {restaurant.photoAttribution?.displayName && (

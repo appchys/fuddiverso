@@ -17,7 +17,6 @@ import { isStoreOpen, formatBusinessName, getNextOpeningMessage } from '@/lib/st
 import { formatRelativeTime } from '@/lib/date-utils'
 import { useAuth } from '@/contexts/AuthContext'
 import StarRating from '@/components/StarRating'
-import LocalRestaurantGuide from '@/components/LocalRestaurantGuide'
 import { Star } from 'lucide-react'
 import dynamic from 'next/dynamic'
 
@@ -1773,9 +1772,6 @@ function HomePageContent() {
           </div>
         </section>
       )}
-
-      {/* GUÍA DE RESTAURANTES LOCALES */}
-      <LocalRestaurantGuide businesses={businesses} />
 
       {/* FOOTER */}
       <footer className="bg-gray-900 text-gray-400 py-10">

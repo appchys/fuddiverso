@@ -25,6 +25,7 @@ interface DirectoryPreProfile {
   rating?: number | null
   userRatingCount?: number | null
   image: string
+  photoAttribution?: { displayName: string; uri: string } | null
   location: { lat: number; lng: number } | null
   source: 'manual' | 'openstreetmap'
   googlePlaceId?: string
@@ -356,6 +357,11 @@ export default function LocalRestaurantGuide({ businesses }: LocalRestaurantGuid
 
               // Pre-perfil de la Guía Local
               const { profile } = entry
+              const photoAttributionUri = profile.photoAttribution?.uri
+                ? profile.photoAttribution.uri.startsWith('//')
+                  ? `https:${profile.photoAttribution.uri}`
+                  : profile.photoAttribution.uri
+                : ''
               const mapHref = profile.location
                 ? `https://www.openstreetmap.org/?mlat=${profile.location.lat}&mlon=${profile.location.lng}#map=17/${profile.location.lat}/${profile.location.lng}`
                 : ''
@@ -385,6 +391,23 @@ export default function LocalRestaurantGuide({ businesses }: LocalRestaurantGuid
                     </div>
 
                     <div className="min-w-0 flex-1">
+                      {profile.photoAttribution?.displayName && (
+                        <p className="text-[9px] text-[#6E655D] mb-1">
+                          Foto por{' '}
+                          {photoAttributionUri ? (
+                            <a
+                              href={photoAttributionUri}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="underline hover:text-[#1F1A17]"
+                            >
+                              {profile.photoAttribution.displayName}
+                            </a>
+                          ) : (
+                            profile.photoAttribution.displayName
+                          )}
+                        </p>
+                      )}
                       <div className="flex flex-wrap items-center gap-1.5 mb-1">
                         <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-[#F2ECE0] text-[#6E655D] text-[10px] font-bold">
                           {profile.category}

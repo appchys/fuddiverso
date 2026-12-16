@@ -159,6 +159,38 @@ export async function uploadChatProfilePictureToStorage(params: {
   }
 }
 
+export async function uploadRestaurantPreProfileImage(params: {
+  profileId: string
+  buffer: Buffer
+  contentType: string
+}): Promise<string | null> {
+  try {
+    const app = ensureAdminApp()
+    if (!app) return null
+    const bucket = getStorage(app).bucket(STORAGE_BUCKET_NAME)
+    const safeProfileId = params.profileId.replace(/[^a-zA-Z0-9_-]/g, '_')
+    const objectPath = `restaurant_preprofiles/${safeProfileId}/image`
+    const token = crypto.randomUUID()
+    const file = bucket.file(objectPath)
+    await file.save(params.buffer, {
+      resumable: false,
+      contentType: params.contentType,
+      metadata: {
+        cacheControl: 'public, max-age=31536000',
+        metadata: {
+          firebaseStorageDownloadTokens: token,
+        },
+      },
+    })
+    return `https://firebasestorage.googleapis.com/v0/b/${STORAGE_BUCKET_NAME}/o/${encodeURIComponent(
+      objectPath
+    )}?alt=media&token=${token}`
+  } catch (err) {
+    console.warn('[Firebase Admin Storage] Error guardando imagen de pre-perfil:', err)
+    return null
+  }
+}
+
 export async function cacheExternalProfilePictureToStorage(params: {
   businessId: string
   docId: string

@@ -4,6 +4,10 @@ import { useState, useEffect, useRef } from 'react'
 
 export interface PreProfileFormData {
   id?: string
+  internationalPhone?: string
+  shortAddress?: string
+  businessStatus?: string
+  photoAttribution?: { displayName: string; uri: string } | null
   name: string
   category: string
   sector: string
