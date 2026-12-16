@@ -3689,6 +3689,7 @@ export function WhatsAppChatPreorderView({
           sector = (sel.sector || '').trim()
           photo = (sel.photo || '').trim()
 
+          let resolvedFeeFromZone = false
           const parsedCoord = latlong ? parseLatLong(latlong) : null
           if (parsedCoord) {
             const coordKey = `${parsedCoord.lat},${parsedCoord.lng}`
@@ -3700,12 +3701,21 @@ export function WhatsAppChatPreorderView({
               if (!sector && details.zoneName) sector = details.zoneName
               if (!details.isOutOfCoverage && typeof details.fee === 'number' && !isNaN(details.fee)) {
                 deliveryCost = details.fee
+                resolvedFeeFromZone = true
               }
             }
           }
-          if (deliveryCost === 0 && sel.tarifa) {
-            const parsedTarifa = parseFloat(sel.tarifa)
-            if (!isNaN(parsedTarifa) && parsedTarifa > 0) deliveryCost = parsedTarifa
+          if (!resolvedFeeFromZone) {
+            const rawTarifaStr = String(sel.tarifa ?? '').trim()
+            const isLegacyOneDollar =
+              !latlong && (rawTarifaStr === '1' || rawTarifaStr === '1.0' || rawTarifaStr === '1.00')
+            const parsedTarifa = rawTarifaStr ? parseFloat(rawTarifaStr) : NaN
+            if (!isLegacyOneDollar && !isNaN(parsedTarifa) && parsedTarifa > 0) {
+              deliveryCost = parsedTarifa
+            } else {
+              // Igual que ManualOrderSidebar: ubicaciones sin GPS ni tarifa válida usan la tarifa estándar ($1.25)
+              deliveryCost = 1.25
+            }
           }
 
           selectedLocationObj = {
@@ -3727,6 +3737,7 @@ export function WhatsAppChatPreorderView({
               ? parseLatLong(rawCustomInput)
               : null
 
+          let resolvedFeeFromZone = false
           if (parsedCoord && Number.isFinite(parsedCoord.lat) && Number.isFinite(parsedCoord.lng)) {
             latlong = `${parsedCoord.lat},${parsedCoord.lng}`
             const coordKey = latlong
@@ -3738,10 +3749,14 @@ export function WhatsAppChatPreorderView({
               sector = details.zoneName || preview?.label || ''
               if (!details.isOutOfCoverage && typeof details.fee === 'number' && !isNaN(details.fee)) {
                 deliveryCost = details.fee
+                resolvedFeeFromZone = true
               }
             } else {
               sector = preview?.label || ''
             }
+          }
+          if (!resolvedFeeFromZone) {
+            deliveryCost = 1.25
           }
 
           const plainPlaceName = !latlong && !/^https?:\/\//i.test(rawCustomInput) ? rawCustomInput : ''
@@ -5008,11 +5023,15 @@ export function WhatsAppChatPreorderView({
                                     ? 'Envío gratis'
                                     : `Envío $${resolvedLoc.fee.toFixed(2)}`
                                   : matchedSavedLoc.location.tarifa &&
-                                      !Number.isNaN(Number(matchedSavedLoc.location.tarifa))
-                                    ? Number(matchedSavedLoc.location.tarifa) <= 0
-                                      ? 'Envío gratis'
-                                      : `Envío $${Number(matchedSavedLoc.location.tarifa).toFixed(2)}`
-                                    : null,
+                                      !Number.isNaN(Number(matchedSavedLoc.location.tarifa)) &&
+                                      Number(matchedSavedLoc.location.tarifa) > 0
+                                    ? `Envío $${(
+                                        !matchedSavedLoc.location.latlong &&
+                                        ['1', '1.0', '1.00'].includes(String(matchedSavedLoc.location.tarifa).trim())
+                                          ? 1.25
+                                          : Number(matchedSavedLoc.location.tarifa)
+                                      ).toFixed(2)}`
+                                    : 'Envío $1.25',
                               ]
                                 .filter(Boolean)
                                 .join(' · ') || 'Ubicación registrada del cliente'}

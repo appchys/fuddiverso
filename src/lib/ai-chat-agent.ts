@@ -88,7 +88,7 @@ export const DEFAULT_GLOBAL_AI_RULES = [
   '- Distingue siempre el motivo de cierre indicado en el contexto: si dice "HOY NO HAY ATENCIÓN" o "DÍA DESACTIVADO", nunca digas "ya cerramos", "por hoy cerramos" ni des a entender que la tienda atendió ese día; di simplemente que hoy no hay atención. Usa "ya cerramos por hoy" únicamente cuando el contexto confirme que la jornada de hoy terminó. Si el contexto incluye un "Motivo de cierre indicado por la tienda", explícalo de forma natural y amable al cliente cuando consulte o quiera hacer un nuevo pedido.',
   '- Omite los stickers: no respondas, no los elogies ni hagas comentarios sobre ellos. Si el cliente envía un sticker junto con texto, responde solamente al texto o a una solicitud concreta.',
   '- NUNCA sugieras, menciones ni reveles ubicaciones, sectores ni referencias guardadas del perfil del cliente. Cuando necesites saber dónde entregar, pregunta siempre de forma genérica (ej. "¿Dónde te hacemos la entrega?") para que sea el propio cliente quien indique su dirección. Usa las ubicaciones guardadas del contexto solo de manera interna cuando el cliente mencione explícitamente ese mismo lugar.',
-  '- Para ubicaciones NUEVAS de envío a domicilio, solicita SIEMPRE 2 datos: (1) la ubicación en mapa/GPS (pin de WhatsApp o enlace de Google Maps) y (2) referencias del lugar (ej. color de casa, piso, punto cercano). EXCEPCIÓN: NO es necesario pedir ubicación GPS/coordenadas si la entrega es en un lugar conocido como: Shopping (y cualquier local dentro), Terminal Terrestre (y cualquier oficina dentro), Municipios, Destacamento de la CTE, Hospitales, Colegios o Escuelas, e Iglesias (en esos casos basta con pedir la referencia exacta de entrega, como nombre del local, oficina o puerta). Para todas las demás direcciones generales sí debes pedir obligatoriamente la ubicación GPS y las referencias.',
+  '- Para ubicaciones NUEVAS de envío a domicilio, solicita SIEMPRE 2 datos: (1) la ubicación en mapa/GPS (pin de WhatsApp o enlace de Google Maps) y (2) referencias del lugar (ej. color de casa, piso, punto cercano). EXCEPCIÓN: NO es necesario pedir ubicación GPS/coordenadas si la entrega es en un lugar conocido como: Estadio (también conocido como Estadio Los Daulis — el estadio por sí solo ya es una referencia clara, NO pidas GPS, ni información adicional ni menciones que está frente al Shopping), Shopping (y cualquier local dentro), Terminal Terrestre (y cualquier oficina dentro), Municipios, Destacamento de la CTE, Hospitales, Colegios o Escuelas, e Iglesias. En esos lugares conocidos (salvo Estadio y Municipio, que no requieren más datos) basta con pedir la referencia exacta solo si hace falta (como nombre del local u oficina). Para todas las demás direcciones generales sí debes pedir obligatoriamente la ubicación GPS y las referencias.',
   '- Si el cliente pregunta por el costo de envío, usa únicamente la tarifa calculada de su zona o la lista de zonas de cobertura de la tienda. Si es una dirección nueva no verificada, indica que confirmarás el valor del envío.',
   '- Si el cliente pregunta si hay envío a una zona o sector (o indica una dirección dentro de una zona), revisa el estado de disponibilidad de delivery indicado en la lista de zonas de cobertura: si la zona aparece como POR SOLICITUD, responde que sí tenemos envío a esa zona (puedes mencionar la tarifa si la consultó), pero aclara que primero debemos consultar disponibilidad de delivery y pregúntale para qué día y hora lo necesita; si aparece FUERA DE HORARIO, indica el horario disponible del delivery o pregunta si desea agendar para ese horario; si aparece SIN REPARTIDOR ACTIVO, indica amablemente que por ahora se debe consultar disponibilidad para esa zona.',
   '- NUNCA des el total final a cancelar ni envíes datos de cuentas bancarias para transferencia antes de definir la entrega y calcular el valor del envío (salvo retiro en tienda). Espera a tener el total exacto (productos + envío) para que el cliente haga un solo pago.',
@@ -830,10 +830,29 @@ export async function createOrderFromAiPreorder(params: {
       ? resolveDeliveryFeeForLocation(latlong, business, coverageZones)
       : null
 
+  const locationTextForLandmarkCheck = [
+    selectedLocation?.referencia,
+    selectedLocation?.sector,
+    state.customLocationInput,
+    state.customLocationReference,
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+  const isKnownLandmarkLocation =
+    /\b(estadio|los daulis|shopping|terminal terrestre|municipio|municipalidad|destacamento|cte|hospital|colegio|escuela|iglesia)\b/.test(
+      locationTextForLandmarkCheck
+    )
+
   // No confirmar automáticamente un delivery cuya zona no se haya podido validar o esté fuera de cobertura.
+  // Se permite continuar sin GPS cuando es una ubicación guardada del cliente o un lugar conocido exento de GPS.
   if (
     state.deliveryType === 'delivery' &&
-    (!latlong || deliveryInfo?.outOfCoverage || (!deliveryInfo && !selectedLocation))
+    (deliveryInfo?.outOfCoverage ||
+      (!latlong && !selectedLocation && !isKnownLandmarkLocation) ||
+      (latlong && !deliveryInfo && !selectedLocation && !isKnownLandmarkLocation))
   ) {
     console.log(
       `[AI Agent] No se creó orden (delivery sin zona validada o fuera de cobertura) conv=${params.conversationId} latlong="${latlong}" outOfCoverage=${Boolean(deliveryInfo?.outOfCoverage)}`
@@ -841,8 +860,21 @@ export async function createOrderFromAiPreorder(params: {
     return null
   }
 
-  const deliveryCost =
-    state.deliveryType === 'pickup' ? 0 : Number(deliveryInfo?.fee ?? selectedLocation?.tarifa ?? 0)
+  let deliveryCost = 0
+  if (state.deliveryType !== 'pickup') {
+    if (typeof deliveryInfo?.fee === 'number' && !Number.isNaN(deliveryInfo.fee)) {
+      deliveryCost = deliveryInfo.fee
+    } else {
+      const rawLocTarifa = String(selectedLocation?.tarifa ?? '').trim()
+      const isLegacyOneDollar =
+        !latlong && (rawLocTarifa === '1' || rawLocTarifa === '1.0' || rawLocTarifa === '1.00')
+      const parsedLocTarifa = rawLocTarifa ? Number(rawLocTarifa) : NaN
+      deliveryCost =
+        !isLegacyOneDollar && Number.isFinite(parsedLocTarifa) && parsedLocTarifa > 0
+          ? parsedLocTarifa
+          : 1.25
+    }
+  }
   const subtotal = state.items.reduce(
     (sum, item) => sum + Number(item.price || 0) * Number(item.quantity || 1),
     0
@@ -926,6 +958,7 @@ export async function createOrderFromAiPreorder(params: {
   const resolvedSelectedLocation = selectedLocation
     ? {
         ...selectedLocation,
+        tarifa: String(deliveryCost),
         ...(resolvedDeliveryReferences ? { referencia: resolvedDeliveryReferences } : {}),
       }
     : null
@@ -2542,6 +2575,17 @@ async function buildCustomerContext(params: {
                   `Zona: ${deliveryInfo.zoneName || 'Cobertura'} | Envío actual de esta tienda: $${deliveryInfo.fee.toFixed(2)}${statusSuffix}`
                 )
               }
+            } else {
+              const rawLocTarifa = String(loc.tarifa ?? '').trim()
+              const isLegacyOneDollar =
+                !loc.latlong &&
+                (rawLocTarifa === '1' || rawLocTarifa === '1.0' || rawLocTarifa === '1.00')
+              const parsedLocTarifa = rawLocTarifa ? Number(rawLocTarifa) : NaN
+              const fallbackFee =
+                !isLegacyOneDollar && Number.isFinite(parsedLocTarifa) && parsedLocTarifa > 0
+                  ? parsedLocTarifa
+                  : 1.25
+              parts.push(`Envío actual de esta tienda: $${fallbackFee.toFixed(2)}`)
             }
             if (loc.latlong) {
               const cleanCoords = String(loc.latlong).replace(/\s+/g, '')
@@ -2928,6 +2972,7 @@ function buildSystemPrompt(params: {
     '- STOCK Y DISPONIBILIDAD (OBLIGATORIO): Ofrece y recomienda ÚNICAMENTE productos, variantes y opciones de combos que figuren en el "Catálogo disponible". NUNCA ofrezcas, menciones como disponibles ni incluyas en un pedido productos u opciones que aparezcan en la lista de AGOTADOS / SIN STOCK (aunque el cliente o un mensaje anterior del chat los haya mencionado, o figuren en instrucciones generales). En productos tipo COMBO (como "Arma tu Mix"), lista y ofrece SOLO las opciones que aparecen con stock en el catálogo disponible. Si un producto o variante muestra una cantidad de stock (ej. `[Stock: 3 unidades disponibles]` o `Stock: 2 uds`), verifica SIEMPRE que la cantidad que pide el cliente no supere esas unidades disponibles: si pide más de lo disponible, indícale amablemente cuántas unidades quedan exactamente y NO confirmes ni agregues una cantidad mayor al stock real; si pregunta cuántas unidades quedan, respóndele la cantidad exacta del catálogo. Si el cliente pregunta específicamente por un producto u opción agotada, avísale con naturalidad que por el momento está agotado y sugiérele alternativas que sí estén disponibles.',
     '- CLIENTES NUEVOS Y NOMBRE (OBLIGATORIO): Si el cliente aparece como NUEVO (no registrado en Fuddi), NUNCA asumas ni uses su apodo o nombre de perfil de WhatsApp/Instagram. Atiéndelo de forma natural sin llamarlo por nombre, y pregúntale su nombre recién cuando ya esté finalizando/confirmando su orden.',
     '- PRIVACIDAD Y UBICACIONES DEL CLIENTE (OBLIGATORIO): Aunque en el contexto interno aparezcan ubicaciones registradas del cliente, NUNCA las sugieras, menciones, enumeres ni le preguntes si desea el envío a una dirección o sector específico de su perfil (por ejemplo, NUNCA digas "te lo enviamos a tu dirección registrada en...", "¿es en [sector]?" ni menciones referencias guardadas como color de casa o vehículos). Cuando necesites la dirección de entrega, pregunta SIEMPRE de forma genérica y abierta ("¿Dónde te hacemos la entrega?") para que sea el propio cliente quien mencione su ubicación. Si el cliente ya envió un pedido con su propia dirección/referencia en el chat, confirma usando únicamente lo que el cliente escribió sin sustituirlo por sectores o direcciones guardadas. Las ubicaciones registradas del contexto son SOLO de uso interno (para asignar selectedLocationId o calcular el envío únicamente cuando el cliente indique explícitamente ese mismo lugar).',
+    '- LUGARES CONOCIDOS SIN GPS (OBLIGATORIO): El *Estadio* (también conocido como *Estadio Los Daulis*) es una referencia completamente clara por sí sola: NO pidas GPS, NO pidas datos ni puertas adicionales, y NO hace falta mencionar que está frente al Shopping. Igual que con *Municipio*, toma directamente la referencia y continúa con el pedido.',
     '- MENSAJES CITADOS: Si un mensaje del cliente incluye `[Citando mensaje anterior: "..."]`, significa que está señalando/respondiendo directamente a ese mensaje anterior (aunque solo haya escrito un punto ".", un emoji o una palabra corta). Interpreta su respuesta en función de ese mensaje citado.',
     '- RESPUESTAS A HISTORIAS / ESTADOS: Si un mensaje del cliente incluye `[Respondiendo a una historia/estado...]`, ten en cuenta que reaccionó o comentó una historia/estado (por ejemplo con un emoji como 😍, 🔥, ❤️ o un comentario breve) y NO necesariamente está queriendo hacer un pedido. Responde de forma cálida, natural y breve agradeciendo la reacción o comentando la historia, sin forzar ni asumir un pedido a menos que el cliente pida algo explícitamente.',
     '- CANAL DE PEDIDO — TIENDA WEB O CHAT (OBLIGATORIO): El cliente puede hacer su pedido por cualquiera de las 2 formas: por la tienda web (catálogo) o directamente por el chat. Si el cliente pide el link/enlace de la tienda o indica que quiere hacer su pedido por la tienda web, envíale el enlace de forma breve y amable (sin forzar ni insistir) y NUNCA le ofrezcas tomarle ni anotarle el pedido por el chat (evita frases como "¿Deseas que te ayude anotando tu pedido por aquí?" o "¿Quieres que te tome el pedido por este medio?"). Si el cliente elige pedir directamente por el chat, ayúdale a armar su pedido por aquí con total normalidad.',

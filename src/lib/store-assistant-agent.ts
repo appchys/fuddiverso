@@ -1687,6 +1687,21 @@ type StoreAssistantAction =
       updateClientLocation?: boolean
     }
   | {
+      type: 'update_order_details'
+      businessId: string
+      orderId: string
+      customerPhone?: string
+      customerName?: string
+      deliveryType?: 'delivery' | 'pickup'
+      deliveryReferences?: string
+      deliveryLatlong?: string
+      deliveryCost?: number
+      timingType?: 'immediate' | 'scheduled'
+      scheduledDate?: string
+      scheduledTime?: string | null
+      notas?: string
+    }
+  | {
       type: 'set_product_availability'
       businessId: string
       productId: string
@@ -2911,6 +2926,366 @@ async function executeStoreAssistantActions(
         continue
       }
 
+      if (action.type === 'update_order_details') {
+        const orderId = String(action.orderId || '').trim()
+        if (!orderId) {
+          results.push({ action, ok: false, summary: 'orderId requerido' })
+          continue
+        }
+        const orderRef = db.collection('orders').doc(orderId)
+        const orderSnap = await orderRef.get()
+        if (!orderSnap.exists) {
+          results.push({ action, ok: false, summary: `Pedido ${orderId} no encontrado` })
+          continue
+        }
+        const orderData = orderSnap.data() || {}
+        if (String(orderData.businessId || '') !== businessId) {
+          results.push({ action, ok: false, summary: 'El pedido no pertenece a tu tienda' })
+          continue
+        }
+
+        const orderUpdatePayload: Record<string, any> = {}
+        const changeSummaryLines: string[] = []
+
+        // 1. Cliente (buscar en BD por teléfono y priorizar nombre/datos registrados)
+        const curCustomer =
+          orderData.customer && typeof orderData.customer === 'object' ? orderData.customer : {}
+        let nextCustomerId = String(curCustomer.id || '').trim()
+        let nextCustomerName = String(curCustomer.name || 'Cliente').trim()
+        let nextCustomerPhone = String(curCustomer.phone || '').trim()
+        let clientLocations: Array<Record<string, any>> = []
+
+        const hasCustomerPhoneInput =
+          typeof action.customerPhone === 'string' && action.customerPhone.trim().length > 0
+        const hasCustomerNameInput =
+          typeof action.customerName === 'string' && action.customerName.trim().length > 0
+
+        if (hasCustomerPhoneInput || hasCustomerNameInput) {
+          if (hasCustomerPhoneInput) {
+            const rawPhone = String(action.customerPhone || '').trim()
+            const normalizedPhone = normalizePhoneDigits(rawPhone)
+            nextCustomerPhone = normalizedPhone || rawPhone
+            let matchedClient = false
+
+            if (normalizedPhone.length >= 9) {
+              const phoneVariants = buildEcuadorPhoneVariants(normalizedPhone)
+              if (phoneVariants.length > 0) {
+                const clientSnap = await db
+                  .collection('clients')
+                  .where('celular', 'in', phoneVariants)
+                  .limit(1)
+                  .get()
+                  .catch(() => null)
+                if (clientSnap && !clientSnap.empty) {
+                  matchedClient = true
+                  const cDoc = clientSnap.docs[0]
+                  const cData = cDoc.data() || {}
+                  nextCustomerId = cDoc.id
+                  const dbClientName = String(
+                    cData.nombres || cData.name || cData.nombre || ''
+                  ).trim()
+                  if (dbClientName) {
+                    nextCustomerName = dbClientName
+                  } else if (hasCustomerNameInput) {
+                    nextCustomerName = String(action.customerName || '').trim()
+                  }
+                  if (cData.celular) {
+                    nextCustomerPhone = String(cData.celular).trim()
+                  }
+                  const locSnap = await db
+                    .collection('ubicaciones')
+                    .where('id_cliente', '==', nextCustomerId)
+                    .get()
+                    .catch(() => null)
+                  if (locSnap && !locSnap.empty) {
+                    clientLocations = locSnap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) }))
+                  }
+                }
+              }
+            }
+
+            if (!matchedClient && hasCustomerNameInput) {
+              nextCustomerName = String(action.customerName || '').trim()
+            }
+          } else if (hasCustomerNameInput) {
+            nextCustomerName = String(action.customerName || '').trim()
+          }
+
+          orderUpdatePayload.customer = {
+            ...curCustomer,
+            name: nextCustomerName,
+            phone: nextCustomerPhone,
+            ...(nextCustomerId ? { id: nextCustomerId } : {}),
+          }
+          changeSummaryLines.push(
+            `👤 *Cliente:* ${nextCustomerName}${nextCustomerPhone ? ` (${nextCustomerPhone})` : ''}`
+          )
+        }
+
+        // 2. Entrega (delivery <-> pickup, referencias, coordenadas y costo de envío)
+        const curDelivery =
+          orderData.delivery && typeof orderData.delivery === 'object' ? orderData.delivery : {}
+        const currentDeliveryType: 'delivery' | 'pickup' =
+          curDelivery.type === 'pickup' ? 'pickup' : 'delivery'
+        const hasDeliveryTypeInput =
+          action.deliveryType === 'delivery' || action.deliveryType === 'pickup'
+        const nextDeliveryType: 'delivery' | 'pickup' = hasDeliveryTypeInput
+          ? (action.deliveryType as 'delivery' | 'pickup')
+          : currentDeliveryType
+        const rawRefsInput =
+          typeof action.deliveryReferences === 'string' ? action.deliveryReferences.trim() : ''
+        const rawLatlongInput =
+          typeof action.deliveryLatlong === 'string' ? action.deliveryLatlong.trim() : ''
+        const explicitCost =
+          action.deliveryCost !== undefined && action.deliveryCost !== null
+            ? Number(action.deliveryCost)
+            : NaN
+        const hasDeliveryCostInput = Number.isFinite(explicitCost) && explicitCost >= 0
+
+        const hasDeliveryChange =
+          hasDeliveryTypeInput ||
+          Boolean(rawRefsInput) ||
+          Boolean(rawLatlongInput) ||
+          hasDeliveryCostInput
+
+        const subtotal = Number(
+          Number.isFinite(Number(orderData.subtotal))
+            ? Number(orderData.subtotal)
+            : Array.isArray(orderData.items)
+              ? orderData.items.reduce(
+                  (sum: number, it: any) =>
+                    sum + Number(it?.price || 0) * Number(it?.quantity || 1),
+                  0
+                )
+              : 0
+        )
+        const creditUsed = Number.isFinite(Number(orderData.creditUsed))
+          ? Math.max(0, Number(orderData.creditUsed))
+          : 0
+
+        if (hasDeliveryChange) {
+          if (nextDeliveryType === 'pickup') {
+            const pickupRefs = rawRefsInput || 'Retiro en tienda'
+            const nextTotal = Math.max(0, Number((subtotal - creditUsed).toFixed(2)))
+            orderUpdatePayload['delivery.type'] = 'pickup'
+            orderUpdatePayload['delivery.deliveryCost'] = 0
+            orderUpdatePayload['delivery.tarifa'] = '0'
+            orderUpdatePayload['delivery.references'] = pickupRefs
+            orderUpdatePayload['delivery.sector'] = ''
+            orderUpdatePayload['delivery.latlong'] = ''
+            orderUpdatePayload['delivery.selectedLocation'] = FieldValue.delete()
+            if (curDelivery.assignedDelivery) {
+              orderUpdatePayload['delivery.assignedDelivery'] = null
+              orderUpdatePayload['delivery.assignedDeliveryData'] = null
+              orderUpdatePayload['delivery.acceptanceStatus'] = null
+            }
+            orderUpdatePayload.total = nextTotal
+            changeSummaryLines.push(`🏪 *Entrega:* Retiro en local (Total: ${formatMoney(nextTotal)})`)
+          } else {
+            if (clientLocations.length === 0 && nextCustomerId) {
+              const locSnap = await db
+                .collection('ubicaciones')
+                .where('id_cliente', '==', nextCustomerId)
+                .get()
+                .catch(() => null)
+              if (locSnap && !locSnap.empty) {
+                clientLocations = locSnap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) }))
+              }
+            }
+
+            const coordSource = rawLatlongInput || rawRefsInput
+            const coordMatch = coordSource.match(
+              /(-?\d{1,2}\.\d{3,})\s*,\s*(-?\d{1,3}\.\d{3,})/
+            )
+            let matchedLocation: Record<string, any> | null = null
+            if (clientLocations.length > 0) {
+              const normRefs = normalizeSearchText(rawRefsInput)
+              if (normRefs) {
+                matchedLocation =
+                  clientLocations.find((loc) => {
+                    const hay = normalizeSearchText(
+                      `${loc.referencia || ''} ${loc.sector || ''} ${loc.name || ''}`
+                    )
+                    return hay && (hay.includes(normRefs) || normRefs.includes(hay))
+                  }) || null
+              } else if (clientLocations.length === 1 && currentDeliveryType === 'pickup') {
+                matchedLocation = clientLocations[0]
+              }
+            }
+
+            const nextLatlong =
+              (coordMatch ? `${coordMatch[1]},${coordMatch[2]}` : '') ||
+              String(matchedLocation?.latlong || '').trim() ||
+              String(curDelivery.latlong || '').trim()
+            const nextRefs =
+              rawRefsInput ||
+              String(matchedLocation?.referencia || '').trim() ||
+              (currentDeliveryType === 'delivery' ? String(curDelivery.references || '').trim() : '')
+            const nextSector =
+              String(matchedLocation?.sector || '').trim() ||
+              (currentDeliveryType === 'delivery' ? String(curDelivery.sector || '').trim() : '')
+
+            let nextDeliveryCost = 1.25
+            if (hasDeliveryCostInput) {
+              nextDeliveryCost = explicitCost
+            } else if (
+              matchedLocation?.tarifa !== undefined &&
+              Number.isFinite(Number(matchedLocation.tarifa))
+            ) {
+              nextDeliveryCost = Math.max(0, Number(matchedLocation.tarifa))
+            } else if (
+              currentDeliveryType === 'delivery' &&
+              Number.isFinite(Number(curDelivery.deliveryCost))
+            ) {
+              nextDeliveryCost = Math.max(0, Number(curDelivery.deliveryCost))
+            }
+
+            const nextTotal = Math.max(
+              0,
+              Number((subtotal + nextDeliveryCost - creditUsed).toFixed(2))
+            )
+            orderUpdatePayload['delivery.type'] = 'delivery'
+            orderUpdatePayload['delivery.deliveryCost'] = nextDeliveryCost
+            orderUpdatePayload['delivery.tarifa'] = String(nextDeliveryCost)
+            orderUpdatePayload['delivery.references'] = nextRefs
+            orderUpdatePayload['delivery.sector'] = nextSector
+            orderUpdatePayload['delivery.latlong'] = nextLatlong
+            if (matchedLocation) {
+              orderUpdatePayload['delivery.selectedLocation'] = matchedLocation
+            }
+            orderUpdatePayload.total = nextTotal
+            changeSummaryLines.push(
+              `📍 *Entrega:* Delivery${nextRefs ? ` — ${nextRefs}` : ''} (${formatMoney(nextDeliveryCost)} · Total: ${formatMoney(nextTotal)})`
+            )
+          }
+        }
+
+        // 3. Horario / Agendamiento (inmediato <-> agendado, fecha y hora)
+        const hasTimingChange =
+          action.timingType === 'immediate' ||
+          action.timingType === 'scheduled' ||
+          (typeof action.scheduledDate === 'string' && action.scheduledDate.trim().length > 0) ||
+          action.scheduledTime !== undefined
+
+        if (hasTimingChange) {
+          const rawSchedDate = String(action.scheduledDate || '').trim()
+          const rawSchedTime =
+            action.scheduledTime === null ? '' : String(action.scheduledTime || '').trim()
+          const explicitTimeTbd =
+            action.scheduledTime === null ||
+            /por\s*confirmar|sin\s*hora|pendiente/i.test(rawSchedTime)
+
+          let resolvedDateKey = ''
+          if (/^\d{4}-\d{2}-\d{2}/.test(rawSchedDate)) {
+            resolvedDateKey = rawSchedDate.slice(0, 10)
+          } else {
+            const dmyMatch = rawSchedDate.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})$/)
+            if (dmyMatch) {
+              resolvedDateKey = `${dmyMatch[3]}-${dmyMatch[2].padStart(2, '0')}-${dmyMatch[1].padStart(2, '0')}`
+            }
+          }
+
+          const normTimeTuple = explicitTimeTbd ? null : normalizeHHMM(rawSchedTime)
+          const wasScheduled = orderData.timing?.type === 'scheduled'
+          const nextIsScheduled =
+            action.timingType === 'immediate' &&
+            !resolvedDateKey &&
+            !normTimeTuple &&
+            !explicitTimeTbd
+              ? false
+              : action.timingType === 'scheduled' ||
+                Boolean(resolvedDateKey) ||
+                Boolean(normTimeTuple) ||
+                explicitTimeTbd ||
+                wasScheduled
+
+          if (nextIsScheduled) {
+            const existingSchedDate = wasScheduled
+              ? parseFirestoreDate(orderData.timing?.scheduledDate)
+              : null
+            const targetDateKey =
+              resolvedDateKey ||
+              (existingSchedDate ? toEcuadorDateParts(existingSchedDate).dateKey : '') ||
+              toEcuadorDateParts(now).dateKey
+
+            const existingSchedTime =
+              wasScheduled && typeof orderData.timing?.scheduledTime === 'string'
+                ? orderData.timing.scheduledTime.trim()
+                : ''
+            const resolvedScheduledTime = normTimeTuple
+              ? `${String(normTimeTuple[0]).padStart(2, '0')}:${String(normTimeTuple[1]).padStart(2, '0')}`
+              : explicitTimeTbd
+                ? 'Por confirmar'
+                : existingSchedTime || 'Por confirmar'
+
+            const timeTupleForDate =
+              normTimeTuple ||
+              (resolvedScheduledTime !== 'Por confirmar'
+                ? normalizeHHMM(resolvedScheduledTime)
+                : null)
+            const timeForDate = timeTupleForDate
+              ? `${String(timeTupleForDate[0]).padStart(2, '0')}:${String(timeTupleForDate[1]).padStart(2, '0')}`
+              : '12:00'
+
+            let scheduledDate = now
+            const parsedSched = new Date(`${targetDateKey}T${timeForDate}:00-05:00`)
+            if (!Number.isNaN(parsedSched.getTime())) {
+              scheduledDate = parsedSched
+            }
+
+            orderUpdatePayload.timing = {
+              type: 'scheduled',
+              scheduledDate,
+              scheduledTime: resolvedScheduledTime,
+            }
+            changeSummaryLines.push(`📅 *Agendado:* ${targetDateKey} (${resolvedScheduledTime})`)
+          } else {
+            const bizSnap = await db.collection('businesses').doc(businessId).get().catch(() => null)
+            const baseDeliveryMinutes = Math.max(5, Number(bizSnap?.data()?.deliveryTime) || 30)
+            const defaultEtaDate = new Date(now.getTime() + (baseDeliveryMinutes + 1) * 60 * 1000)
+            const defaultEtaParts = toEcuadorDateParts(defaultEtaDate)
+            orderUpdatePayload.timing = {
+              type: 'immediate',
+              scheduledDate: now,
+              scheduledTime: defaultEtaParts.timeStr,
+            }
+            changeSummaryLines.push(`⚡ *Horario:* Inmediato (~${defaultEtaParts.timeStr})`)
+          }
+        }
+
+        // 4. Notas (opcional)
+        if (typeof action.notas === 'string' && action.notas.trim().length > 0) {
+          const cleanNotas = action.notas.trim().slice(0, 500)
+          orderUpdatePayload.notas = cleanNotas
+          changeSummaryLines.push(`📝 *Notas:* ${cleanNotas}`)
+        }
+
+        if (Object.keys(orderUpdatePayload).length === 0) {
+          results.push({
+            action,
+            ok: false,
+            summary: 'No se indicaron cambios válidos para actualizar el pedido',
+          })
+          continue
+        }
+
+        orderUpdatePayload.updatedAt = FieldValue.serverTimestamp()
+        await orderRef.update(orderUpdatePayload)
+
+        const replyLines = [
+          `✅ *Pedido de ${nextCustomerName} actualizado*`,
+          '',
+          ...changeSummaryLines,
+        ]
+        results.push({
+          action,
+          ok: true,
+          summary: `Pedido de ${nextCustomerName} actualizado`,
+          assistantReply: replyLines.join('\n'),
+        })
+        continue
+      }
+
       if (action.type === 'set_product_availability') {
         const productId = String(action.productId || '').trim()
         if (!productId || typeof action.isAvailable !== 'boolean') {
@@ -3915,6 +4290,9 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     '6b. Complementar la ubicación/dirección/referencias de entrega de un pedido (SIEMPRE acumula/suma detalles a la ubicación existente sin reemplazar ni borrar lo anterior; actualiza el pedido y también la ubicación guardada del cliente):',
     '   {"type":"update_order_location","businessId":"ID_TIENDA","orderId":"ID_PEDIDO","references":"nuevos detalles complementarios"}',
     '   Envía en "references" los detalles adicionales a complementar; el sistema conservará intacta la referencia actual y le añadirá estos nuevos detalles.',
+    '6c. Modificar datos de un pedido ya existente (cliente por teléfono, modalidad de entrega delivery/retiro en tienda, fecha/hora agendada o notas) SIN cancelar ni volver a crear el pedido:',
+    '   {"type":"update_order_details","businessId":"ID_TIENDA","orderId":"ID_PEDIDO","customerPhone":"Opcional: busca al cliente en BD y actualiza su nombre completo e ID","customerName":"Opcional: solo si no existe en BD","deliveryType":"delivery | pickup","deliveryReferences":"Opcional","deliveryCost":1.25,"timingType":"immediate | scheduled","scheduledDate":"YYYY-MM-DD (usa el calendario de arriba)","scheduledTime":"HH:mm o null si es por confirmar","notas":"Opcional"}',
+    '   Envía SOLO los campos que el dueño pidió modificar. Si pide cambiar a retiro en tienda ("deliveryType":"pickup"), el sistema ajusta el envío a $0 y recalcula el total. Si da un teléfono ("customerPhone"), el sistema busca automáticamente al cliente en Fuddi y actualiza su nombre completo y datos. NUNCA canceles y recrees un pedido si solo hay que corregir cliente, tipo de entrega o fecha/hora agendada.',
     '7. Marcar un producto (o una variante específica) como agotado/oculto o disponible (SOLO para ocultar/mostrar productos o variantes sin cambiar cantidades numéricas; usa el ID de [PROD:ID] y copia también su nombre exacto como productName; agrega "variantName" solo si deseas ocultar/mostrar una variante concreta):',
     '   {"type":"set_product_availability","businessId":"ID_TIENDA","productId":"ID_PRODUCTO","productName":"Nombre exacto del producto","variantName":"Opcional: nombre de la variante","isAvailable":false}',
     '7b. Contactar al cliente de un pedido por WhatsApp (SOLO cuando la tienda ya te dio alternativas concretas para un producto agotado o te pidió avisarle algo sobre su pedido):',
