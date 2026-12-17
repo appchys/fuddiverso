@@ -144,6 +144,8 @@ function AdminWhatsAppHubContent() {
   const [user, setUser] = useState<User | null>(null)
   const [access, setAccess] = useState<AccessState>('checking')
   const [accessError, setAccessError] = useState('')
+  const [inboxError, setInboxError] = useState<string | null>(null)
+  const [inboxRetryNonce, setInboxRetryNonce] = useState(0)
   const [conversations, setConversations] = useState<PendingWhatsAppConversation[]>([])
   const [storeNamesByPhone, setStoreNamesByPhone] = useState<Map<string, string[]>>(new Map())
   const [activeChat, setActiveChat] = useState<ActiveChat | null>(null)
@@ -274,6 +276,7 @@ function AdminWhatsAppHubContent() {
   // 4. Conversaciones en tiempo real
   useEffect(() => {
     if (access !== 'granted') return
+    setInboxError(null)
     const q = query(
       collection(db, 'businesses', ADMIN_INBOX_ID, 'whatsappPending'),
       orderBy('timestampMillis', 'desc'),
@@ -282,6 +285,7 @@ function AdminWhatsAppHubContent() {
     const unsub = onSnapshot(
       q,
       (snap) => {
+        setInboxError(null)
         const list = snap.docs.map((d) => mapConversation(d.id, d.data() || {}))
         setConversations(list)
         if (snap.metadata.fromCache) return
@@ -302,10 +306,13 @@ function AdminWhatsAppHubContent() {
             .finally(() => revivedIdsRef.current.delete(d.id))
         })
       },
-      (err) => console.error('Error escuchando buzón admin:', err)
+      (err) => {
+        console.error('Error escuchando buzón admin:', err)
+        setInboxError(err?.message || 'No se pudo conectar al buzón de mensajes')
+      }
     )
     return () => unsub()
-  }, [access])
+  }, [access, inboxRetryNonce])
 
   // 5. Índice de teléfonos de tiendas para identificar automáticamente cada chat como tienda
   useEffect(() => {
@@ -607,6 +614,21 @@ function AdminWhatsAppHubContent() {
       }
     >
       {/* Contenido de la pestaña activa */}
+      {inboxError && panelTab === 'messages' && (
+        <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+          <div className="flex items-center gap-2 min-w-0">
+            <i className="bi bi-exclamation-triangle-fill text-rose-500 shrink-0"></i>
+            <span className="truncate font-semibold">Error cargando chats: {inboxError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setInboxRetryNonce((n) => n + 1)}
+            className="shrink-0 rounded-full bg-rose-600 px-3 py-1 text-[11px] font-bold text-white hover:bg-rose-700"
+          >
+            Reintentar
+          </button>
+        </div>
+      )}
       {panelTab === 'messages' ? (
         <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[minmax(300px,360px)_minmax(0,1fr)] bg-white rounded-2xl border border-gray-200/80 shadow-xs overflow-hidden">
           <div

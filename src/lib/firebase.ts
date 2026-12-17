@@ -39,6 +39,7 @@ function createFirestore(): Firestore {
   try {
     return initializeFirestore(app, {
       ignoreUndefinedProperties: true,
+      experimentalAutoDetectLongPolling: true,
       localCache: typeof window !== 'undefined'
         ? persistentLocalCache({ tabManager: persistentMultipleTabManager() })
         : undefined

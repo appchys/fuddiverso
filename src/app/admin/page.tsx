@@ -24,6 +24,7 @@ export default function AdminBusinessesPage() {
   const [coverageGroups, setCoverageGroups] = useState<any[]>([])
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [viewMode, setViewMode] = useState<'list' | 'map'>(() =>
     searchParams?.get('tab') === 'map' || searchParams?.get('view') === 'map' ? 'map' : 'list'
   )
@@ -76,6 +77,7 @@ export default function AdminBusinessesPage() {
   const loadData = async (isInitial = false) => {
     if (isInitial) setLoading(true)
     else setRefreshing(true)
+    setLoadError(null)
 
     try {
       if (!isInitial) {
@@ -103,8 +105,10 @@ export default function AdminBusinessesPage() {
       setBusinesses(validBusinesses)
       setCoverageGroups(groupsData || [])
       setDeliveries(activeDeliveries)
-    } catch (error) {
+    } catch (error: any) {
       console.error('Error al cargar negocios:', error)
+      const msg = error?.message || 'No se pudo conectar con la base de datos'
+      setLoadError(msg)
       showToast('Error al conectar con la base de datos', 'error')
     } finally {
       setLoading(false)
@@ -998,6 +1002,23 @@ export default function AdminBusinessesPage() {
           groupNameMap={groupNameMap}
           onSaveStoreLocation={handleSaveStoreLocation}
         />
+      ) : loadError && businesses.length === 0 ? (
+        <div className="bg-white rounded-2xl p-6 border border-rose-200 text-center space-y-2.5">
+          <div className="w-10 h-10 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center mx-auto text-lg">
+            <i className="bi bi-wifi-off"></i>
+          </div>
+          <h3 className="text-sm font-black text-[#1F1A17] tracking-tight">No se pudieron cargar los negocios</h3>
+          <p className="text-xs font-medium text-[#6E655D] max-w-sm mx-auto break-words">
+            {loadError}
+          </p>
+          <button
+            type="button"
+            onClick={() => loadData(false)}
+            className="h-8 px-4 bg-[#C11640] hover:bg-[#A31135] text-white rounded-full text-xs font-bold transition-all active:scale-95"
+          >
+            Reintentar
+          </button>
+        </div>
       ) : filteredBusinesses.length === 0 ? (
         <div className="bg-white rounded-2xl p-6 border border-[#E8E1D3] text-center space-y-2">
           <div className="w-10 h-10 rounded-xl bg-[#F9F5E9] text-[#6E655D] flex items-center justify-center mx-auto text-lg">

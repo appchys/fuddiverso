@@ -6,6 +6,7 @@ import {
   getDoc,
   getDocs,
   getDocsFromCache,
+  getDocsFromServer,
   updateDoc,
   deleteDoc,
   setDoc,
@@ -692,7 +693,10 @@ export async function getAllBusinesses(): Promise<Business[]> {
   }
   inFlightBusinessesPromise = (async () => {
     try {
-      const querySnapshot = await getDocs(collection(db, 'businesses'))
+      let querySnapshot = await getDocs(collection(db, 'businesses'))
+      if (querySnapshot.empty && querySnapshot.metadata.fromCache) {
+        querySnapshot = await getDocsFromServer(collection(db, 'businesses'))
+      }
       // Excluir el documento técnico del buzón de WhatsApp del Administrador (/admin/messages)
       const businesses = querySnapshot.docs.filter(doc => doc.id !== 'fuddi_admin').map(doc => {
         const bData = {
