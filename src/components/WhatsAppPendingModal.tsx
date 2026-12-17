@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { onAuthStateChanged } from 'firebase/auth'
 import { collection, doc, limit, onSnapshot, orderBy, query, updateDoc, where } from 'firebase/firestore'
 import { auth, db } from '@/lib/firebase'
@@ -8,6 +8,11 @@ import { formatWhatsAppMessageText } from '@/lib/whatsapp-format'
 import { ChatAvatar } from '@/components/ChatAvatar'
 import type { CheckoutSession } from '@/components/LiveCheckoutsPanel'
 import { evaluateChatAiPause } from '@/lib/ai-pause-utils'
+
+const persistedWhatsAppListStateByKey = new Map<
+  string,
+  { scrollTop: number; activeSection: 'active' | 'archived'; searchQuery: string }
+>()
 
 export type WhatsAppConversationStatus = 'pending' | 'confirmed' | 'closed'
 
@@ -252,10 +257,39 @@ export default function WhatsAppPendingModal({
   onRemoveConversation,
   onInspectOrder,
 }: WhatsAppPendingModalProps) {
+  const persistKey = `${businessId || 'default'}:${embedded ? 'embedded' : 'page'}:${showActiveTab ? 'withActive' : 'archOnly'}`
+  const initialPersisted = persistedWhatsAppListStateByKey.get(persistKey)
   const [activeSection, setActiveSection] = useState<'active' | 'archived'>(
-    showActiveTab ? 'active' : 'archived'
+    initialPersisted?.activeSection && (showActiveTab || initialPersisted.activeSection === 'archived')
+      ? initialPersisted.activeSection
+      : showActiveTab
+        ? 'active'
+        : 'archived'
   )
-  const [searchQuery, setSearchQuery] = useState('')
+  const [searchQuery, setSearchQuery] = useState(initialPersisted?.searchQuery ?? '')
+  const listContainerRef = useRef<HTMLDivElement | null>(null)
+  const hasRestoredScrollRef = useRef(false)
+  const wasHiddenRef = useRef(false)
+
+  useEffect(() => {
+    const prev = persistedWhatsAppListStateByKey.get(persistKey)
+    persistedWhatsAppListStateByKey.set(persistKey, {
+      scrollTop: prev?.scrollTop ?? 0,
+      activeSection,
+      searchQuery,
+    })
+  }, [persistKey, activeSection, searchQuery])
+
+  const handleListScroll = (e: React.UIEvent<HTMLDivElement>) => {
+    const el = e.currentTarget
+    if (el.clientHeight <= 0) return
+    const prev = persistedWhatsAppListStateByKey.get(persistKey)
+    persistedWhatsAppListStateByKey.set(persistKey, {
+      scrollTop: el.scrollTop,
+      activeSection: prev?.activeSection ?? activeSection,
+      searchQuery: prev?.searchQuery ?? searchQuery,
+    })
+  }
   const [openMenuDocId, setOpenMenuDocId] = useState<string | null>(null)
   const [labelPickerDocId, setLabelPickerDocId] = useState<string | null>(null)
   const [customLabelByDocId, setCustomLabelByDocId] = useState<Record<string, string>>({})
@@ -622,6 +656,44 @@ export default function WhatsAppPendingModal({
     return items
   }, [conversations, historyCheckouts, searchQuery, activeSection, startOfTodayMillis])
 
+  useLayoutEffect(() => {
+    if (!isOpen) return
+    const el = listContainerRef.current
+    if (!el) return
+    const saved = persistedWhatsAppListStateByKey.get(persistKey)?.scrollTop ?? 0
+    if (saved <= 0) {
+      hasRestoredScrollRef.current = true
+      return
+    }
+    if (hasRestoredScrollRef.current) return
+    const maxScrollable = el.scrollHeight - el.clientHeight
+    if (maxScrollable > 0) {
+      el.scrollTop = Math.min(saved, maxScrollable)
+      if (maxScrollable >= saved - 8 || unifiedHistoryItems.length > 0) {
+        hasRestoredScrollRef.current = true
+      }
+    }
+  }, [isOpen, persistKey, unifiedHistoryItems.length, activeSection])
+
+  useEffect(() => {
+    if (!isOpen) return
+    const el = listContainerRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(() => {
+      if (el.clientHeight === 0) {
+        wasHiddenRef.current = true
+      } else if (wasHiddenRef.current) {
+        wasHiddenRef.current = false
+        const saved = persistedWhatsAppListStateByKey.get(persistKey)?.scrollTop ?? 0
+        if (saved > 0) {
+          el.scrollTop = saved
+        }
+      }
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [isOpen, persistKey])
+
   if (!isOpen) return null
 
   return (
@@ -717,7 +789,11 @@ export default function WhatsAppPendingModal({
       </div>
 
       {/* Scrollable Content */}
-      <div className="flex-1 overflow-y-auto bg-white">
+      <div
+        ref={listContainerRef}
+        onScroll={handleListScroll}
+        className="flex-1 overflow-y-auto bg-white"
+      >
         <div className={`${embedded ? 'w-full' : 'max-w-3xl mx-auto w-full'} divide-y divide-gray-100 pb-24`}>
           {unifiedHistoryItems.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-16 px-4 text-center bg-white">

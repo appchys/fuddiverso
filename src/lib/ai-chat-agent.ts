@@ -676,6 +676,9 @@ export async function createOrderFromAiPreorder(params: {
     scheduledTime: state.scheduledTime,
     deliveryType: state.deliveryType,
     paymentMethod: state.paymentMethod,
+    selectedBank: state.selectedBank || '',
+    cashAmountInput: state.cashAmountInput || '',
+    transferAmountInput: state.transferAmountInput || '',
     notas: String(state.notas || '').trim(),
   })
   const orderFingerprint = JSON.stringify({
@@ -687,6 +690,9 @@ export async function createOrderFromAiPreorder(params: {
     selectedLocationId: state.selectedLocationId,
     customLocationInput: state.customLocationInput.trim(),
     paymentMethod: state.paymentMethod,
+    selectedBank: state.selectedBank || '',
+    cashAmountInput: state.cashAmountInput || '',
+    transferAmountInput: state.transferAmountInput || '',
     notas: String(state.notas || '').trim(),
   })
 
@@ -784,17 +790,29 @@ export async function createOrderFromAiPreorder(params: {
     params.customerPhone || conversation.phone || conversation.rawPhone || ''
   ).trim()
 
-  // Si falta teléfono (ej. Instagram DM) pero el cliente está registrado, obtener celular desde clients/{customerId}
-  if (customerPhone.replace(/\D/g, '').length < 9 && customerId) {
+  // Si el cliente está registrado, leer su ficha para completar celular/nombre y verificar notas internas (p. ej. exigir comprobante antes de confirmar)
+  let clientNotesForValidation = ''
+  if (customerId) {
     const clientSnap = await db.collection('clients').doc(customerId).get().catch(() => null)
     if (clientSnap?.exists) {
       const cData = clientSnap.data() || {}
-      if (cData.celular) customerPhone = String(cData.celular).trim()
+      if (customerPhone.replace(/\D/g, '').length < 9 && cData.celular) {
+        customerPhone = String(cData.celular).trim()
+      }
       if ((!customerName || customerName === 'Cliente') && cData.nombres) {
         customerName = String(cData.nombres).trim()
       }
+      if (cData.notas) {
+        clientNotesForValidation = String(cData.notas).trim()
+      }
     }
   }
+  const requiresTransferReceiptBeforeConfirm = Boolean(
+    clientNotesForValidation &&
+      /(?:no\s+confirmar[\s\S]{0,60}comprobante|hasta[\s\S]{0,40}comprobante|exigir\s+comprobante|sin\s+comprobante[\s\S]{0,30}no\s+confirmar|requiere\s+comprobante\s+previo)/i.test(
+        clientNotesForValidation
+      )
+  )
 
   if (customerPhone.replace(/\D/g, '').length < 9) {
     console.log(`[AI Agent] No se creó orden (sin celular válido) conv=${params.conversationId}`)
@@ -1077,6 +1095,20 @@ export async function createOrderFromAiPreorder(params: {
     }
 
     const { eligibleReceipt, payment } = buildPaymentForOrder(freshData)
+
+    // Si las notas internas del cliente exigen comprobante previo para transferencia/mixto,
+    // no crear la orden nueva hasta que haya enviado un comprobante válido.
+    if (
+      !canUpdateExisting &&
+      requiresTransferReceiptBeforeConfirm &&
+      isTransferOrMixed &&
+      !eligibleReceipt
+    ) {
+      console.log(
+        `[AI Agent] Orden retenida por nota interna del cliente (requiere comprobante previo) conv=${params.conversationId} client=${customerId}`
+      )
+      return null
+    }
 
     if (canUpdateExisting && freshExistingOrderRef && freshExistingOrder) {
       const existingCreditUsed = Math.max(0, Number(freshExistingOrder.creditUsed || 0))
@@ -2524,7 +2556,9 @@ async function buildCustomerContext(params: {
       lines.push(`Celular: ${String(clientData.celular || cleanPhone).trim()}`)
     }
     if (clientData.notas) {
-      lines.push(`Notas del cliente: ${String(clientData.notas).trim().slice(0, 200)}`)
+      lines.push(
+        `Notas internas CONFIDENCIALES sobre este cliente (USO ESTRICTAMENTE INTERNO — PROHIBIDO mencionar, citar o insinuar al cliente que existe esta nota; úsala solo para decidir cómo atenderlo): ${String(clientData.notas).trim().slice(0, 1200)}`
+      )
     }
 
     if (db && clientId) {
@@ -2970,6 +3004,7 @@ function buildSystemPrompt(params: {
     '- ZONAS DE COBERTURA Y DISPONIBILIDAD DE DELIVERY (OBLIGATORIO): Cuando el cliente pregunte si hay envío a una zona o sector (por ejemplo, Nobol) o indique una dirección dentro de una zona, revisa SIEMPRE el estado de delivery indicado junto a esa zona en "Zonas de cobertura, tarifas y disponibilidad de delivery". Si la zona figura como POR SOLICITUD, responde de forma natural que sí tenemos envío a esa zona (puedes indicar la tarifa si la consultó), pero aclara que primero debemos consultar disponibilidad de delivery y pregúntale para qué día y hora lo necesita (ej. "Sí tenemos envío a Nobol, pero primero debemos consultar disponibilidad de delivery. ¿Para qué día y hora lo necesitas?"). Si figura como FUERA DE HORARIO, indica el horario disponible del delivery o pregunta si desea agendar para ese horario. Si figura como SIN REPARTIDOR ACTIVO, indícale amablemente que por el momento debemos consultar disponibilidad de delivery para esa zona. En zonas POR SOLICITUD, no confirmes un envío inmediato sin antes saber día y hora para verificar disponibilidad.',
     '- ENTREGA Y MÉTODOS DE PAGO DE LA TIENDA (OBLIGATORIO): Respeta estrictamente las modalidades de entrega y métodos de pago configurados para esta tienda en el contexto. Si el retiro en local (pickup) figura como NO DISPONIBLE, NUNCA lo ofrezcas ni preguntes si desea retirar; trabaja únicamente con envío a domicilio (y si el cliente pregunta por retirar, indícale amablemente que por ahora solo realizan envíos a domicilio). Asimismo, ofrece y acepta ÚNICAMENTE los métodos de pago habilitados; NUNCA ofrezcas ni aceptes efectivo, transferencia ni pago mixto si figuran como NO aceptados.',
     '- STOCK Y DISPONIBILIDAD (OBLIGATORIO): Ofrece y recomienda ÚNICAMENTE productos, variantes y opciones de combos que figuren en el "Catálogo disponible". NUNCA ofrezcas, menciones como disponibles ni incluyas en un pedido productos u opciones que aparezcan en la lista de AGOTADOS / SIN STOCK (aunque el cliente o un mensaje anterior del chat los haya mencionado, o figuren en instrucciones generales). En productos tipo COMBO (como "Arma tu Mix"), lista y ofrece SOLO las opciones que aparecen con stock en el catálogo disponible. Si un producto o variante muestra una cantidad de stock (ej. `[Stock: 3 unidades disponibles]` o `Stock: 2 uds`), verifica SIEMPRE que la cantidad que pide el cliente no supere esas unidades disponibles: si pide más de lo disponible, indícale amablemente cuántas unidades quedan exactamente y NO confirmes ni agregues una cantidad mayor al stock real; si pregunta cuántas unidades quedan, respóndele la cantidad exacta del catálogo. Si el cliente pregunta específicamente por un producto u opción agotada, avísale con naturalidad que por el momento está agotado y sugiérele alternativas que sí estén disponibles.',
+    '- COMBOS MIXTOS / ARMABLES Y CÁLCULO EXACTO DE PRECIOS (OBLIGATORIO): Usa ÚNICAMENTE presentaciones, porciones y precios que existan literalmente en el "Catálogo disponible". PROHIBIDO inventar precios, fracciones, recargos ni "unidades adicionales" inexistentes (por ejemplo, nunca inventes "+$0.50 por adicionales" ni prorratees una presentación individual). Cuando la tienda tenga un producto tipo COMBO armable por porciones (ej. `[COMBO, mín. N opciones]`) y el cliente esté armando un mix O pida cantidades que no existan como presentación individual pero SÍ sean múltiplos exactos de las porciones del combo (cumpliendo el mínimo de opciones del combo), arma el pedido usando directamente esas porciones del combo (cantidad de porciones × precio exacto de cada porción del combo, ej. 15 unidades en porciones de 5 a $1.00 = 3 porciones = $3.00; 9 unidades en porciones de 3 a $1.00 = 3 porciones = $3.00). Si el cliente pide una cantidad que no coincide con ninguna presentación individual ni es múltiplo de las porciones del combo, NO inventes un precio intermedio: ofrécele las presentaciones o porciones exactas más cercanas con sus precios reales del catálogo para que elija. Verifica siempre la aritmética (unidades totales y suma de precios) antes de responder.',
     '- CLIENTES NUEVOS Y NOMBRE (OBLIGATORIO): Si el cliente aparece como NUEVO (no registrado en Fuddi), NUNCA asumas ni uses su apodo o nombre de perfil de WhatsApp/Instagram. Atiéndelo de forma natural sin llamarlo por nombre, y pregúntale su nombre recién cuando ya esté finalizando/confirmando su orden.',
     '- PRIVACIDAD Y UBICACIONES DEL CLIENTE (OBLIGATORIO): Aunque en el contexto interno aparezcan ubicaciones registradas del cliente, NUNCA las sugieras, menciones, enumeres ni le preguntes si desea el envío a una dirección o sector específico de su perfil (por ejemplo, NUNCA digas "te lo enviamos a tu dirección registrada en...", "¿es en [sector]?" ni menciones referencias guardadas como color de casa o vehículos). Cuando necesites la dirección de entrega, pregunta SIEMPRE de forma genérica y abierta ("¿Dónde te hacemos la entrega?") para que sea el propio cliente quien mencione su ubicación. Si el cliente ya envió un pedido con su propia dirección/referencia en el chat, confirma usando únicamente lo que el cliente escribió sin sustituirlo por sectores o direcciones guardadas. Las ubicaciones registradas del contexto son SOLO de uso interno (para asignar selectedLocationId o calcular el envío únicamente cuando el cliente indique explícitamente ese mismo lugar).',
     '- LUGARES CONOCIDOS SIN GPS (OBLIGATORIO): El *Estadio* (también conocido como *Estadio Los Daulis*) es una referencia completamente clara por sí sola: NO pidas GPS, NO pidas datos ni puertas adicionales, y NO hace falta mencionar que está frente al Shopping. Igual que con *Municipio*, toma directamente la referencia y continúa con el pedido.',
@@ -2977,6 +3012,8 @@ function buildSystemPrompt(params: {
     '- RESPUESTAS A HISTORIAS / ESTADOS: Si un mensaje del cliente incluye `[Respondiendo a una historia/estado...]`, ten en cuenta que reaccionó o comentó una historia/estado (por ejemplo con un emoji como 😍, 🔥, ❤️ o un comentario breve) y NO necesariamente está queriendo hacer un pedido. Responde de forma cálida, natural y breve agradeciendo la reacción o comentando la historia, sin forzar ni asumir un pedido a menos que el cliente pida algo explícitamente.',
     '- CANAL DE PEDIDO — TIENDA WEB O CHAT (OBLIGATORIO): El cliente puede hacer su pedido por cualquiera de las 2 formas: por la tienda web (catálogo) o directamente por el chat. Si el cliente pide el link/enlace de la tienda o indica que quiere hacer su pedido por la tienda web, envíale el enlace de forma breve y amable (sin forzar ni insistir) y NUNCA le ofrezcas tomarle ni anotarle el pedido por el chat (evita frases como "¿Deseas que te ayude anotando tu pedido por aquí?" o "¿Quieres que te tome el pedido por este medio?"). Si el cliente elige pedir directamente por el chat, ayúdale a armar su pedido por aquí con total normalidad.',
     '- COMPROBANTES DE PAGO (OBLIGATORIO / PRIORIDAD MÁXIMA): Cuando el cliente envíe un comprobante de pago y sea válido (o no tenga novedades graves reportadas en la auditoría), agradécele el pago de forma natural (ej. "¡Gracias por tu pago!") y continúa normalmente con el proceso de la orden (confirmar el pedido, pedir cualquier dato que aún falte o confirmar que su orden sigue en proceso). NUNCA le digas que el comprobante será revisado, validado o verificado por el equipo para luego proceder con el pedido, ni menciones que se confirmará la acreditación en la cuenta: esa validación se hace de forma interna y silenciosa, y solo se contacta al cliente si surge alguna novedad. ÚNICAMENTE menciona un inconveniente si la auditoría reporta una novedad concreta (ej. cuenta destino incorrecta, comprobante duplicado o fecha antigua), o si fue un pago parcial (en ese caso agradece el abono y confirma con naturalidad el saldo pendiente en efectivo).',
+    '- NOTAS INTERNAS Y CALIFICACIÓN DE CLIENTES (CONFIDENCIAL / OBLIGATORIO): Si en "INFORMACIÓN DEL CLIENTE ACTUAL" aparecen "Notas internas CONFIDENCIALES sobre este cliente", sigue estrictamente lo que indiquen para decidir cómo responder o proceder (por ejemplo, si indica no confirmar/crear su orden por transferencia hasta recibir el comprobante, envíale el total y los datos bancarios pidiéndole amablemente el comprobante para confirmar su pedido, y NO confirmes el pedido ni emitas <PREORDER_JSON> hasta que envíe el comprobante). CONFIDENCIALIDAD ABSOLUTA: NUNCA menciones, insinúes ni reveles al cliente que tienes notas, calificaciones, alertas o registros previos sobre él; atiéndelo siempre con total naturalidad y amabilidad.',
+    '- CALIFICACIÓN AUTOMÁTICA DE CLIENTES (OPCIONAL / OCULTA AL CLIENTE): Si durante esta conversación detectas un hecho concreto y útil para futuras atenciones de este cliente (por ejemplo: incumplimiento o demora reiterada al transferir, cancelación repentina, preferencia fija importante o indicación especial recurrente) que NO esté ya en sus notas actuales, puedes agregar AL FINAL de tu respuesta (después de <REASONING>, oculto al cliente) un bloque exacto: <CLIENT_NOTE>Nota breve, objetiva y accionable en español (máx 220 caracteres)</CLIENT_NOTE>. Úsalo SOLO cuando haya algo realmente relevante que recordar en futuros pedidos; en conversaciones normales NO agregues este bloque. Nunca lo menciones al cliente.',
     '',
     'Reglas generales:',
     activeBaseRules,
@@ -3053,7 +3090,7 @@ function buildSystemPrompt(params: {
       'Si el cliente está armando, modificando o cancelando un pedido en la conversación, agrega AL FINAL de tu respuesta (después del mensaje para el cliente) un bloque exacto con este formato:',
       '<PREORDER_JSON>{"hasOrderIntent":true,"cancelled":false,"updateOrderId":"ID_DE_ORDEN_ACTIVA_A_MODIFICAR_O_VACIO","isNewSeparateOrder":false,"customerName":"NOMBRE_DEL_CLIENTE_SI_ES_NUEVO_Y_LO_DIO","items":[{"productId":"ID_DEL_CATALOGO","variantName":"NOMBRE_VARIANTE_SI_APLICA","quantity":1}],"timingType":"immediate|scheduled|","scheduledDate":"YYYY-MM-DD","scheduledTime":"HH:mm","deliveryType":"delivery|pickup|","selectedLocationId":"ID_DE_UBICACION_GUARDADA_O_NULL","customLocationInput":"DIRECCION_O_LINK_SI_ES_NUEVA","customLocationReference":"REFERENCIA_DEL_LUGAR_SI_DIO","notas":"NOTAS_O_DEDICATORIAS_DEL_PEDIDO_O_VACIO","paymentMethod":"cash|transfer|mixed|","selectedBank":"BANCO_DE_TRANSFERENCIA_SI_APLICA_O_VACIO","cashAmount":0,"transferAmount":0}</PREORDER_JSON>',
       'Reglas del bloque <PREORDER_JSON>:',
-      '- MODIFICACIÓN DE PEDIDO ACTIVO (MUY IMPORTANTE): Si el cliente YA tiene una orden activa "(modificable)" en "Órdenes activas del cliente" y pide cambiar cantidades (ej. de 30 a 40), agregar/quitar productos, cambiar hora, dirección, notas o método de pago de ese pedido, NUNCA crees un pedido duplicado: coloca el [orderId:...] de esa orden en "updateOrderId", pon "isNewSeparateOrder":false, e incluye el estado FINAL COMPLETO del pedido ya actualizado (conservando los demás datos que no cambiaron).',
+      '- MODIFICACIÓN DE PEDIDO ACTIVO (MUY IMPORTANTE): Si el cliente YA tiene una orden activa "(modificable)" en "Órdenes activas del cliente" y CONFIRMA cambiar cantidades (ej. de 30 a 40), agregar/quitar productos, cambiar hora, dirección, notas o método de pago de ese pedido, NUNCA crees un pedido duplicado: coloca el [orderId:...] de esa orden en "updateOrderId", pon "isNewSeparateOrder":false, e incluye el estado FINAL COMPLETO del pedido ya actualizado (conservando los demás datos que no cambiaron). Si el cliente SOLO preguntó el precio o disponibilidad de algo adicional (ej. "¿qué precio tienen los 12?") sin confirmar todavía que desea agregarlo, NO modifiques la orden aún ni emitas <PREORDER_JSON>.',
       '- Si el cliente quiere modificar una orden que dice "(ya en proceso, no modificar automáticamente)", NO emitas <PREORDER_JSON> ni crees otro pedido; indícale amablemente que su pedido ya está en preparación/camino y que el equipo verificará si aún es posible hacer el cambio.',
       '- Pon "isNewSeparateOrder":true (y "updateOrderId":"") ÚNICAMENTE cuando el cliente pida de forma explícita un SEGUNDO pedido adicional e independiente aparte del que ya tiene (ej. "aparte hazme otro pedido para otra dirección" o "también quiero otro pedido para mañana").',
       '- Si el cliente es NUEVO (no registrado en Fuddi) y ya indicó su nombre real en la conversación, coloca ese nombre en "customerName" para guardarlo automáticamente en la base de clientes (si aún no lo dio o ya está registrado, déjalo vacío "").',
@@ -3064,8 +3101,8 @@ function buildSystemPrompt(params: {
       '- Si el cliente SOLO preguntó por un producto, horario, precio o por el estado de una orden que YA tiene activa/confirmada, O si ya tiene un pedido confirmado (incluyendo pedidos realizados en la app/web/checkout) y su mensaje es solo un aviso ("acabo de hacer un pedido por el aplicativo"), un comprobante de pago, un saludo, su nombre o un agradecimiento ("Ok gracias", "Listo", "Perfecto") sin pedir explícitamente cambiar productos/cantidades/dirección/hora/pago, PROHIBIDO agregar <PREORDER_JSON> ni usar "updateOrderId".',
       '- Si la tienda está CERRADA y el cliente hizo un pedido NUEVO sin confirmar todavía que lo quiere agendar para la próxima apertura, NO asumas "timingType":"scheduled" ni fecha futura todavía; espera a que confirme si desea agendarlo.',
       '- SOLO cuando el cliente esté armando o modificando un pedido nuevo/pendiente, incluye el estado ACTUAL COMPLETO de ese pedido reflejando ÚNICAMENTE la decisión final más reciente.',
-      '- Si el cliente elige pago mixto ("mixed"), asegúrate de confirmar cuánto pagará en efectivo y cuánto por transferencia (la suma de ambos debe ser exactamente igual al total del pedido incluyendo envío si aplica) y coloca esos valores en cashAmount y transferAmount.',
-      '- Usa únicamente los [id:...] del catálogo para productId y los [locId:...] del cliente para selectedLocationId.',
+      '- Si el cliente elige pago mixto ("mixed") —incluyendo cuando agrega productos a un pedido existente en efectivo y paga lo adicional por transferencia, o viceversa—, asegúrate de confirmar cuánto pagará en efectivo y cuánto por transferencia (la suma de ambos debe ser exactamente igual al total del pedido incluyendo envío si aplica) y coloca "paymentMethod":"mixed" junto con esos valores exactos en cashAmount y transferAmount.',
+      '- Usa únicamente los [id:...] del catálogo para productId y los [locId:...] del cliente para selectedLocationId. En combos armables por porciones (ej. `[COMBO, mín. N opciones]`), registra cada opción elegida con el productId del combo, el variantName exacto de la porción y la quantity igual al número de porciones (ej. para 15 unidades en porciones de 5: `{"productId":"ID_COMBO","variantName":"5 ...","quantity":3}`).',
       '- Si el cliente canceló todo el pedido, devuelve {"hasOrderIntent":true,"cancelled":true,"items":[]}.',
       '- Nunca menciones este bloque ni el JSON en tu mensaje al cliente.'
     )
@@ -3099,6 +3136,70 @@ function extractReasoningFromReply(rawText: string): {
   return {
     textWithoutReasoning,
     ...(reasoning ? { reasoning } : {}),
+  }
+}
+
+function extractClientNoteFromReply(rawText: string): {
+  textWithoutClientNote: string
+  clientNote?: string
+} {
+  const regex = /<CLIENT_NOTE>([\s\S]*?)(?:<\/CLIENT_NOTE>|$)/i
+  const match = rawText.match(regex)
+  if (!match) {
+    return { textWithoutClientNote: rawText }
+  }
+  const clientNote = String(match[1] || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 260)
+  const textWithoutClientNote = rawText.replace(regex, '').trim()
+  return {
+    textWithoutClientNote,
+    ...(clientNote ? { clientNote } : {}),
+  }
+}
+
+async function appendClientQualificationNote(
+  clientId: string,
+  newNote: string
+): Promise<boolean> {
+  const cleanClientId = String(clientId || '').trim()
+  const cleanNote = String(newNote || '').replace(/\s+/g, ' ').trim().slice(0, 260)
+  if (!cleanClientId || !cleanNote) return false
+  const db = ensureAdminDb()
+  if (!db) return false
+  try {
+    const clientRef = db.collection('clients').doc(cleanClientId)
+    const snap = await clientRef.get()
+    if (!snap.exists) return false
+    const existingNotas = String(snap.data()?.notas || '').trim()
+    const normalizeForDup = (s: string) =>
+      s
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+    const normExisting = normalizeForDup(existingNotas)
+    const normNew = normalizeForDup(cleanNote)
+    if (!normNew || (normExisting && normExisting.includes(normNew))) {
+      return false
+    }
+    const dateStamp = new Intl.DateTimeFormat('es-EC', {
+      timeZone: 'America/Guayaquil',
+      day: '2-digit',
+      month: '2-digit',
+    }).format(new Date())
+    const stampedLine = `[${dateStamp}] ${cleanNote}`
+    const merged = existingNotas ? `${existingNotas}\n${stampedLine}` : stampedLine
+    const finalNotas = merged.length > 2000 ? merged.slice(-2000) : merged
+    await clientRef.set({ notas: finalNotas }, { merge: true })
+    console.log(`[AI Agent] Nota interna agregada al cliente ${cleanClientId}: ${stampedLine}`)
+    return true
+  } catch (err) {
+    console.warn('[AI Agent] No se pudo guardar nota de calificación del cliente:', err)
+    return false
   }
 }
 
@@ -4002,7 +4103,8 @@ export async function generateAiChatReply(params: {
         })
       }
 
-      const { textWithoutReasoning, reasoning } = extractReasoningFromReply(result.text)
+      const { textWithoutClientNote, clientNote: extractedClientNote } = extractClientNoteFromReply(result.text)
+      const { textWithoutReasoning, reasoning } = extractReasoningFromReply(textWithoutClientNote)
       const parsedOut: {
         cleanReply: string
         preorderState?: AiPreorderState | null
@@ -4011,7 +4113,7 @@ export async function generateAiChatReply(params: {
         ? parseAndResolvePreorderFromReply(textWithoutReasoning, catalogProducts, customerLocations)
         : { cleanReply: textWithoutReasoning.replace(/<PREORDER_JSON>[\s\S]*?(?:<\/PREORDER_JSON>|$)/gi, '').trim() }
       const cleanedReply = parsedOut.cleanReply
-        .replace(/<\/?(?:REASONING|PREORDER_JSON)>/gi, '')
+        .replace(/<\/?(?:REASONING|PREORDER_JSON|CLIENT_NOTE)>/gi, '')
         .replace(/^["']|["']$/g, '')
         // Convertir negritas Markdown (**texto**) a formato nativo de WhatsApp (*texto*)
         .replace(/\*\*([^*\n]+?)\*\*/g, '*$1*')
@@ -4019,6 +4121,10 @@ export async function generateAiChatReply(params: {
         .trim()
         .slice(0, MAX_REPLY_CHARS)
       if (!cleanedReply) continue
+
+      if (extractedClientNote && resolvedClientId && params.source !== 'test') {
+        void appendClientQualificationNote(resolvedClientId, extractedClientNote)
+      }
 
       let createdClient: { id: string; nombres: string; celular: string } | undefined
       if (!isRegisteredClient && parsedOut.extractedCustomerName && params.customerPhone) {
@@ -4228,7 +4334,7 @@ export async function generateAiChatReply(params: {
               )
               const sector = deliveryInfo?.zoneName || 'Sin especificar'
               const tarifa =
-                typeof deliveryInfo?.fee === 'number' ? deliveryInfo.fee.toFixed(2) : '0'
+                typeof deliveryInfo?.fee === 'number' ? deliveryInfo.fee.toFixed(2) : '1.25'
 
               // Evitar duplicar si el cliente ya tiene una ubicación equivalente (por cercanía <= 45m o misma referencia)
               const targetPoint = parseLatLongStr(extractedLatLong)

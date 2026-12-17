@@ -191,7 +191,7 @@ export function OrderCard({
         const diffMinutes = (getOrderTargetDate().getTime() - Date.now()) / 60000
         return diffMinutes <= windowMinutes
     }
-    const showReadyAction = ['confirmed', 'preparing'].includes(order.status) && isWithinDeliveryTimeWindow()
+    const showReadyAction = ['confirmed', 'preparing'].includes(order.status)
     const primaryActionStatus = showReadyAction ? 'ready' : (order.status === 'confirmed' ? null : nextStatus)
     const primaryActionLabel = showReadyAction ? '¿Listo?' : (primaryActionStatus ? getActionText(primaryActionStatus) : '')
     const isDelivery = order.delivery?.type === 'delivery'

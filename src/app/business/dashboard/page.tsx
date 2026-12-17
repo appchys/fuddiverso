@@ -3459,6 +3459,7 @@ export default function TodayOrdersPage() {
                             onInspectOrder={handleEditOrder}
                             onAssignDelivery={handleDeliveryStatusClick}
                             onPrintOrder={handlePrint}
+                            onUpdateOrderStatus={(order, nextStatus) => handleStatusChange(order.id, nextStatus)}
                             renderOrderCard={(order) => (
                                 <WhatsAppOrderNoticeCard
                                     key={order.id}
@@ -3841,6 +3842,7 @@ export default function TodayOrdersPage() {
                                                                 onInspectOrder={handleEditOrder}
                                                                 onAssignDelivery={handleDeliveryStatusClick}
                                                                 onPrintOrder={handlePrint}
+                                                                onUpdateOrderStatus={(order, nextStatus) => handleStatusChange(order.id, nextStatus)}
                                                                 renderOrderCard={(order) => (
                                                                     <WhatsAppOrderNoticeCard
                                                                         key={order.id}

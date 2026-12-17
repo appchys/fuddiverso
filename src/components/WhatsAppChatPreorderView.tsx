@@ -3359,7 +3359,7 @@ export function WhatsAppChatPreorderView({
       const tarifa =
         resolvedCustomLocation && !resolvedCustomLocation.isOutOfCoverage
           ? String(resolvedCustomLocation.fee)
-          : '0'
+          : '1.25'
 
       const newId = await createClientLocation({
         id_cliente: clientKey,

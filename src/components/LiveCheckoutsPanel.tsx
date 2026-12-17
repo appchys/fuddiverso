@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import { collection, query, where, onSnapshot, orderBy, limit, doc, getDoc, updateDoc } from 'firebase/firestore';
 import { auth, db } from '@/lib/firebase';
@@ -19,6 +19,8 @@ import { AiAgentConfigModal } from '@/components/AiAgentConfigModal';
 import { InstagramConnectModal } from '@/components/InstagramConnectModal';
 import { formatWhatsAppMessageText } from '@/lib/whatsapp-format';
 import { evaluateChatAiPause } from '@/lib/ai-pause-utils';
+
+const persistedLiveCheckoutsScrollByKey = new Map<string, number>();
 
 export interface WhatsAppPreorderDraftItem {
     productId: string;
@@ -123,6 +125,7 @@ interface LiveCheckoutsPanelProps {
     onInspectOrder?: (order: any) => void;
     onAssignDelivery?: (order: any) => void;
     onPrintOrder?: (order: any) => void;
+    onUpdateOrderStatus?: (order: any, nextStatus: 'ready' | 'delivered') => void | Promise<void>;
     whatsappPendingCount?: number;
     whatsappConversations?: PendingWhatsAppConversation[];
     whatsappLoading?: boolean;
@@ -154,6 +157,7 @@ export function LiveCheckoutsPanel({
     onInspectOrder,
     onAssignDelivery,
     onPrintOrder,
+    onUpdateOrderStatus,
     whatsappPendingCount = 0,
     whatsappConversations = [],
     whatsappLoading = false,
@@ -226,6 +230,17 @@ export function LiveCheckoutsPanel({
     const closedByPopStateRef = useRef(false);
     const onBackRef = useRef(onBack);
     onBackRef.current = onBack;
+    const scrollPersistKey = `${businessId || 'default'}:${fullScreen ? 'full' : 'panel'}`;
+    const listScrollRef = useRef<HTMLDivElement | null>(null);
+    const hasRestoredScrollRef = useRef(false);
+    const wasHiddenRef = useRef(false);
+
+    const handleListScroll = (e: React.UIEvent<HTMLDivElement>) => {
+        const el = e.currentTarget;
+        if (el.clientHeight > 0) {
+            persistedLiveCheckoutsScrollByKey.set(scrollPersistKey, el.scrollTop);
+        }
+    };
 
     // Interceptar gesto/botón de retroceso del navegador cuando está en pantalla completa
     useEffect(() => {
@@ -326,8 +341,8 @@ export function LiveCheckoutsPanel({
         const pool = activeOrders.length > 0 ? activeOrders : orders;
         for (const o of pool) {
             if (!o) continue;
-            const st = String(o.status || '').toLowerCase();
-            if (st === 'delivered' || st === 'cancelled') continue;
+            const st = String(o.status || '').toLowerCase().trim();
+            if (st === 'delivered' || st === 'entregado' || st === 'cancelled' || st === 'cancelado') continue;
             const oid = String(o.id || '').trim();
             if (oid && !byOrderId.has(oid)) {
                 byOrderId.set(oid, o);
@@ -595,6 +610,42 @@ export function LiveCheckoutsPanel({
         onCountChange?.(unreadOrCheckoutCount);
     }, [unreadOrCheckoutCount, onCountChange]);
 
+    useLayoutEffect(() => {
+        const el = listScrollRef.current;
+        if (!el) return;
+        const saved = persistedLiveCheckoutsScrollByKey.get(scrollPersistKey) ?? 0;
+        if (saved <= 0) {
+            hasRestoredScrollRef.current = true;
+            return;
+        }
+        if (hasRestoredScrollRef.current) return;
+        const maxScrollable = el.scrollHeight - el.clientHeight;
+        if (maxScrollable > 0) {
+            el.scrollTop = Math.min(saved, maxScrollable);
+            if (maxScrollable >= saved - 8 || (!loading && !whatsappLoading)) {
+                hasRestoredScrollRef.current = true;
+            }
+        }
+    }, [scrollPersistKey, unifiedEntries.length, loading, whatsappLoading, isExpanded]);
+
+    useEffect(() => {
+        const el = listScrollRef.current;
+        if (!el || typeof ResizeObserver === 'undefined') return;
+        const ro = new ResizeObserver(() => {
+            if (el.clientHeight === 0) {
+                wasHiddenRef.current = true;
+            } else if (wasHiddenRef.current) {
+                wasHiddenRef.current = false;
+                const saved = persistedLiveCheckoutsScrollByKey.get(scrollPersistKey) ?? 0;
+                if (saved > 0) {
+                    el.scrollTop = saved;
+                }
+            }
+        });
+        ro.observe(el);
+        return () => ro.disconnect();
+    }, [scrollPersistKey, isExpanded]);
+
     const entriesListNodes = unifiedEntries.map(entry =>
         entry.kind === 'whatsapp' ? (
             <WhatsAppConversationCard
@@ -616,6 +667,7 @@ export function LiveCheckoutsPanel({
                 onInspectOrder={onInspectOrder}
                 onAssignDelivery={onAssignDelivery}
                 onPrintOrder={onPrintOrder}
+                onUpdateOrderStatus={onUpdateOrderStatus}
                 renderOrderCard={renderOrderCard}
                 onOpenChatView={onOpenWhatsAppChat}
                 products={products}
@@ -799,7 +851,11 @@ export function LiveCheckoutsPanel({
                     </div>
                 </div>
 
-                <div className="flex-1 overflow-y-auto bg-white">
+                <div
+                    ref={listScrollRef}
+                    onScroll={handleListScroll}
+                    className="flex-1 overflow-y-auto bg-white"
+                >
                     <div className="max-w-3xl mx-auto w-full divide-y divide-gray-100 pb-24">
                         {entriesListNodes}
                         {unifiedEntries.length === 0 && (loading || whatsappLoading) && (
@@ -1012,7 +1068,11 @@ export function LiveCheckoutsPanel({
 
             {isExpanded && (
                 <div className={`flex-1 min-h-0 flex flex-col bg-white border-t border-blue-100/60 ${flush ? '' : 'rounded-b-xl'}`}>
-                    <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-gray-100">
+                    <div
+                        ref={listScrollRef}
+                        onScroll={handleListScroll}
+                        className="flex-1 min-h-0 overflow-y-auto divide-y divide-gray-100"
+                    >
                         {entriesListNodes}
                         {unifiedEntries.length === 0 && (loading || whatsappLoading) && (
                             <div className="space-y-3" aria-label="Cargando mensajes">
@@ -1411,6 +1471,7 @@ function WhatsAppConversationCard({
     onInspectOrder,
     onAssignDelivery,
     onPrintOrder,
+    onUpdateOrderStatus,
     onOpenChatView,
     products = [],
     onSelect,
@@ -1432,6 +1493,7 @@ function WhatsAppConversationCard({
     onInspectOrder?: (order: any) => void;
     onAssignDelivery?: (order: any) => void;
     onPrintOrder?: (order: any) => void;
+    onUpdateOrderStatus?: (order: any, nextStatus: 'ready' | 'delivered') => void | Promise<void>;
     onOpenChatView?: (
         conv: PendingWhatsAppConversation,
         initialTab?: PreorderTabKey,
@@ -1457,6 +1519,7 @@ function WhatsAppConversationCard({
         typeof conversation.aiPausedUntilMillis === 'number' ? conversation.aiPausedUntilMillis : null
     );
     const [togglingAiPause, setTogglingAiPause] = useState(false);
+    const [updatingOrderStatus, setUpdatingOrderStatus] = useState(false);
 
     useEffect(() => {
         setLocalLabels(Array.isArray(conversation.labels) ? conversation.labels : []);
@@ -1899,19 +1962,9 @@ function WhatsAppConversationCard({
         </button>
     ) : null;
 
-    const effectiveCreatedOrder =
-        activeOrder ||
-        (isConfirmedConversation
-            ? {
-                  id: conversation.confirmedOrderId || conversation.docId,
-                  status: 'confirmed',
-                  total: conversation.confirmedOrderTotal,
-                  _fallbackSummary:
-                      conversation.confirmedOrderSummary || 'Pedido creado desde esta conversación',
-                  customer: { name: displayName },
-                  createdAt: conversation.confirmedAtMillis || conversation.timestampMillis,
-              }
-            : null);
+    // Mostrar el chat resaltado en amarillo ÚNICAMENTE si tiene un pedido activo
+    // (si ya fue entregado o cancelado, activeOrder es undefined y se muestra como chat normal).
+    const effectiveCreatedOrder = activeOrder || null;
 
     if (effectiveCreatedOrder) {
         const orderItems: any[] = Array.isArray(effectiveCreatedOrder.items) ? effectiveCreatedOrder.items : [];
@@ -2041,6 +2094,46 @@ function WhatsAppConversationCard({
                         <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-white/80 text-amber-900 border border-[#E8D59C] leading-none">
                             {orderStatusLabel}
                         </span>
+                        {(() => {
+                            if (!activeOrder || !onUpdateOrderStatus) return null;
+                            const stLower = String(activeOrder.status || '').toLowerCase().trim();
+                            const quickTarget: 'ready' | 'delivered' | null =
+                                stLower === 'confirmed'
+                                    ? 'ready'
+                                    : stLower === 'ready'
+                                    ? 'delivered'
+                                    : null;
+                            if (!quickTarget) return null;
+                            const isReadyBtn = quickTarget === 'ready';
+                            return (
+                                <button
+                                    type="button"
+                                    disabled={updatingOrderStatus}
+                                    style={{ minHeight: 0, minWidth: 0 }}
+                                    onClick={async (e) => {
+                                        e.stopPropagation();
+                                        if (updatingOrderStatus) return;
+                                        setUpdatingOrderStatus(true);
+                                        try {
+                                            await onUpdateOrderStatus(activeOrder, quickTarget);
+                                        } finally {
+                                            setUpdatingOrderStatus(false);
+                                        }
+                                    }}
+                                    className={`text-[10px] font-bold px-2 py-0.5 rounded-full leading-none transition-all active:scale-95 cursor-pointer disabled:opacity-60 shadow-2xs ${
+                                        isReadyBtn
+                                            ? 'bg-purple-700 hover:bg-purple-800 text-white'
+                                            : 'bg-emerald-700 hover:bg-emerald-800 text-white'
+                                    }`}
+                                >
+                                    {updatingOrderStatus
+                                        ? '...'
+                                        : isReadyBtn
+                                        ? '¿Listo?'
+                                        : '¿Entregado?'}
+                                </button>
+                            );
+                        })()}
                     </div>
                     <div className="shrink-0 flex items-center gap-1">
                         {activeOrder && !isPickupOrder && onAssignDelivery && (

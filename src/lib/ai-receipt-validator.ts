@@ -515,9 +515,13 @@ export async function processChatImageReceiptForBusiness(params: {
 
   const isEligibleOrder = (o: Record<string, any>): boolean => {
     if (o.status === 'cancelled') return false
-    const method = o.payment?.method
-    if (method !== 'transfer' && method !== 'mixed') return false
     if (o.payment?.paymentStatus === 'paid') return false
+    const method = o.payment?.method
+    // Permitir vincular comprobantes a órdenes de transferencia/mixto y también a órdenes activas en efectivo
+    // (p. ej. si el cliente cambia a transferencia o agrega ítems y paga una parte por transferencia -> pasa a mixto).
+    if (method !== 'transfer' && method !== 'mixed') {
+      if (o.status === 'delivered') return false
+    }
     const createdAtMs =
       typeof o.createdAt?.toMillis === 'function'
         ? o.createdAt.toMillis()
