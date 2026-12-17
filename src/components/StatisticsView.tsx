@@ -21,6 +21,7 @@ import {
     ResponsiveContainer,
     Cell
 } from 'recharts';
+import MessagingStatsCard from '@/components/MessagingStatsCard';
 
 interface StatisticsViewProps {
     orders: Order[];
@@ -1111,6 +1112,15 @@ export default function StatisticsView({ orders = [], businessId }: StatisticsVi
                     </div>
                 </div>
             </div>
+
+            {/* Tarjeta Unificada: Conversaciones por Mensajes */}
+            <MessagingStatsCard
+                businessId={businessId}
+                filteredOrders={filteredOrders}
+                dateFilter={dateFilter}
+                startDate={startDate}
+                endDate={endDate}
+            />
 
             {/* Fila Central: Top Productos, Métodos de Pago & Desglose de Gastos */}
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
