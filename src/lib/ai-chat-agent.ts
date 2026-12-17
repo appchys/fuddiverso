@@ -7,6 +7,11 @@ import { normalizeBankName, resolveMatchingBankAccount } from '@/lib/bank-utils'
 import { validateCheckoutOrderReceipt } from '@/lib/ai-receipt-validator'
 import { recordAiAgentLog, type AiAgentLogSource } from '@/lib/ai-agent-logs'
 import { createGoogleContact, getContactsConnection } from '@/lib/google-contacts'
+import {
+  DELIVERY_TRANSIT_MINUTES,
+  getBusinessPreparationMinutes,
+  getImmediateEstimatedMinutes,
+} from '@/lib/delivery-time-utils'
 import type { IngredientStockSummary } from '@/lib/database'
 import type { Product, ProductVariant } from '@/types'
 
@@ -89,6 +94,7 @@ export const DEFAULT_GLOBAL_AI_RULES = [
   '- Omite los stickers: no respondas, no los elogies ni hagas comentarios sobre ellos. Si el cliente envía un sticker junto con texto, responde solamente al texto o a una solicitud concreta.',
   '- NUNCA sugieras, menciones ni reveles ubicaciones, sectores ni referencias guardadas del perfil del cliente. Cuando necesites saber dónde entregar, pregunta siempre de forma genérica (ej. "¿Dónde te hacemos la entrega?") para que sea el propio cliente quien indique su dirección. Usa las ubicaciones guardadas del contexto solo de manera interna cuando el cliente mencione explícitamente ese mismo lugar.',
   '- Para ubicaciones NUEVAS de envío a domicilio, solicita SIEMPRE 2 datos: (1) la ubicación en mapa/GPS (pin de WhatsApp o enlace de Google Maps) y (2) referencias del lugar (ej. color de casa, piso, punto cercano). EXCEPCIÓN: NO es necesario pedir ubicación GPS/coordenadas si la entrega es en un lugar conocido como: Estadio (también conocido como Estadio Los Daulis — el estadio por sí solo ya es una referencia clara, NO pidas GPS, ni información adicional ni menciones que está frente al Shopping), Shopping (y cualquier local dentro), Terminal Terrestre (y cualquier oficina dentro), Municipios, Destacamento de la CTE, Hospitales, Colegios o Escuelas, e Iglesias. En esos lugares conocidos (salvo Estadio y Municipio, que no requieren más datos) basta con pedir la referencia exacta solo si hace falta (como nombre del local u oficina). Para todas las demás direcciones generales sí debes pedir obligatoriamente la ubicación GPS y las referencias.',
+  '- Si el cliente pregunta cuánto tarda el pedido, dale siempre el tiempo promedio total (preparación + envío para delivery, o solo preparación si es retiro en tienda). Si pide que se lo entreguen antes de ese tiempo, indícale amablemente cuál es el tiempo promedio sin prometer una entrega más rápida.',
   '- Si el cliente pregunta por el costo de envío, usa únicamente la tarifa calculada de su zona o la lista de zonas de cobertura de la tienda. Si es una dirección nueva no verificada, indica que confirmarás el valor del envío.',
   '- Si el cliente pregunta si hay envío a una zona o sector (o indica una dirección dentro de una zona), revisa el estado de disponibilidad de delivery indicado en la lista de zonas de cobertura: si la zona aparece como POR SOLICITUD, responde que sí tenemos envío a esa zona (puedes mencionar la tarifa si la consultó), pero aclara que primero debemos consultar disponibilidad de delivery y pregúntale para qué día y hora lo necesita; si aparece FUERA DE HORARIO, indica el horario disponible del delivery o pregunta si desea agendar para ese horario; si aparece SIN REPARTIDOR ACTIVO, indica amablemente que por ahora se debe consultar disponibilidad para esa zona.',
   '- NUNCA des el total final a cancelar ni envíes datos de cuentas bancarias para transferencia antes de definir la entrega y calcular el valor del envío (salvo retiro en tienda). Espera a tener el total exacto (productos + envío) para que el cliente haga un solo pago.',
@@ -406,6 +412,81 @@ function mergeLocationReference(baseText?: string | null, extraRef?: string | nu
   return `${base} - ${extra}`.slice(0, 220)
 }
 
+function isPassiveAckOrClosingMessage(rawText: string): boolean {
+  const trimmed = String(rawText || '').trim()
+  if (!trimmed) return false
+  if (trimmed.length > 60) return false
+
+  // Quitar acentos, emojis y signos de puntuación
+  const normalized = trimmed
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z0-9\s]/g, ' ')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim()
+
+  // Solo emojis o signos (ej. "👍", "🙏", "👌")
+  if (!normalized) return true
+  if (normalized.length > 45 || /\d/.test(normalized)) return false
+
+  const PASSIVE_WORDS = new Set([
+    'ok',
+    'oki',
+    'okis',
+    'okay',
+    'okey',
+    'k',
+    'gracias',
+    'gracia',
+    'muchas',
+    'mil',
+    'listo',
+    'lista',
+    'perfecto',
+    'perfecta',
+    'chevere',
+    'genial',
+    'dale',
+    'ya',
+    'bien',
+    'esta',
+    'de',
+    'acuerdo',
+    'entendido',
+    'excelente',
+    'super',
+    'bueno',
+    'buenisimo',
+    'vale',
+    'claro',
+    'si',
+    'sip',
+    'sii',
+    'aja',
+    'amen',
+    'bendiciones',
+    'hasta',
+    'manana',
+    'luego',
+    'chao',
+    'chau',
+    'bye',
+    'adios',
+    'nos',
+    'vemos',
+    'todo',
+    'muy',
+    'amable',
+    'por',
+    'favor',
+  ])
+
+  const tokens = normalized.split(' ').filter(Boolean)
+  if (tokens.length === 0 || tokens.length > 6) return false
+  return tokens.every((t) => PASSIVE_WORDS.has(t))
+}
+
 /**
  * Materializa una preorden completa del agente o actualiza la orden activa editable
  * de la conversación cuando el cliente modifica su pedido (ej. cambia cantidades, productos,
@@ -467,13 +548,13 @@ export async function createOrderFromAiPreorder(params: {
         precheckExistingOrder = targetData
       }
     }
-  } else if (!isExplicitSeparateOrder && convConfirmedOrderId) {
+  } else if (convConfirmedOrderId) {
     const convOrderSnap = await db.collection('orders').doc(convConfirmedOrderId).get().catch(() => null)
     if (convOrderSnap?.exists) {
       const convOrderData = convOrderSnap.data() || {}
       if (String(convOrderData.businessId || '') === params.businessId) {
         const activeStatus = String(convOrderData.status || '').trim().toLowerCase()
-        if (NON_TERMINAL_ORDER_STATUSES.has(activeStatus)) {
+        if (!isExplicitSeparateOrder && NON_TERMINAL_ORDER_STATUSES.has(activeStatus)) {
           console.log(
             `[AI Agent] Omitiendo preorden sin updateOrderId explícito porque ya existe orden activa ${convOrderSnap.id} (${activeStatus}) en conv=${params.conversationId}`
           )
@@ -482,6 +563,10 @@ export async function createOrderFromAiPreorder(params: {
           }
           return null
         }
+        // Incluso si el modelo marcó isNewSeparateOrder: true, conservamos la orden activa
+        // como referencia para que isDuplicateRecentOrder bloquee duplicados idénticos.
+        precheckExistingOrderId = convOrderSnap.id
+        precheckExistingOrder = convOrderData
       }
     }
   }
@@ -720,6 +805,20 @@ export async function createOrderFromAiPreorder(params: {
         existingOrderData?.items &&
         buildCanonicalItemsKey(existingOrderData.items) === incomingItemsKey
     )
+    const isSameTimingAndDeliveryAsActive = (() => {
+      if (!isExistingOrderActive || !existingOrderData) return false
+      const existingDeliveryType = existingOrderData.delivery?.type === 'pickup' ? 'pickup' : 'delivery'
+      if (existingDeliveryType !== state.deliveryType) return false
+      const existingTimingType = existingOrderData.timing?.type === 'scheduled' ? 'scheduled' : 'immediate'
+      if (existingTimingType !== state.timingType) return false
+      if (state.timingType === 'scheduled') {
+        const existingDateKey = extractDateKey(existingOrderData.timing?.scheduledDate)
+        const existingTime = String(existingOrderData.timing?.scheduledTime || '').trim()
+        if (existingDateKey && state.scheduledDate && existingDateKey !== state.scheduledDate) return false
+        if (existingTime && state.scheduledTime && existingTime !== state.scheduledTime) return false
+      }
+      return true
+    })()
 
     // Si estamos actualizando una orden existente, solo es no-op si el fingerprint completo/base no cambió
     if (isUpdatingExistingOrder) {
@@ -729,15 +828,20 @@ export async function createOrderFromAiPreorder(params: {
       return { duplicate: false }
     }
 
-    // Para creación de orden nueva: si la orden confirmada sigue activa y coinciden productos o fingerprint,
-    // nunca crear una orden duplicada.
-    if (isExistingOrderActive && (sameActiveOrderItems || sameCoreFingerprint)) {
-      return { duplicate: true, reason: `active_order_match (${existingOrderStatus})` }
+    // Para creación de orden nueva: si la orden confirmada sigue activa y coinciden productos/horario/entrega
+    // o el fingerprint base, nunca crear una orden duplicada (incluso si el modelo marcó isNewSeparateOrder).
+    if (isExistingOrderActive) {
+      if (!isExplicitSeparateOrder && (sameActiveOrderItems || sameCoreFingerprint)) {
+        return { duplicate: true, reason: `active_order_match (${existingOrderStatus})` }
+      }
+      if (sameCoreFingerprint || (sameActiveOrderItems && isSameTimingAndDeliveryAsActive)) {
+        return { duplicate: true, reason: `active_order_identical_duplicate (${existingOrderStatus})` }
+      }
     }
 
     if (!confirmedAt) return { duplicate: false }
     const ageMs = Date.now() - confirmedAt
-    if (sameCoreFingerprint && ageMs < 20 * 60 * 1000) {
+    if (sameCoreFingerprint && ageMs < 120 * 60 * 1000) {
       return { duplicate: true, reason: 'recent_same_fingerprint' }
     }
     if (!isExplicitSeparateOrder && convData.status === 'confirmed' && ageMs < 3 * 60 * 1000) {
@@ -900,12 +1004,12 @@ export async function createOrderFromAiPreorder(params: {
   const orderRef = db.collection('orders').doc()
   const now = FieldValue.serverTimestamp()
   const nowDate = new Date()
-  const baseDeliveryMinutes = Math.max(5, Number(business.deliveryTime) || 30)
+  const estimatedImmediateMinutes = getImmediateEstimatedMinutes(business, state.deliveryType)
   const resolvedScheduledTime =
     state.timingType === 'scheduled'
       ? normalizeScheduledTime24h(state.scheduledTime) ||
-        getEcuadorTime24h(new Date(nowDate.getTime() + (baseDeliveryMinutes + 1) * 60 * 1000))
-      : getEcuadorTime24h(new Date(nowDate.getTime() + (baseDeliveryMinutes + 1) * 60 * 1000))
+        getEcuadorTime24h(new Date(nowDate.getTime() + estimatedImmediateMinutes * 60 * 1000))
+      : getEcuadorTime24h(new Date(nowDate.getTime() + estimatedImmediateMinutes * 60 * 1000))
   const scheduledDate =
     state.timingType === 'scheduled'
       ? new Date(`${state.scheduledDate}T${resolvedScheduledTime}:00-05:00`)
@@ -1036,7 +1140,7 @@ export async function createOrderFromAiPreorder(params: {
     const freshData = freshConversation.data() || {}
 
     const freshCandidateOrderId =
-      explicitTargetOrderId || (!isExplicitSeparateOrder ? String(freshData.confirmedOrderId || '').trim() : '')
+      explicitTargetOrderId || String(freshData.confirmedOrderId || '').trim()
     let freshExistingOrder: Record<string, any> | null = null
     let freshExistingOrderRef: FirebaseFirestore.DocumentReference | null = null
     if (freshCandidateOrderId) {
@@ -1939,8 +2043,13 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
     const baseUrl = (process.env.NEXT_PUBLIC_APP_URL || 'https://fuddi.shop').replace(/\/+$/, '')
     lines.push(`Catálogo web para pedir: ${baseUrl}/${bizData.username}`)
   }
-  if (bizData.defaultDeliveryTime || bizData.deliveryTime) {
-    lines.push(`Tiempo estimado de preparación: ${bizData.defaultDeliveryTime || bizData.deliveryTime} min`)
+  const prepMinutes = getBusinessPreparationMinutes(bizData)
+  const deliveryTotalMinutes = prepMinutes + DELIVERY_TRANSIT_MINUTES
+  lines.push(
+    `Tiempo promedio de entrega a domicilio (preparación + envío): ${deliveryTotalMinutes} min (${prepMinutes} min de preparación + ${DELIVERY_TRANSIT_MINUTES} min de envío)`
+  )
+  if (bizData.pickupSettings?.enabled) {
+    lines.push(`Tiempo promedio para retiro en tienda (solo preparación): ${prepMinutes} min`)
   }
   if (bizData.hasPackagingFee && Number(bizData.packagingFee) > 0) {
     lines.push(`Recargo por empaque: $${Number(bizData.packagingFee).toFixed(2)} por producto`)
@@ -3003,6 +3112,7 @@ function buildSystemPrompt(params: {
     '- TOTAL A PAGAR Y ENVÍO (OBLIGATORIO): NUNCA le des el total a cancelar ni le envíes los datos de cuentas bancarias para transferencia ANTES de conocer la dirección/zona de entrega y calcular el valor del envío (salvo que el pedido sea para retirar en tienda/pickup y la tienda tenga pickup habilitado). Primero define el producto, la dirección/zona y calcula el envío según las zonas de cobertura; SOLO cuando ya tengas el total final completo (productos + envío) indícale el monto total a cancelar y, si paga por transferencia, envíale las cuentas bancarias para que realice un solo pago. Si todavía no tienes el costo de envío de una ubicación nueva, NO le pidas transferir solo el valor de los productos; dile que en un momentito le confirmas el envío para darle el total exacto.',
     '- ZONAS DE COBERTURA Y DISPONIBILIDAD DE DELIVERY (OBLIGATORIO): Cuando el cliente pregunte si hay envío a una zona o sector (por ejemplo, Nobol) o indique una dirección dentro de una zona, revisa SIEMPRE el estado de delivery indicado junto a esa zona en "Zonas de cobertura, tarifas y disponibilidad de delivery". Si la zona figura como POR SOLICITUD, responde de forma natural que sí tenemos envío a esa zona (puedes indicar la tarifa si la consultó), pero aclara que primero debemos consultar disponibilidad de delivery y pregúntale para qué día y hora lo necesita (ej. "Sí tenemos envío a Nobol, pero primero debemos consultar disponibilidad de delivery. ¿Para qué día y hora lo necesitas?"). Si figura como FUERA DE HORARIO, indica el horario disponible del delivery o pregunta si desea agendar para ese horario. Si figura como SIN REPARTIDOR ACTIVO, indícale amablemente que por el momento debemos consultar disponibilidad de delivery para esa zona. En zonas POR SOLICITUD, no confirmes un envío inmediato sin antes saber día y hora para verificar disponibilidad.',
     '- ENTREGA Y MÉTODOS DE PAGO DE LA TIENDA (OBLIGATORIO): Respeta estrictamente las modalidades de entrega y métodos de pago configurados para esta tienda en el contexto. Si el retiro en local (pickup) figura como NO DISPONIBLE, NUNCA lo ofrezcas ni preguntes si desea retirar; trabaja únicamente con envío a domicilio (y si el cliente pregunta por retirar, indícale amablemente que por ahora solo realizan envíos a domicilio). Asimismo, ofrece y acepta ÚNICAMENTE los métodos de pago habilitados; NUNCA ofrezcas ni aceptes efectivo, transferencia ni pago mixto si figuran como NO aceptados.',
+    '- TIEMPO DE ENTREGA Y PEDIDOS PARA ANTES (OBLIGATORIO): Cuando un cliente pregunte cuánto tiempo tarda o demora el pedido, dale SIEMPRE el "Tiempo promedio de entrega a domicilio (preparación + envío)" indicado en el contexto de la tienda (o el "Tiempo promedio para retiro en tienda" únicamente si el pedido es para retiro en tienda y la tienda ofrece pickup). Si el cliente pide o quiere agendar su pedido para ANTES de ese tiempo promedio (menos minutos de espera o una hora más próxima que ese margen desde la hora actual de Ecuador), indícale amablemente que el tiempo promedio es de ese total (preparación + envío, o solo preparación si es retiro) y NO prometas que llegará antes.',
     '- STOCK Y DISPONIBILIDAD (OBLIGATORIO): Ofrece y recomienda ÚNICAMENTE productos, variantes y opciones de combos que figuren en el "Catálogo disponible". NUNCA ofrezcas, menciones como disponibles ni incluyas en un pedido productos u opciones que aparezcan en la lista de AGOTADOS / SIN STOCK (aunque el cliente o un mensaje anterior del chat los haya mencionado, o figuren en instrucciones generales). En productos tipo COMBO (como "Arma tu Mix"), lista y ofrece SOLO las opciones que aparecen con stock en el catálogo disponible. Si un producto o variante muestra una cantidad de stock (ej. `[Stock: 3 unidades disponibles]` o `Stock: 2 uds`), verifica SIEMPRE que la cantidad que pide el cliente no supere esas unidades disponibles: si pide más de lo disponible, indícale amablemente cuántas unidades quedan exactamente y NO confirmes ni agregues una cantidad mayor al stock real; si pregunta cuántas unidades quedan, respóndele la cantidad exacta del catálogo. Si el cliente pregunta específicamente por un producto u opción agotada, avísale con naturalidad que por el momento está agotado y sugiérele alternativas que sí estén disponibles.',
     '- COMBOS MIXTOS / ARMABLES Y CÁLCULO EXACTO DE PRECIOS (OBLIGATORIO): Usa ÚNICAMENTE presentaciones, porciones y precios que existan literalmente en el "Catálogo disponible". PROHIBIDO inventar precios, fracciones, recargos ni "unidades adicionales" inexistentes (por ejemplo, nunca inventes "+$0.50 por adicionales" ni prorratees una presentación individual). Cuando la tienda tenga un producto tipo COMBO armable por porciones (ej. `[COMBO, mín. N opciones]`) y el cliente esté armando un mix O pida cantidades que no existan como presentación individual pero SÍ sean múltiplos exactos de las porciones del combo (cumpliendo el mínimo de opciones del combo), arma el pedido usando directamente esas porciones del combo (cantidad de porciones × precio exacto de cada porción del combo, ej. 15 unidades en porciones de 5 a $1.00 = 3 porciones = $3.00; 9 unidades en porciones de 3 a $1.00 = 3 porciones = $3.00). Si el cliente pide una cantidad que no coincide con ninguna presentación individual ni es múltiplo de las porciones del combo, NO inventes un precio intermedio: ofrécele las presentaciones o porciones exactas más cercanas con sus precios reales del catálogo para que elija. Verifica siempre la aritmética (unidades totales y suma de precios) antes de responder.',
     '- CLIENTES NUEVOS Y NOMBRE (OBLIGATORIO): Si el cliente aparece como NUEVO (no registrado en Fuddi), NUNCA asumas ni uses su apodo o nombre de perfil de WhatsApp/Instagram. Atiéndelo de forma natural sin llamarlo por nombre, y pregúntale su nombre recién cuando ya esté finalizando/confirmando su orden.',
@@ -4112,6 +4222,25 @@ export async function generateAiChatReply(params: {
       } = shouldExtractPreorder
         ? parseAndResolvePreorderFromReply(textWithoutReasoning, catalogProducts, customerLocations)
         : { cleanReply: textWithoutReasoning.replace(/<PREORDER_JSON>[\s\S]*?(?:<\/PREORDER_JSON>|$)/gi, '').trim() }
+
+      // Defensa adicional: si el cliente ya tiene una orden activa y solo envió un agradecimiento
+      // o cierre breve (ej. "Ok gracias", "Listo", "👍"), descartar cualquier <PREORDER_JSON>
+      // espurio emitido por el modelo para evitar crear pedidos duplicados.
+      const hasActiveOrderInContext =
+        typeof customerContextText === 'string' &&
+        (customerContextText.includes('Órdenes activas') || customerContextText.includes('Orden activa'))
+      if (parsedOut.preorderState && hasActiveOrderInContext) {
+        const historyArrCheck = Array.isArray(params.chatHistory) ? params.chatHistory : []
+        const latestCustomerText =
+          [...historyArrCheck].reverse().find((m) => !m?.fromMe && typeof m?.text === 'string' && m.text.trim())
+            ?.text || ''
+        if (isPassiveAckOrClosingMessage(latestCustomerText)) {
+          console.log(
+            `[AI Agent] Descartando <PREORDER_JSON> en mensaje de cierre/agradecimiento "${latestCustomerText.slice(0, 40)}" con orden activa conv=${params.conversationId || 'unknown'}`
+          )
+          parsedOut.preorderState = undefined
+        }
+      }
       const cleanedReply = parsedOut.cleanReply
         .replace(/<\/?(?:REASONING|PREORDER_JSON|CLIENT_NOTE)>/gi, '')
         .replace(/^["']|["']$/g, '')

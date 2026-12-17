@@ -5,6 +5,7 @@ import { useRouter, useSearchParams } from 'next/navigation'
 import Link from 'next/link'
 import { validateEcuadorianPhone, normalizeEcuadorianPhone } from '@/lib/validation'
 import { formatPrice } from '@/lib/price-utils'
+import { getImmediateEstimatedMinutes as calculateImmediateEstimatedMinutes } from '@/lib/delivery-time-utils'
 import {
   createOrder,
   getBusiness,
@@ -918,13 +919,9 @@ export function CheckoutContent({
 
   // Función para calcular los minutos estimados al escoger Inmediato:
   // - Retiro en tienda: Tiempo de preparación de la tienda
-  // - Delivery: Tiempo de preparación de la tienda + 22 minutos fijos
+  // - Delivery: Tiempo de preparación de la tienda + tiempo de envío (15 min)
   const getImmediateEstimatedMinutes = (typeOfDelivery: 'delivery' | 'pickup' | '' = deliveryData.type) => {
-    const prepMinutes = business?.deliveryTime ?? business?.defaultDeliveryTime ?? 30
-    if (typeOfDelivery === 'pickup') {
-      return prepMinutes
-    }
-    return prepMinutes + 22
+    return calculateImmediateEstimatedMinutes(business, typeOfDelivery)
   }
 
   // Mantener sincronizado el tiempo programado para pedidos inmediatos según el tipo de entrega
@@ -2463,7 +2460,7 @@ export function CheckoutContent({
       if (timingData.type === 'immediate') {
         // Para inmediato:
         // Retiro en tienda: Tiempo de preparación
-        // Delivery: Tiempo de preparación + 22 minutos
+        // Delivery: Tiempo de preparación + tiempo de envío (15 min)
         const estimatedMinutes = getImmediateEstimatedMinutes(deliveryData.type);
         const now = new Date();
         const deliveryTime = new Date(now.getTime() + estimatedMinutes * 60 * 1000);

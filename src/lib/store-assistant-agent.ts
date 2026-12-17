@@ -47,6 +47,7 @@ import {
   formatPeriodTimingLine,
   formatSingleOrderTimingTag,
 } from '@/lib/order-timing-metrics'
+import { getImmediateEstimatedMinutes } from '@/lib/delivery-time-utils'
 
 export interface StoreAssistantConfig {
   enabled: boolean
@@ -2454,7 +2455,7 @@ async function executeStoreAssistantActions(
         }
 
         // 6. Resolver horario (inmediato o agendado en hora Ecuador)
-        const baseDeliveryMinutes = Math.max(5, Number(bizData.deliveryTime) || 30)
+        const estimatedImmediateMinutes = getImmediateEstimatedMinutes(bizData, deliveryType)
         const rawSchedDate = String(action.scheduledDate || '').trim()
         const rawSchedTime = String(action.scheduledTime || '').trim()
         let resolvedDateKey = ''
@@ -2471,7 +2472,7 @@ async function executeStoreAssistantActions(
           action.timingType === 'scheduled' ||
           Boolean(resolvedDateKey) ||
           Boolean(normTimeTuple)
-        const defaultEtaDate = new Date(now.getTime() + (baseDeliveryMinutes + 1) * 60 * 1000)
+        const defaultEtaDate = new Date(now.getTime() + estimatedImmediateMinutes * 60 * 1000)
         const defaultEtaParts = toEcuadorDateParts(defaultEtaDate)
         const targetDateKey = resolvedDateKey || toEcuadorDateParts(now).dateKey
         const resolvedScheduledTime = isScheduled
@@ -3259,8 +3260,16 @@ async function executeStoreAssistantActions(
             changeSummaryLines.push(`📅 *Agendado:* ${targetDateKey} (${resolvedScheduledTime})`)
           } else {
             const bizSnap = await db.collection('businesses').doc(businessId).get().catch(() => null)
-            const baseDeliveryMinutes = Math.max(5, Number(bizSnap?.data()?.deliveryTime) || 30)
-            const defaultEtaDate = new Date(now.getTime() + (baseDeliveryMinutes + 1) * 60 * 1000)
+            const effectiveDeliveryType: 'delivery' | 'pickup' =
+              orderUpdatePayload['delivery.type'] === 'pickup' ||
+              (!orderUpdatePayload['delivery.type'] && orderData.delivery?.type === 'pickup')
+                ? 'pickup'
+                : 'delivery'
+            const estimatedImmediateMinutes = getImmediateEstimatedMinutes(
+              bizSnap?.data() as any,
+              effectiveDeliveryType
+            )
+            const defaultEtaDate = new Date(now.getTime() + estimatedImmediateMinutes * 60 * 1000)
             const defaultEtaParts = toEcuadorDateParts(defaultEtaDate)
             orderUpdatePayload.timing = {
               type: 'immediate',

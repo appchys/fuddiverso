@@ -16,6 +16,7 @@ import { Timestamp } from 'firebase/firestore'
 import { logDebug } from '@/lib/debug-log'
 import { resolveItemIngredients } from '@/lib/stock-utils'
 import { getBankSelectOptions, normalizeBankName } from '@/lib/bank-utils'
+import { getImmediateEstimatedMinutes } from '@/lib/delivery-time-utils'
 import { ClientLocationsList } from './ClientLocationsModal'
 import type { WhatsAppPreorderDraft } from './LiveCheckoutsPanel'
 import { Motorbike } from 'lucide-react'
@@ -3233,9 +3234,11 @@ export default function ManualOrderSidebar({
             }
           }
 
-          // Para NUEVOS pedidos inmediatos o desde checkout: fecha de hoy con Timestamp de Firestore y hora calculada
-          const baseDeliveryTime = effectiveBusiness?.deliveryTime || 30
-          const deliveryTime = new Date(now.getTime() + (baseDeliveryTime + 1) * 60 * 1000)
+          // Para NUEVOS pedidos inmediatos o desde checkout:
+          // - Delivery: Tiempo de preparación + tiempo de envío (15 min)
+          // - Retiro en local: Solo tiempo de preparación
+          const estimatedMinutes = getImmediateEstimatedMinutes(effectiveBusiness, manualOrderData.deliveryType)
+          const deliveryTime = new Date(now.getTime() + estimatedMinutes * 60 * 1000)
           const hh = String(deliveryTime.getHours()).padStart(2, '0')
           const mm = String(deliveryTime.getMinutes()).padStart(2, '0')
 
@@ -4389,7 +4392,9 @@ export default function ManualOrderSidebar({
               >
                 <i className="bi bi-lightning-fill text-lg"></i>
                 <span className="text-xs font-medium">Inmediato</span>
-                <span className="text-[10px] opacity-70">Aprox {business?.deliveryTime || 30} min</span>
+                <span className="text-[10px] opacity-70">
+                  Aprox {getImmediateEstimatedMinutes(effectiveBusiness || business, manualOrderData.deliveryType)} min
+                </span>
               </button>
 
               <button

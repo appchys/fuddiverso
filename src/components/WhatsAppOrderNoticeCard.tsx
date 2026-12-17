@@ -75,9 +75,18 @@ export function WhatsAppOrderNoticeCard({
   const isPickupOrder = order.delivery?.type === 'pickup'
   const hasDeliveryAssigned = Boolean(order.delivery?.assignedDelivery)
   const displayTime = timeLabel ?? resolveOrderTimeLabel(order)
-  const authorLabel = order?.createdByAdmin
-    ? (order?.businessSnapshot?.name?.trim() || order?.businessName?.trim() || 'Tienda')
-    : (order?.customer?.name?.trim() || order?.customerName?.trim() || order?.clientName?.trim() || 'Cliente')
+  const isCreatedByAgent = Boolean(
+    order?.createdByAgent ||
+      order?.orderSource === 'ai_agent' ||
+      order?.source === 'whatsapp_ai_agent' ||
+      order?.source === 'instagram_ai_agent' ||
+      order?.aiAgent?.created
+  )
+  const authorLabel = isCreatedByAgent
+    ? 'Iris'
+    : order?.createdByAdmin
+      ? (order?.businessSnapshot?.name?.trim() || order?.businessName?.trim() || 'Tienda')
+      : (order?.customer?.name?.trim() || order?.customerName?.trim() || order?.clientName?.trim() || 'Cliente')
   const canManageOrder = Boolean(
     !order._fallbackSummary && (onEditOrder || onAssignDelivery || onPrintOrder)
   )
@@ -147,14 +156,6 @@ export function WhatsAppOrderNoticeCard({
           )}
         </span>
         <div className="inline-flex items-center gap-1.5">
-          {order.createdByAgent && (
-            <span
-              title="Pedido creado automáticamente por Iris"
-              className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-violet-100 text-violet-800 border border-violet-200"
-            >
-              <i className="bi bi-stars mr-1"></i>Iris
-            </span>
-          )}
           <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/80 text-amber-900 border border-[#E8D59C]">
             {getOrderStatusLabel(order.status)}
           </span>
@@ -233,7 +234,15 @@ export function WhatsAppOrderNoticeCard({
         )}
         <div className="text-[10px] text-amber-900/70 inline-flex items-center gap-1 ml-auto">
           {authorLabel && (
-            <span className="max-w-[120px] truncate">{authorLabel}</span>
+            <span
+              title={isCreatedByAgent ? 'Pedido creado automáticamente por Iris' : undefined}
+              className={`max-w-[120px] truncate inline-flex items-center gap-0.5 ${
+                isCreatedByAgent ? 'font-semibold text-violet-700' : ''
+              }`}
+            >
+              {isCreatedByAgent && <i className="bi bi-stars text-[10px]"></i>}
+              <span>{authorLabel}</span>
+            </span>
           )}
           {authorLabel && displayTime && <span>·</span>}
           {displayTime && <span>{displayTime}</span>}
