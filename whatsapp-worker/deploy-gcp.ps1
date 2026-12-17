@@ -30,6 +30,7 @@ Copy-Item (Join-Path $RootDir "src\lib\ai-audio-transcriber.ts") (Join-Path $Bun
 Copy-Item (Join-Path $RootDir "src\lib\firebase-admin.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\link-preview.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\store-utils.ts") (Join-Path $BundleDir "src\lib")
+Copy-Item (Join-Path $RootDir "src\lib\price-utils.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\stock-utils.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\combo-utils.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\bank-utils.ts") (Join-Path $BundleDir "src\lib")

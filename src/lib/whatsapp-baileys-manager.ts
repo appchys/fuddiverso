@@ -23,11 +23,16 @@ import {
   tryHandleStoreWhatsAppTrainingCommand,
 } from '@/lib/ai-agent-trainer'
 import {
+  analyzeAdminWhatsAppImage,
   handleAdminWhatsAppStoreInquiry,
   recordAdminAssistantOutgoingMessage,
+  type AdminAttachedImage,
 } from '@/lib/store-assistant-agent'
 import { processChatImageReceiptForBusiness } from '@/lib/ai-receipt-validator'
-import { processChatAudioTranscriptionForBusiness } from '@/lib/ai-audio-transcriber'
+import {
+  processChatAudioTranscriptionForBusiness,
+  transcribeAudioFromUrl,
+} from '@/lib/ai-audio-transcriber'
 import {
   extractFirstUrlFromText,
   fetchLinkPreviewMetadata,
@@ -1446,6 +1451,24 @@ class WhatsAppBaileysManager {
   private lidToPhoneCache = new Map<string, string>()
   private phoneToLidCache = new Map<string, string>()
   private processedAdminMsgIds = new Set<string>()
+  private adminDebounceBuffers = new Map<
+    string,
+    {
+      timer: ReturnType<typeof setTimeout>
+      session: ManagedSession
+      sock: WASocket
+      remoteJid: string
+      senderPhone: string
+      lidFallback: string
+      senderName?: string
+      quotedText?: string
+      items: Array<{
+        text: string
+        isCaptionlessImage?: boolean
+      }>
+      attachedImages: AdminAttachedImage[]
+    }
+  >()
   private profilePicCheckedAt = new Map<string, number>()
   private profilePicInFlight = new Set<string>()
   private logger = pino({ level: 'warn' })
@@ -2305,14 +2328,27 @@ class WhatsAppBaileysManager {
           if (type !== 'notify' && type !== 'append') return
           for (const msg of messages) {
             // Persistir la conversación en el buzón de Mensajes de /admin (businesses/fuddi_admin/whatsappPending)
+            let savedMeta:
+              | {
+                  docId: string
+                  normPhone: string
+                  text: string
+                  mediaUrl?: string
+                  mediaType?: string
+                  msgId: string
+                  quotedText?: string
+                  fromMe: boolean
+                }
+              | undefined
             try {
-              await this.handleUpsertedMessage(session, msg, type)
+              const res = await this.handleUpsertedMessage(session, msg, type)
+              if (res) savedMeta = res
             } catch (err) {
               console.warn('[Baileys Admin] Error guardando mensaje en buzón:', err)
             }
             if (type !== 'notify') continue
             try {
-              await this.handleAdminIncomingMessage(session, sock, msg)
+              await this.handleAdminIncomingMessage(session, sock, msg, savedMeta)
             } catch (err) {
               console.warn('[Baileys Admin Assistant] Error procesando mensaje:', err)
             }
@@ -3379,7 +3415,18 @@ class WhatsAppBaileysManager {
 
     // La sesión del Administrador tiene su propio asistente (handleAdminIncomingMessage):
     // no ejecutar comprobantes, mensajes automáticos ni el Agente de pedidos de tiendas.
-    if (session.businessId === ADMIN_WHATSAPP_SESSION_ID) return
+    if (session.businessId === ADMIN_WHATSAPP_SESSION_ID) {
+      return {
+        docId,
+        normPhone,
+        text,
+        mediaUrl: mediaUrl || undefined,
+        mediaType: mediaType || undefined,
+        msgId,
+        quotedText: quotedText || undefined,
+        fromMe,
+      }
+    }
 
     // Evaluar mensajes automáticos, validador de comprobantes y Agente de IA de forma secuencial:
     // Si ya se envió un mensaje automático fijo (ej. Bienvenida), omitir el Agente de IA en este mensaje para ahorrar cuota y evitar doble respuesta.
@@ -5385,12 +5432,24 @@ class WhatsAppBaileysManager {
 
   /**
    * Procesa mensajes entrantes al WhatsApp del Administrador (__fuddi_admin__) enviados por dueños o
-   * teléfonos registrados de tiendas, respondiendo consultas sobre pedidos y ventas con IA.
+   * teléfonos registrados de tiendas, respondiendo consultas sobre pedidos, ventas y productos con IA.
+   * Soporta texto, notas de voz (transcripción automática), imágenes (análisis visual + URL reusable)
+   * y agrupa ráfagas rápidas (ej. foto + nota de voz) con debounce antes de responder.
    */
   private async handleAdminIncomingMessage(
     session: ManagedSession,
     sock: WASocket,
-    msg: proto.IWebMessageInfo
+    msg: proto.IWebMessageInfo,
+    savedMeta?: {
+      docId: string
+      normPhone: string
+      text: string
+      mediaUrl?: string
+      mediaType?: string
+      msgId: string
+      quotedText?: string
+      fromMe: boolean
+    }
   ): Promise<void> {
     if (!msg?.key || msg.key.fromMe) return
 
@@ -5429,7 +5488,7 @@ class WhatsAppBaileysManager {
     }
 
     const inner = unwrapMessage(msg.message)
-    const incomingText = String(
+    const rawCaptionOrText = String(
       inner?.conversation ||
         inner?.extendedTextMessage?.text ||
         inner?.imageMessage?.caption ||
@@ -5438,17 +5497,24 @@ class WhatsAppBaileysManager {
         ''
     ).trim()
 
-    if (!incomingText) return
+    const mediaType = savedMeta?.mediaType || (inner?.audioMessage ? 'audio' : inner?.imageMessage ? 'image' : undefined)
+    const mediaUrl = savedMeta?.mediaUrl || ''
+    const hasProcessableAudio = mediaType === 'audio' && Boolean(mediaUrl)
+    const hasProcessableImage = mediaType === 'image' && Boolean(mediaUrl)
+
+    if (!rawCaptionOrText && !hasProcessableAudio && !hasProcessableImage) return
 
     const contextInfo =
       inner?.extendedTextMessage?.contextInfo ||
       inner?.imageMessage?.contextInfo ||
       inner?.videoMessage?.contextInfo ||
       inner?.documentMessage?.contextInfo ||
+      inner?.audioMessage?.contextInfo ||
       null
     const quotedRaw = contextInfo?.quotedMessage ? unwrapMessage(contextInfo.quotedMessage) : null
     const quotedText = String(
-      quotedRaw?.conversation ||
+      savedMeta?.quotedText ||
+        quotedRaw?.conversation ||
         quotedRaw?.extendedTextMessage?.text ||
         quotedRaw?.imageMessage?.caption ||
         quotedRaw?.videoMessage?.caption ||
@@ -5458,25 +5524,26 @@ class WhatsAppBaileysManager {
 
     // Resolver teléfono real del remitente (soportando @s.whatsapp.net y @lid de Baileys v7)
     const remoteJidAlt = String((msg.key as any)?.remoteJidAlt || '').trim()
-    let rawPhone = ''
-    if (remoteJidAlt && remoteJidAlt.endsWith('@s.whatsapp.net')) {
-      rawPhone = remoteJidAlt.split('@')[0]?.split(':')[0] || ''
-    } else if (remoteJid.endsWith('@s.whatsapp.net')) {
-      rawPhone = remoteJid.split('@')[0]?.split(':')[0] || ''
-    } else if (remoteJid.endsWith('@lid')) {
-      const lidDigits = remoteJid.split('@')[0]?.split(':')[0] || ''
-      const resolvedFromLid = await this.resolvePhoneFromLid(session.businessId, lidDigits)
-      if (resolvedFromLid) {
-        rawPhone = resolvedFromLid
-      } else {
-        // Fallback: consultar mapeo directo en señal/auth del socket si existe
-        try {
-          const pnJid = await (sock as any)?.signalRepository?.lidMapping?.getPNForLID?.(remoteJid)
-          if (typeof pnJid === 'string' && pnJid.includes('@')) {
-            rawPhone = pnJid.split('@')[0]?.split(':')[0] || ''
+    let rawPhone = savedMeta?.normPhone || ''
+    if (!rawPhone) {
+      if (remoteJidAlt && remoteJidAlt.endsWith('@s.whatsapp.net')) {
+        rawPhone = remoteJidAlt.split('@')[0]?.split(':')[0] || ''
+      } else if (remoteJid.endsWith('@s.whatsapp.net')) {
+        rawPhone = remoteJid.split('@')[0]?.split(':')[0] || ''
+      } else if (remoteJid.endsWith('@lid')) {
+        const lidDigits = remoteJid.split('@')[0]?.split(':')[0] || ''
+        const resolvedFromLid = await this.resolvePhoneFromLid(session.businessId, lidDigits)
+        if (resolvedFromLid) {
+          rawPhone = resolvedFromLid
+        } else {
+          try {
+            const pnJid = await (sock as any)?.signalRepository?.lidMapping?.getPNForLID?.(remoteJid)
+            if (typeof pnJid === 'string' && pnJid.includes('@')) {
+              rawPhone = pnJid.split('@')[0]?.split(':')[0] || ''
+            }
+          } catch {
+            // Ignorar
           }
-        } catch {
-          // Ignorar
         }
       }
     }
@@ -5515,6 +5582,132 @@ class WhatsAppBaileysManager {
         this.pendingFollowUpOrdersByPhone.delete(incomingPhoneKey)
       }
     }
+
+    // Procesar contenido multimedia (audio -> transcripción; imagen -> análisis visual + URL)
+    let pieceText = rawCaptionOrText
+    let attachedImage: AdminAttachedImage | null = null
+    let isCaptionlessImage = false
+
+    if (hasProcessableAudio) {
+      const adminSafeBizId = toSafeFirestoreDocId(session.businessId)
+      const targetDocId = savedMeta?.docId || `phone:${senderPhone || lidFallback}`
+      let transcriptText = ''
+      try {
+        const transRes = await processChatAudioTranscriptionForBusiness({
+          businessId: adminSafeBizId,
+          docId: targetDocId,
+          audioUrl: mediaUrl,
+          messageId: msgId || savedMeta?.msgId,
+        })
+        transcriptText = String(transRes?.transcription?.text || '').trim()
+      } catch (err) {
+        console.warn('[Baileys Admin Assistant] Error transcribiendo audio en buzón:', err)
+      }
+      if (!transcriptText) {
+        try {
+          const direct = await transcribeAudioFromUrl(mediaUrl)
+          transcriptText = String(direct?.text || '').trim()
+        } catch {
+          // Ignorar
+        }
+      }
+      pieceText = transcriptText
+        ? `[Nota de voz transcrita]: ${transcriptText}`
+        : '[El usuario envió una nota de voz que no se pudo transcribir claramente]'
+      console.log(
+        `[Baileys Admin Assistant] Audio procesado de ${senderPhone || lidFallback}: ${transcriptText ? `"${transcriptText.slice(0, 100)}"` : 'sin transcripción'}`
+      )
+    } else if (hasProcessableImage) {
+      isCaptionlessImage = !rawCaptionOrText
+      let analysisSummary = 'Imagen recibida (no se pudo analizar visualmente en este momento).'
+      let isProductPhoto = true
+      try {
+        const analysis = await analyzeAdminWhatsAppImage({
+          imageUrl: mediaUrl,
+          caption: rawCaptionOrText || undefined,
+        })
+        if (analysis?.summary) {
+          analysisSummary = analysis.summary
+          isProductPhoto = analysis.isProductPhoto
+        }
+      } catch (err) {
+        console.warn('[Baileys Admin Assistant] Error analizando imagen:', err)
+      }
+      attachedImage = {
+        url: mediaUrl,
+        summary: analysisSummary,
+        isProductPhoto,
+      }
+      pieceText = [
+        `[Imagen enviada por el usuario | URL_IMAGEN: ${mediaUrl}]`,
+        `Análisis de la imagen: ${analysisSummary}`,
+        rawCaptionOrText
+          ? `Texto adjunto del usuario: ${rawCaptionOrText}`
+          : '(Imagen enviada sin texto adicional)',
+      ].join('\n')
+      console.log(
+        `[Baileys Admin Assistant] Imagen analizada de ${senderPhone || lidFallback} (fotoProducto=${isProductPhoto}): ${analysisSummary.slice(0, 120)}`
+      )
+    }
+
+    if (!pieceText) return
+
+    // Agrupar mensajes rápidos consecutivos (ej. foto sin texto seguida de nota de voz o mensajes cortos)
+    const bufferKey = normalizeEcuadorPhone(senderPhone || lidFallback) || remoteJid
+    const existingBatch = this.adminDebounceBuffers.get(bufferKey)
+    if (existingBatch) {
+      clearTimeout(existingBatch.timer)
+      existingBatch.sock = sock
+      existingBatch.remoteJid = remoteJid
+      if (msg.pushName && !existingBatch.senderName) {
+        existingBatch.senderName = String(msg.pushName).trim()
+      }
+      if (quotedText && !existingBatch.quotedText) {
+        existingBatch.quotedText = quotedText
+      }
+      existingBatch.items.push({ text: pieceText, isCaptionlessImage })
+      if (attachedImage) {
+        existingBatch.attachedImages.push(attachedImage)
+      }
+    }
+
+    const batch = existingBatch || {
+      timer: null as unknown as ReturnType<typeof setTimeout>,
+      session,
+      sock,
+      remoteJid,
+      senderPhone,
+      lidFallback,
+      senderName: typeof msg.pushName === 'string' ? msg.pushName.trim() : undefined,
+      quotedText: quotedText || undefined,
+      items: [{ text: pieceText, isCaptionlessImage }],
+      attachedImages: attachedImage ? [attachedImage] : [],
+    }
+
+    // Si solo ha llegado una imagen sin texto, esperar 10s por si la tienda está grabando una nota de voz o escribiendo instrucciones
+    const onlyCaptionlessImages = batch.items.every((it) => it.isCaptionlessImage)
+    const debounceMs = onlyCaptionlessImages ? 10_000 : 2_200
+
+    batch.timer = setTimeout(() => {
+      void this.flushAdminIncomingBatch(bufferKey)
+    }, debounceMs)
+
+    this.adminDebounceBuffers.set(bufferKey, batch)
+  }
+
+  private async flushAdminIncomingBatch(bufferKey: string): Promise<void> {
+    const batch = this.adminDebounceBuffers.get(bufferKey)
+    if (!batch) return
+    this.adminDebounceBuffers.delete(bufferKey)
+
+    const { session, sock, remoteJid, senderPhone, lidFallback, senderName, quotedText, items, attachedImages } =
+      batch
+    const combinedText = items
+      .map((i) => i.text)
+      .filter(Boolean)
+      .join('\n\n')
+      .trim()
+    if (!combinedText) return
 
     // Respetar la pausa del agente configurada desde /admin/messages (aiPaused en la conversación)
     // o si el contacto fue excluido del buzón.
@@ -5557,9 +5750,11 @@ class WhatsAppBaileysManager {
     const result = await handleAdminWhatsAppStoreInquiry({
       senderPhone,
       senderIdFallback: lidFallback || undefined,
-      senderName: typeof msg.pushName === 'string' ? msg.pushName.trim() : undefined,
-      incomingText,
+      senderName,
+      incomingText: combinedText,
       quotedText: quotedText || undefined,
+      attachedImages: attachedImages.length > 0 ? attachedImages : undefined,
+      skipCooldown: true,
     })
 
     if (!result.handled || !result.reply) {

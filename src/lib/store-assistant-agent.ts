@@ -1,6 +1,7 @@
 import { FieldValue } from 'firebase-admin/firestore'
 import { ensureAdminDb } from '@/lib/firebase-admin'
 import { isStoreOpen } from '@/lib/store-utils'
+import { calculateCommissionPricing, getBusinessCommissionSettings } from '@/lib/price-utils'
 import { evaluateProductStock, getAvailableStockUnits } from '@/lib/stock-utils'
 import type { IngredientStockSummary } from '@/lib/database'
 import type { Product, ProductVariant } from '@/types'
@@ -1713,6 +1714,23 @@ type StoreAssistantAction =
       /** Si se especifica, oculta/muestra únicamente esa variante del producto. */
       variantName?: string
       isAvailable: boolean
+    }
+  | {
+      type: 'create_product'
+      businessId: string
+      name: string
+      price?: number
+      description?: string
+      category?: string
+      image?: string
+      isAvailable?: boolean
+      variants?: Array<{
+        name: string
+        price: number
+        description?: string
+        isAvailable?: boolean
+        image?: string
+      }>
     }
   | {
       type: 'adjust_ingredient_stock'
@@ -3484,6 +3502,126 @@ async function executeStoreAssistantActions(
         continue
       }
 
+      if (action.type === 'create_product') {
+        const prodName = String(action.name || '').trim()
+        if (!prodName) {
+          results.push({
+            action,
+            ok: false,
+            summary: 'Falta el nombre del producto',
+            assistantReply: 'Necesito el nombre del producto para poder crearlo en tu menú.',
+          })
+          continue
+        }
+
+        const rawVariants = Array.isArray(action.variants) ? action.variants : []
+        const validInputVariants = rawVariants
+          .map((v) => ({
+            name: String(v?.name || '').trim(),
+            price: Number(v?.price),
+            description: typeof v?.description === 'string' ? v.description.trim() : '',
+            isAvailable: v?.isAvailable !== false,
+            image:
+              typeof v?.image === 'string' && /^https?:\/\//i.test(v.image.trim())
+                ? v.image.trim()
+                : '',
+          }))
+          .filter((v) => v.name.length > 0 && Number.isFinite(v.price) && v.price > 0)
+
+        const rawMainPrice = Number(action.price)
+        const hasValidMainPrice = Number.isFinite(rawMainPrice) && rawMainPrice > 0
+
+        if (!hasValidMainPrice && validInputVariants.length === 0) {
+          results.push({
+            action,
+            ok: false,
+            summary: `Falta un precio válido para "${prodName}"`,
+            assistantReply: `Necesito el precio de *${prodName}* (o los precios de sus variantes) para poder crearlo en Fuddi.`,
+          })
+          continue
+        }
+
+        const bizSnap = await db.collection('businesses').doc(businessId).get()
+        const bizData = (bizSnap.data() || {}) as Record<string, any>
+        const bizName = String(bizData.name || 'tu tienda').trim()
+        const bizUsername = String(bizData.username || '').trim()
+        const { defaultCommissionType, commissionRate } = getBusinessCommissionSettings(bizData as any)
+
+        const nowMs = Date.now()
+        const builtVariants: ProductVariant[] = validInputVariants.map((v, idx) => {
+          const pricing = calculateCommissionPricing(v.price, defaultCommissionType, commissionRate)
+          return {
+            id: `var_${nowMs}_${idx + 1}`,
+            name: v.name,
+            ...(v.description ? { description: v.description } : {}),
+            price: pricing.publicPrice,
+            basePrice: pricing.storePrice,
+            commission: pricing.commission,
+            commissionType: pricing.commissionType,
+            isAvailable: v.isAvailable,
+            ...(v.image ? { image: v.image } : {}),
+          }
+        })
+
+        const effectiveStorePrice = hasValidMainPrice
+          ? rawMainPrice
+          : Math.min(...validInputVariants.map((v) => v.price))
+        const mainPricing = calculateCommissionPricing(
+          effectiveStorePrice,
+          defaultCommissionType,
+          commissionRate
+        )
+
+        const prodDescription =
+          String(action.description || '').trim() || `Delicioso ${prodName} preparado al momento.`
+        const prodCategory = String(action.category || '').trim() || 'General'
+        const prodImage =
+          typeof action.image === 'string' && /^https?:\/\//i.test(action.image.trim())
+            ? action.image.trim()
+            : ''
+
+        const newProdRef = db.collection('products').doc()
+        const slug = bizUsername
+          ? `${bizUsername.slice(0, 3).toLowerCase()}${newProdRef.id.slice(0, 3)}`
+          : null
+
+        const newProductDoc: Record<string, any> = {
+          businessId,
+          name: prodName,
+          description: prodDescription,
+          price: mainPricing.publicPrice,
+          basePrice: mainPricing.storePrice,
+          commission: mainPricing.commission,
+          commissionType: mainPricing.commissionType,
+          category: prodCategory,
+          isAvailable: action.isAvailable !== false,
+          isCombo: false,
+          minComboItems: 1,
+          countComboUnits: false,
+          salesCount: 0,
+          createdAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        }
+
+        if (slug) newProductDoc.slug = slug
+        if (prodImage) {
+          newProductDoc.image = prodImage
+          newProductDoc.imagePosition = 'center 50%'
+        }
+        if (builtVariants.length > 0) {
+          newProductDoc.variants = builtVariants
+        }
+
+        await newProdRef.set(newProductDoc)
+
+        results.push({
+          action,
+          ok: true,
+          summary: `Producto "${prodName}" creado en ${bizName} ($${mainPricing.publicPrice.toFixed(2)}${builtVariants.length > 0 ? `, ${builtVariants.length} variantes` : ''}${prodImage ? ', con foto' : ''})`,
+        })
+        continue
+      }
+
       if (action.type === 'adjust_ingredient_stock') {
         const modeRaw = String(action.mode || 'set').trim().toLowerCase()
         const mode: 'set' | 'add' | 'subtract' | 'unlimited' =
@@ -3912,8 +4050,155 @@ async function executeStoreAssistantActions(
 // Historial breve en memoria + cooldown por teléfono remitente
 // ============================================================================
 
+export interface AdminAttachedImage {
+  url: string
+  summary: string
+  isProductPhoto: boolean
+}
+
+const MAX_ADMIN_IMAGE_BYTES = 5 * 1024 * 1024
+
+/**
+ * Analiza una imagen enviada al WhatsApp del Administrador (foto de plato/producto,
+ * menú o lista de precios, captura de pantalla, etc.) usando Gemini Vision.
+ */
+export async function analyzeAdminWhatsAppImage(params: {
+  imageUrl: string
+  caption?: string
+}): Promise<{ summary: string; isProductPhoto: boolean } | null> {
+  const imageUrl = String(params.imageUrl || '').trim()
+  if (!/^https?:\/\//i.test(imageUrl)) return null
+
+  const apiKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_AI_API_KEY || '').trim()
+  if (!apiKey) {
+    console.warn('[Store Assistant Vision] Falta GEMINI_API_KEY / GOOGLE_AI_API_KEY')
+    return null
+  }
+
+  let mimeType = 'image/jpeg'
+  let base64 = ''
+  const dlController = new AbortController()
+  const dlTimer = setTimeout(() => dlController.abort(), 12_000)
+  try {
+    const res = await fetch(imageUrl, { signal: dlController.signal, cache: 'no-store' })
+    if (!res.ok) return null
+    const rawMime = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase()
+    if (rawMime.startsWith('image/')) mimeType = rawMime
+    const buf = await res.arrayBuffer()
+    if (buf.byteLength === 0 || buf.byteLength > MAX_ADMIN_IMAGE_BYTES) return null
+    base64 = Buffer.from(buf).toString('base64')
+  } catch (err) {
+    console.warn('[Store Assistant Vision] Error descargando imagen:', err)
+    return null
+  } finally {
+    clearTimeout(dlTimer)
+  }
+
+  const visionPrompt = [
+    'Analiza esta imagen enviada por el dueño de una tienda de comida/restaurante en Ecuador al asistente de gestión de Fuddi.',
+    params.caption ? `El usuario también escribió este texto junto a la imagen: "${params.caption}"` : '',
+    'Responde ÚNICAMENTE con un JSON válido (sin markdown ni texto extra):',
+    '{',
+    '  "isProductPhoto": true/false,',
+    '  "summary": "Descripción detallada en español (máx 450 caracteres)"',
+    '}',
+    'Reglas:',
+    '- Pon "isProductPhoto": true si es una fotografía real de un plato, bebida, postre o producto que sirve como foto de catálogo en una app de comida.',
+    '- Pon "isProductPhoto": false si es una captura de pantalla de chat/app, una lista de precios/menú en texto, un comprobante de transferencia o un documento.',
+    '- En "summary":',
+    '  • Si es foto de comida/producto: describe claramente qué plato o producto se ve, sus ingredientes visibles, acompañamientos y presentación para que el asistente pueda redactar una descripción apetitosa.',
+    '  • Si es un menú, flyer o lista de precios: transcribe TODOS los nombres de productos, variantes, precios y textos relevantes visibles.',
+    '  • Si es una captura o comprobante: resume los datos clave visibles (montos, nombres, textos).',
+  ]
+    .filter(Boolean)
+    .join('\n')
+
+  const candidateModels = Array.from(
+    new Set(
+      [
+        (process.env.GEMINI_MODEL || '').trim(),
+        'gemini-3-flash-preview',
+        'gemini-3.1-flash-lite',
+        'gemini-2.5-flash',
+        'gemini-flash-latest',
+      ].filter(Boolean)
+    )
+  )
+
+  for (const model of candidateModels) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      model
+    )}:generateContent?key=${encodeURIComponent(apiKey)}`
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 18_000)
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                { text: visionPrompt },
+                { inline_data: { mime_type: mimeType, data: base64 } },
+              ],
+            },
+          ],
+          generationConfig: {
+            temperature: 0.1,
+            maxOutputTokens: 512,
+            responseMimeType: 'application/json',
+            thinkingConfig: { thinkingBudget: 0 },
+          },
+        }),
+        signal: controller.signal,
+      })
+
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        console.warn(
+          `[Store Assistant Vision] Gemini ${model} HTTP ${res.status}: ${String(data?.error?.message || '').slice(0, 200)}`
+        )
+        if (res.status === 404 || res.status === 429 || res.status === 503) continue
+        break
+      }
+
+      const rawText = (data?.candidates?.[0]?.content?.parts || [])
+        .map((p: any) => String(p?.text || ''))
+        .join('')
+        .trim()
+      if (!rawText) continue
+
+      const cleanJson = rawText.replace(/^```json\s*/i, '').replace(/```$/i, '').trim()
+      try {
+        const parsed = JSON.parse(cleanJson)
+        const summary = String(parsed?.summary || '').trim()
+        if (summary) {
+          return {
+            summary: summary.slice(0, 600),
+            isProductPhoto: parsed?.isProductPhoto === true,
+          }
+        }
+      } catch {
+        return {
+          summary: rawText.slice(0, 600),
+          isProductPhoto: true,
+        }
+      }
+    } catch (err) {
+      console.warn(`[Store Assistant Vision] Error con ${model}:`, err)
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  return null
+}
+
 interface StoreChatMemory {
   messages: Array<{ role: 'user' | 'assistant'; content: string; at: number }>
+  recentImages: Array<{ url: string; summary: string; isProductPhoto: boolean; at: number }>
   lastReplyAt: number
 }
 
@@ -3938,11 +4223,12 @@ function getRecentMemory(phoneKey: string): StoreChatMemory {
       }
       if (oldestKey) storeChatMemoryByPhone.delete(oldestKey)
     }
-    const fresh: StoreChatMemory = { messages: [], lastReplyAt: 0 }
+    const fresh: StoreChatMemory = { messages: [], recentImages: [], lastReplyAt: 0 }
     storeChatMemoryByPhone.set(phoneKey, fresh)
     return fresh
   }
   existing.messages = existing.messages.filter((m) => now - m.at < MEMORY_TTL_MS)
+  existing.recentImages = (existing.recentImages || []).filter((img) => now - img.at < MEMORY_TTL_MS)
   return existing
 }
 
@@ -3991,6 +4277,8 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
   senderName?: string
   incomingText: string
   quotedText?: string
+  attachedImages?: AdminAttachedImage[]
+  skipCooldown?: boolean
 }): Promise<HandleStoreInquiryResult> {
   const rawIncomingText = String(params.incomingText || '').trim()
   if (!rawIncomingText) {
@@ -4014,7 +4302,26 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
   }
 
   const memory = getRecentMemory(phoneKey)
+  if (Array.isArray(params.attachedImages) && params.attachedImages.length > 0) {
+    const nowImgMs = Date.now()
+    for (const img of params.attachedImages) {
+      const cleanUrl = String(img?.url || '').trim()
+      if (!cleanUrl) continue
+      memory.recentImages = memory.recentImages.filter((existing) => existing.url !== cleanUrl)
+      memory.recentImages.push({
+        url: cleanUrl,
+        summary: String(img.summary || '').trim().slice(0, 300),
+        isProductPhoto: Boolean(img.isProductPhoto),
+        at: nowImgMs,
+      })
+    }
+    if (memory.recentImages.length > 6) {
+      memory.recentImages = memory.recentImages.slice(-6)
+    }
+  }
+
   if (
+    !params.skipCooldown &&
     config.cooldownSeconds > 0 &&
     memory.lastReplyAt > 0 &&
     Date.now() - memory.lastReplyAt < config.cooldownSeconds * 1000
@@ -4302,6 +4609,22 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     '   {"type":"adjust_ingredient_stock","businessId":"ID_TIENDA","ingredientId":"ID_ING","ingredientName":"Nombre exacto del ingrediente","mode":"set","quantity":20}',
     '   Modos disponibles: "set" (fijar stock exacto, ej. "pon el stock de wantancitos en 20" / "tengo 20 wantancitos"), "add" (sumar al stock actual, ej. "agrega 15 wantancitos" / "llegaron 10"), "subtract" (restar al stock actual, ej. "quita 5 wantancitos"), "unlimited" (quitar límite de stock). Opcional: "minStock" si pide cambiar el mínimo de seguridad.',
     '   IMPORTANTE: Cuando la tienda pida cambiar, fijar, sumar o restar una CANTIDAD NUMÉRICA de stock, usa SIEMPRE adjust_ingredient_stock (NUNCA uses set_product_availability para ajustes numéricos de stock).',
+    '7d. Crear un nuevo producto en el menú de la tienda (con soporte para foto enviada en el chat y variantes opcionales):',
+    '   {"type":"create_product","businessId":"ID_TIENDA","name":"Nombre del producto","price":7.50,"description":"Descripción apetitosa generada por ti","category":"Categoría existente o General","image":"URL_IMAGEN exacta si la tienda envió foto del plato","isAvailable":true,"variants":[{"name":"Personal","price":5.00},{"name":"Familiar","price":10.00}]}',
+    '   Reglas IMPORTANTES para create_product y fotos/imágenes enviadas por la tienda:',
+    '   • USO DE FOTOS E IMÁGENES ANALIZADAS: Cuando la tienda envíe una foto real de un plato/producto, puedes usar su URL_IMAGEN (del mensaje o de [IMÁGENES RECIENTES ENVIADAS EN ESTE CHAT]) directamente en el campo "image" del producto (o de una variante específica). Si la imagen es un menú, flyer o lista de precios, extrae los nombres, precios y variantes visibles para ayudarle a crear los productos (pero NO uses una foto de lista de precios/captura como "image" del producto).',
+    '   • PIDE SOLO LA INFORMACIÓN NECESARIA QUE FALTE: Para crear un producto necesitas obligatoriamente el *nombre* y el *precio* (o los nombres y precios de sus *variantes*). Si falta alguno de esos datos (o si solo envió la foto sin indicar qué hacer), coméntale brevemente qué ves en la foto y pídele el nombre y el precio antes de emitir create_product.',
+    '   • GENERA TÚ LA DESCRIPCIÓN AUTOMÁTICAMENTE: NO pidas la descripción a la tienda (a menos que ella quiera dictarla). Redacta tú mismo una descripción apetitosa, breve y natural (1–2 líneas) basada en la foto analizada, el nombre del plato o los detalles que te dio la tienda.',
+    '   • VARIANTES — MUESTRA PRIMERO CÓMO QUEDARÍA: Si la tienda empieza a decir que el producto tiene variantes (tamaños, sabores, porciones, presentaciones, etc.), NO lo crees todavía hasta armar bien las variantes y MOSTRARLE una vista previa clara de cómo quedaría el producto en Fuddi:',
+    '     🍽️ *Nombre del producto*',
+    '     📝 _Descripción generada..._',
+    '     📂 Categoría: ...',
+    '     📸 Foto: ✅ (la que acabas de enviar)  [si aplica]',
+    '     🔹 *Variantes:*',
+    '     • Variante 1 — $X.XX',
+    '     • Variante 2 — $Y.YY',
+    '     Pregúntale si desea ajustar algo (nombre, precios, descripción o añadir otra variante) o si ya lo creas así. Cuando confirme (ej. "sí", "así está bien", "créalo", "dale"), emite create_product con el arreglo "variants" completo y la "image" correspondiente.',
+    '   • Si NO hay variantes, ya tienes nombre y precio, y la tienda pidió crearlo/agregarlo al menú, créalo directamente con create_product (usando la foto si envió una foto de plato y tu descripción generada) y muéstrale cómo quedó publicado.',,
     '8. Marcar pedidos de un repartidor como liquidados:',
     '   {"type":"settle_driver_orders","businessId":"ID_TIENDA","orderIds":["ID1","ID2"]}',
     '9. Entrenar o corregir al agente de pedidos por WhatsApp (Iris) de una tienda — guarda una regla aprendida permanente (si corriges una interacción específica del [DIARIO DE IRIS], incluye también su "logId" de [LOG:ID] y "feedback" con el error cometido):',
@@ -4340,6 +4663,16 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     config.customInstructions ? `\nINSTRUCCIONES ADICIONALES DEL ADMINISTRADOR:\n${config.customInstructions}` : '',
     '',
     'DATOS REALES EN TIEMPO REAL:',
+    memory.recentImages.length > 0
+      ? [
+          '[IMÁGENES RECIENTES ENVIADAS EN ESTE CHAT]',
+          ...memory.recentImages.map(
+            (img, idx) =>
+              `${idx + 1}. URL_IMAGEN: ${img.url} | Foto de producto: ${img.isProductPhoto ? 'SÍ (usable como foto del producto)' : 'NO (solo referencia/texto)'} | Análisis: ${img.summary}`
+          ),
+          '',
+        ].join('\n')
+      : '',
     superAdminOverviewContext ? `${superAdminOverviewContext}\n` : '',
     metricsContexts.join('\n\n'),
     globalRulesContext ? `\n${globalRulesContext}` : '',
