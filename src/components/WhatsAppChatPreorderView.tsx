@@ -4917,7 +4917,7 @@ export function WhatsAppChatPreorderView({
                       </div>
                     </a>
                   )}
-                  <p className="whitespace-pre-wrap break-words leading-snug">{formatWhatsAppMessageText(msg.text)}</p>
+                  <p className="text-[13px] whitespace-pre-wrap break-words leading-snug">{formatWhatsAppMessageText(msg.text)}</p>
                   <div className="flex items-center justify-end gap-1 pt-0.5 text-[10px] text-emerald-800/80">
                     {((msg as any).source === 'ai_agent' ||
                       (msg as any).source === 'auto_reply' ||
@@ -4971,7 +4971,7 @@ export function WhatsAppChatPreorderView({
                     </div>
                   </button>
                   {isOrderReceiptExpanded && (
-                    <div className="px-3 py-2 border-t border-amber-100 bg-amber-50/25 text-xs leading-snug text-slate-800 whitespace-pre-wrap break-words select-text">
+                    <div className="px-3 py-2 border-t border-amber-100 bg-amber-50/25 text-[13px] leading-snug text-slate-800 whitespace-pre-wrap break-words select-text">
                       {formatWhatsAppMessageText(msg.text)}
                     </div>
                   )}
@@ -5116,7 +5116,7 @@ export function WhatsAppChatPreorderView({
                   </button>
                   {imageBadgeNode}
                   {hasRealImageCaption && (
-                    <div className="w-full text-left px-2.5 py-1.5 text-xs leading-snug text-slate-800 whitespace-pre-wrap break-words border-t border-slate-100 select-text">
+                    <div className="w-full text-left px-2.5 py-1.5 text-[13px] leading-snug text-slate-800 whitespace-pre-wrap break-words border-t border-slate-100 select-text">
                       <span className="block">{formatWhatsAppMessageText(cleanedImageCaption)}</span>
                       {msg.timestampMillis ? (
                         <span className="flex items-center justify-end text-[10px] text-slate-400 pt-0.5">
@@ -5127,7 +5127,7 @@ export function WhatsAppChatPreorderView({
                   )}
                 </div>
               ) : (
-                <div className="text-left bg-white border border-slate-200/90 rounded-xl px-2.5 py-1.5 text-xs leading-snug text-slate-800 whitespace-pre-wrap break-words shadow-2xs space-y-1.5 select-text">
+                <div className="text-left bg-white border border-slate-200/90 rounded-xl px-2.5 py-1.5 text-[13px] leading-snug text-slate-800 whitespace-pre-wrap break-words shadow-2xs space-y-1.5 select-text">
                   {msg.mediaUrl && msg.mediaType === 'gif' && (
                     <div className="overflow-hidden rounded-lg border border-slate-200 bg-black/5 max-w-[240px]">
                       <video
@@ -5227,7 +5227,7 @@ export function WhatsAppChatPreorderView({
                               <i className="bi bi-soundwave text-[11px]"></i>
                               <span>Transcripción</span>
                             </div>
-                            <p className="text-[12px] font-medium text-slate-700 leading-relaxed whitespace-pre-wrap break-words select-text">
+                            <p className="text-[13px] font-medium text-slate-700 leading-relaxed whitespace-pre-wrap break-words select-text">
                               {transcription.text}
                             </p>
                           </div>
