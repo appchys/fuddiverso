@@ -1,5 +1,6 @@
-import { FieldValue } from 'firebase-admin/firestore'
+import { FieldValue, Timestamp } from 'firebase-admin/firestore'
 import { ensureAdminDb } from '@/lib/firebase-admin'
+import { buildCanonicalOrderTimingDates } from '@/lib/order-timing'
 import { isStoreOpen } from '@/lib/store-utils'
 import { calculateCommissionPricing, getBusinessCommissionSettings } from '@/lib/price-utils'
 import { evaluateProductStock, getAvailableStockUnits } from '@/lib/stock-utils'
@@ -3246,18 +3247,19 @@ async function executeStoreAssistantActions(
               ? `${String(timeTupleForDate[0]).padStart(2, '0')}:${String(timeTupleForDate[1]).padStart(2, '0')}`
               : '12:00'
 
-            let scheduledDate = now
-            const parsedSched = new Date(`${targetDateKey}T${timeForDate}:00-05:00`)
-            if (!Number.isNaN(parsedSched.getTime())) {
-              scheduledDate = parsedSched
-            }
+            const canonical = buildCanonicalOrderTimingDates({
+              type: 'scheduled',
+              scheduledDate: targetDateKey,
+              scheduledTime: timeForDate,
+              now,
+            })
 
             orderUpdatePayload.timing = {
               type: 'scheduled',
-              scheduledDate,
-              scheduledTime: resolvedScheduledTime,
+              scheduledDate: Timestamp.fromDate(canonical.scheduledDate),
+              scheduledTime: resolvedScheduledTime === 'Por confirmar' ? 'Por confirmar' : canonical.scheduledTime,
             }
-            changeSummaryLines.push(`📅 *Agendado:* ${targetDateKey} (${resolvedScheduledTime})`)
+            changeSummaryLines.push(`📅 *Agendado:* ${targetDateKey} (${orderUpdatePayload.timing.scheduledTime})`)
           } else {
             const bizSnap = await db.collection('businesses').doc(businessId).get().catch(() => null)
             const effectiveDeliveryType: 'delivery' | 'pickup' =
@@ -3269,14 +3271,17 @@ async function executeStoreAssistantActions(
               bizSnap?.data() as any,
               effectiveDeliveryType
             )
-            const defaultEtaDate = new Date(now.getTime() + estimatedImmediateMinutes * 60 * 1000)
-            const defaultEtaParts = toEcuadorDateParts(defaultEtaDate)
+            const canonical = buildCanonicalOrderTimingDates({
+              type: 'immediate',
+              estimatedMinutes: estimatedImmediateMinutes,
+              now,
+            })
             orderUpdatePayload.timing = {
               type: 'immediate',
-              scheduledDate: now,
-              scheduledTime: defaultEtaParts.timeStr,
+              scheduledDate: Timestamp.fromDate(canonical.scheduledDate),
+              scheduledTime: canonical.scheduledTime,
             }
-            changeSummaryLines.push(`⚡ *Horario:* Inmediato (~${defaultEtaParts.timeStr})`)
+            changeSummaryLines.push(`⚡ *Horario:* Inmediato (~${canonical.scheduledTime})`)
           }
         }
 

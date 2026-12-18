@@ -34,6 +34,11 @@ import { commitWrite, getDocSmart, getDocsSmart } from './offlineWrite'
 import { getOfflineQueue } from './offline-queue'
 import { normalizeEcuadorianPhone } from './validation'
 import {
+  buildCanonicalOrderTimingDates,
+  normalizeOrderTime24h,
+  parseAnyOrderDate,
+} from './order-timing'
+import {
   signInWithRedirect,
   getRedirectResult,
   UserCredential,
@@ -242,6 +247,31 @@ function toSafeDate(timestamp: any): Date {
   return new Date(timestamp)
 }
 
+// Convierte cualquier formato de fecha/Timestamp (Date, Timestamp, objeto { seconds, nanoseconds }, string) a Timestamp nativo de Firestore (en hora de Ecuador UTC-5 si es fecha sin zona)
+function normalizeToFirestoreTimestamp(rawVal: any, fallbackTime?: string): Timestamp | null {
+  if (!rawVal) return null
+  if (rawVal instanceof Timestamp) return rawVal
+  const parsed = parseAnyOrderDate(rawVal, fallbackTime)
+  return parsed ? Timestamp.fromDate(parsed) : null
+}
+
+// Normaliza un objeto timing completo al contrato canónico (scheduledDate: Timestamp nativo, scheduledTime: "HH:mm" 24h Ecuador)
+function normalizeOrderTimingForFirestore(rawTiming: any): any {
+  if (!rawTiming || typeof rawTiming !== 'object') return rawTiming
+  const canonical = buildCanonicalOrderTimingDates({
+    type: rawTiming.type,
+    scheduledDate: rawTiming.scheduledDate,
+    scheduledTime: rawTiming.scheduledTime,
+    estimatedMinutes: rawTiming.estimatedMinutes,
+  })
+  return {
+    ...rawTiming,
+    type: canonical.type,
+    scheduledDate: Timestamp.fromDate(canonical.scheduledDate),
+    scheduledTime: canonical.scheduledTime,
+  }
+}
+
 // Helper function para limpiar valores undefined de un objeto
 function cleanObject(obj: any): any {
   if (obj === null || obj === undefined) {
@@ -249,9 +279,11 @@ function cleanObject(obj: any): any {
   }
 
   // Preserve Date, Timestamp and Firestore FieldValue sentinels (serverTimestamp, increment, deleteField, etc.)
+  // NOTA: No usar obj.constructor.name === 'Timestamp' porque en builds minificados el nombre de clase cambia.
   if (
     obj instanceof Date ||
-    (obj && obj.constructor && obj.constructor.name === 'Timestamp') ||
+    obj instanceof Timestamp ||
+    (typeof obj === 'object' && typeof obj.toDate === 'function' && typeof obj.seconds === 'number') ||
     (typeof obj === 'object' && typeof obj._methodName === 'string')
   ) {
     return obj
@@ -1777,30 +1809,9 @@ export async function createOrder(orderData: Omit<Order, 'id' | 'createdAt'>) {
       updatedAt: serverTimestamp()
     }
 
-    // Asegurar que timing.scheduledDate sea un Timestamp de Firestore nativo si está presente
-    if (standardizedOrder.timing?.scheduledDate) {
-      const rawSd = standardizedOrder.timing.scheduledDate
-      if (!(rawSd instanceof Timestamp)) {
-        if (rawSd instanceof Date) {
-          standardizedOrder.timing.scheduledDate = Timestamp.fromDate(rawSd)
-        } else if (rawSd && typeof rawSd === 'object' && typeof rawSd.seconds === 'number') {
-          standardizedOrder.timing.scheduledDate = new Timestamp(rawSd.seconds, rawSd.nanoseconds || 0)
-        } else if (rawSd && typeof rawSd.toDate === 'function') {
-          standardizedOrder.timing.scheduledDate = Timestamp.fromDate(rawSd.toDate())
-        } else if (typeof rawSd === 'string') {
-          const dateMatch = rawSd.match(/^(\d{4})-(\d{2})-(\d{2})/)
-          if (dateMatch) {
-            const [, y, m, d] = dateMatch.map(Number)
-            const [h, min] = (standardizedOrder.timing.scheduledTime || '00:00').split(':').map(Number)
-            standardizedOrder.timing.scheduledDate = Timestamp.fromDate(new Date(y, (m || 1) - 1, d || 1, h || 0, min || 0))
-          } else {
-            const parsed = new Date(rawSd)
-            if (!isNaN(parsed.getTime())) {
-              standardizedOrder.timing.scheduledDate = Timestamp.fromDate(parsed)
-            }
-          }
-        }
-      }
+    // Asegurar que timing cumpla el contrato canónico (scheduledDate: Timestamp nativo, scheduledTime: "HH:mm" 24h)
+    if (standardizedOrder.timing) {
+      standardizedOrder.timing = normalizeOrderTimingForFirestore(standardizedOrder.timing)
     }
 
     // Si es una orden manual, asegurarse que no tenga comisión y tenga la estructura de statusHistory
@@ -2548,6 +2559,27 @@ export async function updateOrder(orderId: string, orderData: Partial<Omit<Order
   try {
     const docRef = doc(db, 'orders', orderId)
     const cleanData = cleanObject(orderData)
+
+    // Asegurar que timing siempre se persista con el contrato canónico (scheduledDate: Timestamp nativo, scheduledTime: "HH:mm" 24h)
+    if (cleanData?.timing) {
+      cleanData.timing = normalizeOrderTimingForFirestore(cleanData.timing)
+    }
+    if (cleanData && cleanData['timing.scheduledDate']) {
+      const normalizedTs = normalizeToFirestoreTimestamp(
+        cleanData['timing.scheduledDate'],
+        cleanData['timing.scheduledTime']
+      )
+      if (normalizedTs) {
+        cleanData['timing.scheduledDate'] = normalizedTs
+      }
+    }
+    if (cleanData && typeof cleanData['timing.scheduledTime'] === 'string') {
+      const normalizedTime = normalizeOrderTime24h(cleanData['timing.scheduledTime'])
+      if (normalizedTime) {
+        cleanData['timing.scheduledTime'] = normalizedTime
+      }
+    }
+
     await commitWrite(updateDoc(docRef, {
       ...cleanData,
       updatedAt: serverTimestamp()
@@ -3063,6 +3095,7 @@ export interface ClientLocation {
   sector: string;
   tarifa: string;
   latlong: string;
+  label?: string;
   photo?: string;
   isFavorite?: boolean;
   createdBy?: 'client' | 'admin';
@@ -3178,6 +3211,7 @@ export async function getClientLocations(clientId: string, createdBy?: 'client' 
         sector: locationData.sector || '',
         tarifa: locationData.tarifa || '',
         latlong: locationData.latlong || '',
+        label: locationData.label || undefined,
         photo: locationData.photo || '',
         isFavorite: locationData.isFavorite,
         createdBy: locationData.createdBy || undefined
@@ -3213,6 +3247,7 @@ export async function getAllClientLocations(): Promise<ClientLocation[]> {
         sector: data.sector || '',
         tarifa: data.tarifa || '',
         latlong: data.latlong || '',
+        label: data.label || undefined,
         photo: data.photo || '',
         isFavorite: data.isFavorite,
         createdBy: data.createdBy || undefined
@@ -3571,7 +3606,12 @@ export async function deleteLocation(locationId: string): Promise<void> {
 export async function updateLocation(locationId: string, locationData: Partial<ClientLocation>): Promise<void> {
   try {
     const locationRef = doc(db, 'ubicaciones', locationId);
-    await commitWrite(updateDoc(locationRef, locationData), { label: `updateLocation:${locationId}`, timeoutMs: 8000 });
+    const payload: Record<string, any> = { ...locationData };
+    if ('label' in locationData) {
+      const cleanedLabel = typeof locationData.label === 'string' ? locationData.label.trim() : '';
+      payload.label = cleanedLabel ? cleanedLabel : deleteField();
+    }
+    await commitWrite(updateDoc(locationRef, payload), { label: `updateLocation:${locationId}`, timeoutMs: 8000 });
     invalidateClientLocationsCache();
   } catch (error) {
     console.error('❌ Error updating location:', error);
@@ -3586,6 +3626,7 @@ export async function createClientLocation(locationData: {
   referencia: string,
   tarifa: string,
   sector: string,
+  label?: string,
   photo?: string,
   createdBy: 'client' | 'admin'
 }): Promise<string> {
@@ -3615,13 +3656,15 @@ export async function createClientLocation(locationData: {
       }
     }
 
+    const cleanedLabel = typeof locationData.label === 'string' ? locationData.label.trim() : '';
     const cleanedData = cleanObject({
       id_cliente: clientId,
       latlong: locationData.latlong,
       referencia: locationData.referencia,
       tarifa: locationData.tarifa,
-      sector: locationData.sector || 'Sin especificar',
+      sector: locationData.sector || '',
       createdBy: locationData.createdBy,
+      ...(cleanedLabel && { label: cleanedLabel }),
       ...(locationData.photo && { photo: locationData.photo }),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp()

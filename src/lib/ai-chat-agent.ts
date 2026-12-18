@@ -1,5 +1,6 @@
-import { FieldValue } from 'firebase-admin/firestore'
+import { FieldValue, Timestamp } from 'firebase-admin/firestore'
 import { ensureAdminDb } from '@/lib/firebase-admin'
+import { buildCanonicalOrderTimingDates } from '@/lib/order-timing'
 import { evaluateZoneDeliveryStatus, getEcuadorDate, isStoreOpen, type ZoneDeliveryCoverageStatus } from '@/lib/store-utils'
 import { evaluateChatAiPause } from '@/lib/ai-pause-utils'
 import { checkVariantStockAvailability, evaluateProductStock, getAvailableStockUnits } from '@/lib/stock-utils'
@@ -348,6 +349,7 @@ interface CatalogProductSummary {
 
 interface CustomerLocationSummary {
   id: string
+  label?: string
   sector?: string
   referencia?: string
   latlong?: string
@@ -1157,15 +1159,21 @@ export async function createOrderFromAiPreorder(params: {
   const now = FieldValue.serverTimestamp()
   const nowDate = new Date()
   const estimatedImmediateMinutes = getImmediateEstimatedMinutes(business, state.deliveryType)
-  const resolvedScheduledTime =
+  const canonicalTiming =
     state.timingType === 'scheduled'
-      ? normalizeScheduledTime24h(state.scheduledTime) ||
-        getEcuadorTime24h(new Date(nowDate.getTime() + estimatedImmediateMinutes * 60 * 1000))
-      : getEcuadorTime24h(new Date(nowDate.getTime() + estimatedImmediateMinutes * 60 * 1000))
-  const scheduledDate =
-    state.timingType === 'scheduled'
-      ? new Date(`${state.scheduledDate}T${resolvedScheduledTime}:00-05:00`)
-      : nowDate
+      ? buildCanonicalOrderTimingDates({
+          type: 'scheduled',
+          scheduledDate: state.scheduledDate,
+          scheduledTime: normalizeScheduledTime24h(state.scheduledTime) || getEcuadorTime24h(new Date(nowDate.getTime() + estimatedImmediateMinutes * 60 * 1000)),
+          now: nowDate,
+        })
+      : buildCanonicalOrderTimingDates({
+          type: 'immediate',
+          estimatedMinutes: estimatedImmediateMinutes,
+          now: nowDate,
+        })
+  const resolvedScheduledTime = canonicalTiming.scheduledTime
+  const scheduledDate = Timestamp.fromDate(canonicalTiming.scheduledDate)
 
   const isTransferOrMixed = state.paymentMethod === 'transfer' || state.paymentMethod === 'mixed'
 
@@ -1223,6 +1231,13 @@ export async function createOrderFromAiPreorder(params: {
     }
   }
 
+  const cleanStoredSector = (value?: unknown): string => {
+    const text = String(value || '').trim()
+    return text && text.toLowerCase() !== 'sin especificar' ? text : ''
+  }
+  const resolvedDeliverySector =
+    String(deliveryInfo?.zoneName || '').trim() || cleanStoredSector(selectedLocation?.sector)
+
   const resolvedDeliveryReferences = selectedLocation
     ? mergeLocationReference(selectedLocation.referencia, state.customLocationReference)
     : mergeLocationReference(
@@ -1233,6 +1248,7 @@ export async function createOrderFromAiPreorder(params: {
     ? {
         ...selectedLocation,
         tarifa: String(deliveryCost),
+        ...(resolvedDeliverySector ? { sector: resolvedDeliverySector } : {}),
         ...(resolvedDeliveryReferences ? { referencia: resolvedDeliveryReferences } : {}),
       }
     : null
@@ -1263,7 +1279,7 @@ export async function createOrderFromAiPreorder(params: {
     delivery: {
       type: state.deliveryType,
       references: resolvedDeliveryReferences,
-      sector: String(selectedLocation?.sector || deliveryInfo?.zoneName || ''),
+      sector: resolvedDeliverySector,
       tarifa: String(deliveryCost),
       latlong,
       deliveryCost,
@@ -2811,21 +2827,28 @@ async function buildCustomerContext(params: {
             'Ubicaciones registradas del cliente (USO INTERNO EXCLUSIVO — NUNCA las sugieras, menciones ni reveles al cliente; pregunta siempre de forma genérica "¿Dónde te hacemos la entrega?" y úsalas solo si el cliente menciona ese mismo lugar):'
           )
           for (const loc of locs) {
-            customerLocations.push({
-              id: String(loc.id || ''),
-              sector: loc.sector ? String(loc.sector).trim() : undefined,
-              referencia: loc.referencia ? String(loc.referencia).trim() : undefined,
-              latlong: loc.latlong ? String(loc.latlong).trim() : undefined,
-            })
-            const parts: string[] = [`[locId:${loc.id}]`]
-            if (loc.isFavorite) parts.push('[Favorita]')
-            if (loc.sector) parts.push(`Sector: ${String(loc.sector).trim()}`)
-            if (loc.referencia) parts.push(`Referencia: ${String(loc.referencia).trim()}`)
             const deliveryInfo = resolveDeliveryFeeForLocation(
               loc.latlong,
               params.bizData || {},
               params.coverageZones || []
             )
+            const storedSector = String(loc.sector || '').trim()
+            const validStoredSector =
+              storedSector && storedSector.toLowerCase() !== 'sin especificar' ? storedSector : ''
+            const resolvedSector = String(deliveryInfo?.zoneName || '').trim() || validStoredSector
+            const locLabel = loc.label ? String(loc.label).trim() : ''
+
+            customerLocations.push({
+              id: String(loc.id || ''),
+              label: locLabel || undefined,
+              sector: resolvedSector || undefined,
+              referencia: loc.referencia ? String(loc.referencia).trim() : undefined,
+              latlong: loc.latlong ? String(loc.latlong).trim() : undefined,
+            })
+            const parts: string[] = [`[locId:${loc.id}]`]
+            if (locLabel) parts.push(`[Etiqueta: ${locLabel}]`)
+            if (loc.isFavorite) parts.push('[Favorita]')
+            if (loc.referencia) parts.push(`Referencia: ${String(loc.referencia).trim()}`)
             if (deliveryInfo) {
               if (deliveryInfo.outOfCoverage) {
                 parts.push(`Cobertura: Fuera de cobertura para esta tienda (${deliveryInfo.zoneName || 'zona no habilitada'})`)
@@ -2839,10 +2862,11 @@ async function buildCustomerContext(params: {
                         ? ' | Delivery: SIN REPARTIDOR ACTIVO'
                         : ''
                 parts.push(
-                  `Zona: ${deliveryInfo.zoneName || 'Cobertura'} | Envío actual de esta tienda: $${deliveryInfo.fee.toFixed(2)}${statusSuffix}`
+                  `Zona: ${resolvedSector || 'Cobertura'} | Envío actual de esta tienda: $${deliveryInfo.fee.toFixed(2)}${statusSuffix}`
                 )
               }
             } else {
+              if (validStoredSector) parts.push(`Sector: ${validStoredSector}`)
               const rawLocTarifa = String(loc.tarifa ?? '').trim()
               const isLegacyOneDollar =
                 !loc.latlong &&
@@ -3249,6 +3273,7 @@ function buildSystemPrompt(params: {
     '- COMPROBANTES DE PAGO (OBLIGATORIO / PRIORIDAD MÁXIMA): Cuando el cliente envíe un comprobante de pago y sea válido (o no tenga novedades graves reportadas en la auditoría), agradécele el pago de forma natural (ej. "¡Gracias por tu pago!") y continúa normalmente con el proceso de la orden (confirmar el pedido, pedir cualquier dato que aún falte o confirmar que su orden sigue en proceso). NUNCA le digas que el comprobante será revisado, validado o verificado por el equipo para luego proceder con el pedido, ni menciones que se confirmará la acreditación en la cuenta: esa validación se hace de forma interna y silenciosa, y solo se contacta al cliente si surge alguna novedad. ÚNICAMENTE menciona un inconveniente si la auditoría reporta una novedad concreta (ej. cuenta destino incorrecta, comprobante duplicado o fecha antigua), o si fue un pago parcial (en ese caso agradece el abono y confirma con naturalidad el saldo pendiente en efectivo).',
     '- NOTAS INTERNAS Y CALIFICACIÓN DE CLIENTES (CONFIDENCIAL / OBLIGATORIO): Si en "INFORMACIÓN DEL CLIENTE ACTUAL" aparecen "Notas internas CONFIDENCIALES sobre este cliente", sigue estrictamente lo que indiquen para decidir cómo responder o proceder (por ejemplo, si indica no confirmar/crear su orden por transferencia hasta recibir el comprobante, envíale el total y los datos bancarios pidiéndole amablemente el comprobante para confirmar su pedido, y NO confirmes el pedido ni emitas <PREORDER_JSON> hasta que envíe el comprobante). CONFIDENCIALIDAD ABSOLUTA: NUNCA menciones, insinúes ni reveles al cliente que tienes notas, calificaciones, alertas o registros previos sobre él; atiéndelo siempre con total naturalidad y amabilidad.',
     '- CALIFICACIÓN AUTOMÁTICA DE CLIENTES (OPCIONAL / OCULTA AL CLIENTE): Si durante esta conversación detectas un hecho concreto y útil para futuras atenciones de este cliente (por ejemplo: incumplimiento o demora reiterada al transferir, cancelación repentina, preferencia fija importante o indicación especial recurrente) que NO esté ya en sus notas actuales, puedes agregar AL FINAL de tu respuesta (después de <REASONING>, oculto al cliente) un bloque exacto: <CLIENT_NOTE>Nota breve, objetiva y accionable en español (máx 220 caracteres)</CLIENT_NOTE>. Úsalo SOLO cuando haya algo realmente relevante que recordar en futuros pedidos; en conversaciones normales NO agregues este bloque. Nunca lo menciones al cliente.',
+    '- ETIQUETADO AUTOMÁTICO DE UBICACIONES (OPCIONAL / OCULTO AL CLIENTE): Las ubicaciones guardadas del cliente pueden tener una etiqueta como `[Etiqueta: Casa]`, `[Etiqueta: Trabajo]`, `[Etiqueta: Oficina]`, etc. Si el cliente dice "envíame a mi casa" (o "a mi trabajo", etc.) y YA existe una ubicación guardada con esa etiqueta, úsala internamente en `selectedLocationId` con total naturalidad (sin revelar referencias ni sectores guardados). Si NO tiene ninguna ubicación etiquetada con ese alias y no hay forma inequívoca de saber cuál de sus ubicaciones guardadas es, NO adivines: pregúntale amablemente una referencia breve (o espera confirmación humana). Cuando en el historial del chat (porque el cliente lo aclaró o porque el equipo humano intervino confirmando cuál ubicación es su casa, trabajo, oficina, local, casa de mamá, etc.) quede confirmado de forma INEQUÍVOCA a qué `[locId:...]` guardado corresponde esa etiqueta —y esa ubicación aún no tenga esa etiqueta—, agrega AL FINAL de tu respuesta (después de <REASONING>, oculto al cliente) un bloque exacto: <LOCATION_LABEL>{"locationId":"ID_EXACTO_DEL_LOCID","label":"Casa"}</LOCATION_LABEL> (o un arreglo JSON si necesitas etiquetar más de una). Reglas estrictas: usa ÚNICAMENTE un `locationId` que figure en `[locId:...]` del cliente actual, usa una etiqueta corta y clara (máx 30 caracteres, p. ej. "Casa", "Trabajo", "Oficina", "Local", "Casa de mamá"), NO etiquetes si hay duda o ambigüedad, y NUNCA menciones este bloque al cliente.',
     '',
     'Reglas generales:',
     activeBaseRules,
@@ -3437,6 +3462,102 @@ async function appendClientQualificationNote(
     console.warn('[AI Agent] No se pudo guardar nota de calificación del cliente:', err)
     return false
   }
+}
+
+interface ExtractedLocationLabel {
+  locationId: string
+  label: string
+}
+
+function sanitizeLocationLabelText(raw: unknown): string {
+  const cleaned = String(raw || '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 32)
+  if (!cleaned) return ''
+  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1)
+}
+
+function extractLocationLabelsFromReply(rawText: string): {
+  textWithoutLocationLabels: string
+  locationLabels: ExtractedLocationLabel[]
+} {
+  const regex = /<LOCATION_LABEL>([\s\S]*?)(?:<\/LOCATION_LABEL>|$)/gi
+  const locationLabels: ExtractedLocationLabel[] = []
+  let match: RegExpExecArray | null
+
+  while ((match = regex.exec(rawText)) !== null) {
+    const payload = String(match[1] || '').trim()
+    if (!payload) continue
+    try {
+      const parsed = JSON.parse(payload)
+      const items = Array.isArray(parsed) ? parsed : [parsed]
+      for (const item of items) {
+        if (!item || typeof item !== 'object') continue
+        const locationId = String((item as any).locationId || (item as any).id || '').trim()
+        const label = sanitizeLocationLabelText((item as any).label || (item as any).etiqueta)
+        if (locationId && label) {
+          locationLabels.push({ locationId, label })
+        }
+      }
+    } catch {
+      console.warn('[AI Agent] Bloque <LOCATION_LABEL> con JSON inválido ignorado:', payload.slice(0, 120))
+    }
+  }
+
+  const textWithoutLocationLabels = rawText.replace(regex, '').trim()
+  return { textWithoutLocationLabels, locationLabels }
+}
+
+async function applyClientLocationLabels(
+  clientId: string,
+  labels: ExtractedLocationLabel[],
+  allowedLocationIds: Set<string>
+): Promise<number> {
+  const cleanClientId = String(clientId || '').trim()
+  if (!cleanClientId || labels.length === 0 || allowedLocationIds.size === 0) return 0
+  const db = ensureAdminDb()
+  if (!db) return 0
+
+  // Deduplicar por locationId manteniendo la última etiqueta emitida
+  const byId = new Map<string, string>()
+  for (const item of labels) {
+    if (!allowedLocationIds.has(item.locationId)) continue
+    const cleanLabel = sanitizeLocationLabelText(item.label)
+    if (cleanLabel) {
+      byId.set(item.locationId, cleanLabel)
+    }
+  }
+  if (byId.size === 0) return 0
+
+  let updatedCount = 0
+  for (const [locationId, label] of byId.entries()) {
+    try {
+      const locRef = db.collection('ubicaciones').doc(locationId)
+      const snap = await locRef.get()
+      if (!snap.exists) continue
+      const data = snap.data() || {}
+      // Defensa en profundidad: solo editar ubicaciones que pertenezcan al cliente actual
+      if (String(data.id_cliente || '').trim() !== cleanClientId) continue
+      const existingLabel = String(data.label || '').trim()
+      if (existingLabel.toLowerCase() === label.toLowerCase()) continue
+
+      await locRef.set(
+        {
+          label,
+          labelUpdatedBy: 'ai',
+          labelUpdatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      )
+      updatedCount++
+      console.log(`[AI Agent] Ubicación ${locationId} del cliente ${cleanClientId} etiquetada como "${label}"`)
+    } catch (err) {
+      console.warn(`[AI Agent] No se pudo etiquetar la ubicación ${locationId}:`, err)
+    }
+  }
+  return updatedCount
 }
 
 function summarizePreorderForLog(preorder?: AiPreorderState | null): string | null {
@@ -4367,7 +4488,10 @@ export async function generateAiChatReply(params: {
         })
       }
 
-      const { textWithoutClientNote, clientNote: extractedClientNote } = extractClientNoteFromReply(result.text)
+      const { textWithoutLocationLabels, locationLabels: extractedLocationLabels } =
+        extractLocationLabelsFromReply(result.text)
+      const { textWithoutClientNote, clientNote: extractedClientNote } =
+        extractClientNoteFromReply(textWithoutLocationLabels)
       const { textWithoutReasoning, reasoning } = extractReasoningFromReply(textWithoutClientNote)
       const modelRequestedPickupPhoto = /<SEND_PICKUP_PHOTO\s*\/?>/i.test(textWithoutReasoning)
       const textWithoutMediaTags = textWithoutReasoning
@@ -4422,7 +4546,7 @@ export async function generateAiChatReply(params: {
         }
       }
       const cleanedReply = parsedOut.cleanReply
-        .replace(/<\/?(?:REASONING|PREORDER_JSON|CLIENT_NOTE|SEND_PICKUP_PHOTO)\s*\/?>/gi, '')
+        .replace(/<\/?(?:REASONING|PREORDER_JSON|CLIENT_NOTE|LOCATION_LABEL|SEND_PICKUP_PHOTO)\s*\/?>/gi, '')
         .replace(/^["']|["']$/g, '')
         // Convertir negritas Markdown (**texto**) a formato nativo de WhatsApp (*texto*)
         .replace(/\*\*([^*\n]+?)\*\*/g, '*$1*')
@@ -4448,6 +4572,11 @@ export async function generateAiChatReply(params: {
 
       if (extractedClientNote && resolvedClientId && params.source !== 'test') {
         void appendClientQualificationNote(resolvedClientId, extractedClientNote)
+      }
+
+      if (extractedLocationLabels.length > 0 && resolvedClientId && params.source !== 'test') {
+        const allowedLocationIds = new Set(customerLocations.map((loc) => loc.id).filter(Boolean))
+        void applyClientLocationLabels(resolvedClientId, extractedLocationLabels, allowedLocationIds)
       }
 
       let createdClient: { id: string; nombres: string; celular: string } | undefined

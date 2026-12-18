@@ -17,6 +17,7 @@ import { logDebug } from '@/lib/debug-log'
 import { resolveItemIngredients } from '@/lib/stock-utils'
 import { getBankSelectOptions, normalizeBankName } from '@/lib/bank-utils'
 import { getImmediateEstimatedMinutes } from '@/lib/delivery-time-utils'
+import { buildCanonicalOrderTimingDates } from '@/lib/order-timing'
 import { ClientLocationsList } from './ClientLocationsModal'
 import type { WhatsAppPreorderDraft } from './LiveCheckoutsPanel'
 import { Motorbike } from 'lucide-react'
@@ -99,6 +100,7 @@ interface ClientLocation {
   referencia: string
   sector: string
   tarifa: string
+  label?: string
   photo?: string
   isFavorite?: boolean
 }
@@ -356,6 +358,7 @@ export default function ManualOrderSidebar({
     latlong: string
     photo: string
     sector: string
+    label: string
     isInactiveZone?: boolean
   }>({
     referencia: '',
@@ -363,6 +366,7 @@ export default function ManualOrderSidebar({
     latlong: '',
     photo: '',
     sector: '',
+    label: '',
     isInactiveZone: false
   })
   const [showMapSelection, setShowMapSelection] = useState(false)
@@ -564,6 +568,77 @@ export default function ManualOrderSidebar({
       return { fee: 5, zoneName: 'Error', isOutOfCoverage: true, isInactiveZone: false }
     }
   }
+
+  const isPlaceholderSector = (sector?: string) => {
+    const normalized = (sector || '').trim().toLowerCase()
+    return !normalized || normalized === 'sin especificar'
+  }
+
+  // Enriquecer ubicaciones guardadas al vuelo usando los polígonos cacheados en memoria (0 ms / 0 lecturas extra)
+  const enrichLocationsWithDeliveryDetails = useCallback(async (locations: ClientLocation[]): Promise<ClientLocation[]> => {
+    if (locations.length === 0) return locations
+    const normalizedBase = locations.map(loc => {
+      const hasNoCoords = !loc.latlong || loc.latlong.startsWith('pluscode:')
+      const isLegacyOne = !loc.tarifa || loc.tarifa === '1' || loc.tarifa === '1.0' || loc.tarifa === '1.00'
+      return {
+        ...loc,
+        tarifa: (hasNoCoords || isLegacyOne) ? '1.25' : loc.tarifa,
+        sector: isPlaceholderSector(loc.sector) ? '' : loc.sector
+      }
+    })
+    if (!effectiveBusinessId) return normalizedBase
+
+    return Promise.all(
+      normalizedBase.map(async (loc) => {
+        if (!loc.latlong || loc.latlong.startsWith('pluscode:')) {
+          return { ...loc, tarifa: '1.25' }
+        }
+        const [lat, lng] = loc.latlong.split(',').map(coord => parseFloat(coord.trim()))
+        if (isNaN(lat) || isNaN(lng)) {
+          return { ...loc, tarifa: '1.25' }
+        }
+        try {
+          const details = await getDeliveryDetailsForLocation({ lat, lng }, effectiveBusinessId, effectiveBusiness)
+          const feeStr = (typeof details.fee === 'number' ? details.fee : parseFloat(loc.tarifa || '1.25')).toString()
+          return {
+            ...loc,
+            tarifa: feeStr,
+            sector: details.zoneName || loc.sector
+          }
+        } catch {
+          return loc
+        }
+      })
+    )
+  }, [effectiveBusinessId, effectiveBusiness])
+
+  // Al abrir el modal de ubicaciones guardadas (o cambiar de tienda), asegurar sector y tarifa vigentes en memoria
+  useEffect(() => {
+    if (!showLocationModal || !effectiveBusinessId) return
+    const currentLocations = manualOrderData.customerLocations
+    if (!currentLocations || currentLocations.length === 0) return
+
+    let cancelled = false
+    void enrichLocationsWithDeliveryDetails(currentLocations).then(enriched => {
+      if (cancelled) return
+      setManualOrderData(prev => {
+        const enrichedById = new Map(enriched.map(l => [l.id, l]))
+        let changed = false
+        const nextLocations = prev.customerLocations.map(loc => {
+          const updated = enrichedById.get(loc.id)
+          if (updated && (updated.sector !== loc.sector || updated.tarifa !== loc.tarifa)) {
+            changed = true
+            return updated
+          }
+          return loc
+        })
+        if (!changed) return prev
+        return { ...prev, customerLocations: nextLocations }
+      })
+    })
+    return () => { cancelled = true }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showLocationModal, effectiveBusinessId, enrichLocationsWithDeliveryDetails])
 
   // En modo edición de una orden ya creada, el saldo que la orden ya tenía aplicado
   // ya fue descontado de la billetera al crearse, por lo que sigue formando parte del saldo disponible para esta orden.
@@ -836,15 +911,29 @@ export default function ManualOrderSidebar({
               }
               if (resolvedClientId) {
                 const locations = await getClientLocations(resolvedClientId)
+                const cleanedLocations = locations.map(l => ({
+                  ...l,
+                  sector: isPlaceholderSector(l.sector) ? '' : l.sector
+                }))
                 setManualOrderData(prev => ({
                   ...prev,
                   customerId: resolvedClientId,
                   customerTelegramChatId: resolvedTelegramChatId || prev.customerTelegramChatId || '',
                   // Preservar la ubicación fija de la orden al frente de la lista
                   customerLocations: prev.selectedLocation
-                    ? [prev.selectedLocation, ...locations.filter(l => l.id !== prev.selectedLocation?.id)]
-                    : locations
+                    ? [prev.selectedLocation, ...cleanedLocations.filter(l => l.id !== prev.selectedLocation?.id)]
+                    : cleanedLocations
                 }))
+                if (effectiveBusinessId && cleanedLocations.length > 0) {
+                  void enrichLocationsWithDeliveryDetails(cleanedLocations).then(enriched => {
+                    setManualOrderData(prev => ({
+                      ...prev,
+                      customerLocations: prev.selectedLocation
+                        ? [prev.selectedLocation, ...enriched.filter(l => l.id !== prev.selectedLocation?.id)]
+                        : enriched
+                    }))
+                  })
+                }
               }
             } catch (e) {
               console.error('Error loading client locations for edit:', e)
@@ -1264,45 +1353,25 @@ export default function ManualOrderSidebar({
       const locations = rawLocations.map(loc => {
         const hasNoCoords = !loc.latlong || loc.latlong.startsWith('pluscode:')
         const isLegacyOne = !loc.tarifa || loc.tarifa === '1' || loc.tarifa === '1.0' || loc.tarifa === '1.00'
-        if (hasNoCoords || isLegacyOne) {
-          return { ...loc, tarifa: '1.25' }
+        return {
+          ...loc,
+          tarifa: (hasNoCoords || isLegacyOne) ? '1.25' : loc.tarifa,
+          sector: isPlaceholderSector(loc.sector) ? '' : loc.sector
         }
-        return loc
       })
 
       // Mostrar de inmediato las ubicaciones básicas para que la lista esté disponible en 0 ms
       setManualOrderData(prev => ({ ...prev, customerLocations: locations }))
 
-      // Enriquecer en segundo plano las ubicaciones con su tarifa REAL calculada para esta tienda
+      // Enriquecer en segundo plano las ubicaciones con su sector y tarifa REAL calculados para esta tienda
       if (effectiveBusinessId && locations.length > 0) {
-        Promise.all(
-          locations.map(async (loc) => {
-            if (!loc.latlong || loc.latlong.startsWith('pluscode:')) {
-              return { ...loc, tarifa: '1.25' }
-            }
-            const [lat, lng] = loc.latlong.split(',').map(Number)
-            if (isNaN(lat) || isNaN(lng)) {
-              return { ...loc, tarifa: '1.25' }
-            }
-            try {
-              const details = await getDeliveryDetailsForLocation({ lat, lng }, effectiveBusinessId, effectiveBusiness)
-              const feeStr = (typeof details.fee === 'number' ? details.fee : parseFloat(loc.tarifa || '1.25')).toString()
-              return {
-                ...loc,
-                tarifa: feeStr,
-                sector: details.zoneName || loc.sector
-              }
-            } catch {
-              return loc
-            }
-          })
-        ).then(enriched => {
+        enrichLocationsWithDeliveryDetails(locations).then(enriched => {
           setManualOrderData(prev => {
             const updated = { ...prev, customerLocations: enriched }
-            // Si la ubicación seleccionada es una de estas, actualizarla con tarifa real SOLO si no estamos en modo edit
+            // Si la ubicación seleccionada es una de estas, actualizarla con sector y tarifa reales SOLO si no estamos en modo edit
             if (prev.selectedLocation && mode !== 'edit') {
               const matched = enriched.find(e => e.id === prev.selectedLocation?.id)
-              if (matched && matched.tarifa !== prev.selectedLocation.tarifa) {
+              if (matched && (matched.tarifa !== prev.selectedLocation.tarifa || matched.sector !== prev.selectedLocation.sector)) {
                 updated.selectedLocation = matched
               }
             }
@@ -1619,8 +1688,9 @@ export default function ManualOrderSidebar({
         // Verificar si el cliente ya existe
         const existingClient = await searchClientByPhone(celular)
         if (existingClient) {
-          // Si el cliente ya existe, seleccionarlo automáticamente y cargar sus ubicaciones
-          const locations = await getClientLocations(existingClient.id)
+          // Si el cliente ya existe, seleccionarlo automáticamente y cargar sus ubicaciones enriquecidas
+          const rawLocations = await getClientLocations(existingClient.id)
+          const locations = await enrichLocationsWithDeliveryDetails(rawLocations)
           setManualOrderData(prev => {
             if (prev.customerId === tempClientId) {
               return {
@@ -2042,7 +2112,8 @@ export default function ManualOrderSidebar({
     const tempLocId = `temp_loc_${Date.now()}`;
     const referral = newLocationData.referencia.trim();
     const tariff = newLocationData.tarifa;
-    const sector = newLocationData.sector || 'Sin especificar';
+    const sector = newLocationData.sector || '';
+    const locationLabel = newLocationData.label.trim();
     const tempPhoto = locationImagePreview || '';
     
     // Capturar el archivo de imagen localmente para el guardado en segundo plano
@@ -2055,6 +2126,7 @@ export default function ManualOrderSidebar({
       referencia: referral,
       tarifa: tariff,
       sector: sector,
+      ...(locationLabel ? { label: locationLabel } : {}),
       photo: tempPhoto
     };
 
@@ -2102,7 +2174,8 @@ export default function ManualOrderSidebar({
       tarifa: '1.25',
       latlong: '',
       photo: '',
-      sector: ''
+      sector: '',
+      label: ''
     });
     setLocationImageFile(null);
     setLocationImagePreview('');
@@ -2145,6 +2218,7 @@ export default function ManualOrderSidebar({
           referencia: referral,
           tarifa: tariff,
           sector: sector,
+          ...(locationLabel ? { label: locationLabel } : {}),
           createdBy: 'admin',
           ...(photoUrl && { photo: photoUrl })
         });
@@ -2203,6 +2277,7 @@ export default function ManualOrderSidebar({
       latlong: location.latlong || '',
       photo: location.photo || '',
       sector: location.sector || '',
+      label: location.label || '',
       isInactiveZone: false
     })
     // Si hay una foto existente, mostrarla en el preview
@@ -2252,7 +2327,8 @@ export default function ManualOrderSidebar({
     const locIdToUpdate = editingLocationId;
     const referral = newLocationData.referencia.trim();
     const tariff = newLocationData.tarifa;
-    const sector = newLocationData.sector || 'Sin especificar';
+    const sector = newLocationData.sector || '';
+    const locationLabel = newLocationData.label.trim();
     const latlongValue = newLocationData.latlong.trim();
     const tempPhoto = locationImagePreview || '';
 
@@ -2266,6 +2342,7 @@ export default function ManualOrderSidebar({
       referencia: referral,
       tarifa: tariff,
       sector: sector,
+      ...(locationLabel ? { label: locationLabel } : {}),
       photo: tempPhoto
     };
 
@@ -2285,7 +2362,7 @@ export default function ManualOrderSidebar({
     // Limpiar formulario y cerrar de inmediato
     setEditingLocationId(null)
     setShowNewLocationForm(false)
-    setNewLocationData({ referencia: '', tarifa: '1.25', latlong: '', photo: '', sector: '' })
+    setNewLocationData({ referencia: '', tarifa: '1.25', latlong: '', photo: '', sector: '', label: '' })
     setLocationImageFile(null)
     setLocationImagePreview('')
     setShowMapSelection(false)
@@ -2321,6 +2398,7 @@ export default function ManualOrderSidebar({
         const updatePayload: any = {
           referencia: referral,
           tarifa: tariff,
+          label: locationLabel,
           updatedAt: new Date()
         }
 
@@ -2336,8 +2414,9 @@ export default function ManualOrderSidebar({
 
         await updateLocation(locIdToUpdate, updatePayload)
 
-        // Recargar ubicaciones reales desde la base de datos
-        const locations = await getClientLocations(realClientId)
+        // Recargar ubicaciones reales desde la base de datos y enriquecerlas al vuelo
+        const rawLocations = await getClientLocations(realClientId)
+        const locations = await enrichLocationsWithDeliveryDetails(rawLocations)
         setManualOrderData(prev => {
           const updatedLocs = locations.map(loc => {
             if (loc.id === locIdToUpdate) {
@@ -2396,7 +2475,8 @@ export default function ManualOrderSidebar({
       }
 
       if (manualOrderData.customerId) {
-        const locations = await getClientLocations(manualOrderData.customerId)
+        const rawLocations = await getClientLocations(manualOrderData.customerId)
+        const locations = await enrichLocationsWithDeliveryDetails(rawLocations)
         setManualOrderData(prev => ({ ...prev, customerLocations: locations }))
       }
     } catch (error) {
@@ -3198,39 +3278,41 @@ export default function ManualOrderSidebar({
           })
         },
         timing: (() => {
-          // Si estamos editando una orden existente normal (no de checkout) y es inmediata, preservar timing original
+          // Si estamos editando una orden existente normal (no de checkout) y es inmediata, preservar timing original normalizado
           if (
             mode === 'edit' &&
             !editOrder?._isFromCheckout &&
             !editOrder?.id?.startsWith('checkout-') &&
-            editOrder?.timing?.type === 'immediate' && 
+            editOrder?.timing?.type === 'immediate' &&
             manualOrderData.timingType === 'immediate' &&
             editOrder.timing.scheduledDate &&
             editOrder.timing.scheduledTime
           ) {
-            return {
+            const preserved = buildCanonicalOrderTimingDates({
               type: 'immediate',
               scheduledDate: editOrder.timing.scheduledDate,
-              scheduledTime: editOrder.timing.scheduledTime
+              scheduledTime: editOrder.timing.scheduledTime,
+              now,
+            })
+            return {
+              type: preserved.type,
+              scheduledDate: Timestamp.fromDate(preserved.scheduledDate),
+              scheduledTime: preserved.scheduledTime,
             }
           }
 
-          // Para pedidos programados
+          // Para pedidos programados (contrato canónico Ecuador UTC-5, Timestamp nativo, HH:mm 24h)
           if (manualOrderData.timingType === 'scheduled') {
-            let scheduledTimestamp: Timestamp | null = null
-            if (manualOrderData.scheduledDate) {
-              const [year, month, day] = manualOrderData.scheduledDate.split('-').map(Number)
-              const [hours, minutes] = manualOrderData.scheduledTime
-                ? manualOrderData.scheduledTime.split(':').map(Number)
-                : [0, 0]
-              const localScheduledDate = new Date(year, (month || 1) - 1, day || 1, hours || 0, minutes || 0)
-              scheduledTimestamp = Timestamp.fromDate(localScheduledDate)
-            }
-
-            return {
+            const canonical = buildCanonicalOrderTimingDates({
               type: 'scheduled',
-              scheduledDate: scheduledTimestamp,
-              scheduledTime: manualOrderData.scheduledTime || ''
+              scheduledDate: manualOrderData.scheduledDate,
+              scheduledTime: manualOrderData.scheduledTime,
+              now,
+            })
+            return {
+              type: canonical.type,
+              scheduledDate: Timestamp.fromDate(canonical.scheduledDate),
+              scheduledTime: canonical.scheduledTime,
             }
           }
 
@@ -3238,14 +3320,16 @@ export default function ManualOrderSidebar({
           // - Delivery: Tiempo de preparación + tiempo de envío (15 min)
           // - Retiro en local: Solo tiempo de preparación
           const estimatedMinutes = getImmediateEstimatedMinutes(effectiveBusiness, manualOrderData.deliveryType)
-          const deliveryTime = new Date(now.getTime() + estimatedMinutes * 60 * 1000)
-          const hh = String(deliveryTime.getHours()).padStart(2, '0')
-          const mm = String(deliveryTime.getMinutes()).padStart(2, '0')
+          const canonical = buildCanonicalOrderTimingDates({
+            type: 'immediate',
+            estimatedMinutes,
+            now,
+          })
 
           return {
-            type: 'immediate',
-            scheduledDate: Timestamp.fromDate(now),
-            scheduledTime: `${hh}:${mm}`
+            type: canonical.type,
+            scheduledDate: Timestamp.fromDate(canonical.scheduledDate),
+            scheduledTime: canonical.scheduledTime,
           }
         })(),
         payment: (() => {
@@ -5470,7 +5554,7 @@ export default function ManualOrderSidebar({
           >
             <div className="flex justify-between items-center mb-4">
               <h3 className="text-lg font-semibold">
-                {showNewLocationForm ? 'Nueva ubicación' : 'Seleccionar ubicación'}
+                {showNewLocationForm ? (editingLocationId ? 'Editar ubicación' : 'Nueva ubicación') : 'Seleccionar ubicación'}
               </h3>
               <div className="flex items-center gap-2">
                 {showNewLocationForm && (
@@ -5487,12 +5571,14 @@ export default function ManualOrderSidebar({
                   onClick={() => {
                     setShowLocationModal(false);
                     setShowNewLocationForm(false);
+                    setEditingLocationId(null);
                     setNewLocationData({
                       referencia: '',
                       tarifa: '1.25',
                       latlong: '',
                       photo: '',
-                      sector: ''
+                      sector: '',
+                      label: ''
                     });
                     setShowMapSelection(false);
                     setLocationImageFile(null);
@@ -5563,6 +5649,57 @@ export default function ManualOrderSidebar({
 
 
                 <div className="space-y-4">
+                  {/* Etiqueta (opcional) */}
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700 mb-1.5">
+                      Etiqueta <span className="text-xs font-normal text-gray-400">(opcional)</span>
+                    </label>
+                    <div className="relative">
+                      <input
+                        type="text"
+                        value={newLocationData.label}
+                        onChange={(e) => setNewLocationData(prev => ({ ...prev, label: e.target.value }))}
+                        placeholder="Ej: Casa, Trabajo, Oficina..."
+                        maxLength={32}
+                        className="w-full px-3 py-2 pr-8 border border-gray-300 rounded-md text-sm focus:ring-[#465945] focus:border-[#465945]"
+                      />
+                      {newLocationData.label && (
+                        <button
+                          type="button"
+                          onClick={() => setNewLocationData(prev => ({ ...prev, label: '' }))}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 p-1"
+                          title="Quitar etiqueta"
+                        >
+                          <i className="bi bi-x-lg text-xs"></i>
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 mt-2">
+                      {['Casa', 'Trabajo', 'Oficina', 'Local'].map((preset) => {
+                        const isActive = newLocationData.label.trim().toLowerCase() === preset.toLowerCase()
+                        return (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() =>
+                              setNewLocationData(prev => ({
+                                ...prev,
+                                label: isActive ? '' : preset
+                              }))
+                            }
+                            className={`px-2.5 py-1 rounded-full text-xs font-medium transition-colors border ${
+                              isActive
+                                ? 'bg-[#465945] text-white border-[#465945]'
+                                : 'bg-white text-gray-600 border-gray-200 hover:border-[#465945]/50 hover:text-[#465945]'
+                            }`}
+                          >
+                            {preset}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+
                   {/* Referencia */}
                   <div>
                     <label className="block text-sm font-medium text-gray-700 mb-2">
@@ -5787,12 +5924,14 @@ export default function ManualOrderSidebar({
                   <button
                     onClick={() => {
                       setShowNewLocationForm(false);
+                      setEditingLocationId(null);
                       setNewLocationData({
                         referencia: '',
                         tarifa: '1.25',
                         latlong: '',
                         photo: '',
-                        sector: ''
+                        sector: '',
+                        label: ''
                       });
                       setLocationImageFile(null);
                       setLocationImagePreview('');

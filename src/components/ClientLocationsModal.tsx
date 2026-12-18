@@ -10,6 +10,7 @@ export interface ClientLocationItem {
   sector?: string
   tarifa: string
   latlong?: string
+  label?: string
   photo?: string
   isFavorite?: boolean
   createdBy?: 'client' | 'admin'
@@ -108,6 +109,11 @@ export function ClientLocationsList({
               )}
 
               <div className="flex-1 min-w-0">
+                {location.label && (
+                  <span className="inline-flex items-center px-2 py-0.5 mb-1 rounded-full text-[11px] font-semibold bg-[#465945]/10 text-[#465945]">
+                    {location.label}
+                  </span>
+                )}
                 <p className="text-sm font-medium text-gray-900 break-words">
                   {location.referencia || location.sector || 'Ubicación guardada'}
                 </p>

@@ -19,6 +19,7 @@ import { usePersistedPreorderState, buildBasePreorderState } from '@/hooks/usePe
 import { formatWhatsAppMessageText } from '@/lib/whatsapp-format'
 import { evaluateChatAiPause } from '@/lib/ai-pause-utils'
 import { normalizeBankName, resolveMatchingBankAccount } from '@/lib/bank-utils'
+import { buildCanonicalOrderTimingDates } from '@/lib/order-timing'
 import { WhatsAppOrderNoticeCard } from '@/components/WhatsAppOrderNoticeCard'
 
 const profilePicRefreshedDocs = new Set<string>()
@@ -977,6 +978,8 @@ export function WhatsAppChatPreorderView({
   const [showProductSearch, setShowProductSearch] = useState(false)
   const [expandedProductIds, setExpandedProductIds] = useState<Record<string, boolean>>({})
   const [expandedOrderReceiptKeys, setExpandedOrderReceiptKeys] = useState<Record<string, boolean>>({})
+  // Control de días comprimidos/expandidos en el chat: por defecto solo "Hoy" inicia expandido
+  const [dayExpandedOverrides, setDayExpandedOverrides] = useState<Record<string, boolean>>({})
   const [timingType, setTimingType] = useState<'' | 'immediate' | 'scheduled'>('')
   const [scheduledDate, setScheduledDate] = useState<string>(getTodayDateString)
   const [scheduledTime, setScheduledTime] = useState<string>('')
@@ -3105,6 +3108,44 @@ export function WhatsAppChatPreorderView({
     return entries.sort((a, b) => a.timestampMillis - b.timestampMillis)
   }, [conversation.chatHistory, conversation.sentReplies, conversation.timestampMillis, messages, sentOrderBubbles])
 
+  const getTimelineDayKey = useCallback((ts: number) => {
+    if (!ts || !Number.isFinite(ts)) return ''
+    const d = new Date(ts)
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+  }, [])
+
+  const timelineDayCounts = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const entry of timelineEntries) {
+      const ts =
+        entry.kind === 'order'
+          ? Number(entry.createdMs || 0)
+          : Number(entry.msg?.timestampMillis || 0)
+      const key = getTimelineDayKey(ts)
+      if (key) {
+        counts.set(key, (counts.get(key) || 0) + 1)
+      }
+    }
+    return counts
+  }, [timelineEntries, getTimelineDayKey])
+
+  // Al cambiar de conversación, volver al estado inicial (fechas anteriores comprimidas, "Hoy" expandido)
+  useEffect(() => {
+    setDayExpandedOverrides({})
+  }, [conversation.docId, conversation.phone])
+
+  // Si se solicita enfocar/expandir una orden de una fecha anterior, abrir automáticamente ese día
+  useEffect(() => {
+    if (!expandOrderCardTrigger?.orderId) return
+    const targetEntry = timelineEntries.find(
+      (entry) => entry.kind === 'order' && String(entry.order?.id) === String(expandOrderCardTrigger.orderId)
+    )
+    if (!targetEntry || targetEntry.kind !== 'order') return
+    const key = getTimelineDayKey(Number(targetEntry.createdMs || 0))
+    if (!key) return
+    setDayExpandedOverrides((prev) => (prev[key] === true ? prev : { ...prev, [key]: true }))
+  }, [expandOrderCardTrigger, timelineEntries, getTimelineDayKey])
+
   // Al abrir el chat (o al recibir nuevos mensajes con el chat abierto), marcar como leído en Firestore y en WhatsApp (Baileys)
   useEffect(() => {
     if (!businessId || !conversation.docId) return
@@ -3876,37 +3917,26 @@ export function WhatsAppChatPreorderView({
           }
         : null
 
-      // 5. Construir timing con Timestamp nativo de Firestore igual que ManualOrderSidebar
+      // 5. Construir timing usando el contrato canónico unificado (Ecuador UTC-5, Timestamp nativo, HH:mm 24h)
       const now = new Date()
-      const timingPayload = (() => {
-        if (draft.timingType === 'scheduled') {
-          let scheduledTimestamp: Timestamp | null = null
-          if (draft.scheduledDate) {
-            const [year, month, day] = draft.scheduledDate.split('-').map(Number)
-            const [hours, minutes] = draft.scheduledTime
-              ? draft.scheduledTime.split(':').map(Number)
-              : [0, 0]
-            scheduledTimestamp = Timestamp.fromDate(
-              new Date(year, (month || 1) - 1, day || 1, hours || 0, minutes || 0)
-            )
-          }
-          return {
-            type: 'scheduled' as const,
-            scheduledDate: scheduledTimestamp,
-            scheduledTime: draft.scheduledTime || '',
-          }
-        }
-
-        const baseDeliveryTime = businessData?.deliveryTime || 30
-        const deliveryTime = new Date(now.getTime() + (baseDeliveryTime + 1) * 60 * 1000)
-        const hh = String(deliveryTime.getHours()).padStart(2, '0')
-        const mm = String(deliveryTime.getMinutes()).padStart(2, '0')
-        return {
-          type: 'immediate' as const,
-          scheduledDate: Timestamp.fromDate(now),
-          scheduledTime: `${hh}:${mm}`,
-        }
-      })()
+      const baseDeliveryTime = businessData?.deliveryTime || 30
+      const canonicalTiming = draft.timingType === 'scheduled'
+        ? buildCanonicalOrderTimingDates({
+            type: 'scheduled',
+            scheduledDate: draft.scheduledDate,
+            scheduledTime: draft.scheduledTime,
+            now,
+          })
+        : buildCanonicalOrderTimingDates({
+            type: 'immediate',
+            estimatedMinutes: baseDeliveryTime + 1,
+            now,
+          })
+      const timingPayload = {
+        type: canonicalTiming.type,
+        scheduledDate: Timestamp.fromDate(canonicalTiming.scheduledDate),
+        scheduledTime: canonicalTiming.scheduledTime,
+      }
 
       // 6. Construir payment igual que ManualOrderSidebar
       const resolvedMethod = draft.paymentMethod || 'cash'
@@ -4382,8 +4412,9 @@ export function WhatsAppChatPreorderView({
         className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 sm:px-6 py-2.5"
       >
         <div className="max-w-3xl mx-auto flex flex-col items-start gap-1.5">
-          {timelineEntries.length > 0 ? (
-            timelineEntries.map((entry, idx) => {
+          {timelineEntries.length > 0 ? (() => {
+            const todayDayKey = getTimelineDayKey(Date.now())
+            return timelineEntries.map((entry, idx) => {
               const entryTs =
                 entry.kind === 'order'
                   ? Number(entry.createdMs || 0)
@@ -4394,11 +4425,6 @@ export function WhatsAppChatPreorderView({
                   ? Number(prevEntry.createdMs || 0)
                   : Number(prevEntry.msg?.timestampMillis || 0)
                 : 0
-              const getDayKey = (ts: number) => {
-                if (!ts || !Number.isFinite(ts)) return ''
-                const d = new Date(ts)
-                return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-              }
               const formatDaySeparator = (ts: number) => {
                 const target = new Date(ts)
                 const now = new Date()
@@ -4417,14 +4443,49 @@ export function WhatsAppChatPreorderView({
                   ...(target.getFullYear() !== now.getFullYear() ? { year: 'numeric' } : {}),
                 }).format(target)
               }
-              const currentDayKey = getDayKey(entryTs)
-              const prevDayKey = getDayKey(prevTs)
+              const currentDayKey = getTimelineDayKey(entryTs)
+              const prevDayKey = getTimelineDayKey(prevTs)
+              const isDayExpanded =
+                !currentDayKey ||
+                (currentDayKey in dayExpandedOverrides
+                  ? dayExpandedOverrides[currentDayKey]
+                  : currentDayKey === todayDayKey)
+              const dayCount = currentDayKey ? timelineDayCounts.get(currentDayKey) || 0 : 0
               const daySeparatorNode =
                 currentDayKey && currentDayKey !== prevDayKey ? (
-                  <div className="self-center my-2 px-3 py-1 rounded-full bg-white/95 border border-slate-200/80 shadow-xs text-[11px] font-bold text-slate-500 select-none">
-                    {formatDaySeparator(entryTs)}
-                  </div>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      setDayExpandedOverrides((prev) => ({
+                        ...prev,
+                        [currentDayKey]: !isDayExpanded,
+                      }))
+                    }}
+                    className={`self-center my-2 px-3 py-1 rounded-full border shadow-xs text-[11px] font-bold select-none inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                      isDayExpanded
+                        ? 'bg-white/95 border-slate-200/80 text-slate-500 hover:bg-slate-50 hover:text-slate-700'
+                        : 'bg-white border-slate-300/90 text-slate-600 hover:bg-slate-50 hover:border-slate-400/80'
+                    }`}
+                    title={isDayExpanded ? 'Comprimir mensajes de esta fecha' : 'Expandir mensajes de esta fecha'}
+                  >
+                    <span>{formatDaySeparator(entryTs)}</span>
+                    {!isDayExpanded && dayCount > 0 && (
+                      <span className="px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-500 text-[10px] font-semibold leading-none">
+                        {dayCount}
+                      </span>
+                    )}
+                    <i
+                      className={`bi ${isDayExpanded ? 'bi-chevron-down' : 'bi-chevron-right'} text-[9px] text-slate-400`}
+                    />
+                  </button>
                 ) : null
+
+              if (!isDayExpanded) {
+                return daySeparatorNode ? (
+                  <React.Fragment key={entry.key}>{daySeparatorNode}</React.Fragment>
+                ) : null
+              }
 
               if (entry.kind === 'order') {
                 const { order, createdMs } = entry
@@ -5474,7 +5535,7 @@ export function WhatsAppChatPreorderView({
                 </React.Fragment>
               )
             })
-          ) : (
+          })() : (
             <p className="w-full text-xs text-slate-400 bg-white rounded-xl border border-slate-200 px-3 py-4 text-center">
               Sin mensajes registrados
             </p>

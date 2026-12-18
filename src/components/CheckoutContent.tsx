@@ -6,6 +6,7 @@ import Link from 'next/link'
 import { validateEcuadorianPhone, normalizeEcuadorianPhone } from '@/lib/validation'
 import { formatPrice } from '@/lib/price-utils'
 import { getImmediateEstimatedMinutes as calculateImmediateEstimatedMinutes } from '@/lib/delivery-time-utils'
+import { buildCanonicalOrderTimingDates } from '@/lib/order-timing'
 import {
   createOrder,
   getBusiness,
@@ -2453,46 +2454,22 @@ export function CheckoutContent({
         }
       }
 
-      // Calcular tiempo de entrega de forma ultra segura
-      let scheduledTime: string;
-      let scheduledDate: Timestamp;
-
-      if (timingData.type === 'immediate') {
-        // Para inmediato:
-        // Retiro en tienda: Tiempo de preparación
-        // Delivery: Tiempo de preparación + tiempo de envío (15 min)
-        const estimatedMinutes = getImmediateEstimatedMinutes(deliveryData.type);
-        const now = new Date();
-        const deliveryTime = new Date(now.getTime() + estimatedMinutes * 60 * 1000);
-
-        // Asegurarse de que la hora esté en formato de 24h con ceros a la izquierda
-        const hours = String(deliveryTime.getHours()).padStart(2, '0');
-        const minutes = String(deliveryTime.getMinutes()).padStart(2, '0');
-
-        scheduledDate = Timestamp.fromDate(deliveryTime);
-        scheduledTime = `${hours}:${minutes}`; // Formato HH:MM
-      } else {
-        // Para programado: combinar fecha y hora en la zona horaria local con fallbacks seguros
-        const rawDateStr = timingData.scheduledDate || ''
-        const rawTimeStr = timingData.scheduledTime || '12:00'
-
-        let localDate: Date
-        if (rawDateStr && rawDateStr.includes('-')) {
-          const [year, month, day] = rawDateStr.split('-').map(Number);
-          const [hours, minutes] = (rawTimeStr.includes(':') ? rawTimeStr : '12:00').split(':').map(Number);
-          localDate = new Date(year, (month || 1) - 1, day || 1, hours || 12, minutes || 0);
-        } else {
-          localDate = new Date(Date.now() + 60 * 60 * 1000) // Fallback 1h después
-        }
-
-        if (isNaN(localDate.getTime())) {
-          localDate = new Date(Date.now() + 60 * 60 * 1000)
-        }
-
-        // Convertir a Timestamp seguro
-        scheduledDate = Timestamp.fromDate(localDate);
-        scheduledTime = rawTimeStr || `${String(localDate.getHours()).padStart(2, '0')}:${String(localDate.getMinutes()).padStart(2, '0')}`;
-      }
+      // Calcular timing usando el contrato canónico unificado (Ecuador UTC-5, Timestamp nativo, HH:mm 24h)
+      const nowForTiming = new Date();
+      const canonicalTiming = timingData.type === 'immediate'
+        ? buildCanonicalOrderTimingDates({
+            type: 'immediate',
+            estimatedMinutes: getImmediateEstimatedMinutes(deliveryData.type),
+            now: nowForTiming,
+          })
+        : buildCanonicalOrderTimingDates({
+            type: 'scheduled',
+            scheduledDate: timingData.scheduledDate || new Date(nowForTiming.getTime() + 60 * 60 * 1000),
+            scheduledTime: timingData.scheduledTime || '12:00',
+            now: nowForTiming,
+          });
+      const scheduledDate: Timestamp = Timestamp.fromDate(canonicalTiming.scheduledDate);
+      const scheduledTime: string = canonicalTiming.scheduledTime;
 
       // Calcular todos los valores necesarios primero
       const subtotal = cartItems.reduce((sum: number, item: any) => sum + (item.price * item.quantity), 0);

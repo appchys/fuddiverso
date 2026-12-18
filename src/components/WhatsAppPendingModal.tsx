@@ -834,95 +834,116 @@ export default function WhatsAppPendingModal({
                   const timeLabel = formatWhatsAppTime(item.sortAt)
                   const activeOrder = findOrderForCheckout(session)
                   const isOrderExpanded = Boolean(expandedOrderDocIds[docKey])
+                  const checkoutPhoneKey = normalizePhoneKey(session.customerData?.phone)
+                  const matchedConvAvatar = checkoutPhoneKey
+                    ? conversations.find(
+                        (c) =>
+                          c.profilePictureUrl &&
+                          normalizePhoneKey(c.phone || c.rawPhone) === checkoutPhoneKey
+                      )?.profilePictureUrl
+                    : undefined
+                  const checkoutAvatarSrc =
+                    (session.customerData as any)?.photoURL ||
+                    (session.customerData as any)?.image ||
+                    (session.customerData as any)?.profilePictureUrl ||
+                    matchedConvAvatar ||
+                    null
 
                   return (
                     <div
                       key={docKey}
                       className="bg-white transition-colors hover:bg-gray-50/80"
                     >
-                      <div className="px-3.5 py-3 bg-white space-y-1.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                            <i className="bi bi-cart-check-fill text-blue-600 text-sm shrink-0"></i>
-                            <span className="font-bold text-sm text-gray-900 truncate">
-                              {displayName}
-                            </span>
-                            {session.status === 'completed' ? (
-                              <span className="shrink-0 inline-flex items-center text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                Completado
+                      <div className="px-3.5 py-3 bg-white flex items-center gap-3">
+                        <ChatAvatar
+                          src={checkoutAvatarSrc}
+                          name={displayName}
+                          channel="checkout"
+                          size="lg"
+                        />
+                        <div className="flex-1 min-w-0 space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                              <span className="font-bold text-[15px] text-gray-900 truncate">
+                                {displayName}
                               </span>
-                            ) : session.status === 'abandoned' ? (
-                              <span className="shrink-0 inline-flex items-center text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
-                                Abandonado
-                              </span>
-                            ) : (
-                              <span className="shrink-0 inline-flex items-center text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200">
-                                Checkout
-                              </span>
-                            )}
-                          </div>
-                          {timeLabel && (
-                            <span className="text-[11px] font-medium text-gray-400 shrink-0">
-                              {timeLabel}
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="flex items-center justify-between gap-2.5">
-                          <div className="flex-1 min-w-0 space-y-0.5">
-                            {cartItems.length > 0 ? (
-                              <p className="text-xs text-gray-600 line-clamp-2 leading-snug">
-                                {cartItems
-                                  .map((it: any) => `${it.quantity || 1}× ${it.name || it.productName || 'Producto'}`)
-                                  .join(', ')}
-                                {total > 0 ? ` · $${total.toFixed(2)}` : ''}
-                              </p>
-                            ) : (
-                              <p className="text-xs text-gray-400 italic">
-                                Paso {session.currentStep} del checkout
-                              </p>
-                            )}
-                          </div>
-
-                          <div className="shrink-0 flex items-center gap-1.5">
-                            {activeOrder ? (
-                              <button
-                                type="button"
-                                style={{ minHeight: 0, minWidth: 0 }}
-                                onClick={() => {
-                                  if (renderOrderCard) {
-                                    setExpandedOrderDocIds((prev) => ({
-                                      ...prev,
-                                      [docKey]: !prev[docKey],
-                                    }))
-                                  } else {
-                                    onInspectOrder?.(activeOrder.id, activeOrder)
-                                  }
-                                }}
-                                title={isOrderExpanded ? 'Ocultar pedido' : 'Ver pedido asociado'}
-                                className="w-9 h-9 min-h-0 min-w-0 p-0 inline-flex items-center justify-center rounded-full shrink-0 cursor-pointer active:scale-95 transition-transform"
-                              >
-                                <span
-                                  className={`w-8 h-8 rounded-full inline-flex items-center justify-center text-white shadow-xs transition-colors ${
-                                    isOrderExpanded
-                                      ? 'bg-blue-700 ring-2 ring-blue-300'
-                                      : 'bg-blue-600 hover:bg-blue-700'
-                                  }`}
-                                >
-                                  <i className="bi bi-bag-check-fill text-xs"></i>
+                              {session.status === 'completed' ? (
+                                <span className="shrink-0 inline-flex items-center text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                  Completado
                                 </span>
-                              </button>
-                            ) : onCompleteCheckout ? (
-                              <button
-                                type="button"
-                                style={{ minHeight: 0 }}
-                                onClick={() => onCompleteCheckout(session)}
-                                className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold transition-colors cursor-pointer"
-                                title="Completar pedido manualmente"
-                              >
-                                Crear pedido
-                              </button>
-                            ) : null}
+                              ) : session.status === 'abandoned' ? (
+                                <span className="shrink-0 inline-flex items-center text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
+                                  Abandonado
+                                </span>
+                              ) : (
+                                <span className="shrink-0 inline-flex items-center text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200">
+                                  Checkout
+                                </span>
+                              )}
+                            </div>
+                            {timeLabel && (
+                              <span className="text-[11px] font-medium text-gray-400 shrink-0">
+                                {timeLabel}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2.5">
+                            <div className="flex-1 min-w-0 space-y-0.5">
+                              {cartItems.length > 0 ? (
+                                <p className="text-xs text-gray-600 line-clamp-2 leading-snug">
+                                  {cartItems
+                                    .map((it: any) => `${it.quantity || 1}× ${it.name || it.productName || 'Producto'}`)
+                                    .join(', ')}
+                                  {total > 0 ? ` · $${total.toFixed(2)}` : ''}
+                                </p>
+                              ) : (
+                                <p className="text-xs text-gray-400 italic">
+                                  Paso {session.currentStep} del checkout
+                                </p>
+                              )}
+                            </div>
+
+                            <div className="shrink-0 flex items-center gap-1.5">
+                              {activeOrder ? (
+                                <button
+                                  type="button"
+                                  style={{ minHeight: 0, minWidth: 0 }}
+                                  onClick={() => {
+                                    if (renderOrderCard) {
+                                      setExpandedOrderDocIds((prev) => ({
+                                        ...prev,
+                                        [docKey]: !prev[docKey],
+                                      }))
+                                    } else {
+                                      onInspectOrder?.(activeOrder.id, activeOrder)
+                                    }
+                                  }}
+                                  title={isOrderExpanded ? 'Ocultar pedido' : 'Ver pedido asociado'}
+                                  className="w-9 h-9 min-h-0 min-w-0 p-0 inline-flex items-center justify-center rounded-full shrink-0 cursor-pointer active:scale-95 transition-transform"
+                                >
+                                  <span
+                                    className={`w-8 h-8 rounded-full inline-flex items-center justify-center text-white shadow-xs transition-colors ${
+                                      isOrderExpanded
+                                        ? 'bg-blue-700 ring-2 ring-blue-300'
+                                        : 'bg-blue-600 hover:bg-blue-700'
+                                    }`}
+                                  >
+                                    <i className="bi bi-bag-check-fill text-xs"></i>
+                                  </span>
+                                </button>
+                              ) : onCompleteCheckout ? (
+                                <button
+                                  type="button"
+                                  style={{ minHeight: 0 }}
+                                  onClick={() => onCompleteCheckout(session)}
+                                  className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold transition-colors cursor-pointer"
+                                  title="Completar pedido manualmente"
+                                >
+                                  Crear pedido
+                                </button>
+                              ) : null}
+                            </div>
                           </div>
                         </div>
                       </div>
