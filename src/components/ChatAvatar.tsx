@@ -5,7 +5,7 @@ import React, { useEffect, useState } from 'react'
 export interface ChatAvatarProps {
   src?: string | null
   name?: string | null
-  channel?: 'whatsapp' | 'instagram'
+  channel?: 'whatsapp' | 'instagram' | 'checkout'
   size?: 'xs' | 'sm' | 'md' | 'lg'
   showChannelBadge?: boolean
   badgeRingClass?: string
@@ -73,6 +73,7 @@ export function ChatAvatar({
   }, [cleanSrc])
 
   const isInstagram = channel === 'instagram'
+  const isCheckout = channel === 'checkout'
   const s = SIZE_CLASSES[size]
   const initials = extractInitials(name)
   const showImage = Boolean(cleanSrc && !imgError)
@@ -80,7 +81,7 @@ export function ChatAvatar({
   return (
     <div
       className={`relative shrink-0 ${s.box} ${className}`}
-      title={isInstagram ? 'Instagram DM' : 'WhatsApp'}
+      title={isCheckout ? 'En checkout' : isInstagram ? 'Instagram DM' : 'WhatsApp'}
     >
       {showImage ? (
         <img
@@ -96,7 +97,9 @@ export function ChatAvatar({
           className={`w-full h-full rounded-full flex items-center justify-center font-black tracking-tight border select-none ${
             s.initials
           } ${
-            isInstagram
+            isCheckout
+              ? 'bg-[#C11640]/10 text-[#C11640] border-[#C11640]/20'
+              : isInstagram
               ? 'bg-pink-50 text-pink-700 border-pink-200/80'
               : 'bg-emerald-50 text-emerald-700 border-emerald-200/80'
           }`}
@@ -112,12 +115,18 @@ export function ChatAvatar({
       {showChannelBadge && (
         <span
           className={`absolute ${s.badge} rounded-full ring-2 ${badgeRingClass} inline-flex items-center justify-center text-white shadow-2xs ${
-            isInstagram
+            isCheckout
+              ? 'bg-[#C11640]'
+              : isInstagram
               ? 'bg-gradient-to-tr from-amber-500 via-pink-500 to-purple-600'
               : 'bg-emerald-500'
           }`}
         >
-          <i className={`bi ${isInstagram ? 'bi-instagram' : 'bi-whatsapp'} ${s.badgeIcon} leading-none`}></i>
+          <i
+            className={`bi ${
+              isCheckout ? 'bi-cart-fill' : isInstagram ? 'bi-instagram' : 'bi-whatsapp'
+            } ${s.badgeIcon} leading-none`}
+          ></i>
         </span>
       )}
     </div>

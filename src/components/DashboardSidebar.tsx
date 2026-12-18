@@ -6,10 +6,8 @@ import { Business, BusinessAdministrator } from '@/types'
 interface DashboardSidebarProps {
     sidebarOpen: boolean
     setSidebarOpen: (open: boolean) => void
-    activeTab: 'orders' | 'profile' | 'admins' | 'reports' | 'inventory' | 'qrcodes' | 'stats' | 'wallet' | 'checklist' | 'expenses' | 'integrations'
-    setActiveTab: (tab: 'orders' | 'profile' | 'admins' | 'reports' | 'inventory' | 'qrcodes' | 'stats' | 'wallet' | 'checklist' | 'expenses' | 'integrations') => void
-    integrationsSubTab?: 'telegram'
-    setIntegrationsSubTab?: (tab: 'telegram') => void
+    activeTab: 'orders' | 'profile' | 'admins' | 'reports' | 'inventory' | 'qrcodes' | 'stats' | 'wallet' | 'checklist' | 'expenses'
+    setActiveTab: (tab: 'orders' | 'profile' | 'admins' | 'reports' | 'inventory' | 'qrcodes' | 'stats' | 'wallet' | 'checklist' | 'expenses') => void
     profileSubTab: 'general' | 'products' | 'fidelizacion' | 'notifications' | 'admins' | 'configuracion' | 'sucursales'
     setProfileSubTab: (tab: 'general' | 'products' | 'fidelizacion' | 'notifications' | 'admins' | 'configuracion' | 'sucursales') => void
     reportsSubTab: 'general' | 'costs'
@@ -46,8 +44,6 @@ export default function DashboardSidebar({
     setSidebarOpen,
     activeTab,
     setActiveTab,
-    integrationsSubTab = 'telegram',
-    setIntegrationsSubTab,
     profileSubTab,
     setProfileSubTab,
     reportsSubTab,
@@ -94,13 +90,7 @@ export default function DashboardSidebar({
     const canManageAdmins = canManageAdminsProp || isOwner || !!permissions?.manageAdmins
     const canViewGeneralSettings = !isAtencionCliente && (isOwner || permissions?.editBusiness || userRole === 'admin')
     const canViewConfiguracion = !isAtencionCliente && (isOwner || permissions?.editBusiness || userRole === 'admin')
-    const canViewIntegrations = !isAtencionCliente && (isOwner || permissions?.editBusiness || userRole === 'admin')
     const canViewAjustes = canViewGeneralSettings || canViewConfiguracion || canManageAdmins
-
-    const hasTelegramConnected = Boolean(
-        (business?.telegramChatIds && business.telegramChatIds.length > 0) || business?.telegramChatId
-    )
-    const isTelegramPaused = business?.notificationSettings?.telegramEnabled === false
 
     return (
         <aside
@@ -464,50 +454,7 @@ export default function DashboardSidebar({
                     </div>
                 )}
 
-                {/* SECCIÓN 4: INTEGRACIONES */}
-                {canViewIntegrations && (
-                    <div className="space-y-1">
-                        <div className="px-3 pb-2 text-[11px] font-bold text-gray-400 tracking-wider uppercase flex items-center gap-2">
-                            <span>Integraciones</span>
-                            <div className="h-px bg-gray-100 flex-1"></div>
-                        </div>
-
-                        {/* Telegram */}
-                        <button
-                            onClick={() => {
-                                setActiveTab('integrations')
-                                setIntegrationsSubTab?.('telegram')
-                                setSidebarOpen(false)
-                            }}
-                            className={`
-                                group relative w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-bold transition-all duration-200
-                                ${activeTab === 'integrations' && integrationsSubTab === 'telegram'
-                                    ? 'bg-gradient-to-r from-rose-500 to-red-600 text-white shadow-lg shadow-rose-500/25'
-                                    : 'text-gray-700 hover:bg-rose-50/60 hover:text-rose-600'
-                                }
-                            `}
-                        >
-                            <i className={`bi bi-telegram text-lg transition-transform group-hover:scale-110 ${
-                                activeTab === 'integrations' && integrationsSubTab === 'telegram' ? 'text-white' : 'text-gray-400 group-hover:text-rose-500'
-                            }`}></i>
-                            <span className="tracking-tight flex-1 text-left">Telegram</span>
-                            {hasTelegramConnected && (
-                                <span
-                                    className={`w-2 h-2 rounded-full shrink-0 ${
-                                        activeTab === 'integrations' && integrationsSubTab === 'telegram'
-                                            ? 'bg-white/90'
-                                            : isTelegramPaused
-                                                ? 'bg-amber-400'
-                                                : 'bg-emerald-500'
-                                    }`}
-                                    title={isTelegramPaused ? 'Telegram pausado' : 'Telegram conectado'}
-                                />
-                            )}
-                        </button>
-                    </div>
-                )}
-
-                {/* SECCIÓN 5: AJUSTES */}
+                {/* SECCIÓN 4: AJUSTES */}
                 {canViewAjustes && (
                     <div className="space-y-1">
                         <div className="px-3 pb-2 text-[11px] font-bold text-gray-400 tracking-wider uppercase flex items-center gap-2">

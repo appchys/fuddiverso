@@ -3,6 +3,15 @@
 import React, { useState, useEffect } from 'react'
 import { Business } from '@/types'
 
+export type AutoPrintMode = 'off' | 'on_confirm' | 'on_arrival'
+
+export function resolveAutoPrintMode(ns?: Business['notificationSettings']): AutoPrintMode {
+    if (ns?.autoPrintMode === 'off' || ns?.autoPrintMode === 'on_confirm' || ns?.autoPrintMode === 'on_arrival') {
+        return ns.autoPrintMode
+    }
+    return ns?.autoPrintOnConfirm === false ? 'off' : 'on_confirm'
+}
+
 interface PrintSettingsProps {
     business: Business
     onBusinessFieldChange: (field: keyof Business, value: any) => void
@@ -49,35 +58,44 @@ export default function PrintSettings({
     onTogglePrintMode,
     embedded = false,
 }: PrintSettingsProps) {
-    const buildSettings = (ns?: Business['notificationSettings']) => ({
-        emailOrderClient: ns?.emailOrderClient ?? true,
-        emailOrderManual: ns?.emailOrderManual ?? false,
-        emailCheckoutProgress: ns?.emailCheckoutProgress ?? false,
-        telegramEnabled: ns?.telegramEnabled ?? true,
-        telegramOrderClient: ns?.telegramOrderClient ?? true,
-        telegramOrderManual: ns?.telegramOrderManual ?? false,
-        telegramDailyCheckIn: ns?.telegramDailyCheckIn ?? true,
-        autoPrintOnConfirm: ns?.autoPrintOnConfirm ?? true,
-        groupItemsByProduct: ns?.groupItemsByProduct ?? true,
-        ...ns,
-    })
+    const buildSettings = (ns?: Business['notificationSettings']) => {
+        const autoPrintMode = resolveAutoPrintMode(ns)
+        return {
+            emailOrderClient: ns?.emailOrderClient ?? true,
+            emailOrderManual: ns?.emailOrderManual ?? false,
+            emailCheckoutProgress: ns?.emailCheckoutProgress ?? false,
+            telegramEnabled: ns?.telegramEnabled ?? true,
+            telegramOrderClient: ns?.telegramOrderClient ?? true,
+            telegramOrderManual: ns?.telegramOrderManual ?? false,
+            telegramDailyCheckIn: ns?.telegramDailyCheckIn ?? true,
+            autoPrintOnConfirm: autoPrintMode === 'on_confirm',
+            autoPrintMode,
+            groupItemsByProduct: ns?.groupItemsByProduct ?? true,
+            ...ns,
+            // Garantizar coherencia entre autoPrintMode y autoPrintOnConfirm
+            ...(ns?.autoPrintMode ? { autoPrintOnConfirm: ns.autoPrintMode === 'on_confirm' } : {}),
+        }
+    }
 
     const [localSettings, setLocalSettings] = useState(() =>
         buildSettings(business.notificationSettings)
     )
+    const [lastActiveAutoPrintMode, setLastActiveAutoPrintMode] = useState<'on_confirm' | 'on_arrival'>(() => {
+        const initial = resolveAutoPrintMode(business.notificationSettings)
+        return initial === 'on_arrival' ? 'on_arrival' : 'on_confirm'
+    })
     const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle')
 
     useEffect(() => {
-        setLocalSettings(buildSettings(business.notificationSettings))
+        const next = buildSettings(business.notificationSettings)
+        setLocalSettings(next)
+        if (next.autoPrintMode === 'on_arrival' || next.autoPrintMode === 'on_confirm') {
+            setLastActiveAutoPrintMode(next.autoPrintMode)
+        }
     }, [business.id, business.notificationSettings])
 
-    const handleToggle = async (key: 'autoPrintOnConfirm' | 'groupItemsByProduct') => {
+    const persistSettings = async (newSettings: typeof localSettings) => {
         const previous = localSettings
-        const newSettings = {
-            ...localSettings,
-            [key]: !localSettings[key],
-        }
-
         setLocalSettings(newSettings)
         setSaveState('saving')
 
@@ -96,6 +114,38 @@ export default function PrintSettings({
             setLocalSettings(previous)
             setSaveState('error')
         }
+    }
+
+    const currentAutoPrintMode = resolveAutoPrintMode(localSettings)
+    const isAutoPrintEnabled = currentAutoPrintMode !== 'off'
+
+    const handleToggleAutoPrint = async () => {
+        const nextMode: AutoPrintMode = isAutoPrintEnabled ? 'off' : lastActiveAutoPrintMode
+        const newSettings = {
+            ...localSettings,
+            autoPrintMode: nextMode,
+            autoPrintOnConfirm: nextMode === 'on_confirm',
+        }
+        await persistSettings(newSettings)
+    }
+
+    const handleSelectAutoPrintMode = async (mode: 'on_arrival' | 'on_confirm') => {
+        setLastActiveAutoPrintMode(mode)
+        if (currentAutoPrintMode === mode) return
+        const newSettings = {
+            ...localSettings,
+            autoPrintMode: mode,
+            autoPrintOnConfirm: mode === 'on_confirm',
+        }
+        await persistSettings(newSettings)
+    }
+
+    const handleToggleGroupItems = async () => {
+        const newSettings = {
+            ...localSettings,
+            groupItemsByProduct: !localSettings.groupItemsByProduct,
+        }
+        await persistSettings(newSettings)
     }
 
     const saveBadge = (
@@ -157,7 +207,7 @@ export default function PrintSettings({
                     <button
                         type="button"
                         onClick={() => printMode === 'bluetooth' && onTogglePrintMode?.()}
-                        className={`flex items-center gap-3.5 p-4 rounded-2xl border text-left transition-all ${
+                        className={`flex items-center gap-3.5 p-4 rounded-2xl border text-left transition-all cursor-pointer ${
                             printMode === 'standard'
                                 ? 'bg-[#F9F5E9] border-[#465945] text-[#1F1A17] ring-1 ring-[#465945]/20'
                                 : 'bg-white border-[#E8E1D3] text-[#6E655D] hover:bg-[#F9F5E9]/60'
@@ -183,7 +233,7 @@ export default function PrintSettings({
                     <button
                         type="button"
                         onClick={() => printMode === 'standard' && onTogglePrintMode?.()}
-                        className={`flex items-center gap-3.5 p-4 rounded-2xl border text-left transition-all ${
+                        className={`flex items-center gap-3.5 p-4 rounded-2xl border text-left transition-all cursor-pointer ${
                             printMode === 'bluetooth'
                                 ? 'bg-[#F9F5E9] border-[#465945] text-[#1F1A17] ring-1 ring-[#465945]/20'
                                 : 'bg-white border-[#E8E1D3] text-[#6E655D] hover:bg-[#F9F5E9]/60'
@@ -211,7 +261,11 @@ export default function PrintSettings({
                     <p className="mt-3 text-xs font-medium text-[#6E655D] flex items-start gap-2 leading-relaxed">
                         <i className="bi bi-info-circle text-[#465945] mt-0.5 shrink-0" />
                         <span>
-                            Al confirmar un pedido, el ticket se enviará directamente a tu impresora térmica conectada.
+                            {currentAutoPrintMode === 'on_arrival'
+                                ? 'Cada vez que entre una nueva orden, el ticket se enviará al instante a tu impresora térmica conectada.'
+                                : currentAutoPrintMode === 'on_confirm'
+                                    ? 'Al presionar "Confirmar", el ticket se enviará directamente a tu impresora térmica conectada.'
+                                    : 'Podrás enviar cada ticket a tu impresora térmica conectada manualmente desde el pedido.'}
                         </span>
                     </p>
                 )}
@@ -224,20 +278,107 @@ export default function PrintSettings({
                 </p>
 
                 <div className="divide-y divide-[#E8E1D3]/70">
-                    <div className="py-4 flex items-center justify-between gap-4">
-                        <div className="min-w-0">
-                            <h4 className="text-sm font-bold text-[#1F1A17]">
-                                Auto-impresión de comandas
-                            </h4>
-                            <p className="text-xs font-medium text-[#6E655D] mt-0.5 leading-relaxed">
-                                Imprimir el ticket automáticamente al presionar &ldquo;Confirmar pedido&rdquo;.
-                            </p>
+                    {/* Auto-impresión de comandas + selector de 2 modos */}
+                    <div className="py-4 space-y-3.5">
+                        <div className="flex items-center justify-between gap-4">
+                            <div className="min-w-0">
+                                <h4 className="text-sm font-bold text-[#1F1A17]">
+                                    Auto-impresión de comandas
+                                </h4>
+                                <p className="text-xs font-medium text-[#6E655D] mt-0.5 leading-relaxed">
+                                    Activa la impresión automática y elige en qué momento debe salir la comanda.
+                                </p>
+                            </div>
+                            <ToggleSwitch
+                                checked={isAutoPrintEnabled}
+                                onChange={() => void handleToggleAutoPrint()}
+                                label="Auto-impresión de comandas"
+                            />
                         </div>
-                        <ToggleSwitch
-                            checked={Boolean(localSettings.autoPrintOnConfirm)}
-                            onChange={() => void handleToggle('autoPrintOnConfirm')}
-                            label="Auto-impresión de comandas"
-                        />
+
+                        {isAutoPrintEnabled && (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                                {/* Opción 1: Al instante que entra la orden */}
+                                <button
+                                    type="button"
+                                    onClick={() => void handleSelectAutoPrintMode('on_arrival')}
+                                    className={`p-3.5 rounded-xl border text-left transition-all flex items-start gap-3 cursor-pointer ${
+                                        currentAutoPrintMode === 'on_arrival'
+                                            ? 'border-[#465945] bg-[#465945]/8 ring-1 ring-[#465945]/20'
+                                            : 'border-[#E8E1D3] bg-white hover:bg-[#F9F5E9]/60'
+                                    }`}
+                                >
+                                    <span
+                                        className={`w-8 h-8 rounded-lg flex items-center justify-center text-sm shrink-0 mt-0.5 ${
+                                            currentAutoPrintMode === 'on_arrival'
+                                                ? 'bg-[#465945] text-white'
+                                                : 'bg-[#F2ECE0] text-[#6E655D]'
+                                        }`}
+                                    >
+                                        <i className="bi bi-lightning-charge-fill" />
+                                    </span>
+                                    <div className="min-w-0 flex-1">
+                                        <div className="flex items-center justify-between gap-2">
+                                            <p className="text-xs font-extrabold text-[#1F1A17] leading-snug">
+                                                Al instante que entra la orden
+                                            </p>
+                                            <span
+                                                className={`w-4 h-4 rounded-full flex items-center justify-center text-[10px] shrink-0 ${
+                                                    currentAutoPrintMode === 'on_arrival'
+                                                        ? 'bg-[#465945] text-white'
+                                                        : 'border border-[#E8E1D3] text-transparent'
+                                                }`}
+                                            >
+                                                <i className="bi bi-check" />
+                                            </span>
+                                        </div>
+                                        <p className="text-[11px] font-medium text-[#6E655D] mt-1 leading-relaxed">
+                                            Se imprime automáticamente apenas llega el pedido, sin intervención humana.
+                                        </p>
+                                    </div>
+                                </button>
+
+                                {/* Opción 2: Solo al presionar Confirmar */}
+                                <button
+                                    type="button"
+                                    onClick={() => void handleSelectAutoPrintMode('on_confirm')}
+                                    className={`p-3.5 rounded-xl border text-left transition-all flex items-start gap-3 cursor-pointer ${
+                                        currentAutoPrintMode === 'on_confirm'
+                                            ? 'border-[#465945] bg-[#465945]/8 ring-1 ring-[#465945]/20'
+                                            : 'border-[#E8E1D3] bg-white hover:bg-[#F9F5E9]/60'
+                                    }`}
+                                >
+                                    <span
+                                        className={`w-8 h-8 rounded-lg flex items-center justify-center text-sm shrink-0 mt-0.5 ${
+                                            currentAutoPrintMode === 'on_confirm'
+                                                ? 'bg-[#465945] text-white'
+                                                : 'bg-[#F2ECE0] text-[#6E655D]'
+                                        }`}
+                                    >
+                                        <i className="bi bi-check2-circle" />
+                                    </span>
+                                    <div className="min-w-0 flex-1">
+                                        <div className="flex items-center justify-between gap-2">
+                                            <p className="text-xs font-extrabold text-[#1F1A17] leading-snug">
+                                                Solo al presionar &ldquo;Confirmar&rdquo;
+                                            </p>
+                                            <span
+                                                className={`w-4 h-4 rounded-full flex items-center justify-center text-[10px] shrink-0 ${
+                                                    currentAutoPrintMode === 'on_confirm'
+                                                        ? 'bg-[#465945] text-white'
+                                                        : 'border border-[#E8E1D3] text-transparent'
+                                                }`}
+                                            >
+                                                <i className="bi bi-check" />
+                                            </span>
+                                        </div>
+                                        <p className="text-[11px] font-medium text-[#6E655D] mt-1 leading-relaxed">
+                                            Se imprime automáticamente únicamente cuando confirmas el pedido.
+                                        </p>
+                                    </div>
+                                </button>
+                            </div>
+                        )}
                     </div>
 
                     <div className="py-4 flex items-center justify-between gap-4">
@@ -251,7 +392,7 @@ export default function PrintSettings({
                         </div>
                         <ToggleSwitch
                             checked={Boolean(localSettings.groupItemsByProduct)}
-                            onChange={() => void handleToggle('groupItemsByProduct')}
+                            onChange={() => void handleToggleGroupItems()}
                             label="Agrupar productos en ticket"
                         />
                     </div>

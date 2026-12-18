@@ -2,12 +2,25 @@
 
 import React, { useState, useEffect } from 'react'
 import { Business, Delivery, CoverageGroup, CoverageZone, BusinessZoneFeeConfig, BankAccount } from '@/types'
-import { uploadImage, searchDeliveryByPhone, createDelivery, getDeliveryById, getCoverageGroups, getCoverageZoneForLocation, getDeliveriesByBusiness, linkDeliveryToBusiness, unlinkDeliveryFromBusiness, getCoverageZones, getCoverageZonesByGroup } from '@/lib/database'
+import {
+    uploadImage,
+    searchDeliveryByPhone,
+    createDelivery,
+    getCoverageGroups,
+    getCoverageZoneForLocation,
+    getDeliveriesByBusiness,
+    linkDeliveryToBusiness,
+    unlinkDeliveryFromBusiness,
+    getCoverageZones,
+    getCoverageZonesByGroup
+} from '@/lib/database'
 import { optimizeImage } from '@/lib/image-utils'
 import { GoogleMap, useCurrentLocation } from './GoogleMap'
 import { PaymentMethodsConfig, FUDDI_BANK_ACCOUNTS } from './PaymentMethodsConfig'
 
 export { FUDDI_BANK_ACCOUNTS }
+
+type StoreSettingsSection = 'identity' | 'contact' | 'schedule' | 'delivery_pickup' | 'payment_methods'
 
 interface BusinessProfileEditorProps {
     business: Business
@@ -15,6 +28,41 @@ interface BusinessProfileEditorProps {
     onCancel: () => void
     saving?: boolean
 }
+
+function ToggleSwitch({
+    checked,
+    onChange,
+    label,
+}: {
+    checked: boolean
+    onChange: () => void
+    label: string
+}) {
+    return (
+        <button
+            type="button"
+            role="switch"
+            aria-checked={checked}
+            aria-label={label}
+            onClick={onChange}
+            className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-[#C11640]/30 ${
+                checked ? 'bg-[#465945]' : 'bg-[#E8E1D3]'
+            }`}
+        >
+            <span
+                className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform duration-200 ${
+                    checked ? 'translate-x-6' : 'translate-x-1'
+                }`}
+            />
+        </button>
+    )
+}
+
+const INPUT_CLASS =
+    'w-full px-3.5 py-2.5 bg-[#F9F5E9]/70 border border-[#E8E1D3] rounded-xl focus:bg-white focus:ring-2 focus:ring-[#C11640]/20 focus:border-[#C11640] outline-none transition-all font-semibold text-sm text-[#1F1A17] placeholder:text-[#6E655D]/60'
+
+const LABEL_CLASS =
+    'block text-[11px] font-bold uppercase tracking-wider text-[#6E655D] mb-1.5'
 
 export const BusinessProfileEditor: React.FC<BusinessProfileEditorProps> = ({
     business,
@@ -37,8 +85,8 @@ export const BusinessProfileEditor: React.FC<BusinessProfileEditorProps> = ({
         deliveryAssignmentMode: (business.deliveryAssignmentMode || 'manual') as 'auto' | 'manual',
         groupId: business.groupId || '',
         zoneId: business.zoneId || '',
-        pickupSettings: business.pickupSettings 
-            ? { restrictToPrevious: false, ...business.pickupSettings } 
+        pickupSettings: business.pickupSettings
+            ? { restrictToPrevious: false, ...business.pickupSettings }
             : { enabled: false, restrictToPrevious: false, references: '', latlong: '', storePhotoUrl: '' }
     })
 
@@ -70,7 +118,9 @@ export const BusinessProfileEditor: React.FC<BusinessProfileEditorProps> = ({
     const [dragActiveCover, setDragActiveCover] = useState(false)
     const [dragActivePickup, setDragActivePickup] = useState(false)
     const [uploadingPickupPhoto, setUploadingPickupPhoto] = useState(false)
-    const [activeSection, setActiveSection] = useState<'identity' | 'contact' | 'schedule' | 'delivery_pickup' | 'payment_methods'>('identity')
+
+    // Acordeón estilo Configuración (por defecto colapsado como en NotificationSettings)
+    const [openSection, setOpenSection] = useState<StoreSettingsSection | null>(null)
     const [deliverySubSection, setDeliverySubSection] = useState<'delivery' | 'pickup'>('delivery')
 
     // Estado para Métodos de Pago y Cuentas Bancarias
@@ -106,6 +156,10 @@ export const BusinessProfileEditor: React.FC<BusinessProfileEditorProps> = ({
         { key: 'saturday', label: 'Sábado' },
         { key: 'sunday', label: 'Domingo' }
     ]
+
+    const toggleSection = (section: StoreSettingsSection) => {
+        setOpenSection((prev) => (prev === section ? null : section))
+    }
 
     const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => {
         const { name, value } = e.target
@@ -213,7 +267,6 @@ export const BusinessProfileEditor: React.FC<BusinessProfileEditorProps> = ({
                 console.error('Error loading coverage groups:', error)
             }
 
-            // Cargar zonas de cobertura
             setLoadingZones(true)
             try {
                 let z: CoverageZone[] = []
@@ -228,7 +281,6 @@ export const BusinessProfileEditor: React.FC<BusinessProfileEditorProps> = ({
                 }
                 setAvailableZones(z)
 
-                // Inicializar configuraciones de zonas para las no presentes con la tarifa creada por el admin
                 setDeliveryZoneConfigs(prev => {
                     const next = { ...prev }
                     z.forEach(zone => {
@@ -255,7 +307,7 @@ export const BusinessProfileEditor: React.FC<BusinessProfileEditorProps> = ({
             }
         }
         loadGroupsAndZones()
-        
+
         if (currentGeoLocation) {
             handlePickupLocationChange(currentGeoLocation.lat, currentGeoLocation.lng)
         }
@@ -265,7 +317,6 @@ export const BusinessProfileEditor: React.FC<BusinessProfileEditorProps> = ({
         let logoUrl = business.image
         let coverUrl = business.coverImage
 
-        // Subir nuevo logo si existe
         if (newLogo) {
             setUploadingLogo(true)
             try {
@@ -278,7 +329,6 @@ export const BusinessProfileEditor: React.FC<BusinessProfileEditorProps> = ({
             setUploadingLogo(false)
         }
 
-        // Subir nueva portada si existe
         if (newCover) {
             setUploadingCover(true)
             try {
@@ -291,26 +341,22 @@ export const BusinessProfileEditor: React.FC<BusinessProfileEditorProps> = ({
             setUploadingCover(false)
         }
 
-        // Auto-detectar grupo y zona basándose en la ubicación de retiro
         let finalGroupId = formData.groupId
         let finalZoneId = formData.zoneId
 
         const coords = formData.pickupSettings.latlong.split(',').map(c => parseFloat(c.trim()))
         if (!isNaN(coords[0]) && !isNaN(coords[1])) {
-            console.log('[DEBUG] BusinessProfileEditor - Auto-detecting zone for:', coords)
             try {
                 const zone = await getCoverageZoneForLocation({ lat: coords[0], lng: coords[1] })
                 if (zone) {
-                    console.log('[DEBUG] BusinessProfileEditor - Found zone:', zone.name, 'Group:', zone.groupId)
                     finalGroupId = zone.groupId || ''
                     finalZoneId = zone.id
                 } else {
-                    console.log('[DEBUG] BusinessProfileEditor - No zone found, marking as external')
                     finalGroupId = 'external'
                     finalZoneId = 'none'
                 }
             } catch (error) {
-                console.error('[DEBUG] BusinessProfileEditor - Error detecting zone:', error)
+                console.error('Error detecting zone:', error)
             }
         }
 
@@ -360,1015 +406,1184 @@ export const BusinessProfileEditor: React.FC<BusinessProfileEditorProps> = ({
         })
     }
 
-    const sectionNav = [
-        { key: 'identity', label: 'Identidad', icon: 'bi-shop' },
-        { key: 'contact', label: 'Contacto', icon: 'bi-telephone' },
-        { key: 'schedule', label: 'Horario', icon: 'bi-clock' },
-        { key: 'delivery_pickup', label: 'Entrega', icon: 'bi-box-seam' },
-        { key: 'payment_methods', label: 'Métodos de pago', icon: 'bi-wallet2' }
-    ]
+    // Resúmenes dinámicos para los badges de cada fila
+    const openDaysCount = days.filter((d) => (schedule[d.key]?.isOpen ?? false)).length
+    const paymentSummary = (() => {
+        if (acceptsCash && acceptsTransfer) return 'Efectivo y transferencia'
+        if (acceptsCash) return 'Solo efectivo'
+        if (acceptsTransfer) return 'Solo transferencia'
+        return 'Sin métodos activos'
+    })()
+
+    const deliverySummary = (() => {
+        const parts: string[] = []
+        parts.push(formData.deliveryAssignmentMode === 'auto' ? 'Asignación automática' : 'Asignación manual')
+        if (formData.pickupSettings.enabled) {
+            parts.push(formData.pickupSettings.restrictToPrevious ? 'Retiro frecuentes' : 'Retiro activo')
+        }
+        return parts.join(' · ')
+    })()
+
+    const isIdentityOpen = openSection === 'identity'
+    const isContactOpen = openSection === 'contact'
+    const isScheduleOpen = openSection === 'schedule'
+    const isDeliveryOpen = openSection === 'delivery_pickup'
+    const isPaymentOpen = openSection === 'payment_methods'
 
     return (
-        <div className="w-full max-w-3xl mx-auto">
-            <div className="bg-white rounded-2xl sm:rounded-3xl shadow-sm border border-gray-100 p-4 sm:p-6">
-                {/* Navegación de Secciones (Scrollable en móviles con etiquetas visibles) */}
-                <div className="flex items-center gap-1.5 sm:gap-2 mb-5 sm:mb-6 overflow-x-auto no-scrollbar py-1 px-1 -mx-1 sm:justify-center">
-                            {sectionNav.map((section) => (
-                                <button
-                                    key={section.key}
-                                    type="button"
-                                    onClick={() => setActiveSection(section.key as any)}
-                                    className={`shrink-0 px-3 py-2 sm:px-4 sm:py-2.5 rounded-xl sm:rounded-2xl font-black text-[11px] sm:text-xs uppercase tracking-wider transition-all duration-300 flex items-center gap-1.5 sm:gap-2 ${activeSection === section.key
-                                        ? 'bg-red-600 text-white shadow-md shadow-red-200 scale-[1.02]'
-                                        : 'bg-gray-100/90 text-gray-500 hover:bg-gray-200'
-                                        }`}
-                                >
-                                    <i className={`bi ${section.icon} text-xs sm:text-sm`}></i>
-                                    <span className="inline">{section.label}</span>
-                                </button>
-                            ))}
-                        </div>
+        <div className="max-w-3xl mx-auto space-y-5 sm:space-y-6">
+            {/* Encabezado limpio fuera de la tarjeta (mismo patrón que ConfiguracionView) */}
+            <div>
+                <p className="text-[11px] font-extrabold uppercase tracking-[0.14em] text-[#6E655D]">
+                    Ajustes
+                </p>
+                <h2 className="text-2xl font-black text-[#1F1A17] tracking-tight leading-tight mt-0.5">
+                    Ajustes de tienda
+                </h2>
+                <p className="text-sm font-medium text-[#6E655D] mt-1 leading-relaxed">
+                    Administra la identidad, contacto, horarios, entregas y métodos de pago de tu tienda.
+                </p>
+            </div>
 
-                        {/* Sección: Identidad (Unificada con Visual) */}
-                        {activeSection === 'identity' && (
-                            <div className="space-y-4 sm:space-y-6 animate-fadeIn">
-                                <div className="flex items-center gap-2.5 sm:gap-3 mb-2 sm:mb-4">
-                                    <span className="w-7 h-7 sm:w-8 sm:h-8 rounded-full bg-gray-900 text-white flex items-center justify-center text-xs font-black">1</span>
-                                    <h3 className="font-black text-gray-900 uppercase tracking-wider text-xs sm:text-sm">Identidad e Imágenes del Negocio</h3>
+            {/* Superficie única limpia (sin tarjetas anidadas) */}
+            <div className="bg-white rounded-2xl border border-[#E8E1D3] shadow-[0_4px_20px_rgba(38,30,22,0.05)] p-4 sm:p-7">
+                <div className="space-y-3 sm:space-y-4">
+                    {/* Encabezado interior */}
+                    <div className="pb-3.5 sm:pb-4 border-b border-[#E8E1D3]">
+                        <h3 className="text-base font-extrabold text-[#1F1A17] tracking-tight">
+                            Perfil y operación
+                        </h3>
+                        <p className="text-xs font-medium text-[#6E655D] mt-0.5 leading-relaxed">
+                            Selecciona una sección para editar la información de tu tienda y presiona Guardar cambios al finalizar.
+                        </p>
+                    </div>
+
+                    <div className="divide-y divide-[#E8E1D3]">
+                        {/* 1. IDENTIDAD E IMÁGENES */}
+                        <div className="py-1">
+                            <button
+                                type="button"
+                                onClick={() => toggleSection('identity')}
+                                aria-expanded={isIdentityOpen}
+                                className="w-full py-3.5 px-2 -mx-2 rounded-xl flex items-center justify-between gap-3 text-left group hover:bg-[#F9F5E9]/70 transition-colors cursor-pointer"
+                            >
+                                <div className="flex items-center gap-3 min-w-0 flex-1">
+                                    <span className="w-10 h-10 rounded-xl bg-[#C11640]/10 text-[#C11640] inline-flex items-center justify-center text-base shrink-0">
+                                        <i className="bi bi-shop" />
+                                    </span>
+                                    <div className="min-w-0 flex-1">
+                                        <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+                                            <h4 className="text-sm font-bold text-[#1F1A17]">Identidad e imágenes</h4>
+                                            {!formData.isHidden ? (
+                                                <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#465945]/10 text-[#465945]">
+                                                    Visible
+                                                </span>
+                                            ) : (
+                                                <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#D57713]/12 text-[#A85D0E]">
+                                                    Oculta
+                                                </span>
+                                            )}
+                                        </div>
+                                        <p className="text-xs font-medium text-[#6E655D] mt-0.5 leading-relaxed truncate">
+                                            {formData.name || 'Nombre comercial'}
+                                            {formData.username ? ` · fuddi.shop/${formData.username}` : ' · Nombre, categoría, logo y portada'}
+                                        </p>
+                                    </div>
                                 </div>
 
-                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 sm:gap-6">
-                                    {/* Nombre */}
-                                    <div className="space-y-1.5">
-                                        <label className="text-[10px] font-black text-gray-400 uppercase tracking-[0.2em] ml-1">Nombre Comercial</label>
-                                        <input
-                                            type="text"
-                                            name="name"
-                                            value={formData.name}
-                                            onChange={handleChange}
-                                            className="w-full px-4 py-3 sm:px-5 sm:py-4 bg-gray-50 border-2 border-transparent rounded-xl sm:rounded-2xl focus:bg-white focus:ring-4 focus:ring-red-500/5 focus:border-red-500 transition-all duration-300 font-bold text-sm text-gray-900 placeholder:text-gray-300"
-                                            placeholder="Pizzería Don Mario"
-                                        />
-                                    </div>
+                                <span className="w-8 h-8 rounded-full bg-[#F9F5E9] group-hover:bg-[#F2ECE0] text-[#6E655D] inline-flex items-center justify-center shrink-0 transition-colors">
+                                    <i
+                                        className={`bi bi-chevron-down text-xs transition-transform duration-200 ${
+                                            isIdentityOpen ? 'rotate-180 text-[#1F1A17]' : ''
+                                        }`}
+                                    />
+                                </span>
+                            </button>
 
-                                    {/* Username */}
-                                    <div className="space-y-1.5">
-                                        <label className="text-[10px] font-black text-gray-400 uppercase tracking-[0.2em] ml-1">ID Único (URL)</label>
-                                        <div className="relative group">
-                                            <span className="absolute left-4 sm:left-5 top-1/2 -translate-y-1/2 text-gray-400 font-bold">@</span>
+                            {isIdentityOpen && (
+                                <div className="pt-4 pb-5 border-t border-[#E8E1D3]/60 space-y-5">
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                        <div>
+                                            <label className={LABEL_CLASS}>Nombre comercial</label>
                                             <input
                                                 type="text"
-                                                name="username"
-                                                value={formData.username}
+                                                name="name"
+                                                value={formData.name}
                                                 onChange={handleChange}
-                                                className="w-full pl-9 pr-4 sm:pl-10 sm:pr-5 py-3 sm:py-4 bg-gray-50 border-2 border-transparent rounded-xl sm:rounded-2xl focus:bg-white focus:ring-4 focus:ring-red-500/5 focus:border-red-500 transition-all duration-300 font-bold text-sm text-gray-900 placeholder:text-gray-300"
-                                                placeholder="username"
+                                                className={INPUT_CLASS}
+                                                placeholder="Pizzería Don Mario"
                                             />
                                         </div>
-                                        <p className="text-gray-400 text-[9px] font-bold ml-1">fuddi.shop/{formData.username || '...'}</p>
+
+                                        <div>
+                                            <label className={LABEL_CLASS}>Enlace de tu tienda (URL)</label>
+                                            <div className="relative">
+                                                <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#6E655D] font-bold text-sm">@</span>
+                                                <input
+                                                    type="text"
+                                                    name="username"
+                                                    value={formData.username}
+                                                    onChange={handleChange}
+                                                    className={`${INPUT_CLASS} pl-8`}
+                                                    placeholder="username"
+                                                />
+                                            </div>
+                                            <p className="text-[11px] font-medium text-[#6E655D] mt-1">
+                                                fuddi.shop/{formData.username || '...'}
+                                            </p>
+                                        </div>
                                     </div>
-                                </div>
 
-                                {/* Tipo de Negocio */}
-                                <div className="space-y-2">
-                                    <label className="text-[10px] font-black text-gray-400 uppercase tracking-[0.2em] ml-1">Tipo de Negocio</label>
-                                    <div className="grid grid-cols-2 gap-3 sm:gap-4">
-                                        <button
-                                            type="button"
-                                            onClick={() => setFormData(prev => ({ ...prev, businessType: 'food_store', category: '' }))}
-                                            className={`p-3 sm:p-4 rounded-xl sm:rounded-2xl border-2 transition-all duration-300 flex flex-col items-center gap-1.5 sm:gap-2 ${formData.businessType === 'food_store'
-                                                ? 'border-red-500 bg-red-50 shadow-md ring-1 ring-red-50'
-                                                : 'border-gray-100 bg-gray-50/50 hover:border-gray-200'
+                                    {/* Tipo de negocio */}
+                                    <div>
+                                        <label className={LABEL_CLASS}>Tipo de negocio</label>
+                                        <div className="grid grid-cols-2 gap-3">
+                                            <button
+                                                type="button"
+                                                onClick={() => setFormData(prev => ({ ...prev, businessType: 'food_store', category: '' }))}
+                                                className={`px-4 py-3 rounded-xl border transition-all flex items-center justify-center gap-2 text-xs font-bold cursor-pointer ${
+                                                    formData.businessType === 'food_store'
+                                                        ? 'border-[#465945] bg-[#465945]/10 text-[#465945]'
+                                                        : 'border-[#E8E1D3] bg-white text-[#6E655D] hover:bg-[#F9F5E9]'
                                                 }`}
-                                        >
-                                            <i className={`bi bi-shop text-xl sm:text-2xl ${formData.businessType === 'food_store' ? 'text-red-500' : 'text-gray-400'}`}></i>
-                                            <span className={`text-[10px] font-black uppercase tracking-wider text-center ${formData.businessType === 'food_store' ? 'text-red-600' : 'text-gray-500'}`}>Comida Preparada</span>
-                                        </button>
+                                            >
+                                                <i className="bi bi-shop text-base" />
+                                                <span>Comida preparada</span>
+                                            </button>
 
-                                        <button
-                                            type="button"
-                                            onClick={() => setFormData(prev => ({ ...prev, businessType: 'distributor', category: '' }))}
-                                            className={`p-3 sm:p-4 rounded-xl sm:rounded-2xl border-2 transition-all duration-300 flex flex-col items-center gap-1.5 sm:gap-2 ${formData.businessType === 'distributor'
-                                                ? 'border-red-500 bg-red-50 shadow-md ring-1 ring-red-50'
-                                                : 'border-gray-100 bg-gray-50/50 hover:border-gray-200'
+                                            <button
+                                                type="button"
+                                                onClick={() => setFormData(prev => ({ ...prev, businessType: 'distributor', category: '' }))}
+                                                className={`px-4 py-3 rounded-xl border transition-all flex items-center justify-center gap-2 text-xs font-bold cursor-pointer ${
+                                                    formData.businessType === 'distributor'
+                                                        ? 'border-[#465945] bg-[#465945]/10 text-[#465945]'
+                                                        : 'border-[#E8E1D3] bg-white text-[#6E655D] hover:bg-[#F9F5E9]'
                                                 }`}
-                                        >
-                                            <i className={`bi bi-box-seam text-xl sm:text-2xl ${formData.businessType === 'distributor' ? 'text-red-500' : 'text-gray-400'}`}></i>
-                                            <span className={`text-[10px] font-black uppercase tracking-wider text-center ${formData.businessType === 'distributor' ? 'text-red-600' : 'text-gray-500'}`}>Proveedor</span>
-                                        </button>
+                                            >
+                                                <i className="bi bi-box-seam text-base" />
+                                                <span>Proveedor</span>
+                                            </button>
+                                        </div>
                                     </div>
-                                </div>
 
-                                {/* Categoría Dinámica */}
-                                <div className="space-y-1.5">
-                                    <label className="text-[10px] font-black text-gray-400 uppercase tracking-[0.2em] ml-1">
-                                        {formData.businessType === 'food_store' ? 'Especialidad Gastronómica' : 'Rubro de Suministros'}
-                                    </label>
-                                    <div className="relative">
-                                        <select
-                                            name="category"
-                                            value={formData.category}
+                                    {/* Categoría */}
+                                    <div>
+                                        <label className={LABEL_CLASS}>
+                                            {formData.businessType === 'food_store' ? 'Especialidad gastronómica' : 'Rubro de suministros'}
+                                        </label>
+                                        <div className="relative">
+                                            <select
+                                                name="category"
+                                                value={formData.category}
+                                                onChange={handleChange}
+                                                className={`${INPUT_CLASS} appearance-none pr-10`}
+                                            >
+                                                <option value="">Selecciona una opción</option>
+                                                {formData.businessType === 'food_store' ? (
+                                                    <>
+                                                        <option value="Comida Rápida">🍔 Comida Rápida</option>
+                                                        <option value="Pizza">🍕 Pizza</option>
+                                                        <option value="Postres">🧁 Postres y Dulces</option>
+                                                        <option value="Bebidas">🍹 Bebidas y Jugos</option>
+                                                        <option value="Saludable">🥗 Saludable</option>
+                                                        <option value="Cafetería">☕ Cafetería</option>
+                                                        <option value="Mariscos">🍤 Mariscos</option>
+                                                        <option value="Parrilla">🥩 Parrilla y Asados</option>
+                                                    </>
+                                                ) : (
+                                                    <>
+                                                        <option value="Alimentos">🍎 Alimentos y Materia Prima</option>
+                                                        <option value="Plásticos">🥤 Materiales Plásticos / Empaques</option>
+                                                        <option value="Limpieza">🧹 Productos de Limpieza</option>
+                                                        <option value="Equipamiento">🧑‍🍳 Equipamiento de Cocina</option>
+                                                    </>
+                                                )}
+                                                <option value="Otro">✨ Otro</option>
+                                            </select>
+                                            <span className="absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none text-[#6E655D]">
+                                                <i className="bi bi-chevron-down text-xs" />
+                                            </span>
+                                        </div>
+                                    </div>
+
+                                    {/* Descripción */}
+                                    <div>
+                                        <label className={LABEL_CLASS}>Eslogan o resumen</label>
+                                        <textarea
+                                            name="description"
+                                            value={formData.description}
                                             onChange={handleChange}
-                                            className="w-full px-4 py-3 sm:px-5 sm:py-4 bg-gray-50 border-2 border-transparent rounded-xl sm:rounded-2xl focus:bg-white focus:ring-4 focus:ring-red-500/5 focus:border-red-500 transition-all duration-300 font-bold text-sm text-gray-900 appearance-none"
-                                        >
-                                            <option value="">Selecciona una opción</option>
-                                            {formData.businessType === 'food_store' ? (
-                                                <>
-                                                    <option value="Comida Rápida">🍔 Comida Rápida</option>
-                                                    <option value="Pizza">🍕 Pizza</option>
-                                                    <option value="Postres">🧁 Postres y Dulces</option>
-                                                    <option value="Bebidas">🍹 Bebidas y Jugos</option>
-                                                    <option value="Saludable">🥗 Saludable</option>
-                                                    <option value="Cafetería">☕ Cafetería</option>
-                                                    <option value="Mariscos">🍤 Mariscos</option>
-                                                    <option value="Parrilla">🥩 Parrilla y Asados</option>
-                                                </>
+                                            rows={2}
+                                            className={`${INPUT_CLASS} resize-none`}
+                                            placeholder="Cuéntanos qué hace especial a tu negocio..."
+                                        />
+                                    </div>
+
+                                    {/* Imágenes */}
+                                    <div>
+                                        <label className={LABEL_CLASS}>Imágenes de tu tienda</label>
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                            {/* Logo */}
+                                            <div>
+                                                <p className="text-xs font-semibold text-[#6E655D] mb-1.5">Logo</p>
+                                                <div
+                                                    onDragEnter={handleDragLogo}
+                                                    onDragOver={handleDragLogo}
+                                                    onDragLeave={handleDragLogo}
+                                                    onDrop={handleDropLogo}
+                                                    className={`relative flex flex-col items-center justify-center p-3 rounded-2xl border-2 border-dashed transition-all aspect-[4/3] sm:aspect-square ${
+                                                        dragActiveLogo
+                                                            ? 'border-[#C11640] bg-[#C11640]/5'
+                                                            : 'border-[#E8E1D3] bg-[#F9F5E9]/50 hover:border-[#6E655D]/40'
+                                                    }`}
+                                                >
+                                                    <input
+                                                        type="file"
+                                                        accept="image/*"
+                                                        onChange={(e) => e.target.files?.[0] && handleLogoChange(e.target.files[0])}
+                                                        className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10"
+                                                    />
+                                                    {logoPreview ? (
+                                                        <div className="relative w-full h-full rounded-xl overflow-hidden">
+                                                            <img src={logoPreview} className="w-full h-full object-cover" alt="Logo Preview" />
+                                                            <div className="absolute inset-0 bg-[#1F1A17]/30 flex items-center justify-center opacity-0 hover:opacity-100 transition-opacity">
+                                                                <span className="px-3 py-1.5 rounded-full bg-white/95 text-[#1F1A17] text-xs font-bold flex items-center gap-1.5">
+                                                                    <i className="bi bi-pencil-square" />
+                                                                    Cambiar
+                                                                </span>
+                                                            </div>
+                                                            {uploadingLogo && (
+                                                                <div className="absolute inset-0 bg-[#1F1A17]/50 flex items-center justify-center">
+                                                                    <div className="w-7 h-7 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                                                                </div>
+                                                            )}
+                                                        </div>
+                                                    ) : (
+                                                        <div className="text-center">
+                                                            <div className="w-10 h-10 mx-auto rounded-xl bg-white border border-[#E8E1D3] flex items-center justify-center text-[#6E655D] mb-2">
+                                                                <i className="bi bi-image text-base" />
+                                                            </div>
+                                                            <p className="text-xs font-bold text-[#1F1A17]">Subir logo</p>
+                                                            <p className="text-[11px] font-medium text-[#6E655D] mt-0.5">Formato cuadrado recomendado</p>
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            </div>
+
+                                            {/* Portada */}
+                                            <div>
+                                                <p className="text-xs font-semibold text-[#6E655D] mb-1.5">Portada</p>
+                                                <div
+                                                    onDragEnter={handleDragCover}
+                                                    onDragOver={handleDragCover}
+                                                    onDragLeave={handleDragCover}
+                                                    onDrop={handleDropCover}
+                                                    className={`relative flex flex-col items-center justify-center p-3 rounded-2xl border-2 border-dashed transition-all aspect-[4/3] sm:aspect-square ${
+                                                        dragActiveCover
+                                                            ? 'border-[#C11640] bg-[#C11640]/5'
+                                                            : 'border-[#E8E1D3] bg-[#F9F5E9]/50 hover:border-[#6E655D]/40'
+                                                    }`}
+                                                >
+                                                    <input
+                                                        type="file"
+                                                        accept="image/*"
+                                                        onChange={(e) => e.target.files?.[0] && handleCoverChange(e.target.files[0])}
+                                                        className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10"
+                                                    />
+                                                    {coverPreview ? (
+                                                        <div className="relative w-full h-full rounded-xl overflow-hidden">
+                                                            <img src={coverPreview} className="w-full h-full object-cover" alt="Cover Preview" />
+                                                            <div className="absolute inset-0 bg-[#1F1A17]/30 flex items-center justify-center opacity-0 hover:opacity-100 transition-opacity">
+                                                                <span className="px-3 py-1.5 rounded-full bg-white/95 text-[#1F1A17] text-xs font-bold flex items-center gap-1.5">
+                                                                    <i className="bi bi-pencil-square" />
+                                                                    Cambiar
+                                                                </span>
+                                                            </div>
+                                                            {uploadingCover && (
+                                                                <div className="absolute inset-0 bg-[#1F1A17]/50 flex items-center justify-center">
+                                                                    <div className="w-7 h-7 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                                                                </div>
+                                                            )}
+                                                        </div>
+                                                    ) : (
+                                                        <div className="text-center">
+                                                            <div className="w-10 h-10 mx-auto rounded-xl bg-white border border-[#E8E1D3] flex items-center justify-center text-[#6E655D] mb-2">
+                                                                <i className="bi bi-aspect-ratio text-base" />
+                                                            </div>
+                                                            <p className="text-xs font-bold text-[#1F1A17]">Subir portada</p>
+                                                            <p className="text-[11px] font-medium text-[#6E655D] mt-0.5">Formato horizontal recomendado</p>
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    {/* Visibilidad de la tienda */}
+                                    <div className="pt-3 border-t border-[#E8E1D3]/70 flex items-center justify-between gap-4">
+                                        <div className="min-w-0">
+                                            <h4 className="text-sm font-bold text-[#1F1A17]">
+                                                Mostrar tienda al público
+                                            </h4>
+                                            <p className="text-xs font-medium text-[#6E655D] mt-0.5 leading-relaxed">
+                                                {!formData.isHidden
+                                                    ? 'Tu tienda aparece visible en Fuddi para que los clientes puedan hacer pedidos.'
+                                                    : 'Tu tienda está oculta temporalmente del catálogo público.'}
+                                            </p>
+                                        </div>
+                                        <ToggleSwitch
+                                            checked={!formData.isHidden}
+                                            onChange={() => setFormData(prev => ({ ...prev, isHidden: !prev.isHidden }))}
+                                            label="Mostrar tienda al público"
+                                        />
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+
+                        {/* 2. CONTACTO */}
+                        <div className="py-1">
+                            <button
+                                type="button"
+                                onClick={() => toggleSection('contact')}
+                                aria-expanded={isContactOpen}
+                                className="w-full py-3.5 px-2 -mx-2 rounded-xl flex items-center justify-between gap-3 text-left group hover:bg-[#F9F5E9]/70 transition-colors cursor-pointer"
+                            >
+                                <div className="flex items-center gap-3 min-w-0 flex-1">
+                                    <span className="w-10 h-10 rounded-xl bg-[#465945]/12 text-[#465945] inline-flex items-center justify-center text-base shrink-0">
+                                        <i className="bi bi-telephone-fill" />
+                                    </span>
+                                    <div className="min-w-0 flex-1">
+                                        <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+                                            <h4 className="text-sm font-bold text-[#1F1A17]">Contacto</h4>
+                                            {formData.phone ? (
+                                                <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#465945]/10 text-[#465945]">
+                                                    {formData.phone}
+                                                </span>
                                             ) : (
-                                                <>
-                                                    <option value="Alimentos">🍎 Alimentos y Materia Prima</option>
-                                                    <option value="Plásticos">🥤 Materiales Plásticos / Empaques</option>
-                                                    <option value="Limpieza">🧹 Productos de Limpieza</option>
-                                                    <option value="Equipamiento">🧑‍🍳 Equipamiento de Cocina</option>
-                                                </>
+                                                <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#F2ECE0] text-[#6E655D]">
+                                                    Sin teléfono
+                                                </span>
                                             )}
-                                            <option value="Otro">✨ Otro</option>
-                                        </select>
-                                        <div className="absolute right-4 sm:right-5 top-1/2 -translate-y-1/2 pointer-events-none text-gray-400">
-                                            <i className="bi bi-chevron-down"></i>
                                         </div>
+                                        <p className="text-xs font-medium text-[#6E655D] mt-0.5 leading-relaxed">
+                                            Define el número de WhatsApp para pedidos y el correo electrónico de tu tienda.
+                                        </p>
                                     </div>
                                 </div>
 
-                                {/* Descripción */}
-                                <div className="space-y-1.5">
-                                    <label className="text-[10px] font-black text-gray-400 uppercase tracking-[0.2em] ml-1">Eslogan o Resumen</label>
-                                    <textarea
-                                        name="description"
-                                        value={formData.description}
-                                        onChange={handleChange}
-                                        rows={2}
-                                        className="w-full px-4 py-3 sm:px-5 sm:py-4 bg-gray-50 border-2 border-transparent rounded-xl sm:rounded-2xl focus:bg-white focus:ring-4 focus:ring-red-500/5 focus:border-red-500 transition-all duration-300 font-bold text-sm text-gray-900 placeholder:text-gray-300 resize-none"
-                                        placeholder="Cuéntanos qué hace especial a tu negocio..."
+                                <span className="w-8 h-8 rounded-full bg-[#F9F5E9] group-hover:bg-[#F2ECE0] text-[#6E655D] inline-flex items-center justify-center shrink-0 transition-colors">
+                                    <i
+                                        className={`bi bi-chevron-down text-xs transition-transform duration-200 ${
+                                            isContactOpen ? 'rotate-180 text-[#1F1A17]' : ''
+                                        }`}
                                     />
-                                </div>
+                                </span>
+                            </button>
 
-                                {/* Imágenes: Logo y Portada */}
-                                <div className="pt-2">
-                                    <label className="text-[10px] font-black text-gray-400 uppercase tracking-[0.2em] ml-1 block mb-3">Imágenes del Negocio</label>
-                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 sm:gap-6">
-                                        {/* Logo */}
-                                        <div className="space-y-1.5">
-                                            <label className="text-[10px] font-bold text-gray-500 ml-1">Logo</label>
-                                            <div
-                                                onDragEnter={handleDragLogo}
-                                                onDragOver={handleDragLogo}
-                                                onDragLeave={handleDragLogo}
-                                                onDrop={handleDropLogo}
-                                                className={`relative flex flex-col items-center justify-center p-4 rounded-xl sm:rounded-2xl border-2 border-dashed transition-all duration-300 aspect-[4/3] sm:aspect-square ${dragActiveLogo ? 'border-red-500 bg-red-50' : 'border-gray-100 bg-gray-50/50'}`}
-                                            >
-                                                <input
-                                                    type="file"
-                                                    accept="image/*"
-                                                    onChange={(e) => e.target.files?.[0] && handleLogoChange(e.target.files[0])}
-                                                    className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10"
-                                                />
-
-                                                {logoPreview ? (
-                                                    <div className="relative w-full h-full rounded-lg sm:rounded-xl overflow-hidden shadow-md">
-                                                        <img src={logoPreview} className="w-full h-full object-cover" alt="Logo Preview" />
-                                                        <div className="absolute inset-0 bg-black/20 flex items-center justify-center opacity-0 hover:opacity-100 transition-opacity">
-                                                            <i className="bi bi-pencil-square text-white text-xl"></i>
-                                                        </div>
-                                                        {uploadingLogo && (
-                                                            <div className="absolute inset-0 bg-black/50 flex items-center justify-center">
-                                                                <div className="w-7 h-7 border-3 border-white/20 border-t-white rounded-full animate-spin"></div>
-                                                            </div>
-                                                        )}
-                                                    </div>
-                                                ) : (
-                                                    <>
-                                                        <div className="w-10 h-10 bg-white rounded-xl shadow-sm flex items-center justify-center text-gray-400 mb-1.5">
-                                                            <i className="bi bi-image text-lg"></i>
-                                                        </div>
-                                                        <p className="text-gray-900 font-black text-xs">Subir Logo</p>
-                                                        <p className="text-gray-400 text-[8px] font-bold uppercase tracking-wider mt-0.5 text-center">Cuadrado recomendado</p>
-                                                    </>
-                                                )}
-                                            </div>
+                            {isContactOpen && (
+                                <div className="pt-4 pb-5 border-t border-[#E8E1D3]/60">
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                        <div>
+                                            <label className={LABEL_CLASS}>WhatsApp de pedidos</label>
+                                            <input
+                                                type="tel"
+                                                name="phone"
+                                                value={formData.phone}
+                                                onChange={handleChange}
+                                                className={INPUT_CLASS}
+                                                placeholder="09XXXXXXXX"
+                                            />
                                         </div>
 
-                                        {/* Portada */}
-                                        <div className="space-y-1.5">
-                                            <label className="text-[10px] font-bold text-gray-500 ml-1">Portada</label>
-                                            <div
-                                                onDragEnter={handleDragCover}
-                                                onDragOver={handleDragCover}
-                                                onDragLeave={handleDragCover}
-                                                onDrop={handleDropCover}
-                                                className={`relative flex flex-col items-center justify-center p-4 rounded-xl sm:rounded-2xl border-2 border-dashed transition-all duration-300 aspect-[4/3] sm:aspect-square ${dragActiveCover ? 'border-red-500 bg-red-50' : 'border-gray-100 bg-gray-50/50'}`}
-                                            >
-                                                <input
-                                                    type="file"
-                                                    accept="image/*"
-                                                    onChange={(e) => e.target.files?.[0] && handleCoverChange(e.target.files[0])}
-                                                    className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10"
-                                                />
-
-                                                {coverPreview ? (
-                                                    <div className="relative w-full h-full rounded-lg sm:rounded-xl overflow-hidden shadow-md">
-                                                        <img src={coverPreview} className="w-full h-full object-cover" alt="Cover Preview" />
-                                                        <div className="absolute inset-0 bg-black/20 flex items-center justify-center opacity-0 hover:opacity-100 transition-opacity">
-                                                            <i className="bi bi-pencil-square text-white text-xl"></i>
-                                                        </div>
-                                                        {uploadingCover && (
-                                                            <div className="absolute inset-0 bg-black/50 flex items-center justify-center">
-                                                                <div className="w-7 h-7 border-3 border-white/20 border-t-white rounded-full animate-spin"></div>
-                                                            </div>
-                                                        )}
-                                                    </div>
-                                                ) : (
-                                                    <>
-                                                        <div className="w-10 h-10 bg-white rounded-xl shadow-sm flex items-center justify-center text-gray-400 mb-1.5">
-                                                            <i className="bi bi-aspect-ratio text-lg"></i>
-                                                        </div>
-                                                        <p className="text-gray-900 font-black text-xs">Subir Portada</p>
-                                                        <p className="text-gray-400 text-[8px] font-bold uppercase tracking-wider mt-0.5 text-center">Horizontal recomendado</p>
-                                                    </>
-                                                )}
-                                            </div>
+                                        <div>
+                                            <label className={LABEL_CLASS}>Correo electrónico</label>
+                                            <input
+                                                type="email"
+                                                name="email"
+                                                value={formData.email}
+                                                onChange={handleChange}
+                                                className={INPUT_CLASS}
+                                                placeholder="correo@ejemplo.com"
+                                            />
                                         </div>
                                     </div>
                                 </div>
+                            )}
+                        </div>
 
-                                {/* Visibilidad del negocio */}
-                                <div className="pt-2">
-                                    <div className="space-y-1.5">
-                                        <label className="text-[10px] font-black text-gray-400 uppercase tracking-[0.2em] ml-1">Visibilidad de la Tienda</label>
-                                        <button
-                                            type="button"
-                                            onClick={() => setFormData(prev => ({ ...prev, isHidden: !prev.isHidden }))}
-                                            className={`w-full p-3.5 sm:p-4 rounded-xl sm:rounded-2xl border-2 transition-all duration-300 flex flex-row items-center justify-center gap-2 ${!formData.isHidden
-                                                ? 'border-blue-500 bg-blue-50 text-blue-700'
-                                                : 'border-gray-200 bg-gray-50 text-gray-500'
-                                                }`}
-                                        >
-                                            <i className={`bi ${!formData.isHidden ? 'bi-eye-fill' : 'bi-eye-slash'}`}></i>
-                                            <span className="font-bold text-xs sm:text-sm">{!formData.isHidden ? 'Mostrar tienda (Visible)' : 'Ocultar tienda (Oculta)'}</span>
-                                        </button>
-                                    </div>
-                                </div>
-                            </div>
-                        )}
-
-                        {/* Sección: Contacto */}
-                        {activeSection === 'contact' && (
-                            <div className="space-y-4 sm:space-y-6 animate-fadeIn">
-                                <div className="flex items-center gap-2.5 sm:gap-3 mb-2 sm:mb-4">
-                                    <span className="w-7 h-7 sm:w-8 sm:h-8 rounded-full bg-gray-900 text-white flex items-center justify-center text-xs font-black">2</span>
-                                    <h3 className="font-black text-gray-900 uppercase tracking-wider text-xs sm:text-sm">Contacto</h3>
-                                </div>
-
-                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 sm:gap-6">
-                                    {/* Teléfono */}
-                                    <div className="space-y-1.5">
-                                        <label className="text-[10px] font-black text-gray-400 uppercase tracking-[0.2em] ml-1">WhatsApp de Pedidos</label>
-                                        <input
-                                            type="tel"
-                                            name="phone"
-                                            value={formData.phone}
-                                            onChange={handleChange}
-                                            className="w-full px-4 py-3 sm:px-5 sm:py-4 bg-gray-50 border-2 border-transparent rounded-xl sm:rounded-2xl focus:bg-white focus:ring-4 focus:ring-red-500/5 focus:border-red-500 transition-all duration-300 font-bold text-sm text-gray-900 placeholder:text-gray-300"
-                                            placeholder="09XXXXXXXX"
-                                        />
-                                    </div>
-
-                                    {/* Email */}
-                                    <div className="space-y-1.5">
-                                        <label className="text-[10px] font-black text-gray-400 uppercase tracking-[0.2em] ml-1">Email</label>
-                                        <input
-                                            type="email"
-                                            name="email"
-                                            value={formData.email}
-                                            onChange={handleChange}
-                                            className="w-full px-4 py-3 sm:px-5 sm:py-4 bg-gray-50 border-2 border-transparent rounded-xl sm:rounded-2xl focus:bg-white focus:ring-4 focus:ring-red-500/5 focus:border-red-500 transition-all duration-300 font-bold text-sm text-gray-900 placeholder:text-gray-300"
-                                            placeholder="correo@ejemplo.com"
-                                        />
-                                    </div>
-                                </div>
-                            </div>
-                        )}
-
-                        {/* Sección: Horario */}
-                        {activeSection === 'schedule' && (
-                            <div className="space-y-4 sm:space-y-6 animate-fadeIn">
-                                <div className="flex items-center gap-2.5 sm:gap-3 mb-2 sm:mb-4">
-                                    <span className="w-7 h-7 sm:w-8 sm:h-8 rounded-full bg-gray-900 text-white flex items-center justify-center text-xs font-black">3</span>
-                                    <h3 className="font-black text-gray-900 uppercase tracking-wider text-xs sm:text-sm">Horario de Atención</h3>
-                                </div>
-
-                                {/* Tarjeta de Tiempo de Entrega Optimizada */}
-                                <div className="p-3.5 sm:p-5 bg-gradient-to-r from-red-50/70 to-orange-50/40 border border-red-100/80 rounded-2xl sm:rounded-3xl mb-4 sm:mb-6 shadow-sm">
-                                    <div className="flex items-center justify-between gap-3">
-                                        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
-                                            <div className="w-9 h-9 sm:w-10 sm:h-10 bg-red-600 rounded-xl flex items-center justify-center text-white shadow-md shadow-red-200 shrink-0">
-                                                <i className="bi bi-clock-history text-base sm:text-lg"></i>
-                                            </div>
-                                            <div className="min-w-0">
-                                                <h4 className="text-xs sm:text-sm font-black text-gray-900 uppercase tracking-tight truncate">Tiempo de Preparación</h4>
-                                                <p className="text-[10px] text-gray-500 font-medium truncate">Estimado en minutos</p>
-                                            </div>
+                        {/* 3. HORARIO DE ATENCIÓN */}
+                        <div className="py-1">
+                            <button
+                                type="button"
+                                onClick={() => toggleSection('schedule')}
+                                aria-expanded={isScheduleOpen}
+                                className="w-full py-3.5 px-2 -mx-2 rounded-xl flex items-center justify-between gap-3 text-left group hover:bg-[#F9F5E9]/70 transition-colors cursor-pointer"
+                            >
+                                <div className="flex items-center gap-3 min-w-0 flex-1">
+                                    <span className="w-10 h-10 rounded-xl bg-[#D57713]/12 text-[#A85D0E] inline-flex items-center justify-center text-base shrink-0">
+                                        <i className="bi bi-clock-fill" />
+                                    </span>
+                                    <div className="min-w-0 flex-1">
+                                        <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+                                            <h4 className="text-sm font-bold text-[#1F1A17]">Horario de atención</h4>
+                                            <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#465945]/10 text-[#465945]">
+                                                {openDaysCount} {openDaysCount === 1 ? 'día' : 'días'} · {formData.deliveryTime} min
+                                            </span>
                                         </div>
-                                        <div className="relative w-28 sm:w-32 shrink-0">
+                                        <p className="text-xs font-medium text-[#6E655D] mt-0.5 leading-relaxed">
+                                            Configura el tiempo estimado de preparación y los horarios de apertura y cierre.
+                                        </p>
+                                    </div>
+                                </div>
+
+                                <span className="w-8 h-8 rounded-full bg-[#F9F5E9] group-hover:bg-[#F2ECE0] text-[#6E655D] inline-flex items-center justify-center shrink-0 transition-colors">
+                                    <i
+                                        className={`bi bi-chevron-down text-xs transition-transform duration-200 ${
+                                            isScheduleOpen ? 'rotate-180 text-[#1F1A17]' : ''
+                                        }`}
+                                    />
+                                </span>
+                            </button>
+
+                            {isScheduleOpen && (
+                                <div className="pt-4 pb-5 border-t border-[#E8E1D3]/60 space-y-5">
+                                    {/* Tiempo de preparación */}
+                                    <div className="flex items-center justify-between gap-4 pb-4 border-b border-[#E8E1D3]/70">
+                                        <div className="min-w-0">
+                                            <h4 className="text-sm font-bold text-[#1F1A17]">Tiempo de preparación</h4>
+                                            <p className="text-xs font-medium text-[#6E655D] mt-0.5">
+                                                Estimado promedio en minutos para preparar un pedido.
+                                            </p>
+                                        </div>
+                                        <div className="relative w-28 shrink-0">
                                             <input
                                                 type="number"
                                                 name="deliveryTime"
                                                 value={formData.deliveryTime}
                                                 onChange={handleChange}
                                                 min="1"
-                                                className="w-full pl-3 pr-9 py-2 sm:py-2.5 bg-white border border-gray-200 rounded-xl focus:ring-2 focus:ring-red-500/20 focus:border-red-500 transition-all font-black text-gray-900 text-center text-sm shadow-sm"
+                                                className="w-full pl-3 pr-10 py-2 bg-[#F9F5E9]/70 border border-[#E8E1D3] rounded-xl focus:bg-white focus:ring-2 focus:ring-[#C11640]/20 focus:border-[#C11640] outline-none font-extrabold text-sm text-[#1F1A17] text-center tabular-nums"
                                                 placeholder="30"
                                             />
-                                            <span className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 font-black text-[9px] uppercase pointer-events-none">MIN</span>
+                                            <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[#6E655D] font-bold text-[10px] uppercase pointer-events-none">
+                                                min
+                                            </span>
                                         </div>
                                     </div>
-                                </div>
 
-                                {/* Días de la Semana */}
-                                <div className="space-y-2 sm:space-y-3">
-                                    {days.map((day) => {
-                                        const daySchedule = schedule[day.key] || { open: '09:00', close: '18:00', isOpen: true }
-                                        return (
-                                            <div key={day.key} className={`p-3 sm:p-4 rounded-xl sm:rounded-2xl transition-all duration-200 ${daySchedule.isOpen ? 'bg-emerald-50/40 border border-emerald-100/80' : 'bg-gray-50/60 border border-gray-100'}`}>
-                                                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-3">
-                                                    <div className="flex items-center gap-2.5">
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => handleScheduleChange(day.key, 'isOpen', !daySchedule.isOpen)}
-                                                            className={`w-9 h-9 sm:w-10 sm:h-10 rounded-xl flex items-center justify-center transition-all ${daySchedule.isOpen ? 'bg-emerald-500 text-white shadow-sm shadow-emerald-200' : 'bg-gray-200 text-gray-400'}`}
-                                                        >
-                                                            <i className={`bi ${daySchedule.isOpen ? 'bi-check-lg' : 'bi-x-lg'} text-base`}></i>
-                                                        </button>
-                                                        <span className={`font-bold text-xs sm:text-sm ${daySchedule.isOpen ? 'text-gray-900' : 'text-gray-400'}`}>{day.label}</span>
+                                    {/* Días de la semana */}
+                                    <div className="divide-y divide-[#E8E1D3]/70">
+                                        {days.map((day) => {
+                                            const daySchedule = schedule[day.key] || { open: '09:00', close: '18:00', isOpen: true }
+                                            return (
+                                                <div key={day.key} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                                                    <div className="flex items-center gap-3">
+                                                        <ToggleSwitch
+                                                            checked={Boolean(daySchedule.isOpen)}
+                                                            onChange={() => handleScheduleChange(day.key, 'isOpen', !daySchedule.isOpen)}
+                                                            label={`Abrir el ${day.label}`}
+                                                        />
+                                                        <span className={`text-sm font-bold ${daySchedule.isOpen ? 'text-[#1F1A17]' : 'text-[#6E655D]/70'}`}>
+                                                            {day.label}
+                                                        </span>
                                                     </div>
 
-                                                    {daySchedule.isOpen && (
-                                                        <div className="flex items-center gap-1.5 sm:gap-2 ml-11 sm:ml-0">
+                                                    {daySchedule.isOpen ? (
+                                                        <div className="flex items-center gap-2 ml-14 sm:ml-0">
                                                             <input
                                                                 type="time"
                                                                 value={daySchedule.open}
                                                                 onChange={(e) => handleScheduleChange(day.key, 'open', e.target.value)}
-                                                                className="px-2.5 py-1.5 sm:px-3 sm:py-2 bg-white border border-gray-200 rounded-xl text-xs sm:text-sm font-bold text-gray-800 shadow-sm focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 outline-none"
+                                                                className="px-2.5 py-1.5 bg-[#F9F5E9]/70 border border-[#E8E1D3] rounded-xl text-xs sm:text-sm font-bold text-[#1F1A17] focus:bg-white focus:border-[#C11640] focus:ring-2 focus:ring-[#C11640]/20 outline-none tabular-nums"
                                                             />
-                                                            <span className="text-gray-400 text-xs font-bold px-0.5">a</span>
+                                                            <span className="text-xs font-semibold text-[#6E655D]">a</span>
                                                             <input
                                                                 type="time"
                                                                 value={daySchedule.close}
                                                                 onChange={(e) => handleScheduleChange(day.key, 'close', e.target.value)}
-                                                                className="px-2.5 py-1.5 sm:px-3 sm:py-2 bg-white border border-gray-200 rounded-xl text-xs sm:text-sm font-bold text-gray-800 shadow-sm focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 outline-none"
+                                                                className="px-2.5 py-1.5 bg-[#F9F5E9]/70 border border-[#E8E1D3] rounded-xl text-xs sm:text-sm font-bold text-[#1F1A17] focus:bg-white focus:border-[#C11640] focus:ring-2 focus:ring-[#C11640]/20 outline-none tabular-nums"
                                                             />
                                                         </div>
+                                                    ) : (
+                                                        <span className="text-xs font-semibold text-[#6E655D]/70 ml-14 sm:ml-0">
+                                                            Cerrado
+                                                        </span>
                                                     )}
+                                                </div>
+                                            )
+                                        })}
+                                    </div>
+                                </div>
+                            )}
+                        </div>
 
-                                                    {!daySchedule.isOpen && (
-                                                        <span className="text-gray-400 text-xs font-bold uppercase tracking-wider ml-11 sm:ml-0">Cerrado</span>
-                                                    )}
+                        {/* 4. ENTREGA Y RETIRO */}
+                        <div className="py-1">
+                            <button
+                                type="button"
+                                onClick={() => toggleSection('delivery_pickup')}
+                                aria-expanded={isDeliveryOpen}
+                                className="w-full py-3.5 px-2 -mx-2 rounded-xl flex items-center justify-between gap-3 text-left group hover:bg-[#F9F5E9]/70 transition-colors cursor-pointer"
+                            >
+                                <div className="flex items-center gap-3 min-w-0 flex-1">
+                                    <span className="w-10 h-10 rounded-xl bg-[#465945]/12 text-[#465945] inline-flex items-center justify-center text-base shrink-0">
+                                        <i className="bi bi-scooter" />
+                                    </span>
+                                    <div className="min-w-0 flex-1">
+                                        <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+                                            <h4 className="text-sm font-bold text-[#1F1A17]">Entrega y retiro</h4>
+                                            <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#465945]/10 text-[#465945]">
+                                                {deliverySummary}
+                                            </span>
+                                        </div>
+                                        <p className="text-xs font-medium text-[#6E655D] mt-0.5 leading-relaxed">
+                                            Configura tus repartidores, tarifas por sector y opciones de retiro en tienda.
+                                        </p>
+                                    </div>
+                                </div>
+
+                                <span className="w-8 h-8 rounded-full bg-[#F9F5E9] group-hover:bg-[#F2ECE0] text-[#6E655D] inline-flex items-center justify-center shrink-0 transition-colors">
+                                    <i
+                                        className={`bi bi-chevron-down text-xs transition-transform duration-200 ${
+                                            isDeliveryOpen ? 'rotate-180 text-[#1F1A17]' : ''
+                                        }`}
+                                    />
+                                </span>
+                            </button>
+
+                            {isDeliveryOpen && (
+                                <div className="pt-4 pb-5 border-t border-[#E8E1D3]/60 space-y-5">
+                                    {/* Selector interno Delivery / Retiro */}
+                                    <div className="inline-flex bg-[#F9F5E9] p-1 rounded-full border border-[#E8E1D3] gap-1">
+                                        <button
+                                            type="button"
+                                            onClick={() => setDeliverySubSection('delivery')}
+                                            className={`px-4 py-1.5 rounded-full text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer ${
+                                                deliverySubSection === 'delivery'
+                                                    ? 'bg-[#465945] text-white'
+                                                    : 'text-[#6E655D] hover:text-[#1F1A17]'
+                                            }`}
+                                        >
+                                            <i className="bi bi-scooter text-sm" />
+                                            <span>Delivery</span>
+                                        </button>
+
+                                        <button
+                                            type="button"
+                                            onClick={() => setDeliverySubSection('pickup')}
+                                            className={`px-4 py-1.5 rounded-full text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer ${
+                                                deliverySubSection === 'pickup'
+                                                    ? 'bg-[#465945] text-white'
+                                                    : 'text-[#6E655D] hover:text-[#1F1A17]'
+                                            }`}
+                                        >
+                                            <i className="bi bi-shop-window text-sm" />
+                                            <span>Retiro en tienda</span>
+                                        </button>
+                                    </div>
+
+                                    {/* SUB-SECCIÓN: RETIRO EN TIENDA */}
+                                    {deliverySubSection === 'pickup' && (
+                                        <div className="space-y-4">
+                                            <div>
+                                                <label className={LABEL_CLASS}>Disponibilidad de retiro</label>
+                                                <div className="grid grid-cols-3 gap-2">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                            handlePickupChange('enabled', false)
+                                                            handlePickupChange('restrictToPrevious', false)
+                                                        }}
+                                                        className={`py-2.5 px-3 rounded-xl border text-xs font-bold text-center transition-all cursor-pointer ${
+                                                            !formData.pickupSettings.enabled
+                                                                ? 'border-[#465945] bg-[#465945] text-white'
+                                                                : 'border-[#E8E1D3] bg-white text-[#6E655D] hover:bg-[#F9F5E9]'
+                                                        }`}
+                                                    >
+                                                        Desactivado
+                                                    </button>
+
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                            handlePickupChange('enabled', true)
+                                                            handlePickupChange('restrictToPrevious', false)
+                                                        }}
+                                                        className={`py-2.5 px-3 rounded-xl border text-xs font-bold text-center transition-all cursor-pointer ${
+                                                            formData.pickupSettings.enabled && !formData.pickupSettings.restrictToPrevious
+                                                                ? 'border-[#465945] bg-[#465945] text-white'
+                                                                : 'border-[#E8E1D3] bg-white text-[#6E655D] hover:bg-[#F9F5E9]'
+                                                        }`}
+                                                    >
+                                                        Habilitado
+                                                    </button>
+
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                            handlePickupChange('enabled', true)
+                                                            handlePickupChange('restrictToPrevious', true)
+                                                        }}
+                                                        className={`py-2.5 px-3 rounded-xl border text-xs font-bold text-center transition-all cursor-pointer ${
+                                                            formData.pickupSettings.enabled && formData.pickupSettings.restrictToPrevious
+                                                                ? 'border-[#465945] bg-[#465945] text-white'
+                                                                : 'border-[#E8E1D3] bg-white text-[#6E655D] hover:bg-[#F9F5E9]'
+                                                        }`}
+                                                    >
+                                                        Solo frecuentes
+                                                    </button>
                                                 </div>
                                             </div>
-                                        )
-                                    })}
-                                </div>
-                            </div>
-                        )}
 
-                        {/* Section: Entrega (Subpestañas: Retiro en tienda y Delivery) */}
-                        {activeSection === 'delivery_pickup' && (
-                            <div className="space-y-6 animate-fadeIn">
-                                {/* Sub-pestañas internas */}
-                                <div className="flex bg-gray-100/80 p-1 rounded-2xl gap-1 max-w-xs mx-auto">
-                                    <button
-                                        type="button"
-                                        onClick={() => setDeliverySubSection('pickup')}
-                                        className={`flex-1 py-2 px-3 rounded-xl text-xs font-black uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 ${
-                                            deliverySubSection === 'pickup'
-                                                ? 'bg-white text-gray-900 shadow-sm'
-                                                : 'text-gray-500 hover:text-gray-700'
-                                        }`}
-                                    >
-                                        <i className="bi bi-shop-window text-sm"></i>
-                                        <span>Retiro en tienda</span>
-                                    </button>
-
-                                    <button
-                                        type="button"
-                                        onClick={() => setDeliverySubSection('delivery')}
-                                        className={`flex-1 py-2 px-3 rounded-xl text-xs font-black uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 ${
-                                            deliverySubSection === 'delivery'
-                                                ? 'bg-white text-gray-900 shadow-sm'
-                                                : 'text-gray-500 hover:text-gray-700'
-                                        }`}
-                                    >
-                                        <i className="bi bi-scooter text-sm"></i>
-                                        <span>Delivery</span>
-                                    </button>
-                                </div>
-
-                                {/* CONTENIDO SUB-PESTAÑA 1: RETIRO EN TIENDA */}
-                                {deliverySubSection === 'pickup' && (
-                                    <div className="space-y-4 animate-fadeIn">
-                                        {/* Selector de Estado de Retiro */}
-                                        <div className="grid grid-cols-3 gap-2">
-                                            <button
-                                                type="button"
-                                                onClick={() => {
-                                                    handlePickupChange('enabled', false)
-                                                    handlePickupChange('restrictToPrevious', false)
-                                                }}
-                                                className={`py-2.5 px-3 rounded-xl border text-center transition-all ${
-                                                    !formData.pickupSettings.enabled
-                                                        ? 'border-gray-900 bg-gray-900 text-white font-black shadow-sm'
-                                                        : 'border-gray-200 bg-gray-50/50 text-gray-600 hover:bg-gray-100 font-bold'
-                                                }`}
-                                            >
-                                                <span className="text-[11px] block">Desactivado</span>
-                                            </button>
-
-                                            <button
-                                                type="button"
-                                                onClick={() => {
-                                                    handlePickupChange('enabled', true)
-                                                    handlePickupChange('restrictToPrevious', false)
-                                                }}
-                                                className={`py-2.5 px-3 rounded-xl border text-center transition-all ${
-                                                    formData.pickupSettings.enabled && !formData.pickupSettings.restrictToPrevious
-                                                        ? 'border-gray-900 bg-gray-900 text-white font-black shadow-sm'
-                                                        : 'border-gray-200 bg-gray-50/50 text-gray-600 hover:bg-gray-100 font-bold'
-                                                }`}
-                                            >
-                                                <span className="text-[11px] block">Habilitado</span>
-                                            </button>
-
-                                            <button
-                                                type="button"
-                                                onClick={() => {
-                                                    handlePickupChange('enabled', true)
-                                                    handlePickupChange('restrictToPrevious', true)
-                                                }}
-                                                className={`py-2.5 px-3 rounded-xl border text-center transition-all ${
-                                                    formData.pickupSettings.enabled && formData.pickupSettings.restrictToPrevious
-                                                        ? 'border-gray-900 bg-gray-900 text-white font-black shadow-sm'
-                                                        : 'border-gray-200 bg-gray-50/50 text-gray-600 hover:bg-gray-100 font-bold'
-                                                }`}
-                                            >
-                                                <span className="text-[11px] block">Solo Frecuentes</span>
-                                            </button>
-                                        </div>
-
-                                        {formData.pickupSettings.enabled && (
-                                            <div className="space-y-4 pt-2 animate-fadeIn">
-                                                {/* Referencias */}
-                                                <div className="space-y-1">
-                                                    <label className="text-[10px] font-black text-gray-400 uppercase tracking-wider ml-1">Instrucciones / Referencias de Retiro</label>
-                                                    <input
-                                                        type="text"
-                                                        value={formData.pickupSettings.references}
-                                                        onChange={(e) => handlePickupChange('references', e.target.value)}
-                                                        className="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:border-gray-900 font-bold text-xs text-gray-900 outline-none transition-all"
-                                                        placeholder="Ej: Retirar por ventanilla lateral frente al parque"
-                                                    />
-                                                </div>
-
-                                                {/* Mapa y Foto de Referencia de Fachada */}
-                                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                                                    {/* Mapa */}
-                                                    <div className="space-y-2">
-                                                        <div className="flex items-center justify-between px-1">
-                                                            <label className="text-[10px] font-black text-gray-400 uppercase tracking-wider">Ubicación en el Mapa</label>
-                                                            <button
-                                                                type="button"
-                                                                onClick={() => getCurrentLocation()}
-                                                                disabled={locating}
-                                                                className="text-[10px] font-black text-rose-600 hover:text-rose-700 uppercase tracking-wider flex items-center gap-1"
-                                                            >
-                                                                <i className={`bi ${locating ? 'animate-spin bi-arrow-repeat' : 'bi-geo-alt-fill'}`}></i>
-                                                                {locating ? 'Localizando...' : 'Mi Ubicación'}
-                                                            </button>
-                                                        </div>
-                                                        <div className="rounded-2xl overflow-hidden border border-gray-200 h-[190px] relative shadow-inner">
-                                                            {(() => {
-                                                                const coords = formData.pickupSettings.latlong.split(',').map(c => parseFloat(c.trim()));
-                                                                const lat = !isNaN(coords[0]) ? coords[0] : -0.1807;
-                                                                const lng = !isNaN(coords[1]) ? coords[1] : -78.4678;
-                                                                return (
-                                                                    <GoogleMap
-                                                                        latitude={lat}
-                                                                        longitude={lng}
-                                                                        height="100%"
-                                                                        draggable={true}
-                                                                        onLocationChange={handlePickupLocationChange}
-                                                                    />
-                                                                );
-                                                            })()}
-                                                        </div>
+                                            {formData.pickupSettings.enabled && (
+                                                <div className="space-y-4 pt-1">
+                                                    <div>
+                                                        <label className={LABEL_CLASS}>Instrucciones o referencias de retiro</label>
+                                                        <input
+                                                            type="text"
+                                                            value={formData.pickupSettings.references}
+                                                            onChange={(e) => handlePickupChange('references', e.target.value)}
+                                                            className={INPUT_CLASS}
+                                                            placeholder="Ej: Retirar por ventanilla lateral frente al parque"
+                                                        />
                                                     </div>
 
-                                                    {/* Foto de Referencia de Fachada */}
-                                                    <div className="space-y-2">
-                                                        <div className="flex items-center justify-between px-1">
-                                                            <label className="text-[10px] font-black text-gray-400 uppercase tracking-wider">Foto de Referencia del Local</label>
-                                                            {formData.pickupSettings.storePhotoUrl && (
+                                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                                        {/* Mapa */}
+                                                        <div>
+                                                            <div className="flex items-center justify-between mb-1.5">
+                                                                <label className="text-[11px] font-bold uppercase tracking-wider text-[#6E655D]">
+                                                                    Ubicación en el mapa
+                                                                </label>
                                                                 <button
                                                                     type="button"
-                                                                    onClick={() => handlePickupChange('storePhotoUrl', '')}
-                                                                    className="text-[10px] font-bold text-red-500 hover:text-red-700 uppercase tracking-wider"
+                                                                    onClick={() => getCurrentLocation()}
+                                                                    disabled={locating}
+                                                                    className="text-[11px] font-bold text-[#C11640] hover:text-[#A31135] flex items-center gap-1 cursor-pointer"
                                                                 >
-                                                                    Eliminar
+                                                                    <i className={`bi ${locating ? 'animate-spin bi-arrow-repeat' : 'bi-geo-alt-fill'}`} />
+                                                                    {locating ? 'Localizando...' : 'Mi ubicación'}
                                                                 </button>
-                                                            )}
-                                                        </div>
-
-                                                        <div
-                                                            onDragOver={(e) => { e.preventDefault(); setDragActivePickup(true); }}
-                                                            onDragLeave={() => setDragActivePickup(false)}
-                                                            onDrop={(e) => {
-                                                                e.preventDefault();
-                                                                setDragActivePickup(false);
-                                                                if (e.dataTransfer.files?.[0]) handlePickupPhotoChange(e.dataTransfer.files[0]);
-                                                            }}
-                                                            onClick={() => document.getElementById('pickup-photo-input')?.click()}
-                                                            className={`h-[190px] rounded-2xl border-2 border-dashed transition-all flex flex-col items-center justify-center gap-2 cursor-pointer overflow-hidden relative group ${
-                                                                dragActivePickup ? 'border-rose-500 bg-rose-50' : 'border-gray-200 bg-gray-50/70 hover:bg-white hover:border-gray-300'
-                                                            }`}
-                                                        >
-                                                            {formData.pickupSettings.storePhotoUrl ? (
-                                                                <div className="relative w-full h-full">
-                                                                    <img
-                                                                        src={formData.pickupSettings.storePhotoUrl}
-                                                                        alt="Fachada del Local"
-                                                                        className="w-full h-full object-cover"
-                                                                    />
-                                                                    <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white text-xs font-bold gap-1.5">
-                                                                        <i className="bi bi-camera text-base"></i>
-                                                                        <span>Cambiar Foto</span>
-                                                                    </div>
-                                                                </div>
-                                                            ) : uploadingPickupPhoto ? (
-                                                                <div className="flex flex-col items-center gap-2">
-                                                                    <div className="w-6 h-6 border-2 border-gray-900 border-t-transparent rounded-full animate-spin"></div>
-                                                                    <span className="text-[10px] font-bold text-gray-500">Subiendo...</span>
-                                                                </div>
-                                                            ) : (
-                                                                <div className="flex flex-col items-center gap-1.5 text-center p-3">
-                                                                    <div className="w-10 h-10 rounded-xl bg-white shadow-sm flex items-center justify-center text-gray-400 text-lg group-hover:scale-105 transition-transform">
-                                                                        <i className="bi bi-camera"></i>
-                                                                    </div>
-                                                                    <span className="text-[11px] font-bold text-gray-600">Subir foto de la fachada</span>
-                                                                    <span className="text-[10px] text-gray-400">Ayuda a tus clientes a identificar tu local</span>
-                                                                </div>
-                                                            )}
-                                                            <input
-                                                                id="pickup-photo-input"
-                                                                type="file"
-                                                                className="hidden"
-                                                                accept="image/*"
-                                                                onChange={(e) => e.target.files?.[0] && handlePickupPhotoChange(e.target.files[0])}
-                                                            />
-                                                        </div>
-                                                    </div>
-                                                </div>
-                                            </div>
-                                        )}
-                                    </div>
-                                )}
-
-                                {/* CONTENIDO SUB-PESTAÑA 2: DELIVERY */}
-                                {deliverySubSection === 'delivery' && (
-                                    <div className="space-y-6 animate-fadeIn">
-                                        {/* Selector de Modo: Autogestión | Delivery Fuddi */}
-                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                                            {/* Opción 1: Autogestión (Activa) */}
-                                            <div className="p-3 rounded-2xl border-2 border-gray-900 bg-gray-900 text-white shadow-sm flex items-center justify-between gap-2">
-                                                <div className="flex items-center gap-2.5 min-w-0">
-                                                    <div className="w-7 h-7 rounded-lg bg-white/10 flex items-center justify-center text-xs font-bold text-white flex-shrink-0">
-                                                        <i className="bi bi-person-gear"></i>
-                                                    </div>
-                                                    <div className="min-w-0">
-                                                        <p className="font-black text-xs uppercase tracking-wider leading-tight">Autogestión</p>
-                                                        <p className="text-[10px] text-gray-300 font-medium truncate">Tus repartidores y tarifas</p>
-                                                    </div>
-                                                </div>
-                                                <div className="w-4 h-4 rounded-full bg-white text-gray-900 flex items-center justify-center text-[10px] font-black flex-shrink-0">
-                                                    <i className="bi bi-check"></i>
-                                                </div>
-                                            </div>
-
-                                            {/* Opción 2: Delivery Fuddi (Opaco por suscripción con botón WhatsApp) */}
-                                            <div className="p-3 rounded-2xl border border-gray-200 bg-gray-50/80 text-gray-400 flex items-center justify-between gap-2">
-                                                <div className="flex items-center gap-2.5 min-w-0 opacity-70">
-                                                    <div className="w-7 h-7 rounded-lg bg-gray-200/80 flex items-center justify-center text-xs font-bold text-gray-500 flex-shrink-0">
-                                                        <i className="bi bi-rocket-takeoff"></i>
-                                                    </div>
-                                                    <div className="min-w-0">
-                                                        <div className="flex items-center gap-1.5 flex-wrap">
-                                                            <p className="font-black text-xs uppercase tracking-wider text-gray-600 leading-tight">Delivery Fuddi</p>
-                                                            <span className="text-[9px] font-black uppercase px-1.5 py-0.5 rounded bg-amber-100/90 text-amber-800 flex items-center gap-0.5">
-                                                                <i className="bi bi-lock-fill text-[8px]"></i>
-                                                                Suscripción
-                                                            </span>
-                                                        </div>
-                                                        <p className="text-[10px] text-gray-400 font-medium truncate">Repartidores de la plataforma</p>
-                                                    </div>
-                                                </div>
-
-                                                {/* Botón WhatsApp */}
-                                                <a
-                                                    href={`https://wa.me/593990815097?text=${encodeURIComponent('Hola, me gustaría suscribir mi tienda a la red de repartidores de Fuddi')}`}
-                                                    target="_blank"
-                                                    rel="noopener noreferrer"
-                                                    title="Solicitar suscripción por WhatsApp"
-                                                    className="px-2.5 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white font-bold text-[10px] flex items-center gap-1.5 transition-all shadow-sm flex-shrink-0 hover:scale-105 active:scale-95"
-                                                >
-                                                    <i className="bi bi-whatsapp text-xs"></i>
-                                                    <span>Solicitar</span>
-                                                </a>
-                                            </div>
-                                        </div>
-
-                                        {/* Modo de Asignación de Delivery al Confirmar Orden */}
-                                        <div className="border-t border-gray-100 pt-5 space-y-3">
-                                            <div className="px-1">
-                                                <h3 className="font-black text-gray-900 uppercase tracking-wider text-xs">
-                                                    Asignación de Delivery al Confirmar
-                                                </h3>
-                                                <p className="text-[11px] text-gray-500 font-medium mt-0.5">
-                                                    Elige si deseas que el repartidor se asigne automáticamente al confirmar un pedido o asignarlo de forma manual.
-                                                </p>
-                                            </div>
-
-                                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                                                {/* Opción 1: Automática */}
-                                                <button
-                                                    type="button"
-                                                    onClick={() => setFormData(prev => ({ ...prev, deliveryAssignmentMode: 'auto' }))}
-                                                    className={`p-3.5 rounded-2xl border-2 text-left transition-all flex flex-col justify-between gap-3 cursor-pointer ${
-                                                        formData.deliveryAssignmentMode !== 'manual'
-                                                            ? 'border-gray-900 bg-gray-900 text-white shadow-sm'
-                                                            : 'border-gray-200 bg-white hover:border-gray-300 text-gray-700'
-                                                    }`}
-                                                >
-                                                    <div className="flex items-start justify-between gap-2 w-full">
-                                                        <div className="flex items-center gap-2.5">
-                                                            <div className={`w-8 h-8 rounded-xl flex items-center justify-center text-sm font-bold flex-shrink-0 ${
-                                                                formData.deliveryAssignmentMode !== 'manual'
-                                                                    ? 'bg-white/10 text-amber-300'
-                                                                    : 'bg-gray-100 text-gray-600'
-                                                            }`}>
-                                                                <i className="bi bi-lightning-charge-fill"></i>
                                                             </div>
-                                                            <div>
-                                                                <p className="font-black text-xs uppercase tracking-wider leading-tight">
-                                                                    Automática
-                                                                </p>
-                                                                <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded-full inline-block mt-0.5 ${
-                                                                    formData.deliveryAssignmentMode !== 'manual'
-                                                                        ? 'bg-amber-400/20 text-amber-300'
-                                                                        : 'bg-gray-100 text-gray-500'
-                                                                }`}>
-                                                                    Al confirmar orden
-                                                                </span>
+                                                            <div className="rounded-2xl overflow-hidden border border-[#E8E1D3] h-[190px] relative">
+                                                                {(() => {
+                                                                    const coords = formData.pickupSettings.latlong.split(',').map(c => parseFloat(c.trim()))
+                                                                    const lat = !isNaN(coords[0]) ? coords[0] : -0.1807
+                                                                    const lng = !isNaN(coords[1]) ? coords[1] : -78.4678
+                                                                    return (
+                                                                        <GoogleMap
+                                                                            latitude={lat}
+                                                                            longitude={lng}
+                                                                            height="100%"
+                                                                            draggable={true}
+                                                                            onLocationChange={handlePickupLocationChange}
+                                                                        />
+                                                                    )
+                                                                })()}
                                                             </div>
                                                         </div>
-                                                        <div className={`w-4 h-4 rounded-full flex items-center justify-center text-[10px] font-black flex-shrink-0 mt-0.5 ${
-                                                            formData.deliveryAssignmentMode !== 'manual'
-                                                                ? 'bg-white text-gray-900'
-                                                                : 'border border-gray-300 text-transparent'
-                                                        }`}>
-                                                            <i className="bi bi-check"></i>
-                                                        </div>
-                                                    </div>
-                                                    <p className={`text-[11px] font-medium leading-relaxed ${
-                                                        formData.deliveryAssignmentMode !== 'manual'
-                                                            ? 'text-gray-300'
-                                                            : 'text-gray-500'
-                                                    }`}>
-                                                        Al confirmar un pedido (desde Telegram, Dashboard o Correo), se asigna de inmediato el repartidor predeterminado.
-                                                    </p>
-                                                </button>
 
-                                                {/* Opción 2: Manual */}
-                                                <button
-                                                    type="button"
-                                                    onClick={() => setFormData(prev => ({ ...prev, deliveryAssignmentMode: 'manual' }))}
-                                                    className={`p-3.5 rounded-2xl border-2 text-left transition-all flex flex-col justify-between gap-3 cursor-pointer ${
-                                                        formData.deliveryAssignmentMode === 'manual'
-                                                            ? 'border-gray-900 bg-gray-900 text-white shadow-sm'
-                                                            : 'border-gray-200 bg-white hover:border-gray-300 text-gray-700'
-                                                    }`}
-                                                >
-                                                    <div className="flex items-start justify-between gap-2 w-full">
-                                                        <div className="flex items-center gap-2.5">
-                                                            <div className={`w-8 h-8 rounded-xl flex items-center justify-center text-sm font-bold flex-shrink-0 ${
-                                                                formData.deliveryAssignmentMode === 'manual'
-                                                                    ? 'bg-white/10 text-white'
-                                                                    : 'bg-gray-100 text-gray-600'
-                                                            }`}>
-                                                                <i className="bi bi-hand-index-thumb"></i>
+                                                        {/* Foto de fachada */}
+                                                        <div>
+                                                            <div className="flex items-center justify-between mb-1.5">
+                                                                <label className="text-[11px] font-bold uppercase tracking-wider text-[#6E655D]">
+                                                                    Foto de referencia del local
+                                                                </label>
+                                                                {formData.pickupSettings.storePhotoUrl && (
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => handlePickupChange('storePhotoUrl', '')}
+                                                                        className="text-[11px] font-bold text-[#C11640] hover:text-[#A31135] cursor-pointer"
+                                                                    >
+                                                                        Eliminar
+                                                                    </button>
+                                                                )}
                                                             </div>
-                                                            <div>
-                                                                <p className="font-black text-xs uppercase tracking-wider leading-tight">
-                                                                    Manual
-                                                                </p>
-                                                                <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded-full inline-block mt-0.5 ${
-                                                                    formData.deliveryAssignmentMode === 'manual'
-                                                                        ? 'bg-white/20 text-gray-200'
-                                                                        : 'bg-gray-100 text-gray-500'
-                                                                }`}>
-                                                                    Tú decides cada orden
-                                                                </span>
-                                                            </div>
-                                                        </div>
-                                                        <div className={`w-4 h-4 rounded-full flex items-center justify-center text-[10px] font-black flex-shrink-0 mt-0.5 ${
-                                                            formData.deliveryAssignmentMode === 'manual'
-                                                                ? 'bg-white text-gray-900'
-                                                                : 'border border-gray-300 text-transparent'
-                                                        }`}>
-                                                            <i className="bi bi-check"></i>
-                                                        </div>
-                                                    </div>
-                                                    <p className={`text-[11px] font-medium leading-relaxed ${
-                                                        formData.deliveryAssignmentMode === 'manual'
-                                                            ? 'text-gray-300'
-                                                            : 'text-gray-500'
-                                                    }`}>
-                                                        Al confirmar el pedido no se asigna ningún repartidor; queda pendiente para que lo elijas y asignes tú mismo desde el Dashboard.
-                                                    </p>
-                                                </button>
-                                            </div>
-                                        </div>
 
-                                        {/* 1. Repartidores de la Tienda */}
-                                        <div className="border-t border-gray-100 pt-5">
-                                            <DeliveryConfigSection
-                                                businessId={business.id}
-                                                defaultDeliveryId={formData.defaultDeliveryId}
-                                                onDeliverySelect={(id) => setFormData(prev => ({ ...prev, defaultDeliveryId: id }))}
-                                                onDeliveriesLoaded={setStoreDeliveries}
-                                            />
-                                        </div>
-
-                                        {/* 2. Tarifas por Sector (Formato Tabla Compacta con Repartidor por Zona) */}
-                                        <div className="border-t border-gray-100 pt-6 space-y-3">
-                                            <div className="flex items-center justify-between px-1">
-                                                <h3 className="font-black text-gray-900 uppercase tracking-wider text-xs">Tarifas por Sector</h3>
-                                                <span className="text-[11px] font-bold text-gray-400">
-                                                    {availableZones.length} sectores
-                                                </span>
-                                            </div>
-
-                                            {loadingZones ? (
-                                                <div className="py-6 flex items-center justify-center text-gray-400 gap-2">
-                                                    <div className="w-4 h-4 border-2 border-gray-900 border-t-transparent rounded-full animate-spin"></div>
-                                                    <span className="text-xs font-bold">Cargando sectores...</span>
-                                                </div>
-                                            ) : availableZones.length === 0 ? (
-                                                <div className="p-4 bg-gray-50 rounded-xl border border-dashed border-gray-200 text-center text-gray-500 text-xs font-bold">
-                                                    No hay zonas registradas para tu ciudad.
-                                                </div>
-                                            ) : (
-                                                <div className="bg-white rounded-2xl border border-gray-200 overflow-hidden shadow-sm">
-                                                    {/* Cabecera de la Tabla */}
-                                                    <div className="flex items-center justify-between px-3.5 py-2 bg-gray-50/80 border-b border-gray-100 text-[10px] font-black uppercase tracking-wider text-gray-400">
-                                                        <div className="flex-1 min-w-0">Sector</div>
-                                                        <div className="w-28 sm:w-32 text-left px-1 flex-shrink-0">Repartidor</div>
-                                                        <div className="w-13 text-center flex-shrink-0">Estado</div>
-                                                        <div className="w-20 text-right flex-shrink-0 pr-0.5">Tarifa ($)</div>
-                                                    </div>
-
-                                                    {/* Filas de la Tabla */}
-                                                    <div className="divide-y divide-gray-100 max-h-[320px] overflow-y-auto">
-                                                        {availableZones.map((zone) => {
-                                                            const defaultAdminFee = typeof zone.deliveryFee === 'number' ? zone.deliveryFee : 0
-                                                            const config = deliveryZoneConfigs[zone.id] || {
-                                                                zoneId: zone.id,
-                                                                enabled: true,
-                                                                customFee: defaultAdminFee
-                                                            }
-                                                            const isEnabled = config.enabled !== false
-                                                            const currentFee = (typeof config.customFee === 'number' && !isNaN(config.customFee)) ? config.customFee : defaultAdminFee
-                                                            const isCustomized = currentFee !== defaultAdminFee
-                                                            const zoneDeliveryId = config.defaultDeliveryId || ''
-
-                                                            return (
-                                                                <div
-                                                                    key={zone.id}
-                                                                    className={`flex items-center justify-between px-3.5 py-2 gap-2 transition-colors ${
-                                                                        !isEnabled ? 'bg-gray-50/60 opacity-60' : 'hover:bg-gray-50/50'
-                                                                    }`}
-                                                                >
-                                                                    {/* Columna Sector */}
-                                                                    <div className="flex-1 min-w-0 pr-1">
-                                                                        <div className="flex items-center gap-1.5">
-                                                                            <span className="font-bold text-xs text-gray-900 truncate" title={zone.name}>
-                                                                                {zone.name}
-                                                                            </span>
-                                                                            {isCustomized && isEnabled && (
-                                                                                <span className="w-1.5 h-1.5 rounded-full bg-amber-500 flex-shrink-0" title="Tarifa personalizada" />
-                                                                            )}
+                                                            <div
+                                                                onDragOver={(e) => { e.preventDefault(); setDragActivePickup(true) }}
+                                                                onDragLeave={() => setDragActivePickup(false)}
+                                                                onDrop={(e) => {
+                                                                    e.preventDefault()
+                                                                    setDragActivePickup(false)
+                                                                    if (e.dataTransfer.files?.[0]) handlePickupPhotoChange(e.dataTransfer.files[0])
+                                                                }}
+                                                                onClick={() => document.getElementById('pickup-photo-input')?.click()}
+                                                                className={`h-[190px] rounded-2xl border-2 border-dashed transition-all flex flex-col items-center justify-center gap-2 cursor-pointer overflow-hidden relative group ${
+                                                                    dragActivePickup
+                                                                        ? 'border-[#C11640] bg-[#C11640]/5'
+                                                                        : 'border-[#E8E1D3] bg-[#F9F5E9]/50 hover:border-[#6E655D]/40'
+                                                                }`}
+                                                            >
+                                                                {formData.pickupSettings.storePhotoUrl ? (
+                                                                    <div className="relative w-full h-full">
+                                                                        <img
+                                                                            src={formData.pickupSettings.storePhotoUrl}
+                                                                            alt="Fachada del Local"
+                                                                            className="w-full h-full object-cover"
+                                                                        />
+                                                                        <div className="absolute inset-0 bg-[#1F1A17]/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white text-xs font-bold gap-1.5">
+                                                                            <i className="bi bi-camera text-base" />
+                                                                            <span>Cambiar foto</span>
                                                                         </div>
                                                                     </div>
-
-                                                                    {/* Columna Repartidor por Sector */}
-                                                                    <div className="w-28 sm:w-32 px-1 flex-shrink-0">
-                                                                        {isEnabled ? (
-                                                                            <select
-                                                                                value={zoneDeliveryId}
-                                                                                onChange={(e) => {
-                                                                                    const selectedId = e.target.value
-                                                                                    setDeliveryZoneConfigs(prev => ({
-                                                                                        ...prev,
-                                                                                        [zone.id]: {
-                                                                                            zoneId: zone.id,
-                                                                                            enabled: isEnabled,
-                                                                                            customFee: currentFee,
-                                                                                            defaultDeliveryId: selectedId ? selectedId : undefined
-                                                                                        }
-                                                                                    }))
-                                                                                }}
-                                                                                className={`w-full py-0.5 px-1.5 text-[10px] font-bold rounded-lg border outline-none transition-all cursor-pointer truncate ${
-                                                                                    zoneDeliveryId
-                                                                                        ? 'bg-blue-50/70 border-blue-200 text-blue-900 font-black'
-                                                                                        : 'bg-gray-50 hover:bg-white border-gray-200 text-gray-600'
-                                                                                }`}
-                                                                            >
-                                                                                <option value="">Predeterminado</option>
-                                                                                {storeDeliveries.map((driver) => (
-                                                                                    <option key={driver.id} value={driver.id}>
-                                                                                        {driver.nombres}
-                                                                                    </option>
-                                                                                ))}
-                                                                            </select>
-                                                                        ) : (
-                                                                            <span className="text-[10px] font-bold text-gray-300 pl-2">-</span>
-                                                                        )}
+                                                                ) : uploadingPickupPhoto ? (
+                                                                    <div className="flex flex-col items-center gap-2">
+                                                                        <div className="w-6 h-6 border-2 border-[#465945] border-t-transparent rounded-full animate-spin" />
+                                                                        <span className="text-xs font-semibold text-[#6E655D]">Subiendo...</span>
                                                                     </div>
-
-                                                                    {/* Columna Estado (Minimalista) */}
-                                                                    <div className="w-13 flex justify-center flex-shrink-0">
-                                                                        <button
-                                                                            type="button"
-                                                                            onClick={() => {
-                                                                                setDeliveryZoneConfigs(prev => ({
-                                                                                    ...prev,
-                                                                                    [zone.id]: {
-                                                                                        zoneId: zone.id,
-                                                                                        enabled: !isEnabled,
-                                                                                        customFee: currentFee,
-                                                                                        defaultDeliveryId: zoneDeliveryId || undefined
-                                                                                    }
-                                                                                }))
-                                                                            }}
-                                                                            className={`w-12 py-0.5 rounded-md text-[9px] font-black uppercase tracking-wider transition-all text-center ${
-                                                                                isEnabled
-                                                                                    ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200'
-                                                                                    : 'bg-gray-100 text-gray-400 hover:bg-gray-200 border border-gray-200/60'
-                                                                            }`}
-                                                                        >
-                                                                            {isEnabled ? 'Activo' : 'Pausa'}
-                                                                        </button>
+                                                                ) : (
+                                                                    <div className="flex flex-col items-center gap-1.5 text-center p-3">
+                                                                        <div className="w-10 h-10 rounded-xl bg-white border border-[#E8E1D3] flex items-center justify-center text-[#6E655D] text-base">
+                                                                            <i className="bi bi-camera" />
+                                                                        </div>
+                                                                        <span className="text-xs font-bold text-[#1F1A17]">Subir foto de la fachada</span>
+                                                                        <span className="text-[11px] font-medium text-[#6E655D]">Ayuda a tus clientes a ubicar tu local</span>
                                                                     </div>
-
-                                                                    {/* Columna Tarifa */}
-                                                                    <div className="w-20 flex items-center justify-end gap-1 flex-shrink-0">
-                                                                        {isEnabled ? (
-                                                                            <>
-                                                                                <div className="relative w-[60px]">
-                                                                                    <span className="absolute left-1.5 top-1/2 -translate-y-1/2 text-gray-400 text-[10px] font-bold pointer-events-none">$</span>
-                                                                                    <input
-                                                                                        type="number"
-                                                                                        min="0"
-                                                                                        step="0.25"
-                                                                                        value={currentFee}
-                                                                                        onChange={(e) => {
-                                                                                            const raw = e.target.value
-                                                                                            const val = raw === '' ? defaultAdminFee : parseFloat(raw)
-                                                                                            setDeliveryZoneConfigs(prev => ({
-                                                                                                ...prev,
-                                                                                                [zone.id]: {
-                                                                                                    zoneId: zone.id,
-                                                                                                    enabled: isEnabled,
-                                                                                                    customFee: isNaN(val) ? defaultAdminFee : Math.max(0, val),
-                                                                                                    defaultDeliveryId: zoneDeliveryId || undefined
-                                                                                                }
-                                                                                            }))
-                                                                                        }}
-                                                                                        className="w-full pl-4 pr-1 py-0.5 bg-gray-50 focus:bg-white border border-gray-200 focus:border-gray-900 rounded-md text-xs font-black text-gray-900 text-right outline-none transition-all shadow-inner"
-                                                                                        placeholder={defaultAdminFee.toFixed(2)}
-                                                                                    />
-                                                                                </div>
-
-                                                                                {isCustomized && (
-                                                                                    <button
-                                                                                        type="button"
-                                                                                        onClick={() => {
-                                                                                            setDeliveryZoneConfigs(prev => ({
-                                                                                                ...prev,
-                                                                                                [zone.id]: {
-                                                                                                    zoneId: zone.id,
-                                                                                                    enabled: isEnabled,
-                                                                                                    customFee: defaultAdminFee,
-                                                                                                    defaultDeliveryId: zoneDeliveryId || undefined
-                                                                                                }
-                                                                                            }))
-                                                                                        }}
-                                                                                        title={`Restablecer al valor por defecto ($${defaultAdminFee.toFixed(2)})`}
-                                                                                        className="p-0.5 text-gray-400 hover:text-gray-900 rounded transition-colors text-xs flex-shrink-0"
-                                                                                    >
-                                                                                        <i className="bi bi-arrow-counterclockwise"></i>
-                                                                                    </button>
-                                                                                )}
-                                                                            </>
-                                                                        ) : (
-                                                                            <span className="text-xs font-bold text-gray-300 pr-3">-</span>
-                                                                        )}
-                                                                    </div>
-                                                                </div>
-                                                            )
-                                                        })}
+                                                                )}
+                                                                <input
+                                                                    id="pickup-photo-input"
+                                                                    type="file"
+                                                                    className="hidden"
+                                                                    accept="image/*"
+                                                                    onChange={(e) => e.target.files?.[0] && handlePickupPhotoChange(e.target.files[0])}
+                                                                />
+                                                            </div>
+                                                        </div>
                                                     </div>
                                                 </div>
                                             )}
                                         </div>
+                                    )}
+
+                                    {/* SUB-SECCIÓN: DELIVERY */}
+                                    {deliverySubSection === 'delivery' && (
+                                        <div className="space-y-5">
+                                            {/* Modo de servicio */}
+                                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                                <div className="p-3.5 rounded-xl border border-[#465945] bg-[#465945]/8 flex items-center justify-between gap-2.5">
+                                                    <div className="flex items-center gap-2.5 min-w-0">
+                                                        <span className="w-8 h-8 rounded-lg bg-[#465945] text-white flex items-center justify-center text-sm shrink-0">
+                                                            <i className="bi bi-person-gear" />
+                                                        </span>
+                                                        <div className="min-w-0">
+                                                            <p className="font-bold text-xs text-[#1F1A17] leading-tight">Autogestión</p>
+                                                            <p className="text-[11px] font-medium text-[#6E655D] truncate">Tus repartidores y tarifas</p>
+                                                        </div>
+                                                    </div>
+                                                    <span className="w-5 h-5 rounded-full bg-[#465945] text-white flex items-center justify-center text-[10px] shrink-0">
+                                                        <i className="bi bi-check-lg" />
+                                                    </span>
+                                                </div>
+
+                                                <div className="p-3.5 rounded-xl border border-[#E8E1D3] bg-[#F9F5E9]/50 flex items-center justify-between gap-2.5">
+                                                    <div className="flex items-center gap-2.5 min-w-0">
+                                                        <span className="w-8 h-8 rounded-lg bg-[#F2ECE0] text-[#6E655D] flex items-center justify-center text-sm shrink-0">
+                                                            <i className="bi bi-rocket-takeoff" />
+                                                        </span>
+                                                        <div className="min-w-0">
+                                                            <div className="flex items-center gap-1.5 flex-wrap">
+                                                                <p className="font-bold text-xs text-[#1F1A17] leading-tight">Delivery Fuddi</p>
+                                                                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#D57713]/12 text-[#A85D0E] inline-flex items-center gap-0.5">
+                                                                    <i className="bi bi-lock-fill text-[9px]" />
+                                                                    Suscripción
+                                                                </span>
+                                                            </div>
+                                                            <p className="text-[11px] font-medium text-[#6E655D] truncate">Repartidores de la red</p>
+                                                        </div>
+                                                    </div>
+
+                                                    <a
+                                                        href={`https://wa.me/593990815097?text=${encodeURIComponent('Hola, me gustaría suscribir mi tienda a la red de repartidores de Fuddi')}`}
+                                                        target="_blank"
+                                                        rel="noopener noreferrer"
+                                                        title="Solicitar suscripción por WhatsApp"
+                                                        className="px-3 py-1.5 rounded-full bg-[#465945] hover:bg-[#374736] text-white font-bold text-[11px] inline-flex items-center gap-1.5 transition-colors shrink-0"
+                                                    >
+                                                        <i className="bi bi-whatsapp text-xs" />
+                                                        <span>Solicitar</span>
+                                                    </a>
+                                                </div>
+                                            </div>
+
+                                            {/* Asignación de Delivery al Confirmar */}
+                                            <div className="pt-4 border-t border-[#E8E1D3]/70 space-y-3">
+                                                <div>
+                                                    <h4 className="text-sm font-bold text-[#1F1A17]">
+                                                        Asignación de repartidor al confirmar
+                                                    </h4>
+                                                    <p className="text-xs font-medium text-[#6E655D] mt-0.5 leading-relaxed">
+                                                        Elige si el repartidor predeterminado se asigna automáticamente o de forma manual.
+                                                    </p>
+                                                </div>
+
+                                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setFormData(prev => ({ ...prev, deliveryAssignmentMode: 'auto' }))}
+                                                        className={`p-3.5 rounded-xl border text-left transition-all flex flex-col justify-between gap-2 cursor-pointer ${
+                                                            formData.deliveryAssignmentMode !== 'manual'
+                                                                ? 'border-[#465945] bg-[#465945]/8'
+                                                                : 'border-[#E8E1D3] bg-white hover:bg-[#F9F5E9]/60'
+                                                        }`}
+                                                    >
+                                                        <div className="flex items-start justify-between gap-2 w-full">
+                                                            <div className="flex items-center gap-2.5">
+                                                                <span className={`w-8 h-8 rounded-lg flex items-center justify-center text-sm shrink-0 ${
+                                                                    formData.deliveryAssignmentMode !== 'manual'
+                                                                        ? 'bg-[#465945] text-white'
+                                                                        : 'bg-[#F2ECE0] text-[#6E655D]'
+                                                                }`}>
+                                                                    <i className="bi bi-lightning-charge-fill" />
+                                                                </span>
+                                                                <div>
+                                                                    <p className="font-bold text-xs text-[#1F1A17]">Automática</p>
+                                                                    <p className="text-[11px] font-medium text-[#6E655D]">Al confirmar orden</p>
+                                                                </div>
+                                                            </div>
+                                                            <span className={`w-4 h-4 rounded-full flex items-center justify-center text-[10px] shrink-0 mt-0.5 ${
+                                                                formData.deliveryAssignmentMode !== 'manual'
+                                                                    ? 'bg-[#465945] text-white'
+                                                                    : 'border border-[#E8E1D3] text-transparent'
+                                                            }`}>
+                                                                <i className="bi bi-check" />
+                                                            </span>
+                                                        </div>
+                                                        <p className="text-xs font-medium text-[#6E655D] leading-relaxed">
+                                                            Al confirmar un pedido se asigna de inmediato el repartidor predeterminado.
+                                                        </p>
+                                                    </button>
+
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setFormData(prev => ({ ...prev, deliveryAssignmentMode: 'manual' }))}
+                                                        className={`p-3.5 rounded-xl border text-left transition-all flex flex-col justify-between gap-2 cursor-pointer ${
+                                                            formData.deliveryAssignmentMode === 'manual'
+                                                                ? 'border-[#465945] bg-[#465945]/8'
+                                                                : 'border-[#E8E1D3] bg-white hover:bg-[#F9F5E9]/60'
+                                                        }`}
+                                                    >
+                                                        <div className="flex items-start justify-between gap-2 w-full">
+                                                            <div className="flex items-center gap-2.5">
+                                                                <span className={`w-8 h-8 rounded-lg flex items-center justify-center text-sm shrink-0 ${
+                                                                    formData.deliveryAssignmentMode === 'manual'
+                                                                        ? 'bg-[#465945] text-white'
+                                                                        : 'bg-[#F2ECE0] text-[#6E655D]'
+                                                                }`}>
+                                                                    <i className="bi bi-hand-index-thumb" />
+                                                                </span>
+                                                                <div>
+                                                                    <p className="font-bold text-xs text-[#1F1A17]">Manual</p>
+                                                                    <p className="text-[11px] font-medium text-[#6E655D]">Tú decides cada orden</p>
+                                                                </div>
+                                                            </div>
+                                                            <span className={`w-4 h-4 rounded-full flex items-center justify-center text-[10px] shrink-0 mt-0.5 ${
+                                                                formData.deliveryAssignmentMode === 'manual'
+                                                                    ? 'bg-[#465945] text-white'
+                                                                    : 'border border-[#E8E1D3] text-transparent'
+                                                            }`}>
+                                                                <i className="bi bi-check" />
+                                                            </span>
+                                                        </div>
+                                                        <p className="text-xs font-medium text-[#6E655D] leading-relaxed">
+                                                            Queda pendiente al confirmar para que elijas y asignes el repartidor desde el panel.
+                                                        </p>
+                                                    </button>
+                                                </div>
+                                            </div>
+
+                                            {/* Repartidores de la Tienda */}
+                                            <div className="pt-4 border-t border-[#E8E1D3]/70">
+                                                <DeliveryConfigSection
+                                                    businessId={business.id}
+                                                    defaultDeliveryId={formData.defaultDeliveryId}
+                                                    onDeliverySelect={(id) => setFormData(prev => ({ ...prev, defaultDeliveryId: id }))}
+                                                    onDeliveriesLoaded={setStoreDeliveries}
+                                                />
+                                            </div>
+
+                                            {/* Tarifas por Sector */}
+                                            <div className="pt-4 border-t border-[#E8E1D3]/70 space-y-3">
+                                                <div className="flex items-center justify-between">
+                                                    <h4 className="text-sm font-bold text-[#1F1A17]">Tarifas por sector</h4>
+                                                    <span className="text-xs font-semibold text-[#6E655D]">
+                                                        {availableZones.length} sectores
+                                                    </span>
+                                                </div>
+
+                                                {loadingZones ? (
+                                                    <div className="py-6 flex items-center justify-center text-[#6E655D] gap-2">
+                                                        <div className="w-4 h-4 border-2 border-[#465945] border-t-transparent rounded-full animate-spin" />
+                                                        <span className="text-xs font-semibold">Cargando sectores...</span>
+                                                    </div>
+                                                ) : availableZones.length === 0 ? (
+                                                    <div className="p-4 bg-[#F9F5E9]/60 rounded-xl border border-dashed border-[#E8E1D3] text-center text-[#6E655D] text-xs font-medium">
+                                                        No hay zonas registradas para tu ciudad.
+                                                    </div>
+                                                ) : (
+                                                    <div className="rounded-xl border border-[#E8E1D3] overflow-hidden">
+                                                        <div className="flex items-center justify-between px-3.5 py-2.5 bg-[#F9F5E9] border-b border-[#E8E1D3] text-[10px] font-bold uppercase tracking-wider text-[#6E655D]">
+                                                            <div className="flex-1 min-w-0">Sector</div>
+                                                            <div className="w-28 sm:w-32 text-left px-1 shrink-0">Repartidor</div>
+                                                            <div className="w-14 text-center shrink-0">Estado</div>
+                                                            <div className="w-20 text-right shrink-0 pr-0.5">Tarifa ($)</div>
+                                                        </div>
+
+                                                        <div className="divide-y divide-[#E8E1D3]/70 max-h-[320px] overflow-y-auto">
+                                                            {availableZones.map((zone) => {
+                                                                const defaultAdminFee = typeof zone.deliveryFee === 'number' ? zone.deliveryFee : 0
+                                                                const config = deliveryZoneConfigs[zone.id] || {
+                                                                    zoneId: zone.id,
+                                                                    enabled: true,
+                                                                    customFee: defaultAdminFee
+                                                                }
+                                                                const isEnabled = config.enabled !== false
+                                                                const currentFee = (typeof config.customFee === 'number' && !isNaN(config.customFee)) ? config.customFee : defaultAdminFee
+                                                                const isCustomized = currentFee !== defaultAdminFee
+                                                                const zoneDeliveryId = config.defaultDeliveryId || ''
+
+                                                                return (
+                                                                    <div
+                                                                        key={zone.id}
+                                                                        className={`flex items-center justify-between px-3.5 py-2.5 gap-2 transition-colors ${
+                                                                            !isEnabled ? 'bg-[#F9F5E9]/50 opacity-60' : 'hover:bg-[#F9F5E9]/40'
+                                                                        }`}
+                                                                    >
+                                                                        <div className="flex-1 min-w-0 pr-1">
+                                                                            <div className="flex items-center gap-1.5">
+                                                                                <span className="font-bold text-xs text-[#1F1A17] truncate" title={zone.name}>
+                                                                                    {zone.name}
+                                                                                </span>
+                                                                                {isCustomized && isEnabled && (
+                                                                                    <span className="w-1.5 h-1.5 rounded-full bg-[#D57713] shrink-0" title="Tarifa personalizada" />
+                                                                                )}
+                                                                            </div>
+                                                                        </div>
+
+                                                                        <div className="w-28 sm:w-32 px-1 shrink-0">
+                                                                            {isEnabled ? (
+                                                                                <select
+                                                                                    value={zoneDeliveryId}
+                                                                                    onChange={(e) => {
+                                                                                        const selectedId = e.target.value
+                                                                                        setDeliveryZoneConfigs(prev => ({
+                                                                                            ...prev,
+                                                                                            [zone.id]: {
+                                                                                                zoneId: zone.id,
+                                                                                                enabled: isEnabled,
+                                                                                                customFee: currentFee,
+                                                                                                defaultDeliveryId: selectedId ? selectedId : undefined
+                                                                                            }
+                                                                                        }))
+                                                                                    }}
+                                                                                    className={`w-full py-1 px-2 text-[11px] font-semibold rounded-lg border outline-none transition-colors cursor-pointer truncate ${
+                                                                                        zoneDeliveryId
+                                                                                            ? 'bg-[#465945]/10 border-[#465945]/30 text-[#1F1A17] font-bold'
+                                                                                            : 'bg-[#F9F5E9]/70 hover:bg-white border-[#E8E1D3] text-[#6E655D]'
+                                                                                    }`}
+                                                                                >
+                                                                                    <option value="">Predeterminado</option>
+                                                                                    {storeDeliveries.map((driver) => (
+                                                                                        <option key={driver.id} value={driver.id}>
+                                                                                            {driver.nombres}
+                                                                                        </option>
+                                                                                    ))}
+                                                                                </select>
+                                                                            ) : (
+                                                                                <span className="text-[11px] font-medium text-[#6E655D]/50 pl-2">—</span>
+                                                                            )}
+                                                                        </div>
+
+                                                                        <div className="w-14 flex justify-center shrink-0">
+                                                                            <button
+                                                                                type="button"
+                                                                                onClick={() => {
+                                                                                    setDeliveryZoneConfigs(prev => ({
+                                                                                        ...prev,
+                                                                                        [zone.id]: {
+                                                                                            zoneId: zone.id,
+                                                                                            enabled: !isEnabled,
+                                                                                            customFee: currentFee,
+                                                                                            defaultDeliveryId: zoneDeliveryId || undefined
+                                                                                        }
+                                                                                    }))
+                                                                                }}
+                                                                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold transition-colors cursor-pointer ${
+                                                                                    isEnabled
+                                                                                        ? 'bg-[#465945]/12 text-[#465945] hover:bg-[#465945]/20'
+                                                                                        : 'bg-[#F2ECE0] text-[#6E655D] hover:bg-[#E8E1D3]'
+                                                                                }`}
+                                                                            >
+                                                                                {isEnabled ? 'Activo' : 'Pausa'}
+                                                                            </button>
+                                                                        </div>
+
+                                                                        <div className="w-20 flex items-center justify-end gap-1 shrink-0">
+                                                                            {isEnabled ? (
+                                                                                <>
+                                                                                    <div className="relative w-[62px]">
+                                                                                        <span className="absolute left-2 top-1/2 -translate-y-1/2 text-[#6E655D] text-[10px] font-bold pointer-events-none">$</span>
+                                                                                        <input
+                                                                                            type="number"
+                                                                                            min="0"
+                                                                                            step="0.25"
+                                                                                            value={currentFee}
+                                                                                            onChange={(e) => {
+                                                                                                const raw = e.target.value
+                                                                                                const val = raw === '' ? defaultAdminFee : parseFloat(raw)
+                                                                                                setDeliveryZoneConfigs(prev => ({
+                                                                                                    ...prev,
+                                                                                                    [zone.id]: {
+                                                                                                        zoneId: zone.id,
+                                                                                                        enabled: isEnabled,
+                                                                                                        customFee: isNaN(val) ? defaultAdminFee : Math.max(0, val),
+                                                                                                        defaultDeliveryId: zoneDeliveryId || undefined
+                                                                                                    }
+                                                                                                }))
+                                                                                            }}
+                                                                                            className="w-full pl-4 pr-1.5 py-1 bg-[#F9F5E9]/70 focus:bg-white border border-[#E8E1D3] focus:border-[#C11640] rounded-lg text-xs font-bold text-[#1F1A17] text-right outline-none tabular-nums"
+                                                                                            placeholder={defaultAdminFee.toFixed(2)}
+                                                                                        />
+                                                                                    </div>
+
+                                                                                    {isCustomized && (
+                                                                                        <button
+                                                                                            type="button"
+                                                                                            onClick={() => {
+                                                                                                setDeliveryZoneConfigs(prev => ({
+                                                                                                    ...prev,
+                                                                                                    [zone.id]: {
+                                                                                                        zoneId: zone.id,
+                                                                                                        enabled: isEnabled,
+                                                                                                        customFee: defaultAdminFee,
+                                                                                                        defaultDeliveryId: zoneDeliveryId || undefined
+                                                                                                    }
+                                                                                                }))
+                                                                                            }}
+                                                                                            title={`Restablecer al valor por defecto ($${defaultAdminFee.toFixed(2)})`}
+                                                                                            className="p-0.5 text-[#6E655D] hover:text-[#1F1A17] rounded transition-colors text-xs shrink-0 cursor-pointer"
+                                                                                        >
+                                                                                            <i className="bi bi-arrow-counterclockwise" />
+                                                                                        </button>
+                                                                                    )}
+                                                                                </>
+                                                                            ) : (
+                                                                                <span className="text-xs font-medium text-[#6E655D]/50 pr-3">—</span>
+                                                                            )}
+                                                                        </div>
+                                                                    </div>
+                                                                )
+                                                            })}
+                                                        </div>
+                                                    </div>
+                                                )}
+                                            </div>
+                                        </div>
+                                    )}
+                                </div>
+                            )}
+                        </div>
+
+                        {/* 5. MÉTODOS DE PAGO */}
+                        <div className="py-1">
+                            <button
+                                type="button"
+                                onClick={() => toggleSection('payment_methods')}
+                                aria-expanded={isPaymentOpen}
+                                className="w-full py-3.5 px-2 -mx-2 rounded-xl flex items-center justify-between gap-3 text-left group hover:bg-[#F9F5E9]/70 transition-colors cursor-pointer"
+                            >
+                                <div className="flex items-center gap-3 min-w-0 flex-1">
+                                    <span className="w-10 h-10 rounded-xl bg-[#C11640]/10 text-[#C11640] inline-flex items-center justify-center text-base shrink-0">
+                                        <i className="bi bi-wallet2" />
+                                    </span>
+                                    <div className="min-w-0 flex-1">
+                                        <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+                                            <h4 className="text-sm font-bold text-[#1F1A17]">Métodos de pago</h4>
+                                            <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full ${
+                                                acceptsCash || acceptsTransfer
+                                                    ? 'bg-[#465945]/10 text-[#465945]'
+                                                    : 'bg-[#F2ECE0] text-[#6E655D]'
+                                            }`}>
+                                                {paymentSummary}
+                                            </span>
+                                        </div>
+                                        <p className="text-xs font-medium text-[#6E655D] mt-0.5 leading-relaxed">
+                                            Elige si aceptas efectivo o transferencia y administra tus cuentas bancarias.
+                                        </p>
                                     </div>
-                                )}
-                            </div>
-                        )}
+                                </div>
 
-                        {/* Sección: Métodos de Pago */}
-                        {activeSection === 'payment_methods' && (
-                            <PaymentMethodsConfig
-                                acceptsCash={acceptsCash}
-                                onToggleCash={() => setAcceptsCash(prev => !prev)}
-                                acceptsTransfer={acceptsTransfer}
-                                onToggleTransfer={() => setAcceptsTransfer(prev => !prev)}
-                                bankAccountMode={bankAccountMode}
-                                onChangeBankAccountMode={setBankAccountMode}
-                                bankAccounts={bankAccounts}
-                                onChangeBankAccounts={setBankAccounts}
-                                storeAccountsLabel="Cuentas de mi Tienda"
-                            />
-                        )}
-
-                        <div className="pt-6 sm:pt-8 flex flex-col sm:flex-row items-center gap-3 sm:gap-4">
-                            <button
-                                type="button"
-                                onClick={handleSubmit}
-                                disabled={saving || uploadingLogo || uploadingCover}
-                                className="flex-1 w-full bg-red-600 hover:bg-black text-white font-black py-4 sm:py-5 px-6 sm:px-8 rounded-xl sm:rounded-[2rem] shadow-xl shadow-red-200 transition-all duration-300 transform active:scale-[0.98] flex items-center justify-center gap-2.5 disabled:opacity-50 disabled:cursor-not-allowed group overflow-hidden relative"
-                            >
-                                <div className="absolute inset-0 bg-gradient-to-r from-transparent via-white/10 to-transparent -translate-x-full group-hover:translate-x-full transition-transform duration-1000"></div>
-                                {saving || uploadingLogo || uploadingCover ? (
-                                    <>
-                                        <div className="w-4 h-4 sm:w-5 sm:h-5 border-3 border-white/20 border-t-white rounded-full animate-spin"></div>
-                                        <span className="uppercase tracking-wider text-xs">Guardando...</span>
-                                    </>
-                                ) : (
-                                    <>
-                                        <i className="bi bi-check2-circle text-lg sm:text-xl"></i>
-                                        <span className="uppercase tracking-wider text-xs">Guardar Cambios</span>
-                                    </>
-                                )}
+                                <span className="w-8 h-8 rounded-full bg-[#F9F5E9] group-hover:bg-[#F2ECE0] text-[#6E655D] inline-flex items-center justify-center shrink-0 transition-colors">
+                                    <i
+                                        className={`bi bi-chevron-down text-xs transition-transform duration-200 ${
+                                            isPaymentOpen ? 'rotate-180 text-[#1F1A17]' : ''
+                                        }`}
+                                    />
+                                </span>
                             </button>
 
-                            <button
-                                type="button"
-                                onClick={onCancel}
-                                className="w-full sm:w-auto px-6 py-3 text-gray-400 hover:text-gray-900 font-black uppercase tracking-wider text-[10px] sm:text-[11px] transition-colors text-center"
-                            >
-                                Cancelar
-                            </button>
+                            {isPaymentOpen && (
+                                <div className="pt-4 pb-5 border-t border-[#E8E1D3]/60">
+                                    <PaymentMethodsConfig
+                                        acceptsCash={acceptsCash}
+                                        onToggleCash={() => setAcceptsCash(prev => !prev)}
+                                        acceptsTransfer={acceptsTransfer}
+                                        onToggleTransfer={() => setAcceptsTransfer(prev => !prev)}
+                                        bankAccountMode={bankAccountMode}
+                                        onChangeBankAccountMode={setBankAccountMode}
+                                        bankAccounts={bankAccounts}
+                                        onChangeBankAccounts={setBankAccounts}
+                                        storeAccountsLabel="Cuentas de mi Tienda"
+                                    />
+                                </div>
+                            )}
                         </div>
                     </div>
 
-            <style>{`
-        @keyframes fadeIn {
-          from { opacity: 0; transform: translateY(10px); }
-          to { opacity: 1; transform: translateY(0); }
-        }
-        .animate-fadeIn {
-          animation: fadeIn 0.3s ease-out;
-        }
-      `}</style>
+                    {/* Acciones inferiores (CTA principal Carmesí Fuddi pill + Cancelar) */}
+                    <div className="pt-5 border-t border-[#E8E1D3] flex flex-col sm:flex-row-reverse items-center gap-3">
+                        <button
+                            type="button"
+                            onClick={handleSubmit}
+                            disabled={saving || uploadingLogo || uploadingCover}
+                            className="w-full sm:w-auto sm:min-w-[210px] bg-[#C11640] hover:bg-[#A31135] text-white font-bold text-sm py-3 px-6 rounded-full shadow-[0_8px_20px_rgba(193,22,64,0.22)] transition-all active:scale-[0.98] inline-flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                        >
+                            {saving || uploadingLogo || uploadingCover ? (
+                                <>
+                                    <span className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                                    <span>Guardando...</span>
+                                </>
+                            ) : (
+                                <>
+                                    <i className="bi bi-check2-circle text-base" />
+                                    <span>Guardar cambios</span>
+                                </>
+                            )}
+                        </button>
+
+                        <button
+                            type="button"
+                            onClick={onCancel}
+                            className="w-full sm:w-auto px-5 py-3 rounded-full text-xs font-bold text-[#6E655D] hover:text-[#1F1A17] hover:bg-[#F9F5E9] transition-colors cursor-pointer"
+                        >
+                            Cancelar
+                        </button>
+                    </div>
+                </div>
+            </div>
         </div>
     )
 }
 
 /**
- * Sección de configuración de delivery y repartidores de la tienda (limpia y minimalista)
+ * Sección de configuración de delivery y repartidores de la tienda (estilo cálido Fuddi)
  */
 const DeliveryConfigSection: React.FC<{
-    businessId: string;
-    defaultDeliveryId: string;
-    onDeliverySelect: (id: string) => void;
-    onDeliveriesLoaded?: (deliveries: Delivery[]) => void;
+    businessId: string
+    defaultDeliveryId: string
+    onDeliverySelect: (id: string) => void
+    onDeliveriesLoaded?: (deliveries: Delivery[]) => void
 }> = ({ businessId, defaultDeliveryId, onDeliverySelect, onDeliveriesLoaded }) => {
     const [myDeliveries, setMyDeliveries] = useState<Delivery[]>([])
     const [loadingMyDeliveries, setLoadingMyDeliveries] = useState(false)
@@ -1465,52 +1680,49 @@ const DeliveryConfigSection: React.FC<{
     }
 
     return (
-        <div className="space-y-4 animate-fadeIn">
-            <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2.5">
-                    <div className="w-8 h-8 rounded-xl bg-gray-900 text-white flex items-center justify-center text-sm font-bold shadow-sm">
-                        <i className="bi bi-person-badge"></i>
-                    </div>
-                    <div>
-                        <h3 className="font-black text-gray-900 uppercase tracking-wider text-xs">Repartidores de la Tienda</h3>
-                        <p className="text-[11px] text-gray-500 font-medium">Asigna tu repartidor predeterminado o agrega nuevos.</p>
-                    </div>
+        <div className="space-y-3.5">
+            <div className="flex items-center justify-between gap-3">
+                <div>
+                    <h4 className="text-sm font-bold text-[#1F1A17]">Repartidores de la tienda</h4>
+                    <p className="text-xs font-medium text-[#6E655D] mt-0.5">
+                        Elige tu repartidor predeterminado o agrega nuevos repartidores.
+                    </p>
                 </div>
 
                 {!showForm && (
                     <button
                         type="button"
                         onClick={() => setShowForm(true)}
-                        className="px-3 py-1.5 bg-gray-900 hover:bg-black text-white text-[10px] font-black uppercase tracking-wider rounded-xl transition-all flex items-center gap-1.5 shadow-sm"
+                        className="px-3.5 py-1.5 bg-[#465945] hover:bg-[#374736] text-white text-xs font-bold rounded-full transition-colors inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
                     >
-                        <i className="bi bi-plus-lg"></i>
-                        Agregar
+                        <i className="bi bi-plus-lg" />
+                        <span>Agregar</span>
                     </button>
                 )}
             </div>
 
-            {/* Mensajes de Feedback */}
             {message && (
-                <div className={`p-3 rounded-xl text-xs font-bold animate-fadeIn ${
-                    message.type === 'success' ? 'bg-emerald-50 text-emerald-700 border border-emerald-100' :
-                    message.type === 'error' ? 'bg-red-50 text-red-700 border border-red-100' :
-                    'bg-blue-50 text-blue-700 border border-blue-100'
+                <div className={`px-3.5 py-2.5 rounded-xl text-xs font-semibold ${
+                    message.type === 'success'
+                        ? 'bg-[#465945]/10 text-[#465945]'
+                        : message.type === 'error'
+                            ? 'bg-[#C11640]/10 text-[#C11640]'
+                            : 'bg-[#F2ECE0] text-[#1F1A17]'
                 }`}>
                     {message.text}
                 </div>
             )}
 
-            {/* Formulario de Registro Integrado */}
             {showForm && (
-                <div className="p-4 bg-gray-50 border border-gray-200 rounded-2xl space-y-3 animate-fadeIn">
+                <div className="p-4 bg-[#F9F5E9]/70 border border-[#E8E1D3] rounded-2xl space-y-3">
                     <div className="flex items-center justify-between">
-                        <h4 className="font-black text-gray-900 text-xs uppercase tracking-wider">Nuevo Repartidor</h4>
+                        <h5 className="font-bold text-xs text-[#1F1A17]">Nuevo repartidor</h5>
                         <button
                             type="button"
                             onClick={() => setShowForm(false)}
-                            className="text-gray-400 hover:text-gray-600 text-xs font-bold"
+                            className="text-[#6E655D] hover:text-[#1F1A17] text-xs cursor-pointer"
                         >
-                            <i className="bi bi-x-lg"></i>
+                            <i className="bi bi-x-lg" />
                         </button>
                     </div>
 
@@ -1519,7 +1731,7 @@ const DeliveryConfigSection: React.FC<{
                             type="text"
                             value={newDeliveryData.nombres}
                             onChange={(e) => setNewDeliveryData(prev => ({ ...prev, nombres: e.target.value }))}
-                            className="w-full px-3.5 py-2 bg-white border border-gray-200 rounded-xl focus:border-gray-900 font-bold text-xs text-gray-900 outline-none"
+                            className="w-full px-3.5 py-2 bg-white border border-[#E8E1D3] rounded-xl focus:border-[#C11640] focus:ring-2 focus:ring-[#C11640]/20 font-semibold text-xs text-[#1F1A17] outline-none"
                             placeholder="Nombre completo *"
                         />
 
@@ -1527,7 +1739,7 @@ const DeliveryConfigSection: React.FC<{
                             type="tel"
                             value={newDeliveryData.celular}
                             onChange={(e) => setNewDeliveryData(prev => ({ ...prev, celular: e.target.value }))}
-                            className="w-full px-3.5 py-2 bg-white border border-gray-200 rounded-xl focus:border-gray-900 font-bold text-xs text-gray-900 outline-none"
+                            className="w-full px-3.5 py-2 bg-white border border-[#E8E1D3] rounded-xl focus:border-[#C11640] focus:ring-2 focus:ring-[#C11640]/20 font-semibold text-xs text-[#1F1A17] outline-none"
                             placeholder="WhatsApp (ej: 0991234567) *"
                         />
                     </div>
@@ -1536,7 +1748,7 @@ const DeliveryConfigSection: React.FC<{
                         <button
                             type="button"
                             onClick={() => setShowForm(false)}
-                            className="px-3 py-1.5 text-xs font-bold text-gray-400 hover:text-gray-600"
+                            className="px-3.5 py-1.5 text-xs font-bold text-[#6E655D] hover:text-[#1F1A17] cursor-pointer"
                         >
                             Cancelar
                         </button>
@@ -1544,7 +1756,7 @@ const DeliveryConfigSection: React.FC<{
                             type="button"
                             onClick={handleSaveDriver}
                             disabled={creating}
-                            className="px-4 py-1.5 bg-red-600 text-white rounded-xl font-bold text-xs hover:bg-black transition-all shadow-sm disabled:opacity-50"
+                            className="px-4 py-1.5 bg-[#C11640] hover:bg-[#A31135] text-white rounded-full font-bold text-xs transition-colors disabled:opacity-50 cursor-pointer"
                         >
                             {creating ? 'Guardando...' : 'Guardar'}
                         </button>
@@ -1552,9 +1764,12 @@ const DeliveryConfigSection: React.FC<{
                 </div>
             )}
 
-            {/* Lista de Repartidores */}
-            {myDeliveries.length === 0 ? (
-                <div className="p-4 bg-gray-50 border border-dashed border-gray-200 rounded-2xl text-center text-gray-400 text-xs font-medium">
+            {loadingMyDeliveries ? (
+                <div className="py-4 text-center text-xs font-medium text-[#6E655D]">
+                    Cargando repartidores...
+                </div>
+            ) : myDeliveries.length === 0 ? (
+                <div className="p-4 bg-[#F9F5E9]/60 border border-dashed border-[#E8E1D3] rounded-xl text-center text-[#6E655D] text-xs font-medium">
                     No tienes repartidores propios asignados todavía.
                 </div>
             ) : (
@@ -1564,33 +1779,35 @@ const DeliveryConfigSection: React.FC<{
                         return (
                             <div
                                 key={driver.id}
-                                className={`p-3 rounded-2xl border transition-all flex items-center justify-between gap-3 ${
-                                    isDefault ? 'border-emerald-500 bg-emerald-50/40 shadow-sm' : 'border-gray-200 bg-white hover:border-gray-300'
+                                className={`p-3 rounded-xl border transition-colors flex items-center justify-between gap-3 ${
+                                    isDefault
+                                        ? 'border-[#465945] bg-[#465945]/8'
+                                        : 'border-[#E8E1D3] bg-white hover:bg-[#F9F5E9]/50'
                                 }`}
                             >
                                 <div className="min-w-0 flex-1">
-                                    <div className="flex items-center gap-1.5">
-                                        <p className="font-black text-xs text-gray-900 truncate">{driver.nombres}</p>
+                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                        <p className="font-bold text-xs text-[#1F1A17] truncate">{driver.nombres}</p>
                                         {isDefault && (
-                                            <span className="text-[9px] uppercase font-black px-1.5 py-0.5 rounded bg-emerald-600 text-white shrink-0">
+                                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#465945] text-white shrink-0">
                                                 Predeterminado
                                             </span>
                                         )}
                                     </div>
-                                    <p className="text-[11px] font-semibold text-gray-500 mt-0.5">
+                                    <p className="text-[11px] font-medium text-[#6E655D] mt-0.5">
                                         {driver.celular}
                                     </p>
                                 </div>
 
-                                <div className="flex items-center gap-1 flex-shrink-0">
+                                <div className="flex items-center gap-1 shrink-0">
                                     {!isDefault && (
                                         <button
                                             type="button"
                                             onClick={() => {
                                                 onDeliverySelect(driver.id)
-                                                showMessage(`Asignado como predeterminado`, 'success')
+                                                showMessage('Asignado como predeterminado', 'success')
                                             }}
-                                            className="px-2.5 py-1 text-[10px] font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded-lg transition-colors border border-emerald-200"
+                                            className="px-2.5 py-1 text-[11px] font-bold text-[#465945] bg-[#465945]/10 hover:bg-[#465945]/20 rounded-full transition-colors cursor-pointer"
                                             title="Establecer como predeterminado"
                                         >
                                             Asignar
@@ -1599,10 +1816,10 @@ const DeliveryConfigSection: React.FC<{
                                     <button
                                         type="button"
                                         onClick={() => handleUnlink(driver)}
-                                        className="p-1.5 text-xs text-gray-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
+                                        className="p-1.5 text-xs text-[#6E655D] hover:text-[#C11640] hover:bg-[#C11640]/10 rounded-lg transition-colors cursor-pointer"
                                         title="Eliminar repartidor"
                                     >
-                                        <i className="bi bi-trash"></i>
+                                        <i className="bi bi-trash" />
                                     </button>
                                 </div>
                             </div>

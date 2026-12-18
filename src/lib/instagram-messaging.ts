@@ -651,6 +651,23 @@ export async function processIncomingInstagramWebhook(body: any): Promise<{ proc
             sourceOverride: 'ai_agent',
           })
           if (sendRes.ok) {
+            if (Array.isArray(aiResult.mediaToSend) && aiResult.mediaToSend.length > 0) {
+              for (const media of aiResult.mediaToSend) {
+                if (!media?.url) continue
+                try {
+                  await sendInstagramDirectMessage({
+                    businessId,
+                    docId,
+                    recipientId: customerIgId,
+                    text: '',
+                    mediaUrl: media.url,
+                    sourceOverride: 'ai_agent',
+                  })
+                } catch (mediaErr) {
+                  console.warn('[Instagram] No se pudo enviar imagen adjunta de IA:', mediaErr)
+                }
+              }
+            }
             await docRef
               .set(
                 {

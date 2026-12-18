@@ -4141,6 +4141,25 @@ class WhatsAppBaileysManager {
       )
 
       if (sendRes.ok) {
+        if (Array.isArray(aiResult.mediaToSend) && aiResult.mediaToSend.length > 0) {
+          for (const media of aiResult.mediaToSend) {
+            if (!media?.url) continue
+            try {
+              await this.sendOutgoingMessage(
+                session.businessId,
+                docId,
+                normPhone,
+                media.caption || '',
+                `ai_media_${Date.now()}`,
+                null,
+                media.url,
+                media.type || 'image'
+              )
+            } catch (mediaErr) {
+              console.warn('[Baileys] No se pudo enviar imagen adjunta de IA:', mediaErr)
+            }
+          }
+        }
         await docRef
           .set(
             {

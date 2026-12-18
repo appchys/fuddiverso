@@ -1,9 +1,14 @@
 'use client'
 
 import React, { useState, useEffect } from 'react'
+import { onAuthStateChanged } from 'firebase/auth'
+import { doc, onSnapshot } from 'firebase/firestore'
+import { auth, db } from '@/lib/firebase'
 import { Business } from '@/types'
 import TelegramIntegrationView from './TelegramIntegrationView'
-import PrintSettings from './PrintSettings'
+import WhatsAppIntegrationView from './WhatsAppIntegrationView'
+import type { BaileysStatus } from './WhatsAppBaileysModal'
+import PrintSettings, { resolveAutoPrintMode } from './PrintSettings'
 
 interface NotificationSettingsProps {
     business: Business
@@ -11,8 +16,7 @@ interface NotificationSettingsProps {
     onDirectUpdate?: (field: keyof Business, value: any) => Promise<void>
     printMode?: 'standard' | 'bluetooth'
     onTogglePrintMode?: () => void
-    onNavigateToTelegram?: () => void
-    initialOpenSection?: 'email' | 'telegram' | 'print' | null
+    initialOpenSection?: 'email' | 'telegram' | 'whatsapp' | 'print' | null
 }
 
 function ToggleSwitch({
@@ -69,11 +73,41 @@ export default function NotificationSettings({
         buildSettings(business.notificationSettings)
     )
     const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle')
-    const [openSection, setOpenSection] = useState<'email' | 'telegram' | 'print' | null>(initialOpenSection)
+    const [openSection, setOpenSection] = useState<'email' | 'telegram' | 'whatsapp' | 'print' | null>(initialOpenSection)
+    const [authUid, setAuthUid] = useState<string | null>(() => auth.currentUser?.uid ?? null)
+    const [whatsappStatus, setWhatsappStatus] = useState<BaileysStatus>('disconnected')
 
     useEffect(() => {
         setLocalSettings(buildSettings(business.notificationSettings))
     }, [business.id, business.notificationSettings])
+
+    useEffect(() => {
+        const unsub = onAuthStateChanged(auth, (u) => {
+            setAuthUid(u?.uid ?? null)
+        })
+        return () => unsub()
+    }, [])
+
+    useEffect(() => {
+        if (!business.id || !authUid) return
+        const unsub = onSnapshot(
+            doc(db, 'businesses', business.id, 'whatsappConnection', 'status'),
+            (snap) => {
+                if (!snap.exists()) {
+                    setWhatsappStatus('disconnected')
+                    return
+                }
+                const data = snap.data() || {}
+                const status: BaileysStatus =
+                    data.status === 'connected' || data.status === 'qr' || data.status === 'connecting'
+                        ? data.status
+                        : 'disconnected'
+                setWhatsappStatus(status)
+            },
+            () => {}
+        )
+        return () => unsub()
+    }, [business.id, authUid])
 
     const handleDirectUpdate = async (field: keyof Business, value: any) => {
         if (onDirectUpdate) {
@@ -109,7 +143,7 @@ export default function NotificationSettings({
         }
     }
 
-    const toggleSection = (section: 'email' | 'telegram' | 'print') => {
+    const toggleSection = (section: 'email' | 'telegram' | 'whatsapp' | 'print') => {
         setOpenSection((prev) => (prev === section ? null : section))
     }
 
@@ -133,8 +167,10 @@ export default function NotificationSettings({
     })()
 
     const isTelegramPaused = business.notificationSettings?.telegramEnabled === false
+    const effectiveAutoPrintMode = resolveAutoPrintMode(business.notificationSettings)
     const isEmailOpen = openSection === 'email'
     const isTelegramOpen = openSection === 'telegram'
+    const isWhatsAppOpen = openSection === 'whatsapp'
     const isPrintOpen = openSection === 'print'
 
     return (
@@ -339,6 +375,61 @@ export default function NotificationSettings({
                     )}
                 </div>
 
+                {/* Fila desplegable: WhatsApp */}
+                <div className="py-1">
+                    <button
+                        type="button"
+                        onClick={() => toggleSection('whatsapp')}
+                        aria-expanded={isWhatsAppOpen}
+                        className="w-full py-3.5 px-2 -mx-2 rounded-xl flex items-center justify-between gap-3 text-left group hover:bg-[#F9F5E9]/70 transition-colors cursor-pointer"
+                    >
+                        <div className="flex items-center gap-3 min-w-0 flex-1">
+                            <span className="w-10 h-10 rounded-xl bg-[#25D366]/12 text-[#128C7E] inline-flex items-center justify-center text-base shrink-0">
+                                <i className="bi bi-whatsapp" />
+                            </span>
+                            <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+                                    <h4 className="text-sm font-bold text-[#1F1A17]">WhatsApp</h4>
+                                    {whatsappStatus === 'connected' ? (
+                                        <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#465945]/10 text-[#465945]">
+                                            Conectado
+                                        </span>
+                                    ) : whatsappStatus === 'qr' || whatsappStatus === 'connecting' ? (
+                                        <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#D57713]/12 text-[#A85D0E]">
+                                            Conectando...
+                                        </span>
+                                    ) : (
+                                        <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#F2ECE0] text-[#6E655D]">
+                                            Sin vincular
+                                        </span>
+                                    )}
+                                </div>
+                                <p className="text-xs font-medium text-[#6E655D] mt-0.5 leading-relaxed">
+                                    Vincula tu cuenta de WhatsApp, gestiona mensajes automáticos y configura tu agente de IA.
+                                </p>
+                            </div>
+                        </div>
+
+                        <span className="w-8 h-8 rounded-full bg-[#F9F5E9] group-hover:bg-[#F2ECE0] text-[#6E655D] inline-flex items-center justify-center shrink-0 transition-colors">
+                            <i
+                                className={`bi bi-chevron-down text-xs transition-transform duration-200 ${
+                                    isWhatsAppOpen ? 'rotate-180 text-[#1F1A17]' : ''
+                                }`}
+                            />
+                        </span>
+                    </button>
+
+                    {isWhatsAppOpen && (
+                        <div className="pt-2 pb-4 border-t border-[#E8E1D3]/60">
+                            <WhatsAppIntegrationView
+                                business={business}
+                                onStatusChange={setWhatsappStatus}
+                                embedded
+                            />
+                        </div>
+                    )}
+                </div>
+
                 {/* Fila desplegable: Impresión */}
                 <div className="py-1">
                     <button
@@ -357,6 +448,16 @@ export default function NotificationSettings({
                                     <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#465945]/10 text-[#465945]">
                                         {printMode === 'bluetooth' ? 'Bluetooth Térmica' : 'Navegador (PDF)'}
                                     </span>
+                                    {effectiveAutoPrintMode === 'on_arrival' && (
+                                        <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#D57713]/12 text-[#A85D0E]">
+                                            Auto al entrar
+                                        </span>
+                                    )}
+                                    {effectiveAutoPrintMode === 'on_confirm' && (
+                                        <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#F2ECE0] text-[#6E655D]">
+                                            Auto al confirmar
+                                        </span>
+                                    )}
                                 </div>
                                 <p className="text-xs font-medium text-[#6E655D] mt-0.5 leading-relaxed">
                                     Administra el modo de impresión, la auto-impresión de comandas y el formato de tickets.

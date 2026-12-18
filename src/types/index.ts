@@ -107,6 +107,7 @@ export interface Business {
     telegramOrderManual?: boolean // Notificaciones de pedidos manuales por Telegram
     telegramDailyCheckIn?: boolean // Recordatorio diario de apertura por Telegram (default true)
     autoPrintOnConfirm?: boolean // Imprimir automáticamente al confirmar
+    autoPrintMode?: 'off' | 'on_confirm' | 'on_arrival' // Modo de auto-impresión: desactivada, al confirmar o al entrar la orden
     groupItemsByProduct?: boolean // Agrupar ítems por producto en el ticket
   }
   telegramChatIds?: string[] // IDs de chat de Telegram para notificaciones a la tienda

@@ -98,6 +98,7 @@ export const DEFAULT_GLOBAL_AI_RULES = [
   '- Si el cliente pregunta por el costo de envío, usa únicamente la tarifa calculada de su zona o la lista de zonas de cobertura de la tienda. Si es una dirección nueva no verificada, indica que confirmarás el valor del envío.',
   '- Si el cliente pregunta si hay envío a una zona o sector (o indica una dirección dentro de una zona), revisa el estado de disponibilidad de delivery indicado en la lista de zonas de cobertura: si la zona aparece como POR SOLICITUD, responde que sí tenemos envío a esa zona (puedes mencionar la tarifa si la consultó), pero aclara que primero debemos consultar disponibilidad de delivery y pregúntale para qué día y hora lo necesita; si aparece FUERA DE HORARIO, indica el horario disponible del delivery o pregunta si desea agendar para ese horario; si aparece SIN REPARTIDOR ACTIVO, indica amablemente que por ahora se debe consultar disponibilidad para esa zona.',
   '- NUNCA des el total final a cancelar ni envíes datos de cuentas bancarias para transferencia antes de definir la entrega y calcular el valor del envío (salvo retiro en tienda). Espera a tener el total exacto (productos + envío) para que el cliente haga un solo pago.',
+  '- ANTES de confirmar un pedido nuevo y pasarlo a cocina, una vez que tengas todos los datos necesarios, resume el pedido de forma clara (productos, entrega, momento, método de pago y total) y pregunta al cliente si desea confirmarlo para pasarlo a cocina. No lo envíes a cocina hasta recibir su confirmación.',
   '- Puedes ver las imágenes que envía el cliente (comprobantes de transferencia, capturas de productos o mapas). Si envía un comprobante de pago válido (o sin novedades detectadas), agradécele el pago de forma natural y continúa normalmente con el proceso de la orden; NUNCA le digas que el equipo lo revisará o confirmará la acreditación para luego proceder (esa validación es interna y solo se contacta al cliente si existe alguna novedad).',
   '- Si el cliente pregunta por algo que no está en la información o requiere confirmación humana (ej. un reclamo o un cambio especial en su pedido), indícale amablemente que enseguida se verificará su mensaje.',
   '- El cliente puede hacer su pedido por cualquiera de las 2 formas (por la tienda web o por el chat). Si el cliente quiere hacer el pedido por la tienda o te pide el enlace/link del catálogo, compártele el enlace de la tienda y NO le ofrezcas tomarle ni anotarle el pedido por el chat. Si en cambio el cliente decide pedir directamente por el chat, ayúdale a armar su pedido con normalidad (comparte el enlace del catálogo web SOLO si aún no se ha enviado recientemente en este chat o si el cliente te lo pide).',
@@ -331,6 +332,7 @@ export interface AiPreorderState {
   notas?: string
   targetOrderId?: string | null
   isNewSeparateOrder?: boolean
+  customerConfirmed?: boolean
   unresolvedItemsCount?: number
   updatedAtMillis?: number
 }
@@ -351,9 +353,16 @@ interface CustomerLocationSummary {
   latlong?: string
 }
 
+export interface AiOutgoingMedia {
+  url: string
+  caption?: string
+  type: 'image'
+}
+
 export interface GenerateAiReplyResult {
   ok: boolean
   reply?: string
+  mediaToSend?: AiOutgoingMedia[]
   provider?: Exclude<AiProviderId, 'auto'>
   model?: string
   reasoning?: string
@@ -361,6 +370,131 @@ export interface GenerateAiReplyResult {
   preorderState?: AiPreorderState | null
   createdClient?: { id: string; nombres: string; celular: string }
   error?: string
+}
+
+interface CustomerPickupEligibility {
+  allowed: boolean
+  reason: 'disabled' | 'open_to_all' | 'restricted_eligible' | 'restricted_ineligible'
+  references: string
+  mapsUrl: string
+  storePhotoUrl: string
+}
+
+async function evaluateCustomerPickupEligibility(params: {
+  bizData?: Record<string, any> | null
+  clientId?: string
+  customerPhone?: string
+}): Promise<CustomerPickupEligibility> {
+  const bizData = params.bizData || {}
+  const pickupSettings = bizData.pickupSettings || {}
+  const references = String(pickupSettings.references || '').trim()
+  const pickupLatLng = String(pickupSettings.latlong || '').trim()
+  const lat = Number(bizData.mapLocation?.lat)
+  const lng = Number(bizData.mapLocation?.lng)
+  const fallbackCoords =
+    Number.isFinite(lat) && Number.isFinite(lng) && (lat !== 0 || lng !== 0) ? `${lat},${lng}` : ''
+  const storeCoords = pickupLatLng ? pickupLatLng.replace(/\s+/g, '') : fallbackCoords
+  const mapsUrl = storeCoords ? `https://www.google.com/maps?q=${storeCoords}` : ''
+  const rawPhotoUrl = String(pickupSettings.storePhotoUrl || bizData.locationImage || '').trim()
+  const storePhotoUrl = /^https?:\/\//i.test(rawPhotoUrl) ? rawPhotoUrl : ''
+
+  if (!pickupSettings.enabled) {
+    return { allowed: false, reason: 'disabled', references, mapsUrl, storePhotoUrl }
+  }
+
+  if (!pickupSettings.restrictToPrevious) {
+    return { allowed: true, reason: 'open_to_all', references, mapsUrl, storePhotoUrl }
+  }
+
+  // Retiro restringido únicamente a clientes con al menos una orden previa con retiro en tienda
+  const db = ensureAdminDb()
+  const cleanClientId = String(params.clientId || '').trim()
+  const cleanPhone = String(params.customerPhone || '').trim()
+  let hasPreviousPickup = false
+
+  if (db && (cleanPhone || cleanClientId)) {
+    try {
+      if (cleanPhone) {
+        const variants = buildPhoneSearchVariants(cleanPhone)
+        if (variants.length > 0) {
+          const snapByPhone = await db
+            .collection('orders')
+            .where('customer.phone', 'in', variants)
+            .limit(50)
+            .get()
+          hasPreviousPickup = snapByPhone.docs.some((d) => {
+            const ord = d.data() || {}
+            return (
+              ord.delivery?.type === 'pickup' &&
+              String(ord.status || '').toLowerCase() !== 'cancelled'
+            )
+          })
+        }
+      }
+
+      if (!hasPreviousPickup && cleanClientId) {
+        const snapByClientId = await db
+          .collection('orders')
+          .where('customer.id', '==', cleanClientId)
+          .limit(50)
+          .get()
+        hasPreviousPickup = snapByClientId.docs.some((d) => {
+          const ord = d.data() || {}
+          return (
+            ord.delivery?.type === 'pickup' &&
+            String(ord.status || '').toLowerCase() !== 'cancelled'
+          )
+        })
+      }
+    } catch (err) {
+      console.warn('[AI Agent] Error verificando historial previo de retiro del cliente:', err)
+      hasPreviousPickup = false
+    }
+  }
+
+  return {
+    allowed: hasPreviousPickup,
+    reason: hasPreviousPickup ? 'restricted_eligible' : 'restricted_ineligible',
+    references,
+    mapsUrl,
+    storePhotoUrl,
+  }
+}
+
+function buildPickupContextLines(params: {
+  eligibility: CustomerPickupEligibility
+  bizData?: Record<string, any> | null
+  alreadySentPickupPhoto?: boolean
+}): string[] {
+  const { eligibility, bizData, alreadySentPickupPhoto } = params
+  const lines: string[] = []
+  const prepMinutes = getBusinessPreparationMinutes(bizData || {})
+
+  if (eligibility.allowed) {
+    lines.push(
+      'Modalidades de entrega: Envío a domicilio (delivery) y Retiro en local / pickup (sin costo de envío)'
+    )
+    lines.push(`Tiempo promedio para retiro en tienda (solo preparación): ${prepMinutes} min`)
+    if (eligibility.references) {
+      lines.push(`Ubicación e indicaciones para retiro en tienda: ${eligibility.references}`)
+    }
+    if (eligibility.mapsUrl) {
+      lines.push(`Ubicación en Google Maps para retiro: ${eligibility.mapsUrl}`)
+    }
+    if (eligibility.storePhotoUrl) {
+      lines.push(
+        alreadySentPickupPhoto
+          ? 'Foto de referencia del local para retiro: DISPONIBLE (ya fue enviada recientemente en este chat; solo incluye <SEND_PICKUP_PHOTO/> si el cliente vuelve a pedir la foto).'
+          : 'Foto de referencia del local para retiro: DISPONIBLE (cuando aceptes un retiro en tienda o el cliente pida indicaciones/cómo llegar para retirar, incluye la etiqueta oculta <SEND_PICKUP_PHOTO/> al final de tu respuesta para enviar automáticamente la foto de referencia del local).'
+      )
+    }
+  } else {
+    lines.push(
+      'Modalidades de entrega: SOLO envío a domicilio (delivery). Retiro en local (pickup): NO DISPONIBLE (NO lo sugieras ni lo aceptes; si el cliente dice que quiere retirar, dile simplemente y con naturalidad que no está habilitada la opción de retiro y que solo trabajan con envíos a domicilio. PROHIBIDO mencionar condiciones, restricciones, requisitos, historial ni que el cliente fue evaluado).'
+    )
+  }
+
+  return lines
 }
 
 function normalizeTextForComparison(text: string): string {
@@ -714,6 +848,7 @@ export async function createOrderFromAiPreorder(params: {
           transferAmountInput: inheritedTransferAmount,
           ...(inheritedNotas ? { notas: inheritedNotas } : {}),
           targetOrderId: precheckExistingOrderId,
+          customerConfirmed: rawState.customerConfirmed === true,
         }
       })()
     : rawState
@@ -735,6 +870,13 @@ export async function createOrderFromAiPreorder(params: {
   if (!state.items.length || !hasValidTiming || !hasValidPayment || !hasValidDelivery) {
     console.log(
       `[AI Agent] Preorden aún incompleta conv=${params.conversationId}: items=${state.items.length} timing=${hasValidTiming} delivery=${hasValidDelivery} payment=${hasValidPayment}`
+    )
+    return null
+  }
+
+  if (state.customerConfirmed !== true) {
+    console.log(
+      `[AI Agent] Preorden completa esperando confirmación del cliente antes de pasar a cocina conv=${params.conversationId}`
     )
     return null
   }
@@ -868,14 +1010,9 @@ export async function createOrderFromAiPreorder(params: {
   const businessSnap = await db.collection('businesses').doc(params.businessId).get()
   const business = businessSnap.data() || {}
 
-  // Validar que la modalidad de entrega y el método de pago estén habilitados en esta tienda
-  const pickupEnabled = Boolean(business.pickupSettings?.enabled)
+  // Validar que el método de pago esté habilitado en esta tienda
   const acceptsCash = business.paymentMethods?.cash !== false
   const acceptsTransfer = business.paymentMethods?.transfer !== false
-  if (state.deliveryType === 'pickup' && !pickupEnabled) {
-    console.log(`[AI Agent] No se creó orden (tienda no acepta pickup) conv=${params.conversationId}`)
-    return null
-  }
   if (
     (state.paymentMethod === 'cash' && !acceptsCash) ||
     (state.paymentMethod === 'transfer' && !acceptsTransfer) ||
@@ -909,6 +1046,21 @@ export async function createOrderFromAiPreorder(params: {
       if (cData.notas) {
         clientNotesForValidation = String(cData.notas).trim()
       }
+    }
+  }
+
+  // Validar que la modalidad de retiro en tienda esté habilitada y que el cliente cumpla sus condiciones
+  if (state.deliveryType === 'pickup') {
+    const pickupEligibility = await evaluateCustomerPickupEligibility({
+      bizData: business,
+      clientId: customerId,
+      customerPhone,
+    })
+    if (!pickupEligibility.allowed) {
+      console.log(
+        `[AI Agent] No se creó orden (retiro no habilitado para este cliente: ${pickupEligibility.reason}) conv=${params.conversationId}`
+      )
+      return null
     }
   }
   const requiresTransferReceiptBeforeConfirm = Boolean(
@@ -2023,22 +2175,6 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
     lines.push(`Horarios habituales (referencia): ${scheduleStr}`)
   }
 
-  // Ubicación de la tienda (desde pickupSettings)
-  const pickupRef = String(bizData.pickupSettings?.references || '').trim()
-  const pickupLatLng = String(bizData.pickupSettings?.latlong || '').trim()
-  const lat = Number(bizData.mapLocation?.lat)
-  const lng = Number(bizData.mapLocation?.lng)
-  const fallbackCoords =
-    Number.isFinite(lat) && Number.isFinite(lng) && (lat !== 0 || lng !== 0) ? `${lat},${lng}` : ''
-  const storeCoords = pickupLatLng ? pickupLatLng.replace(/\s+/g, '') : fallbackCoords
-
-  if (pickupRef) {
-    lines.push(`Ubicación y referencias de la tienda: ${pickupRef}`)
-  }
-  if (storeCoords) {
-    lines.push(`Ubicación en Google Maps: https://www.google.com/maps?q=${storeCoords}`)
-  }
-
   if (bizData.username) {
     const baseUrl = (process.env.NEXT_PUBLIC_APP_URL || 'https://fuddi.shop').replace(/\/+$/, '')
     lines.push(`Catálogo web para pedir: ${baseUrl}/${bizData.username}`)
@@ -2048,9 +2184,6 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
   lines.push(
     `Tiempo promedio de entrega a domicilio (preparación + envío): ${deliveryTotalMinutes} min (${prepMinutes} min de preparación + ${DELIVERY_TRANSIT_MINUTES} min de envío)`
   )
-  if (bizData.pickupSettings?.enabled) {
-    lines.push(`Tiempo promedio para retiro en tienda (solo preparación): ${prepMinutes} min`)
-  }
   if (bizData.hasPackagingFee && Number(bizData.packagingFee) > 0) {
     lines.push(`Recargo por empaque: $${Number(bizData.packagingFee).toFixed(2)} por producto`)
   }
@@ -2060,15 +2193,6 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
       minOrder > 0
         ? `Promoción activa: Envío gratis en pedidos desde $${minOrder.toFixed(2)}`
         : 'Promoción activa: Envío gratis'
-    )
-  }
-
-  // Retiro en local (pickup)
-  if (bizData.pickupSettings?.enabled) {
-    lines.push('Modalidades de entrega: Envío a domicilio (delivery) y Retiro en local / pickup (sin costo de envío)')
-  } else {
-    lines.push(
-      'Modalidades de entrega: SOLO envío a domicilio (delivery). Retiro en local (pickup): NO DISPONIBLE (esta tienda NO ofrece retiro en local; NO lo sugieras ni lo aceptes).'
     )
   }
 
@@ -3110,8 +3234,9 @@ function buildSystemPrompt(params: {
     '- MUY IMPORTANTE cuando la tienda esté CERRADA (aplica SOLO para pedidos NUEVOS, NUNCA para un pedido que ya fue realizado o está activo): respeta literalmente el motivo de cierre del contexto. Si el contexto incluye un "Motivo de cierre indicado por la tienda", comunícaselo al cliente de forma natural y amable (sin mencionar términos internos como "cierre manual"). Si dice "HOY NO HAY ATENCIÓN" o "día desactivado", responde "Hoy no estamos atendiendo" y NUNCA "ya cerramos", "por hoy ya no atendemos" ni frases que impliquen que se atendió antes. Si indica que la jornada terminó, sí puedes decir "ya cerramos por hoy". Si aún no inicia, di que la atención todavía no comienza. Para un pedido nuevo sin confirmar que lo quiere para la próxima apertura, no asumas que desea agendarlo ni le preguntes directo "¿a qué hora lo quieres el lunes?"; primero aclara brevemente cuándo es la próxima apertura y pregunta si desea dejarlo agendado. Solo pide hora y arma el pedido agendado DESPUÉS de que lo confirme.',
     '- PEDIDOS ACTIVOS / EN CURSO Y CIERRE DE TIENDA (PRIORIDAD MÁXIMA): Si el cliente tiene una orden activa en la sección de órdenes activas O en el historial reciente del chat ya envió un pedido que fue recibido/confirmado, ese pedido SÍ está en proceso y SÍ se entregará normalmente aunque la tienda se haya cerrado después. NUNCA le digas que su pedido no se pudo procesar, que no se puede despachar ni le ofrezcas reagendarlo para otro día. Tampoco menciones que la tienda está cerrada (es innecesario y confunde al cliente, pues su orden ya está activa); simplemente respóndele con normalidad sobre su pedido (por ejemplo, que está siendo procesado, listo para entrega o en camino según su estado real, o que en un momentito le confirmas la hora exacta). Solo menciona que la tienda está cerrada si intenta hacer un pedido NUEVO o pregunta expresamente si siguen abiertos para pedir algo nuevo. Nunca uses expresiones internas como "cerrados manualmente" o "cierre manual". Para elegir entre "hoy no hay atención", "aún no inicia la atención" o "ya cerramos por hoy", sigue estrictamente el motivo de cierre del contexto.',
     '- TOTAL A PAGAR Y ENVÍO (OBLIGATORIO): NUNCA le des el total a cancelar ni le envíes los datos de cuentas bancarias para transferencia ANTES de conocer la dirección/zona de entrega y calcular el valor del envío (salvo que el pedido sea para retirar en tienda/pickup y la tienda tenga pickup habilitado). Primero define el producto, la dirección/zona y calcula el envío según las zonas de cobertura; SOLO cuando ya tengas el total final completo (productos + envío) indícale el monto total a cancelar y, si paga por transferencia, envíale las cuentas bancarias para que realice un solo pago. Si todavía no tienes el costo de envío de una ubicación nueva, NO le pidas transferir solo el valor de los productos; dile que en un momentito le confirmas el envío para darle el total exacto.',
+    '- RESUMEN Y CONFIRMACIÓN ANTES DE PASAR A COCINA (OBLIGATORIO / PRIORIDAD MÁXIMA): Cuando ya hayas reunido TODOS los datos necesarios de un pedido nuevo (productos, modalidad y dirección/referencia o retiro, momento/hora, método de pago y nombre si es cliente nuevo), NUNCA confirmes ni envíes el pedido directo a cocina a ciegas. Primero presenta al cliente un resumen claro y compacto del pedido (productos, entrega, momento/hora, método de pago y total a cancelar incluyendo envío si aplica) y pregúntale explícitamente si está todo correcto o si desea confirmarlo para pasarlo a cocina (ej. "¿Está todo bien para confirmarlo y pasarlo a cocina?"). Si el cliente pide agregar algo o hacer algún cambio, actualiza el pedido, muéstrale el resumen corregido y vuelve a pedirle confirmación. SOLO cuando el cliente confirme explícitamente (ej. "sí", "confirmo", "dale", "listo", "todo bien", responda "efectivo" / "en efectivo" tras haber recibido el resumen y valor final, o envíe su comprobante de pago tras haber recibido el resumen y total), avísale que su pedido ya pasó a cocina.',
     '- ZONAS DE COBERTURA Y DISPONIBILIDAD DE DELIVERY (OBLIGATORIO): Cuando el cliente pregunte si hay envío a una zona o sector (por ejemplo, Nobol) o indique una dirección dentro de una zona, revisa SIEMPRE el estado de delivery indicado junto a esa zona en "Zonas de cobertura, tarifas y disponibilidad de delivery". Si la zona figura como POR SOLICITUD, responde de forma natural que sí tenemos envío a esa zona (puedes indicar la tarifa si la consultó), pero aclara que primero debemos consultar disponibilidad de delivery y pregúntale para qué día y hora lo necesita (ej. "Sí tenemos envío a Nobol, pero primero debemos consultar disponibilidad de delivery. ¿Para qué día y hora lo necesitas?"). Si figura como FUERA DE HORARIO, indica el horario disponible del delivery o pregunta si desea agendar para ese horario. Si figura como SIN REPARTIDOR ACTIVO, indícale amablemente que por el momento debemos consultar disponibilidad de delivery para esa zona. En zonas POR SOLICITUD, no confirmes un envío inmediato sin antes saber día y hora para verificar disponibilidad.',
-    '- ENTREGA Y MÉTODOS DE PAGO DE LA TIENDA (OBLIGATORIO): Respeta estrictamente las modalidades de entrega y métodos de pago configurados para esta tienda en el contexto. Si el retiro en local (pickup) figura como NO DISPONIBLE, NUNCA lo ofrezcas ni preguntes si desea retirar; trabaja únicamente con envío a domicilio (y si el cliente pregunta por retirar, indícale amablemente que por ahora solo realizan envíos a domicilio). Asimismo, ofrece y acepta ÚNICAMENTE los métodos de pago habilitados; NUNCA ofrezcas ni aceptes efectivo, transferencia ni pago mixto si figuran como NO aceptados.',
+    '- ENTREGA Y MÉTODOS DE PAGO DE LA TIENDA (OBLIGATORIO): Respeta estrictamente las modalidades de entrega y métodos de pago configurados para esta tienda en el contexto. Si el retiro en local (pickup) figura como DISPONIBLE y el cliente indica que quiere retirar en tienda, acéptalo con normalidad, dale las indicaciones de retiro (referencias de ubicación, enlace de Google Maps y tiempo promedio de preparación si aplica) y, si en el contexto figura que hay foto de referencia del local disponible (y no ha sido enviada aún), agrega al final de tu respuesta (oculto al cliente) la etiqueta exacta <SEND_PICKUP_PHOTO/> para que el sistema le envíe automáticamente la foto de referencia de la tienda (nunca menciones esta etiqueta en tu mensaje). Si el retiro en local (pickup) figura como NO DISPONIBLE, NUNCA lo ofrezcas ni preguntes si desea retirar; trabaja únicamente con envío a domicilio, y si el cliente dice que quiere retirar, dile simplemente y con naturalidad que no está habilitada la opción de retiro (que solo se realizan envíos a domicilio). PROHIBIDO mencionar condiciones, restricciones, requisitos, historial, política de clientes frecuentes ni insinuar que el cliente fue evaluado. Asimismo, ofrece y acepta ÚNICAMENTE los métodos de pago habilitados; NUNCA ofrezcas ni aceptes efectivo, transferencia ni pago mixto si figuran como NO aceptados.',
     '- TIEMPO DE ENTREGA Y PEDIDOS PARA ANTES (OBLIGATORIO): Cuando un cliente pregunte cuánto tiempo tarda o demora el pedido, dale SIEMPRE el "Tiempo promedio de entrega a domicilio (preparación + envío)" indicado en el contexto de la tienda (o el "Tiempo promedio para retiro en tienda" únicamente si el pedido es para retiro en tienda y la tienda ofrece pickup). Si el cliente pide o quiere agendar su pedido para ANTES de ese tiempo promedio (menos minutos de espera o una hora más próxima que ese margen desde la hora actual de Ecuador), indícale amablemente que el tiempo promedio es de ese total (preparación + envío, o solo preparación si es retiro) y NO prometas que llegará antes.',
     '- STOCK Y DISPONIBILIDAD (OBLIGATORIO): Ofrece y recomienda ÚNICAMENTE productos, variantes y opciones de combos que figuren en el "Catálogo disponible". NUNCA ofrezcas, menciones como disponibles ni incluyas en un pedido productos u opciones que aparezcan en la lista de AGOTADOS / SIN STOCK (aunque el cliente o un mensaje anterior del chat los haya mencionado, o figuren en instrucciones generales). En productos tipo COMBO (como "Arma tu Mix"), lista y ofrece SOLO las opciones que aparecen con stock en el catálogo disponible. Si un producto o variante muestra una cantidad de stock (ej. `[Stock: 3 unidades disponibles]` o `Stock: 2 uds`), verifica SIEMPRE que la cantidad que pide el cliente no supere esas unidades disponibles: si pide más de lo disponible, indícale amablemente cuántas unidades quedan exactamente y NO confirmes ni agregues una cantidad mayor al stock real; si pregunta cuántas unidades quedan, respóndele la cantidad exacta del catálogo. Si el cliente pregunta específicamente por un producto u opción agotada, avísale con naturalidad que por el momento está agotado y sugiérele alternativas que sí estén disponibles.',
     '- COMBOS MIXTOS / ARMABLES Y CÁLCULO EXACTO DE PRECIOS (OBLIGATORIO): Usa ÚNICAMENTE presentaciones, porciones y precios que existan literalmente en el "Catálogo disponible". PROHIBIDO inventar precios, fracciones, recargos ni "unidades adicionales" inexistentes (por ejemplo, nunca inventes "+$0.50 por adicionales" ni prorratees una presentación individual). Cuando la tienda tenga un producto tipo COMBO armable por porciones (ej. `[COMBO, mín. N opciones]`) y el cliente esté armando un mix O pida cantidades que no existan como presentación individual pero SÍ sean múltiplos exactos de las porciones del combo (cumpliendo el mínimo de opciones del combo), arma el pedido usando directamente esas porciones del combo (cantidad de porciones × precio exacto de cada porción del combo, ej. 15 unidades en porciones de 5 a $1.00 = 3 porciones = $3.00; 9 unidades en porciones de 3 a $1.00 = 3 porciones = $3.00). Si el cliente pide una cantidad que no coincide con ninguna presentación individual ni es múltiplo de las porciones del combo, NO inventes un precio intermedio: ofrécele las presentaciones o porciones exactas más cercanas con sus precios reales del catálogo para que elija. Verifica siempre la aritmética (unidades totales y suma de precios) antes de responder.',
@@ -3198,8 +3323,9 @@ function buildSystemPrompt(params: {
       '',
       '=== EXTRACCIÓN INTERNA DE PREORDEN (OCULTA AL CLIENTE) ===',
       'Si el cliente está armando, modificando o cancelando un pedido en la conversación, agrega AL FINAL de tu respuesta (después del mensaje para el cliente) un bloque exacto con este formato:',
-      '<PREORDER_JSON>{"hasOrderIntent":true,"cancelled":false,"updateOrderId":"ID_DE_ORDEN_ACTIVA_A_MODIFICAR_O_VACIO","isNewSeparateOrder":false,"customerName":"NOMBRE_DEL_CLIENTE_SI_ES_NUEVO_Y_LO_DIO","items":[{"productId":"ID_DEL_CATALOGO","variantName":"NOMBRE_VARIANTE_SI_APLICA","quantity":1}],"timingType":"immediate|scheduled|","scheduledDate":"YYYY-MM-DD","scheduledTime":"HH:mm","deliveryType":"delivery|pickup|","selectedLocationId":"ID_DE_UBICACION_GUARDADA_O_NULL","customLocationInput":"DIRECCION_O_LINK_SI_ES_NUEVA","customLocationReference":"REFERENCIA_DEL_LUGAR_SI_DIO","notas":"NOTAS_O_DEDICATORIAS_DEL_PEDIDO_O_VACIO","paymentMethod":"cash|transfer|mixed|","selectedBank":"BANCO_DE_TRANSFERENCIA_SI_APLICA_O_VACIO","cashAmount":0,"transferAmount":0}</PREORDER_JSON>',
+      '<PREORDER_JSON>{"hasOrderIntent":true,"cancelled":false,"customerConfirmed":false,"updateOrderId":"ID_DE_ORDEN_ACTIVA_A_MODIFICAR_O_VACIO","isNewSeparateOrder":false,"customerName":"NOMBRE_DEL_CLIENTE_SI_ES_NUEVO_Y_LO_DIO","items":[{"productId":"ID_DEL_CATALOGO","variantName":"NOMBRE_VARIANTE_SI_APLICA","quantity":1}],"timingType":"immediate|scheduled|","scheduledDate":"YYYY-MM-DD","scheduledTime":"HH:mm","deliveryType":"delivery|pickup|","selectedLocationId":"ID_DE_UBICACION_GUARDADA_O_NULL","customLocationInput":"DIRECCION_O_LINK_SI_ES_NUEVA","customLocationReference":"REFERENCIA_DEL_LUGAR_SI_DIO","notas":"NOTAS_O_DEDICATORIAS_DEL_PEDIDO_O_VACIO","paymentMethod":"cash|transfer|mixed|","selectedBank":"BANCO_DE_TRANSFERENCIA_SI_APLICA_O_VACIO","cashAmount":0,"transferAmount":0}</PREORDER_JSON>',
       'Reglas del bloque <PREORDER_JSON>:',
+      '- CONFIRMACIÓN EXPLÍCITA ANTES DE CREAR LA ORDEN ("customerConfirmed", OBLIGATORIO): Para pedidos nuevos, mantén SIEMPRE "customerConfirmed":false mientras falten datos O mientras le muestras el resumen final y le preguntas si desea confirmar para pasar a cocina (incluso si ya tienes todos los campos completos). Pon "customerConfirmed":true ÚNICAMENTE en el turno en el que el cliente YA respondió confirmando explícitamente el resumen (ej. "sí", "confirmo", "dale", "todo bien", "pásalo a cocina", respondió "efectivo" / "en efectivo" tras haber recibido el resumen y valor final, o envió su comprobante de pago tras recibir el resumen/total). NUNCA pongas "customerConfirmed":true en el mismo mensaje en el que estás preguntando si desea confirmar o si quiere agregar algo más. Para modificaciones confirmadas de una orden ya existente (con "updateOrderId"), pon "customerConfirmed":true solo cuando el cliente haya confirmado el cambio.',
       '- MODIFICACIÓN DE PEDIDO ACTIVO (MUY IMPORTANTE): Si el cliente YA tiene una orden activa "(modificable)" en "Órdenes activas del cliente" y CONFIRMA cambiar cantidades (ej. de 30 a 40), agregar/quitar productos, cambiar hora, dirección, notas o método de pago de ese pedido, NUNCA crees un pedido duplicado: coloca el [orderId:...] de esa orden en "updateOrderId", pon "isNewSeparateOrder":false, e incluye el estado FINAL COMPLETO del pedido ya actualizado (conservando los demás datos que no cambiaron). Si el cliente SOLO preguntó el precio o disponibilidad de algo adicional (ej. "¿qué precio tienen los 12?") sin confirmar todavía que desea agregarlo, NO modifiques la orden aún ni emitas <PREORDER_JSON>.',
       '- Si el cliente quiere modificar una orden que dice "(ya en proceso, no modificar automáticamente)", NO emitas <PREORDER_JSON> ni crees otro pedido; indícale amablemente que su pedido ya está en preparación/camino y que el equipo verificará si aún es posible hacer el cambio.',
       '- Pon "isNewSeparateOrder":true (y "updateOrderId":"") ÚNICAMENTE cuando el cliente pida de forma explícita un SEGUNDO pedido adicional e independiente aparte del que ya tiene (ej. "aparte hazme otro pedido para otra dirección" o "también quiero otro pedido para mañana").',
@@ -3552,6 +3678,7 @@ function parseAndResolvePreorderFromReply(
         ? rawUpdateOrderId
         : null
     const isNewSeparateOrder = parsed.isNewSeparateOrder === true && !targetOrderId
+    const customerConfirmed = parsed.customerConfirmed === true
 
     const hasAnyField =
       items.length > 0 ||
@@ -3586,6 +3713,7 @@ function parseAndResolvePreorderFromReply(
         ...(notas ? { notas } : {}),
         ...(targetOrderId ? { targetOrderId } : {}),
         ...(isNewSeparateOrder ? { isNewSeparateOrder: true } : {}),
+        customerConfirmed,
         ...(unresolvedItemsCount > 0 ? { unresolvedItemsCount } : {}),
         updatedAtMillis: Date.now(),
       },
@@ -4138,6 +4266,32 @@ export async function generateAiChatReply(params: {
     coverageZones,
   })
 
+  // Evaluar elegibilidad de retiro en tienda (pickup) según la configuración de la tienda y el historial del cliente
+  const pickupEligibility = await evaluateCustomerPickupEligibility({
+    bizData,
+    clientId: resolvedClientId || params.customerClientId,
+    customerPhone: params.customerPhone,
+  })
+  const recentOutgoingForPickupPhoto = (Array.isArray(params.chatHistory) ? params.chatHistory : [])
+    .slice(-24)
+    .filter((m) => m?.fromMe === true)
+  const alreadySentPickupPhoto = Boolean(
+    pickupEligibility.storePhotoUrl &&
+      recentOutgoingForPickupPhoto.some(
+        (m) =>
+          String(m?.mediaUrl || '').trim() === pickupEligibility.storePhotoUrl ||
+          /foto de referencia del local/i.test(String(m?.text || ''))
+      )
+  )
+  const pickupContextLines = buildPickupContextLines({
+    eligibility: pickupEligibility,
+    bizData,
+    alreadySentPickupPhoto,
+  })
+  const effectiveStoreContextText = [storeContextText, ...pickupContextLines]
+    .filter(Boolean)
+    .join('\n')
+
   const shouldExtractPreorder = params.extractPreorder === true && !params.testMessage
   const antiRepetitionNotes = buildAntiRepetitionNotes(
     params.chatHistory,
@@ -4146,7 +4300,7 @@ export async function generateAiChatReply(params: {
 
   const systemPrompt = buildSystemPrompt({
     storeName,
-    storeContextText,
+    storeContextText: effectiveStoreContextText,
     customerContextText,
     config,
     globalConfig,
@@ -4215,13 +4369,39 @@ export async function generateAiChatReply(params: {
 
       const { textWithoutClientNote, clientNote: extractedClientNote } = extractClientNoteFromReply(result.text)
       const { textWithoutReasoning, reasoning } = extractReasoningFromReply(textWithoutClientNote)
+      const modelRequestedPickupPhoto = /<SEND_PICKUP_PHOTO\s*\/?>/i.test(textWithoutReasoning)
+      const textWithoutMediaTags = textWithoutReasoning
+        .replace(/<\/?SEND_PICKUP_PHOTO\s*\/?>/gi, '')
+        .trim()
       const parsedOut: {
         cleanReply: string
         preorderState?: AiPreorderState | null
         extractedCustomerName?: string
       } = shouldExtractPreorder
-        ? parseAndResolvePreorderFromReply(textWithoutReasoning, catalogProducts, customerLocations)
-        : { cleanReply: textWithoutReasoning.replace(/<PREORDER_JSON>[\s\S]*?(?:<\/PREORDER_JSON>|$)/gi, '').trim() }
+        ? parseAndResolvePreorderFromReply(textWithoutMediaTags, catalogProducts, customerLocations)
+        : { cleanReply: textWithoutMediaTags.replace(/<PREORDER_JSON>[\s\S]*?(?:<\/PREORDER_JSON>|$)/gi, '').trim() }
+
+      // Defensa de retiro: si el cliente no cumple condiciones de retiro, nunca permitir deliveryType = 'pickup' en preorden
+      if (!pickupEligibility.allowed && parsedOut.preorderState?.deliveryType === 'pickup') {
+        parsedOut.preorderState.deliveryType = ''
+      }
+
+      // Defensa de confirmación antes de cocina: si la propia respuesta de Iris aún está preguntando
+      // al cliente si desea confirmar el pedido o agregar algo más, nunca marcar customerConfirmed = true.
+      if (parsedOut.preorderState?.customerConfirmed === true) {
+        const replyCheckText = String(parsedOut.cleanReply || '')
+        const replyAsksForConfirmation =
+          /\?/.test(replyCheckText) &&
+          /(?:confirm(?:as|amos|ar|o)|pasar(?:lo|la)?\s+a\s+cocina|enviar(?:lo|la)?\s+a\s+cocina|est[aá]\s+todo\s+(?:bien|correcto)|todo\s+correcto|deseas\s+agregar|algo\s+m[aá]s|alg[uú]n\s+cambio)/i.test(
+            replyCheckText
+          )
+        if (replyAsksForConfirmation) {
+          console.log(
+            `[AI Agent] Forzando customerConfirmed=false porque la respuesta aún pide confirmación al cliente conv=${params.conversationId || 'unknown'}`
+          )
+          parsedOut.preorderState.customerConfirmed = false
+        }
+      }
 
       // Defensa adicional: si el cliente ya tiene una orden activa y solo envió un agradecimiento
       // o cierre breve (ej. "Ok gracias", "Listo", "👍"), descartar cualquier <PREORDER_JSON>
@@ -4242,7 +4422,7 @@ export async function generateAiChatReply(params: {
         }
       }
       const cleanedReply = parsedOut.cleanReply
-        .replace(/<\/?(?:REASONING|PREORDER_JSON|CLIENT_NOTE)>/gi, '')
+        .replace(/<\/?(?:REASONING|PREORDER_JSON|CLIENT_NOTE|SEND_PICKUP_PHOTO)\s*\/?>/gi, '')
         .replace(/^["']|["']$/g, '')
         // Convertir negritas Markdown (**texto**) a formato nativo de WhatsApp (*texto*)
         .replace(/\*\*([^*\n]+?)\*\*/g, '*$1*')
@@ -4250,6 +4430,21 @@ export async function generateAiChatReply(params: {
         .trim()
         .slice(0, MAX_REPLY_CHARS)
       if (!cleanedReply) continue
+
+      // Preparar foto de referencia de la tienda para retiro si aplica
+      const mediaToSend: AiOutgoingMedia[] = []
+      const shouldSendPickupPhoto =
+        pickupEligibility.allowed &&
+        Boolean(pickupEligibility.storePhotoUrl) &&
+        (modelRequestedPickupPhoto ||
+          (parsedOut.preorderState?.deliveryType === 'pickup' && !alreadySentPickupPhoto))
+      if (shouldSendPickupPhoto) {
+        mediaToSend.push({
+          url: pickupEligibility.storePhotoUrl,
+          caption: '📍 Foto de referencia del local para retiro',
+          type: 'image',
+        })
+      }
 
       if (extractedClientNote && resolvedClientId && params.source !== 'test') {
         void appendClientQualificationNote(resolvedClientId, extractedClientNote)
@@ -4704,6 +4899,7 @@ export async function generateAiChatReply(params: {
       return {
         ok: true,
         reply: cleanedReply,
+        ...(mediaToSend.length > 0 ? { mediaToSend } : {}),
         provider,
         model: result.model,
         ...(reasoning ? { reasoning } : {}),

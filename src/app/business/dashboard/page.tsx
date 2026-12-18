@@ -47,7 +47,6 @@ import { auth } from '@/lib/firebase'
 import { usePushNotifications } from '@/hooks/usePushNotifications'
 import { useStockAlertMonitor } from '@/hooks/useStockAlertMonitor'
 import DashboardSidebar from '@/components/DashboardSidebar'
-import TelegramIntegrationView from '@/components/TelegramIntegrationView'
 import { optimizeImage } from '@/lib/image-utils'
 import { logDebug } from '@/lib/debug-log'
 import {
@@ -281,8 +280,7 @@ export default function TodayOrdersPage() {
     } = pushNotifications || {} as any
 
     // Sidebar State
-    const [activeTab, setActiveTab] = useState<'orders' | 'profile' | 'admins' | 'reports' | 'inventory' | 'qrcodes' | 'stats' | 'wallet' | 'checklist' | 'expenses' | 'integrations'>('orders')
-    const [integrationsSubTab, setIntegrationsSubTab] = useState<'telegram'>('telegram')
+    const [activeTab, setActiveTab] = useState<'orders' | 'profile' | 'admins' | 'reports' | 'inventory' | 'qrcodes' | 'stats' | 'wallet' | 'checklist' | 'expenses'>('orders')
     const [profileSubTab, setProfileSubTab] = useState<'general' | 'products' | 'fidelizacion' | 'notifications' | 'admins' | 'configuracion' | 'sucursales'>('general')
     const [reportsSubTab, setReportsSubTab] = useState<'general' | 'costs'>('general')
     const [isTiendaMenuOpen, setIsTiendaMenuOpen] = useState(false)
@@ -776,7 +774,7 @@ export default function TodayOrdersPage() {
     // Redirigir a orders si atencion_cliente intenta acceder a rutas restringidas
     useEffect(() => {
         if (userRole === 'atencion_cliente') {
-            const restrictedTabs = ['stats', 'wallet', 'expenses', 'inventory', 'reports', 'admins', 'integrations']
+            const restrictedTabs = ['stats', 'wallet', 'expenses', 'inventory', 'reports', 'admins']
             const restrictedProfileSubTabs = ['general', 'configuracion', 'sucursales', 'admins', 'fidelizacion']
             if (restrictedTabs.includes(activeTab)) {
                 setActiveTab('orders')
@@ -1190,6 +1188,10 @@ export default function TodayOrdersPage() {
     // Real-time orders listener
     // Sound notification ref
     const isFirstOrdersLoad = React.useRef(true)
+    const businessRef = React.useRef<Business | null>(business)
+    businessRef.current = business
+    const handlePrintRef = React.useRef<((order: Order, silent?: boolean) => Promise<void>) | null>(null)
+    const autoPrintedOrderIdsRef = React.useRef<Set<string>>(new Set())
     const msgAudioCtxRef = React.useRef<AudioContext | null>(null)
     const lastMsgSoundAtRef = React.useRef<number>(0)
 
@@ -1271,6 +1273,7 @@ export default function TodayOrdersPage() {
         // Solo mostrar pantalla de carga en la primera apertura absoluta del dashboard
         setLoading(prev => business ? false : prev)
         isFirstOrdersLoad.current = true // Reset on business change
+        autoPrintedOrderIdsRef.current.clear()
 
         // Timeout de seguridad: no mantener al usuario bloqueado en loading más de 1.5s ante latencia de red
         const safetyTimer = setTimeout(() => {
@@ -1401,6 +1404,22 @@ export default function TodayOrdersPage() {
 
                     if (orderData.status !== 'borrador' && shouldShowInTodayOrders(orderData)) {
                         playNotificationSound()
+
+                        // Auto-impresión al instante que entra la orden (sin intervención humana)
+                        const ns = businessRef.current?.notificationSettings
+                        const effectiveAutoPrintMode =
+                            ns?.autoPrintMode ?? (ns?.autoPrintOnConfirm === false ? 'off' : 'on_confirm')
+                        if (
+                            effectiveAutoPrintMode === 'on_arrival' &&
+                            !orderData.isPrinted &&
+                            orderData.status !== 'cancelled' &&
+                            orderData.status !== 'delivered' &&
+                            !autoPrintedOrderIdsRef.current.has(change.doc.id)
+                        ) {
+                            autoPrintedOrderIdsRef.current.add(change.doc.id)
+                            const fullOrder: Order = { ...orderData, id: change.doc.id }
+                            void handlePrintRef.current?.(fullOrder, true)
+                        }
                     }
                 }
             })
@@ -2848,6 +2867,14 @@ export default function TodayOrdersPage() {
         }
     }, [businesses, business, printMode, patchOrderEverywhere])
 
+    handlePrintRef.current = handlePrint
+
+    const shouldAutoPrintOnConfirm = (() => {
+        const ns = business?.notificationSettings
+        if (ns?.autoPrintMode) return ns.autoPrintMode === 'on_confirm'
+        return ns?.autoPrintOnConfirm ?? true
+    })()
+
     // Puente de impresión: un navegador Android conectado toma los trabajos enviados desde iPhone.
     useEffect(() => {
         if (!businessId || typeof navigator === 'undefined' || !('bluetooth' in navigator)) return
@@ -3138,8 +3165,6 @@ export default function TodayOrdersPage() {
                     setSidebarOpen={setSidebarOpen}
                     activeTab={activeTab}
                     setActiveTab={setActiveTab}
-                    integrationsSubTab={integrationsSubTab}
-                    setIntegrationsSubTab={setIntegrationsSubTab}
                     profileSubTab={profileSubTab}
                     setProfileSubTab={setProfileSubTab}
                     reportsSubTab={reportsSubTab}
@@ -3529,15 +3554,6 @@ export default function TodayOrdersPage() {
                         <div className="p-4 sm:p-6">
                             <CostReports key={reportsSubTab} business={business} initialReportType={reportsSubTab as any} />
                         </div>
-                    ) : activeTab === 'integrations' ? (
-                        <div className="p-4 sm:p-6">
-                            {business && integrationsSubTab === 'telegram' && (
-                                <TelegramIntegrationView
-                                    business={business}
-                                    onDirectUpdate={handleDirectUpdate}
-                                />
-                            )}
-                        </div>
                     ) : activeTab === 'qrcodes' ? (
                         <div className="p-4 sm:p-6">
                             <QRCodesContent businessId={businessId} />
@@ -3590,10 +3606,6 @@ export default function TodayOrdersPage() {
                                     userRole={userRole}
                                     printMode={printMode}
                                     onTogglePrintMode={togglePrintMode}
-                                    onNavigateToTelegram={() => {
-                                        setActiveTab('integrations')
-                                        setIntegrationsSubTab('telegram')
-                                    }}
                                 />
                             )}
                         </div>
@@ -3658,7 +3670,7 @@ export default function TodayOrdersPage() {
                                             setCustomerContactModalOpen(true)
                                         }}
                                         businessPhone={business?.phone}
-                                        autoPrintOnConfirm={business?.notificationSettings?.autoPrintOnConfirm ?? true}
+                                        autoPrintOnConfirm={shouldAutoPrintOnConfirm}
                                         canDeleteOrders={canDeleteOrders}
                                     />
                                     {historyLoading && (
@@ -3906,7 +3918,7 @@ export default function TodayOrdersPage() {
                                                         canChangeDelivery,
                                                         canDeleteOrders,
                                                         deliveryTimeMinutes: currentDeliveryTime,
-                                                        autoPrintOnConfirm: business?.notificationSettings?.autoPrintOnConfirm ?? true,
+                                                        autoPrintOnConfirm: shouldAutoPrintOnConfirm,
                                                         clientsWithNotes,
                                                         singleColumn: showChatEmbeddedInDesktop
                                                     }
@@ -4074,7 +4086,7 @@ export default function TodayOrdersPage() {
                                                                                         canChangeDelivery={canChangeDelivery}
                                                                                         canDeleteOrders={canDeleteOrders}
                                                                                         deliveryTimeMinutes={currentDeliveryTime}
-                                                                                        autoPrintOnConfirm={business?.notificationSettings?.autoPrintOnConfirm ?? true}
+                                                                                        autoPrintOnConfirm={shouldAutoPrintOnConfirm}
                                                                                         customerNote={clientsWithNotes[order.customer?.phone || '']}
                                                                                     />
                                                                                 ))}

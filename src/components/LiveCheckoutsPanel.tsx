@@ -3092,99 +3092,125 @@ function CheckoutSessionCard({
         ? `https://maps.googleapis.com/maps/api/staticmap?center=${deliveryCoordinates.lat},${deliveryCoordinates.lng}&zoom=16&size=600x180&scale=2&maptype=roadmap&markers=color:red%7C${deliveryCoordinates.lat},${deliveryCoordinates.lng}&key=${GOOGLE_MAPS_API_KEY}`
         : undefined;
 
+    const displayName =
+        session.customerData?.name ||
+        linkedWhatsApp?.effectiveName ||
+        linkedWhatsApp?.displayName ||
+        'Cliente anónimo';
+    const avatarSrc =
+        linkedWhatsApp?.profilePictureUrl ||
+        (session.customerData as any)?.photoURL ||
+        (session.customerData as any)?.image ||
+        null;
+
     return (
-        <div className="bg-white rounded-xl shadow-xs border border-gray-200/90 overflow-hidden transition-all hover:border-blue-300 hover:shadow-sm">
-            {/* Header: Click to toggle accordion */}
+        <div className="bg-white transition-colors">
+            {/* Header estilo WhatsApp: avatar con badge de carrito + nombre/hora + preview de productos y pasos */}
             <div
-                className="p-3 sm:p-3.5 bg-white cursor-pointer hover:bg-slate-50/80 transition-colors space-y-2"
+                className="px-3.5 py-3 bg-white cursor-pointer hover:bg-gray-50/80 transition-colors"
                 onClick={() => setIsExpanded(!isExpanded)}
             >
-                {/* Top row: Name left, WhatsApp-style time top-right */}
-                <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                        <i className="bi bi-person-fill text-blue-500 shrink-0 text-sm"></i>
-                        <span className="text-sm font-black text-gray-900 tracking-tight truncate">
-                            {session.customerData?.name || linkedWhatsApp?.effectiveName || linkedWhatsApp?.displayName || "Cliente anónimo"}
-                        </span>
-                        {linkedWhatsApp && (
-                            <i className="bi bi-whatsapp text-green-600 shrink-0 text-xs" title="Con mensajes de WhatsApp"></i>
-                        )}
-                    </div>
-                    {timeLabel && (
-                        <span className="shrink-0 text-[11px] font-medium text-gray-400 whitespace-nowrap">
-                            {timeLabel}
-                        </span>
-                    )}
-                </div>
+                <div className="flex items-start gap-3">
+                    <ChatAvatar
+                        src={avatarSrc}
+                        name={displayName}
+                        channel="checkout"
+                        size="lg"
+                    />
 
-                {/* Second row: Quick Items Preview left + step icons & chevron right */}
-                <div className="flex items-center justify-between gap-2.5">
-                    <div className="flex-1 min-w-0 space-y-0.5">
-                        {session.cartItems?.slice(0, 2).map((item, idx) => {
-                            const variant = item.variant || item.variantName;
-                            return (
-                                <div key={idx} className="text-[11px] leading-tight text-gray-600 truncate flex items-center gap-1">
-                                    <span className="font-bold text-gray-800 shrink-0">{item.quantity}x</span>
-                                    <span className="truncate">{item.name}{variant ? ` (${variant})` : ''}</span>
-                                </div>
-                            );
-                        })}
-                        {session.cartItems?.length > 2 && (
-                            <div className="text-[10px] text-blue-600 font-medium">
-                                + {session.cartItems.length - 2} productos más...
-                            </div>
-                        )}
-                    </div>
-
-                    <div className="shrink-0 flex items-center gap-1.5">
-                        <div className="flex items-center gap-1.5">
-                            {stepIndicators.map(step => (
-                                <span
-                                    key={step.key}
-                                    title={step.title}
-                                    className={`w-7 h-7 rounded-full inline-flex items-center justify-center text-xs transition-colors ${
-                                        step.completed
-                                            ? step.completedClass
-                                            : 'bg-gray-100 text-gray-400'
-                                    }`}
-                                >
-                                    {step.icon}
+                    <div className="flex-1 min-w-0 space-y-1.5">
+                        {/* Fila superior: Nombre + badge de checkout/total a la izquierda | hora arriba a la derecha */}
+                        <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 min-w-0 flex-1 flex-wrap">
+                                <span className="text-[15px] font-bold text-gray-900 tracking-tight truncate">
+                                    {displayName}
                                 </span>
-                            ))}
+                                {totalEst > 0 && (
+                                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-[#C11640]/10 text-[#C11640] leading-none tabular-nums">
+                                        ${totalEst.toFixed(2)}
+                                    </span>
+                                )}
+                                {linkedWhatsApp && (
+                                    <i className="bi bi-whatsapp text-green-600 shrink-0 text-xs" title="Con mensajes de WhatsApp"></i>
+                                )}
+                            </div>
+                            {timeLabel && (
+                                <span className="shrink-0 text-[11px] font-medium text-gray-400 whitespace-nowrap">
+                                    {timeLabel}
+                                </span>
+                            )}
                         </div>
-                        <span className="text-gray-400 text-xs flex items-center pl-0.5 font-medium">
-                            <i className={`bi bi-chevron-${isExpanded ? 'up' : 'down'} transition-transform duration-200`}></i>
-                        </span>
-                    </div>
-                </div>
 
-                {/* Bottom action row */}
-                <div className="flex items-center justify-end gap-1.5 pt-0.5">
-                    {onCloseCheckout && (
-                        <button
-                            type="button"
-                            style={{ minHeight: 0 }}
-                            onClick={(e) => {
-                                e.stopPropagation();
-                                onCloseCheckout();
-                            }}
-                            className="h-7 min-h-0 inline-flex items-center justify-center gap-1 bg-white hover:bg-gray-100 active:scale-95 text-gray-600 border border-gray-200 text-[11px] font-bold px-2.5 rounded-lg transition-all shrink-0 whitespace-nowrap"
-                            title="Archivar sesión de checkout"
-                        >
-                            <i className="bi bi-archive text-xs"></i>
-                            <span>Archivar</span>
-                        </button>
-                    )}
-                    <button
-                        type="button"
-                        style={{ minHeight: 0 }}
-                        onClick={handleCompleteCheckout}
-                        className="h-7 min-h-0 inline-flex items-center justify-center gap-1 bg-blue-600 hover:bg-blue-700 active:scale-95 text-white text-[11px] font-bold px-2.5 rounded-lg transition-all shadow-xs shrink-0 whitespace-nowrap"
-                        title="Completar información en formulario de orden manual"
-                    >
-                        <i className="bi bi-pencil-square text-[11px]"></i>
-                        <span>Completar</span>
-                    </button>
+                        {/* Segunda fila: Vista previa de productos a la izquierda + indicadores de pasos y chevron a la derecha */}
+                        <div className="flex items-center justify-between gap-2">
+                            <div className="flex-1 min-w-0 space-y-0.5">
+                                {session.cartItems?.slice(0, 2).map((item, idx) => {
+                                    const variant = item.variant || item.variantName;
+                                    return (
+                                        <div key={idx} className="text-xs leading-snug text-gray-500 truncate flex items-center gap-1">
+                                            <span className="font-bold text-gray-700 shrink-0">{item.quantity}x</span>
+                                            <span className="truncate">{item.name}{variant ? ` (${variant})` : ''}</span>
+                                        </div>
+                                    );
+                                })}
+                                {session.cartItems?.length > 2 && (
+                                    <div className="text-[11px] text-[#C11640] font-semibold">
+                                        + {session.cartItems.length - 2} productos más...
+                                    </div>
+                                )}
+                            </div>
+
+                            <div className="shrink-0 flex items-center gap-1">
+                                <div className="flex items-center gap-1">
+                                    {stepIndicators.map(step => (
+                                        <span
+                                            key={step.key}
+                                            title={step.title}
+                                            className={`w-6 h-6 rounded-full inline-flex items-center justify-center text-[11px] transition-colors ${
+                                                step.completed
+                                                    ? step.completedClass
+                                                    : 'bg-gray-100 text-gray-400'
+                                            }`}
+                                        >
+                                            {step.icon}
+                                        </span>
+                                    ))}
+                                </div>
+                                <span className="text-gray-400 text-xs flex items-center pl-0.5 font-medium">
+                                    <i className={`bi bi-chevron-${isExpanded ? 'up' : 'down'} transition-transform duration-200`}></i>
+                                </span>
+                            </div>
+                        </div>
+
+                        {/* Fila inferior de acciones */}
+                        <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                            {onCloseCheckout && (
+                                <button
+                                    type="button"
+                                    style={{ minHeight: 0 }}
+                                    onClick={(e) => {
+                                        e.stopPropagation();
+                                        onCloseCheckout();
+                                    }}
+                                    className="h-7 min-h-0 inline-flex items-center justify-center gap-1 bg-white hover:bg-gray-100 active:scale-95 text-gray-600 border border-gray-200 text-[11px] font-bold px-2.5 rounded-full transition-all shrink-0 whitespace-nowrap cursor-pointer"
+                                    title="Archivar sesión de checkout"
+                                >
+                                    <i className="bi bi-archive text-xs"></i>
+                                    <span>Archivar</span>
+                                </button>
+                            )}
+                            <button
+                                type="button"
+                                style={{ minHeight: 0 }}
+                                onClick={handleCompleteCheckout}
+                                className="h-7 min-h-0 inline-flex items-center justify-center gap-1 bg-[#C11640] hover:bg-[#A31135] active:scale-95 text-white text-[11px] font-bold px-3 rounded-full transition-all shadow-xs shrink-0 whitespace-nowrap cursor-pointer"
+                                title="Completar información en formulario de orden manual"
+                            >
+                                <i className="bi bi-pencil-square text-[11px]"></i>
+                                <span>Completar</span>
+                            </button>
+                        </div>
+                    </div>
                 </div>
             </div>
 

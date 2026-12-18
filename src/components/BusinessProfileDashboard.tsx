@@ -45,7 +45,6 @@ interface BusinessProfileDashboardProps {
   userRole?: 'owner' | 'admin' | 'manager' | 'atencion_cliente' | null
   printMode?: 'standard' | 'bluetooth'
   onTogglePrintMode?: () => void
-  onNavigateToTelegram?: () => void
 }
 
 export default function BusinessProfileDashboard({
@@ -77,8 +76,7 @@ export default function BusinessProfileDashboard({
   onTransferOwnership,
   userRole,
   printMode,
-  onTogglePrintMode,
-  onNavigateToTelegram
+  onTogglePrintMode
 }: BusinessProfileDashboardProps) {
   const [coverLoaded, setCoverLoaded] = useState(false)
   const [logoLoaded, setLogoLoaded] = useState(false)
@@ -1095,7 +1093,6 @@ export default function BusinessProfileDashboard({
           printMode={printMode}
           onTogglePrintMode={onTogglePrintMode}
           initialConfigSubTab="notifications"
-          onNavigateToTelegram={onNavigateToTelegram}
         />
       )}
     </div>

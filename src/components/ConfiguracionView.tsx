@@ -11,7 +11,6 @@ interface ConfiguracionViewProps {
     printMode?: 'standard' | 'bluetooth'
     onTogglePrintMode?: () => void
     initialConfigSubTab?: 'notifications' | 'print'
-    onNavigateToTelegram?: () => void
 }
 
 export default function ConfiguracionView({
@@ -20,8 +19,7 @@ export default function ConfiguracionView({
     onDirectUpdate,
     printMode = 'bluetooth',
     onTogglePrintMode,
-    initialConfigSubTab,
-    onNavigateToTelegram
+    initialConfigSubTab
 }: ConfiguracionViewProps) {
     return (
         <div className="max-w-3xl mx-auto space-y-5 sm:space-y-6">
@@ -34,7 +32,7 @@ export default function ConfiguracionView({
                     Configuración
                 </h2>
                 <p className="text-sm font-medium text-[#6E655D] mt-1 leading-relaxed">
-                    Organiza las alertas por correo, Telegram y las preferencias de impresión de tu tienda.
+                    Organiza las alertas por correo, Telegram, WhatsApp y las preferencias de impresión de tu tienda.
                 </p>
             </div>
 
@@ -46,7 +44,6 @@ export default function ConfiguracionView({
                     onDirectUpdate={onDirectUpdate}
                     printMode={printMode}
                     onTogglePrintMode={onTogglePrintMode}
-                    onNavigateToTelegram={onNavigateToTelegram}
                     initialOpenSection={initialConfigSubTab === 'print' ? 'print' : null}
                 />
             </div>
