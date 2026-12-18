@@ -1,6 +1,7 @@
 'use client'
 
 import React, { useEffect, useState } from 'react'
+import { updateOrderStatus } from '@/lib/database'
 
 export interface WhatsAppOrderNoticeCardProps {
   order: any
@@ -13,6 +14,48 @@ export interface WhatsAppOrderNoticeCardProps {
   onAssignDelivery?: (order: any) => void
   onPrintOrder?: (order: any) => void
   onEditOrder?: (order: any) => void
+  onUpdateOrderStatus?: (order: any, nextStatus: 'confirmed' | 'ready' | 'delivered') => void | Promise<void>
+}
+
+interface NoticeStatusAction {
+  label: string
+  nextStatus: 'confirmed' | 'ready' | 'delivered'
+  btnClass: string
+}
+
+function resolveNoticeNextStatusAction(status?: string): NoticeStatusAction | null {
+  switch (String(status || '').toLowerCase().trim()) {
+    case 'borrador':
+    case 'pending':
+    case 'pendiente':
+      return {
+        label: '¿Confirmado?',
+        nextStatus: 'confirmed',
+        btnClass: 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-700',
+      }
+    case 'confirmed':
+    case 'confirmado':
+    case 'preparing':
+    case 'preparando':
+    case 'en_preparacion':
+      return {
+        label: '¿Listo?',
+        nextStatus: 'ready',
+        btnClass: 'bg-violet-600 hover:bg-violet-700 text-white border-violet-700',
+      }
+    case 'ready':
+    case 'listo':
+    case 'on_way':
+    case 'on_the_way':
+    case 'en_camino':
+      return {
+        label: '¿Entregado?',
+        nextStatus: 'delivered',
+        btnClass: 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-700',
+      }
+    default:
+      return null
+  }
 }
 
 function getOrderStatusLabel(status?: string): string {
@@ -60,8 +103,11 @@ export function WhatsAppOrderNoticeCard({
   onAssignDelivery,
   onPrintOrder,
   onEditOrder,
+  onUpdateOrderStatus,
 }: WhatsAppOrderNoticeCardProps) {
   const [isExpanded, setIsExpanded] = useState(defaultExpanded)
+  const [optimisticStatus, setOptimisticStatus] = useState<string | null>(null)
+  const [updatingStatus, setUpdatingStatus] = useState(false)
 
   useEffect(() => {
     if (expandTrigger > 0) {
@@ -69,7 +115,35 @@ export function WhatsAppOrderNoticeCard({
     }
   }, [expandTrigger])
 
+  useEffect(() => {
+    setOptimisticStatus(null)
+  }, [order?.id, order?.status])
+
   if (!order) return null
+
+  const effectiveStatus = optimisticStatus ?? order.status
+  const nextStatusAction = resolveNoticeNextStatusAction(effectiveStatus)
+  const canQuickUpdateStatus = Boolean(!order._fallbackSummary && order.id && nextStatusAction)
+
+  const handleQuickStatusUpdate = async (e: React.MouseEvent) => {
+    e.stopPropagation()
+    if (!nextStatusAction || updatingStatus || !order?.id) return
+    const targetStatus = nextStatusAction.nextStatus
+    setOptimisticStatus(targetStatus)
+    setUpdatingStatus(true)
+    try {
+      if (onUpdateOrderStatus) {
+        await onUpdateOrderStatus(order, targetStatus)
+      } else {
+        await updateOrderStatus(String(order.id), targetStatus)
+      }
+    } catch (err) {
+      console.error('[WhatsAppOrderNoticeCard] Error actualizando estado:', err)
+      setOptimisticStatus(null)
+    } finally {
+      setUpdatingStatus(false)
+    }
+  }
 
   const items = Array.isArray(order.items) ? order.items : []
   const isPickupOrder = order.delivery?.type === 'pickup'
@@ -156,9 +230,21 @@ export function WhatsAppOrderNoticeCard({
           )}
         </span>
         <div className="inline-flex items-center gap-1.5">
-          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/80 text-amber-900 border border-[#E8D59C]">
-            {getOrderStatusLabel(order.status)}
-          </span>
+          {canQuickUpdateStatus && nextStatusAction ? (
+            <button
+              type="button"
+              disabled={updatingStatus}
+              onClick={handleQuickStatusUpdate}
+              title={`Marcar pedido como ${getOrderStatusLabel(nextStatusAction.nextStatus)}`}
+              className={`text-[10px] font-extrabold px-2.5 py-0.5 rounded-full border shadow-2xs transition-colors cursor-pointer disabled:opacity-60 ${nextStatusAction.btnClass}`}
+            >
+              {nextStatusAction.label}
+            </button>
+          ) : (
+            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/80 text-amber-900 border border-[#E8D59C]">
+              {getOrderStatusLabel(effectiveStatus)}
+            </span>
+          )}
           {onPrintOrder && (
             <button
               type="button"

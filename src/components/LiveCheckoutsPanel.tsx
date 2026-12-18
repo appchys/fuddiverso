@@ -125,7 +125,7 @@ interface LiveCheckoutsPanelProps {
     onInspectOrder?: (order: any) => void;
     onAssignDelivery?: (order: any) => void;
     onPrintOrder?: (order: any) => void;
-    onUpdateOrderStatus?: (order: any, nextStatus: 'ready' | 'delivered') => void | Promise<void>;
+    onUpdateOrderStatus?: (order: any, nextStatus: 'confirmed' | 'ready' | 'delivered') => void | Promise<void>;
     whatsappPendingCount?: number;
     whatsappConversations?: PendingWhatsAppConversation[];
     whatsappLoading?: boolean;
@@ -1493,7 +1493,7 @@ function WhatsAppConversationCard({
     onInspectOrder?: (order: any) => void;
     onAssignDelivery?: (order: any) => void;
     onPrintOrder?: (order: any) => void;
-    onUpdateOrderStatus?: (order: any, nextStatus: 'ready' | 'delivered') => void | Promise<void>;
+    onUpdateOrderStatus?: (order: any, nextStatus: 'confirmed' | 'ready' | 'delivered') => void | Promise<void>;
     onOpenChatView?: (
         conv: PendingWhatsAppConversation,
         initialTab?: PreorderTabKey,
@@ -2091,20 +2091,32 @@ function WhatsAppConversationCard({
                                 <span>{timingBadgeText}</span>
                             </span>
                         )}
-                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-white/80 text-amber-900 border border-[#E8D59C] leading-none">
-                            {orderStatusLabel}
-                        </span>
                         {(() => {
-                            if (!activeOrder || !onUpdateOrderStatus) return null;
-                            const stLower = String(activeOrder.status || '').toLowerCase().trim();
-                            const quickTarget: 'ready' | 'delivered' | null =
-                                stLower === 'confirmed'
-                                    ? 'ready'
-                                    : stLower === 'ready'
-                                    ? 'delivered'
+                            const stLower = String(activeOrder?.status || '').toLowerCase().trim();
+                            const quickTarget: 'confirmed' | 'ready' | 'delivered' | null =
+                                activeOrder && onUpdateOrderStatus
+                                    ? stLower === 'borrador' || stLower === 'pending' || stLower === 'pendiente'
+                                        ? 'confirmed'
+                                        : stLower === 'confirmed' || stLower === 'confirmado' || stLower === 'preparing' || stLower === 'preparando' || stLower === 'en_preparacion'
+                                        ? 'ready'
+                                        : stLower === 'ready' || stLower === 'listo' || stLower === 'on_way' || stLower === 'on_the_way' || stLower === 'en_camino'
+                                        ? 'delivered'
+                                        : null
                                     : null;
-                            if (!quickTarget) return null;
+                            if (!quickTarget) {
+                                return (
+                                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-white/80 text-amber-900 border border-[#E8D59C] leading-none">
+                                        {orderStatusLabel}
+                                    </span>
+                                );
+                            }
                             const isReadyBtn = quickTarget === 'ready';
+                            const quickLabel =
+                                quickTarget === 'confirmed'
+                                    ? '¿Confirmado?'
+                                    : isReadyBtn
+                                    ? '¿Listo?'
+                                    : '¿Entregado?';
                             return (
                                 <button
                                     type="button"
@@ -2112,7 +2124,7 @@ function WhatsAppConversationCard({
                                     style={{ minHeight: 0, minWidth: 0 }}
                                     onClick={async (e) => {
                                         e.stopPropagation();
-                                        if (updatingOrderStatus) return;
+                                        if (updatingOrderStatus || !onUpdateOrderStatus) return;
                                         setUpdatingOrderStatus(true);
                                         try {
                                             await onUpdateOrderStatus(activeOrder, quickTarget);
@@ -2126,11 +2138,7 @@ function WhatsAppConversationCard({
                                             : 'bg-emerald-700 hover:bg-emerald-800 text-white'
                                     }`}
                                 >
-                                    {updatingOrderStatus
-                                        ? '...'
-                                        : isReadyBtn
-                                        ? '¿Listo?'
-                                        : '¿Entregado?'}
+                                    {updatingOrderStatus ? '...' : quickLabel}
                                 </button>
                             );
                         })()}
