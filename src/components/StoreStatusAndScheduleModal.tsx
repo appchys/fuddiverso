@@ -61,6 +61,8 @@ interface StoreStatusAndScheduleModalProps {
     updatingStoreStatus: boolean
     onSetStoreStatus: (mode: 'open' | 'closed' | null, reason?: string | null) => Promise<void> | void
     onSaveSchedule: (schedule: ScheduleMap) => Promise<void>
+    updatingDeliveryTime?: boolean
+    onUpdateDeliveryTime?: (minutes: number) => Promise<void> | void
 }
 
 export default function StoreStatusAndScheduleModal({
@@ -70,6 +72,8 @@ export default function StoreStatusAndScheduleModal({
     updatingStoreStatus,
     onSetStoreStatus,
     onSaveSchedule,
+    updatingDeliveryTime = false,
+    onUpdateDeliveryTime,
 }: StoreStatusAndScheduleModalProps) {
     const [scheduleDraft, setScheduleDraft] = useState<ScheduleMap>(() =>
         buildInitialSchedule(business.schedule)
@@ -113,6 +117,9 @@ export default function StoreStatusAndScheduleModal({
     const statusDescription = getStoreStatusDescription(business)
     const savedReason = (business.manualCloseReason || '').trim()
     const hasReasonChanged = closeReasonDraft.trim() !== savedReason
+    const configuredDeliveryTime = business.defaultDeliveryTime ?? business.deliveryTime ?? 30
+    const currentDeliveryTime = business.deliveryTime ?? configuredDeliveryTime
+    const isDeliveryTimeExtended = currentDeliveryTime > configuredDeliveryTime
 
     const statusIcon = isManualActive
         ? business.manualStoreStatus === 'open'
@@ -422,7 +429,71 @@ export default function StoreStatusAndScheduleModal({
 
                     <hr className="border-[#E8E1D3]" />
 
-                    {/* Sección 2: Horario de atención */}
+                    {/* Sección 2: Tiempo de preparación */}
+                    {onUpdateDeliveryTime && (
+                        <>
+                            <div>
+                                <div className="flex items-center justify-between gap-2 mb-3">
+                                    <div>
+                                        <span className="text-xs font-extrabold uppercase tracking-wider text-[#6E655D] block">
+                                            Tiempo de preparación
+                                        </span>
+                                        <p className="text-xs font-medium text-[#6E655D] mt-0.5">
+                                            Actual:{' '}
+                                            <span className="font-extrabold text-[#1F1A17] tabular-nums">
+                                                {currentDeliveryTime} min
+                                            </span>
+                                            {isDeliveryTimeExtended && (
+                                                <span className="ml-1.5 inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#D57713]/15 text-[#A85A0A]">
+                                                    Extendido · base {configuredDeliveryTime} min
+                                                </span>
+                                            )}
+                                        </p>
+                                    </div>
+                                    <div
+                                        className={`px-3 py-1.5 rounded-full text-xs font-black tabular-nums border ${
+                                            isDeliveryTimeExtended
+                                                ? 'bg-[#D57713]/12 text-[#A85A0A] border-[#D57713]/30'
+                                                : 'bg-[#F9F5E9] text-[#1F1A17] border-[#E8E1D3]'
+                                        }`}
+                                    >
+                                        {updatingDeliveryTime ? '...' : `${currentDeliveryTime} min`}
+                                    </div>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-2">
+                                    {[5, 10, 30].map((mins) => (
+                                        <button
+                                            key={mins}
+                                            type="button"
+                                            onClick={() => onUpdateDeliveryTime(mins)}
+                                            disabled={updatingDeliveryTime}
+                                            className="px-3.5 py-2 rounded-full bg-white border border-[#E8E1D3] text-xs font-bold text-[#1F1A17] hover:bg-[#F9F5E9] hover:border-[#D57713]/50 hover:text-[#A85A0A] disabled:opacity-50 transition-colors inline-flex items-center gap-1.5"
+                                        >
+                                            <span>+{mins} min</span>
+                                            <span className="text-[11px] font-medium text-[#6E655D] tabular-nums">
+                                                ({currentDeliveryTime + mins}m)
+                                            </span>
+                                        </button>
+                                    ))}
+                                    {isDeliveryTimeExtended && (
+                                        <button
+                                            type="button"
+                                            onClick={() => onUpdateDeliveryTime(0)}
+                                            disabled={updatingDeliveryTime}
+                                            className="px-3.5 py-2 rounded-full bg-[#F2ECE0] text-xs font-bold text-[#6E655D] hover:text-[#1F1A17] hover:bg-[#E8E1D3]/70 disabled:opacity-50 transition-colors"
+                                        >
+                                            Restablecer a {configuredDeliveryTime} min
+                                        </button>
+                                    )}
+                                </div>
+                            </div>
+
+                            <hr className="border-[#E8E1D3]" />
+                        </>
+                    )}
+
+                    {/* Sección 3: Horario de atención */}
                     <div>
                         <div className="flex items-center justify-between mb-3">
                             <span className="text-xs font-extrabold uppercase tracking-wider text-[#6E655D]">

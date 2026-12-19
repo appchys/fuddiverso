@@ -18,6 +18,7 @@ const ALLOWED_ACTIONS = new Set([
   'send',
   'react',
   'mark-read',
+  'subscribe-presence',
   'notify-store-order',
   'publish-status',
   'refresh-profile-pic',
@@ -299,6 +300,16 @@ export async function POST(req: NextRequest) {
         body && Object.prototype.hasOwnProperty.call(body, 'linkPreview')
           ? body.linkPreview
           : undefined
+      const quotedMessage =
+        body?.quotedMessage && typeof body.quotedMessage === 'object'
+          ? {
+              id: String(body.quotedMessage.id || '').trim(),
+              waMsgId: String(body.quotedMessage.waMsgId || '').trim() || undefined,
+              text: String(body.quotedMessage.text || '').trim().slice(0, 300),
+              fromMe: Boolean(body.quotedMessage.fromMe),
+              mediaType: String(body.quotedMessage.mediaType || '').trim() || undefined,
+            }
+          : undefined
 
       const result = await manager.sendOutgoingMessage(
         businessId,
@@ -308,7 +319,8 @@ export async function POST(req: NextRequest) {
         replyId,
         linkPreview,
         mediaUrl,
-        mediaType
+        mediaType,
+        quotedMessage
       )
       return NextResponse.json(result)
     }
@@ -344,6 +356,13 @@ export async function POST(req: NextRequest) {
         phone,
         messageIds
       )
+      return NextResponse.json(result)
+    }
+
+    if (action === 'subscribe-presence') {
+      const docId = String(body?.docId || '').trim()
+      const phone = String(body?.phone || '').trim()
+      const result = await manager.subscribeContactPresence(businessId, docId, phone)
       return NextResponse.json(result)
     }
 

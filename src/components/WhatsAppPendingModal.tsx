@@ -60,6 +60,10 @@ export interface PendingWhatsAppConversation {
       emoji: string
       fromMe: boolean
     }>
+    quotedText?: string
+    quotedMessageId?: string
+    quotedFromMe?: boolean
+    isStoryReply?: boolean
     linkPreview?: {
       url: string
       matchedText?: string
@@ -111,6 +115,8 @@ export interface PendingWhatsAppConversation {
   /** Preorden en curso (íconos completados) persistida hasta confirmar o archivar */
   preorderState?: Partial<import('@/hooks/usePersistedPreorderState').PersistedPreorderState> | null
   labels?: string[]
+  contactPresence?: 'composing' | 'recording' | null
+  contactPresenceUpdatedAtMillis?: number | null
 }
 
 interface WhatsAppPendingModalProps {
@@ -1159,7 +1165,27 @@ export default function WhatsAppPendingModal({
                       {/* Second row: Last messages + action buttons */}
                       <div className="flex items-center justify-between gap-2.5">
                         <div className="flex-1 min-w-0 space-y-0.5">
-                          {previewMessages.length > 0 ? (
+                          {(conv.contactPresence === 'composing' || conv.contactPresence === 'recording') &&
+                          typeof conv.contactPresenceUpdatedAtMillis === 'number' &&
+                          Date.now() - conv.contactPresenceUpdatedAtMillis < 25_000 ? (
+                            <p className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-600 leading-snug">
+                              {conv.contactPresence === 'recording' ? (
+                                <>
+                                  <i className="bi bi-mic-fill text-[10px] animate-pulse"></i>
+                                  <span>Grabando audio...</span>
+                                </>
+                              ) : (
+                                <>
+                                  <span className="inline-flex items-center gap-0.5" aria-hidden="true">
+                                    <span className="w-1 h-1 rounded-full bg-emerald-500 animate-bounce [animation-delay:-0.3s]" />
+                                    <span className="w-1 h-1 rounded-full bg-emerald-500 animate-bounce [animation-delay:-0.15s]" />
+                                    <span className="w-1 h-1 rounded-full bg-emerald-500 animate-bounce" />
+                                  </span>
+                                  <span>Escribiendo...</span>
+                                </>
+                              )}
+                            </p>
+                          ) : previewMessages.length > 0 ? (
                             previewMessages.map((msg, idx) => (
                               <p
                                 key={idx}

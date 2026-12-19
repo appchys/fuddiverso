@@ -150,6 +150,14 @@ export interface BaileysBusinessState {
   updatedAtMillis: number
 }
 
+export interface QuotedMessagePayload {
+  id: string
+  waMsgId?: string
+  text: string
+  fromMe: boolean
+  mediaType?: string
+}
+
 interface ManagedSession {
   businessId: string
   socket: WASocket | null
@@ -171,6 +179,8 @@ interface ManagedSession {
   repairingDocIds: Set<string>
   knownContactJids: Set<string>
   contactsPersistTimer: ReturnType<typeof setTimeout> | null
+  presenceClearTimers: Map<string, ReturnType<typeof setTimeout>>
+  subscribedPresenceJids: Map<string, number>
   reconnectTimer: ReturnType<typeof setTimeout> | null
   reconnectAttempts: number
   outgoingSendTimestamps: number[]
@@ -698,6 +708,18 @@ function mergeWithBaileysRichHistory(
         ...(existing.linkedOrderId || bItem.linkedOrderId
           ? { linkedOrderId: existing.linkedOrderId || bItem.linkedOrderId }
           : {}),
+        ...(existing.quotedText || bItem.quotedText
+          ? { quotedText: bItem.quotedText || existing.quotedText }
+          : {}),
+        ...(existing.quotedMessageId || bItem.quotedMessageId
+          ? { quotedMessageId: bItem.quotedMessageId || existing.quotedMessageId }
+          : {}),
+        ...(typeof bItem.quotedFromMe === 'boolean'
+          ? { quotedFromMe: bItem.quotedFromMe }
+          : typeof existing.quotedFromMe === 'boolean'
+            ? { quotedFromMe: existing.quotedFromMe }
+            : {}),
+        ...(existing.isStoryReply || bItem.isStoryReply ? { isStoryReply: true } : {}),
         text:
           String(bItem.text || '').length >= String(existing.text || '').length
             ? bItem.text
@@ -732,8 +754,19 @@ function unwrapWaMessage(raw: any): any {
   return cur
 }
 
-function extractQuotedContextFromMessage(msg: proto.IWebMessageInfo): {
+function normalizeJidUserPart(jid?: string | null): string {
+  const clean = String(jid || '').trim()
+  if (!clean) return ''
+  return clean.split('@')[0].split(':')[0].replace(/\D/g, '')
+}
+
+function extractQuotedContextFromMessage(
+  msg: proto.IWebMessageInfo,
+  selfJids?: Array<string | null | undefined>
+): {
   quotedText?: string
+  quotedMessageId?: string
+  quotedFromMe?: boolean
   isStoryReply?: boolean
 } {
   const m = msg.message
@@ -755,6 +788,7 @@ function extractQuotedContextFromMessage(msg: proto.IWebMessageInfo): {
   if (!ctx) return {}
 
   const isStoryReply = String(ctx.remoteJid || '') === 'status@broadcast'
+  const quotedMessageId = String(ctx.stanzaId || '').trim()
   const q = ctx.quotedMessage as any
   let quotedText = ''
 
@@ -782,13 +816,29 @@ function extractQuotedContextFromMessage(msg: proto.IWebMessageInfo): {
       else if (qInner.videoMessage) quotedText = '🎬 Video'
       else if (qInner.audioMessage) quotedText = '🎵 Audio'
       else if (qInner.stickerMessage) quotedText = '💟 Sticker'
-      else if (qInner.locationMessage) quotedText = '📍 Ubicación'
+      else if (qInner.documentMessage) {
+        const docName = String(qInner.documentMessage.fileName || '').trim()
+        quotedText = docName ? `📄 ${docName}` : '📄 Documento'
+      } else if (qInner.locationMessage) quotedText = '📍 Ubicación'
       else if (qInner.orderMessage) quotedText = '🛒 Pedido del catálogo'
+      else if (qInner.contactMessage || qInner.contactsArrayMessage) quotedText = '👤 Contacto'
+    }
+  }
+
+  let quotedFromMe: boolean | undefined
+  const participant = String(ctx.participant || '').trim()
+  if (participant && Array.isArray(selfJids) && selfJids.length > 0) {
+    const participantUser = normalizeJidUserPart(participant)
+    const selfUsers = selfJids.map(normalizeJidUserPart).filter(Boolean)
+    if (participantUser && selfUsers.length > 0) {
+      quotedFromMe = selfUsers.includes(participantUser)
     }
   }
 
   return {
     ...(quotedText ? { quotedText: quotedText.slice(0, 300) } : {}),
+    ...(quotedMessageId ? { quotedMessageId } : {}),
+    ...(typeof quotedFromMe === 'boolean' ? { quotedFromMe } : {}),
     ...(isStoryReply ? { isStoryReply: true } : {}),
   }
 }
@@ -1749,6 +1799,7 @@ class WhatsAppBaileysManager {
         s.socket?.ev?.removeAllListeners?.('connection.update')
         s.socket?.ev?.removeAllListeners?.('messages.upsert')
         s.socket?.ev?.removeAllListeners?.('messages.update')
+        s.socket?.ev?.removeAllListeners?.('presence.update')
         s.socket?.ev?.removeAllListeners?.('creds.update')
       } catch {}
       try {
@@ -1863,6 +1914,8 @@ class WhatsAppBaileysManager {
         repairingDocIds: new Set(),
         knownContactJids: new Set(),
         contactsPersistTimer: null,
+        presenceClearTimers: new Map(),
+        subscribedPresenceJids: new Map(),
         reconnectTimer: null,
         reconnectAttempts: 0,
         outgoingSendTimestamps: [],
@@ -2184,6 +2237,7 @@ class WhatsAppBaileysManager {
           session.socket.ev?.removeAllListeners?.('connection.update')
           session.socket.ev?.removeAllListeners?.('messages.upsert')
           session.socket.ev?.removeAllListeners?.('messages.update')
+          session.socket.ev?.removeAllListeners?.('presence.update')
           session.socket.ev?.removeAllListeners?.('creds.update')
           session.socket.end?.(undefined)
           session.socket = null
@@ -2427,6 +2481,13 @@ class WhatsAppBaileysManager {
         }
       })
 
+      // Capturar estado de escritura ("Escribiendo..." / "Grabando audio...") en tiempo real
+      sock.ev.on('presence.update', (update) => {
+        void this.handlePresenceUpdate(session, update).catch((err) =>
+          console.warn('[Baileys] Error procesando presence.update:', err?.message || err)
+        )
+      })
+
       // Recolectar contactos de WhatsApp para poder dirigir estados (status@broadcast) a la audiencia de la tienda
       sock.ev.on('contacts.upsert', (contacts) => {
         if (session.businessId === ADMIN_WHATSAPP_SESSION_ID) return
@@ -2551,6 +2612,7 @@ class WhatsAppBaileysManager {
         session.socket.ev?.removeAllListeners?.('connection.update')
         session.socket.ev?.removeAllListeners?.('messages.upsert')
         session.socket.ev?.removeAllListeners?.('messages.update')
+        session.socket.ev?.removeAllListeners?.('presence.update')
         session.socket.ev?.removeAllListeners?.('creds.update')
         session.socket.ev?.removeAllListeners?.('messaging-history.set')
       }
@@ -2971,7 +3033,11 @@ class WhatsAppBaileysManager {
       }
       return
     }
-    const { quotedText, isStoryReply } = extractQuotedContextFromMessage(msg)
+    const { quotedText, quotedMessageId, quotedFromMe, isStoryReply } =
+      extractQuotedContextFromMessage(msg, [
+        session.socket?.user?.id,
+        (session.socket?.user as any)?.lid,
+      ])
 
     const msgId = msg.key?.id || `msg_${Date.now()}`
     if (session.sentByBridgeMsgIds.has(msgId)) return
@@ -3164,6 +3230,10 @@ class WhatsAppBaileysManager {
           ...(mediaUrl ? { mediaUrl } : {}),
           ...(mediaType ? { mediaType } : {}),
           ...(fileName ? { fileName } : {}),
+          ...(quotedText ? { quotedText } : {}),
+          ...(quotedMessageId ? { quotedMessageId } : {}),
+          ...(typeof quotedFromMe === 'boolean' ? { quotedFromMe } : {}),
+          ...(isStoryReply ? { isStoryReply: true } : {}),
         }
         recordBaileysHistoryEntry(session, docId, firstOutgoingEntry)
         await docRef
@@ -3197,7 +3267,7 @@ class WhatsAppBaileysManager {
           .catch((err) => console.warn('[Baileys] No se pudo registrar mensaje saliente inicial:', err))
         return
       }
-      const outgoingFromPhoneEntry = {
+      const outgoingFromPhoneEntry: Record<string, any> = {
         id: msgId,
         waMsgId: msgId,
         text,
@@ -3208,12 +3278,24 @@ class WhatsAppBaileysManager {
         ...(mediaUrl ? { mediaUrl } : {}),
         ...(mediaType ? { mediaType } : {}),
         ...(fileName ? { fileName } : {}),
+        ...(quotedText ? { quotedText } : {}),
+        ...(quotedMessageId ? { quotedMessageId } : {}),
+        ...(typeof quotedFromMe === 'boolean' ? { quotedFromMe } : {}),
+        ...(isStoryReply ? { isStoryReply: true } : {}),
       }
       await db.runTransaction(async (tx) => {
         const freshSnap = await tx.get(docRef)
         const freshData = freshSnap.exists ? freshSnap.data() || {} : existing || {}
         const currentReplies: any[] = Array.isArray(freshData.sentReplies) ? freshData.sentReplies : []
         const currentHistory: any[] = Array.isArray(freshData.chatHistory) ? freshData.chatHistory : []
+        if (quotedMessageId && typeof outgoingFromPhoneEntry.quotedFromMe !== 'boolean') {
+          const matchedQuoted = currentHistory.find(
+            (h) => h?.id === quotedMessageId || h?.waMsgId === quotedMessageId
+          )
+          if (matchedQuoted && typeof matchedQuoted.fromMe === 'boolean') {
+            outgoingFromPhoneEntry.quotedFromMe = matchedQuoted.fromMe
+          }
+        }
         if (
           currentReplies.some((r) => r?.id === msgId) ||
           currentHistory.some(
@@ -3340,7 +3422,14 @@ class WhatsAppBaileysManager {
       resolvedAtMillis = null
     }
 
-    const newBaileysEntry = {
+    // Limpiar timer de presencia "Escribiendo..." al recibir el mensaje real del contacto
+    const prevPresenceTimer = session.presenceClearTimers.get(docId)
+    if (prevPresenceTimer) {
+      clearTimeout(prevPresenceTimer)
+      session.presenceClearTimers.delete(docId)
+    }
+
+    const newBaileysEntry: Record<string, any> = {
       id: msgId,
       text,
       timestampMillis: Math.max(nowMillis, msgMillis),
@@ -3350,9 +3439,10 @@ class WhatsAppBaileysManager {
       ...(mediaType ? { mediaType } : {}),
       ...(fileName ? { fileName } : {}),
       ...(quotedText ? { quotedText } : {}),
+      ...(quotedMessageId ? { quotedMessageId } : {}),
+      ...(typeof quotedFromMe === 'boolean' ? { quotedFromMe } : {}),
       ...(isStoryReply ? { isStoryReply: true } : {}),
     }
-    recordBaileysHistoryEntry(session, docId, newBaileysEntry)
 
     const mergedOrphanHistory: any[] = Array.isArray(existing?.chatHistory) ? existing.chatHistory : []
     const nextHistory = await db.runTransaction(async (tx) => {
@@ -3366,6 +3456,16 @@ class WhatsAppBaileysManager {
             ...freshHistory,
           ]
         : mergedOrphanHistory
+
+      if (quotedMessageId && typeof newBaileysEntry.quotedFromMe !== 'boolean') {
+        const matchedQuoted = baseHistory.find(
+          (h) => h?.id === quotedMessageId || h?.waMsgId === quotedMessageId
+        )
+        if (matchedQuoted && typeof matchedQuoted.fromMe === 'boolean') {
+          newBaileysEntry.quotedFromMe = matchedQuoted.fromMe
+        }
+      }
+      recordBaileysHistoryEntry(session, docId, newBaileysEntry)
 
       const alreadyHasMsg = baseHistory.some((h) => h?.id === msgId)
       const txNextHistory = mergeWithBaileysRichHistory(session, docId, [
@@ -3408,6 +3508,8 @@ class WhatsAppBaileysManager {
           reopenedAtMillis,
           closedAtMillis,
           resolvedAtMillis,
+          contactPresence: null,
+          contactPresenceUpdatedAtMillis: null,
         },
         { merge: true }
       )
@@ -4384,7 +4486,8 @@ class WhatsAppBaileysManager {
     replyId = `baileys_${Date.now()}`,
     linkPreview?: LinkPreviewData | null,
     mediaUrl?: string | null,
-    mediaType?: 'image' | 'sticker' | null
+    mediaType?: 'image' | 'sticker' | null,
+    quotedMessage?: QuotedMessagePayload | null
   ): Promise<{ ok: boolean; error?: string }> {
     const isStickerSend = mediaType === 'sticker'
     const cleanText = isStickerSend ? '💟 Sticker' : text.trim()
@@ -4602,6 +4705,32 @@ class WhatsAppBaileysManager {
       let sentMsg: any
       let lastSendErr: any = null
 
+      const cleanQuotedStanzaId = String(quotedMessage?.waMsgId || quotedMessage?.id || '').trim()
+      const cleanQuotedText = String(quotedMessage?.text || '').trim().slice(0, 300)
+      const isSyntheticQuoteId = (id: string) =>
+        !id ||
+        id.startsWith('fallback-') ||
+        id.startsWith('in_') ||
+        id.startsWith('msg_') ||
+        id.startsWith('web_') ||
+        id.startsWith('android_') ||
+        id.startsWith('reply_')
+      const canQuoteOnWhatsApp = Boolean(quotedMessage) && !isSyntheticQuoteId(cleanQuotedStanzaId)
+      const sendOptions: any = canQuoteOnWhatsApp
+        ? {
+            quoted: {
+              key: {
+                remoteJid: jid,
+                id: cleanQuotedStanzaId,
+                fromMe: Boolean(quotedMessage?.fromMe),
+              },
+              message: {
+                conversation: cleanQuotedText || 'Mensaje',
+              },
+            },
+          }
+        : undefined
+
       for (let sendAttempt = 0; sendAttempt < 2; sendAttempt++) {
         let activeSocket = session.socket
         if (!activeSocket || session.state.status !== 'connected') {
@@ -4613,7 +4742,9 @@ class WhatsAppBaileysManager {
           continue
         }
         try {
-          sentMsg = await activeSocket.sendMessage(jid, baileysMessagePayload)
+          sentMsg = sendOptions
+            ? await activeSocket.sendMessage(jid, baileysMessagePayload, sendOptions)
+            : await activeSocket.sendMessage(jid, baileysMessagePayload)
           lastSendErr = null
           break
         } catch (err: any) {
@@ -4662,6 +4793,13 @@ class WhatsAppBaileysManager {
           text: cleanText,
           ...(cleanMediaUrl
             ? { mediaUrl: cleanMediaUrl, mediaType: isStickerSend ? 'sticker' : 'image' }
+            : {}),
+          ...(quotedMessage && cleanQuotedText
+            ? {
+                quotedText: cleanQuotedText,
+                ...(cleanQuotedStanzaId ? { quotedMessageId: cleanQuotedStanzaId } : {}),
+                quotedFromMe: Boolean(quotedMessage.fromMe),
+              }
             : {}),
           timestampMillis: nowOut,
           fromMe: true,
@@ -5018,10 +5156,186 @@ class WhatsAppBaileysManager {
       // la sesión de los teléfonos compañeros vinculados (iOS/Android Companion Mode).
       await activeSocket.readMessages(keys)
 
+      // Aprovechar la apertura del chat para suscribirse a la presencia ("Escribiendo...") del contacto
+      const lastSubAt = session.subscribedPresenceJids.get(jid) || 0
+      if (Date.now() - lastSubAt > 4 * 60 * 1000) {
+        session.subscribedPresenceJids.set(jid, Date.now())
+        activeSocket.presenceSubscribe(jid).catch(() => {})
+      }
+
       return { ok: true, markedCount: keys.length }
     } catch (err: any) {
       console.warn('[Baileys] Error marcando mensajes como leídos:', err?.message || err)
       return { ok: false, error: err?.message || 'Error al marcar como leído' }
+    }
+  }
+
+  public async subscribeContactPresence(
+    businessId: string,
+    docId: string,
+    phone: string
+  ): Promise<{ ok: boolean }> {
+    const session = this.getOrCreateSession(businessId)
+    if (session.state.status !== 'connected' || !session.socket) {
+      return { ok: false }
+    }
+
+    const db = ensureAdminDb()
+    let existingDocData: Record<string, any> = {}
+    if (db && docId) {
+      try {
+        const snap = await db
+          .collection('businesses')
+          .doc(toSafeFirestoreDocId(businessId))
+          .collection('whatsappPending')
+          .doc(docId)
+          .get()
+        if (snap.exists) {
+          existingDocData = snap.data() || {}
+        }
+      } catch {
+        // Ignorar
+      }
+    }
+
+    const rawCandidatePhone = phone || existingDocData.phone || existingDocData.rawPhone || ''
+    let explicitJid = String(existingDocData.whatsappJid || '').trim()
+    if (!explicitJid) {
+      if (isWhatsAppLidDigits(rawCandidatePhone)) {
+        explicitJid = `${rawCandidatePhone.replace(/\D/g, '')}@lid`
+      } else {
+        const lidForPhone = await this.resolveLidFromPhone(businessId, rawCandidatePhone)
+        if (lidForPhone) {
+          explicitJid = lidForPhone
+        }
+      }
+    }
+
+    const jid = ecuadorPhoneToJid(rawCandidatePhone, explicitJid)
+    if (!jid) return { ok: false }
+
+    const lastSubAt = session.subscribedPresenceJids.get(jid) || 0
+    if (Date.now() - lastSubAt < 4 * 60 * 1000) {
+      return { ok: true }
+    }
+
+    session.subscribedPresenceJids.set(jid, Date.now())
+    try {
+      await session.socket.presenceSubscribe(jid)
+      return { ok: true }
+    } catch {
+      return { ok: false }
+    }
+  }
+
+  private async handlePresenceUpdate(
+    session: ManagedSession,
+    update: { id?: string; presences?: Record<string, { lastKnownPresence?: string; lastSeen?: number }> }
+  ): Promise<void> {
+    const remoteJid = String(update?.id || '').trim()
+    if (
+      !remoteJid ||
+      remoteJid === 'status@broadcast' ||
+      remoteJid.endsWith('@g.us') ||
+      remoteJid.endsWith('@newsletter') ||
+      remoteJid.endsWith('@broadcast')
+    ) {
+      return
+    }
+
+    const presencesObj = update?.presences || {}
+    const values = Object.values(presencesObj)
+    if (values.length === 0) return
+
+    let nextPresence: 'composing' | 'recording' | null = null
+    for (const p of values) {
+      const state = p?.lastKnownPresence
+      if (state === 'composing') {
+        nextPresence = 'composing'
+        break
+      }
+      if (state === 'recording') {
+        nextPresence = 'recording'
+        break
+      }
+    }
+
+    const db = ensureAdminDb()
+    if (!db) return
+
+    let normPhone = ''
+    if (remoteJid.endsWith('@lid')) {
+      const resolvedPhone = await this.resolvePhoneFromLid(session.businessId, remoteJid)
+      normPhone = resolvedPhone || normalizeEcuadorPhone(remoteJid)
+    } else {
+      normPhone = normalizeEcuadorPhone(remoteJid)
+    }
+    if (!normPhone) return
+
+    const colRef = db
+      .collection('businesses')
+      .doc(toSafeFirestoreDocId(session.businessId))
+      .collection('whatsappPending')
+
+    let docRef: FirebaseFirestore.DocumentReference | null = null
+    let existingData: Record<string, any> | null = null
+
+    const colonSnap = await colRef.doc(`phone:${normPhone}`).get()
+    if (colonSnap.exists) {
+      docRef = colonSnap.ref
+      existingData = colonSnap.data() || {}
+    } else {
+      const underscoreSnap = await colRef.doc(`phone_${normPhone}`).get()
+      if (underscoreSnap.exists) {
+        docRef = underscoreSnap.ref
+        existingData = underscoreSnap.data() || {}
+      }
+    }
+
+    if (!docRef || !existingData) return
+
+    const docId = docRef.id
+    const prevTimer = session.presenceClearTimers.get(docId)
+    if (prevTimer) {
+      clearTimeout(prevTimer)
+      session.presenceClearTimers.delete(docId)
+    }
+
+    if (nextPresence) {
+      const nowMs = Date.now()
+      await docRef
+        .set(
+          {
+            contactPresence: nextPresence,
+            contactPresenceUpdatedAtMillis: nowMs,
+          },
+          { merge: true }
+        )
+        .catch(() => {})
+
+      const clearTimer = setTimeout(() => {
+        session.presenceClearTimers.delete(docId)
+        void docRef!
+          .set(
+            {
+              contactPresence: null,
+              contactPresenceUpdatedAtMillis: null,
+            },
+            { merge: true }
+          )
+          .catch(() => {})
+      }, 25_000)
+      session.presenceClearTimers.set(docId, clearTimer)
+    } else if (existingData.contactPresence) {
+      await docRef
+        .set(
+          {
+            contactPresence: null,
+            contactPresenceUpdatedAtMillis: null,
+          },
+          { merge: true }
+        )
+        .catch(() => {})
     }
   }
 

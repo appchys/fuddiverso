@@ -166,7 +166,6 @@ export default function TodayOrdersPage() {
     const [loadingBusinesses, setLoadingBusinesses] = useState(false)
     const [businessesLoaded, setBusinessesLoaded] = useState(false)
     const [showBusinessDropdown, setShowBusinessDropdown] = useState(false)
-    const [showTimeDropdown, setShowTimeDropdown] = useState(false)
     const [showMoreMenu, setShowMoreMenu] = useState(false)
     const [updatingStoreStatus, setUpdatingStoreStatus] = useState(false)
     const [updatingDeliveryTime, setUpdatingDeliveryTime] = useState(false)
@@ -223,8 +222,6 @@ export default function TodayOrdersPage() {
 
     // Ref for business dropdown container
     const businessDropdownRef = useRef<HTMLDivElement>(null)
-    // Ref for time dropdown container
-    const timeDropdownRef = useRef<HTMLDivElement>(null)
     const moreMenuRef = useRef<HTMLDivElement>(null)
     const printerContainerRef = useRef<HTMLDivElement>(null)
     const processingPrintJobsRef = useRef(new Set<string>())
@@ -1753,7 +1750,6 @@ export default function TodayOrdersPage() {
         const handleClickOutside = (event: MouseEvent) => {
             if (moreMenuRef.current && !moreMenuRef.current.contains(event.target as Node)) {
                 setShowMoreMenu(false)
-                setShowTimeDropdown(false)
             }
         }
 
@@ -1765,23 +1761,6 @@ export default function TodayOrdersPage() {
             document.removeEventListener('mousedown', handleClickOutside)
         }
     }, [showMoreMenu])
-
-    // Close time dropdown when clicking outside
-    useEffect(() => {
-        const handleClickOutside = (event: MouseEvent) => {
-            if (timeDropdownRef.current && !timeDropdownRef.current.contains(event.target as Node)) {
-                setShowTimeDropdown(false)
-            }
-        }
-
-        if (showTimeDropdown) {
-            document.addEventListener('mousedown', handleClickOutside)
-        }
-
-        return () => {
-            document.removeEventListener('mousedown', handleClickOutside)
-        }
-    }, [showTimeDropdown])
 
     // Close printer popover when clicking outside
     useEffect(() => {
@@ -2159,7 +2138,15 @@ export default function TodayOrdersPage() {
                         ? data.labels.filter((l: any) => typeof l === 'string' && l.trim()).map((l: string) => l.trim())
                         : [],
                     aiPaused: Boolean(data.aiPaused),
-                    aiPausedUntilMillis: typeof data.aiPausedUntilMillis === 'number' ? data.aiPausedUntilMillis : null
+                    aiPausedUntilMillis: typeof data.aiPausedUntilMillis === 'number' ? data.aiPausedUntilMillis : null,
+                    contactPresence:
+                        data.contactPresence === 'composing' || data.contactPresence === 'recording'
+                            ? data.contactPresence
+                            : null,
+                    contactPresenceUpdatedAtMillis:
+                        typeof data.contactPresenceUpdatedAtMillis === 'number'
+                            ? data.contactPresenceUpdatedAtMillis
+                            : null
                 }
             })
 
@@ -3319,10 +3306,7 @@ export default function TodayOrdersPage() {
                                     <div className="relative" ref={moreMenuRef}>
                                         <button
                                             type="button"
-                                            onClick={() => {
-                                                setShowMoreMenu(!showMoreMenu)
-                                                if (showMoreMenu) setShowTimeDropdown(false)
-                                            }}
+                                            onClick={() => setShowMoreMenu(!showMoreMenu)}
                                             className={`relative p-2 rounded-lg transition-colors ${
                                                 showMoreMenu
                                                     ? 'bg-gray-200 text-gray-900'
@@ -3342,120 +3326,57 @@ export default function TodayOrdersPage() {
 
                                         {showMoreMenu && (
                                             <div className="absolute right-0 mt-2 w-72 bg-white rounded-xl shadow-xl border border-gray-100 py-2 z-50">
-                                                {/* Tiempo de preparación */}
-                                                {business && (
-                                                    <div ref={timeDropdownRef}>
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => setShowTimeDropdown(!showTimeDropdown)}
-                                                            className="w-full px-3.5 py-2.5 text-left hover:bg-gray-50 flex items-center justify-between transition-colors"
-                                                        >
-                                                            <div className="flex items-center space-x-3">
-                                                                <div className={`w-8 h-8 rounded-lg flex items-center justify-center font-black text-xs ${
-                                                                    isDeliveryTimeExtended
-                                                                        ? 'bg-amber-50 text-amber-700 ring-1 ring-amber-300'
-                                                                        : 'bg-gray-100 text-gray-600'
-                                                                }`}>
-                                                                    {currentDeliveryTime}m
-                                                                </div>
-                                                                <div>
-                                                                    <p className="text-xs font-bold text-gray-900">Tiempo de preparación</p>
-                                                                    <p className="text-[11px] text-gray-500">
-                                                                        Actual: {currentDeliveryTime} min {isDeliveryTimeExtended ? '(Extendido)' : ''}
-                                                                    </p>
-                                                                </div>
-                                                            </div>
-                                                            <i className={`bi bi-chevron-${showTimeDropdown ? 'up' : 'down'} text-xs text-gray-400`}></i>
-                                                        </button>
-
-                                                        {showTimeDropdown && (
-                                                            <div className="bg-gray-50/70 px-2 py-1.5 space-y-0.5">
-                                                                {[5, 10, 30].map((mins) => (
-                                                                    <button
-                                                                        key={mins}
-                                                                        type="button"
-                                                                        onClick={() => {
-                                                                            handleUpdateDeliveryTime(mins)
-                                                                            setShowTimeDropdown(false)
-                                                                            setShowMoreMenu(false)
-                                                                        }}
-                                                                        disabled={updatingDeliveryTime}
-                                                                        className="w-full px-3 py-1.5 rounded-lg text-left hover:bg-amber-50 hover:text-amber-700 text-xs font-bold flex items-center justify-between transition-colors"
-                                                                    >
-                                                                        <span>Añadir +{mins} minutos</span>
-                                                                        <span className="text-[10px] text-gray-400 font-medium">({configuredDeliveryTime + mins} min)</span>
-                                                                    </button>
-                                                                ))}
-                                                                <button
-                                                                    type="button"
-                                                                    onClick={() => {
-                                                                        handleUpdateDeliveryTime(0)
-                                                                        setShowTimeDropdown(false)
-                                                                        setShowMoreMenu(false)
-                                                                    }}
-                                                                    disabled={updatingDeliveryTime}
-                                                                    className="w-full px-3 py-1.5 rounded-lg text-left hover:bg-gray-100 text-xs text-gray-500 font-medium transition-colors"
-                                                                >
-                                                                    Restablecer a {configuredDeliveryTime} min
-                                                                </button>
-                                                            </div>
-                                                        )}
-                                                    </div>
-                                                )}
-
                                                 {/* Sincronizar Pedidos y Cola de Impresión */}
-                                                <div className="border-t border-gray-100 mt-1 pt-1">
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => {
-                                                            handleSyncOrders()
-                                                            setShowMoreMenu(false)
-                                                        }}
-                                                        disabled={isCurrentlySyncing}
-                                                        className="w-full px-3.5 py-2.5 text-left hover:bg-gray-50 flex items-center justify-between transition-colors disabled:opacity-60"
-                                                    >
-                                                        <div className="flex items-center space-x-3">
-                                                            <div className={`w-8 h-8 rounded-lg flex items-center justify-center ${
-                                                                isCurrentlySyncing
-                                                                    ? 'bg-blue-50 text-blue-600'
-                                                                    : !online || totalPendingChanges > 0
-                                                                    ? 'bg-amber-50 text-amber-700'
-                                                                    : showSyncedNotice
-                                                                    ? 'bg-emerald-50 text-emerald-700'
-                                                                    : 'bg-gray-100 text-gray-600'
-                                                            }`}>
-                                                                {showSyncedNotice && !isCurrentlySyncing && totalPendingChanges === 0 ? (
-                                                                    <i className="bi bi-check2-circle text-base"></i>
-                                                                ) : !online && totalPendingChanges === 0 ? (
-                                                                    <i className="bi bi-wifi-off text-base"></i>
-                                                                ) : (
-                                                                    <i className={`bi bi-arrow-repeat text-base ${isCurrentlySyncing ? 'animate-spin' : ''}`}></i>
-                                                                )}
-                                                            </div>
-                                                            <div>
-                                                                <p className="text-xs font-bold text-gray-900">Sincronizar</p>
-                                                                <p className="text-[11px] text-gray-500">
-                                                                    {isCurrentlySyncing
-                                                                        ? 'Sincronizando...'
-                                                                        : !online
-                                                                        ? 'Sin conexión'
-                                                                        : totalPendingChanges > 0
-                                                                        ? `${totalPendingChanges} cambio${totalPendingChanges !== 1 ? 's' : ''} pendiente${totalPendingChanges !== 1 ? 's' : ''}`
-                                                                        : showSyncedNotice
-                                                                        ? 'Todo sincronizado'
-                                                                        : 'Pedidos y cola de impresión'}
-                                                                </p>
-                                                            </div>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        handleSyncOrders()
+                                                        setShowMoreMenu(false)
+                                                    }}
+                                                    disabled={isCurrentlySyncing}
+                                                    className="w-full px-3.5 py-2.5 text-left hover:bg-gray-50 flex items-center justify-between transition-colors disabled:opacity-60"
+                                                >
+                                                    <div className="flex items-center space-x-3">
+                                                        <div className={`w-8 h-8 rounded-lg flex items-center justify-center ${
+                                                            isCurrentlySyncing
+                                                                ? 'bg-blue-50 text-blue-600'
+                                                                : !online || totalPendingChanges > 0
+                                                                ? 'bg-amber-50 text-amber-700'
+                                                                : showSyncedNotice
+                                                                ? 'bg-emerald-50 text-emerald-700'
+                                                                : 'bg-gray-100 text-gray-600'
+                                                        }`}>
+                                                            {showSyncedNotice && !isCurrentlySyncing && totalPendingChanges === 0 ? (
+                                                                <i className="bi bi-check2-circle text-base"></i>
+                                                            ) : !online && totalPendingChanges === 0 ? (
+                                                                <i className="bi bi-wifi-off text-base"></i>
+                                                            ) : (
+                                                                <i className={`bi bi-arrow-repeat text-base ${isCurrentlySyncing ? 'animate-spin' : ''}`}></i>
+                                                            )}
                                                         </div>
-                                                        {totalPendingChanges > 0 && (
-                                                            <span className={`min-w-[20px] h-5 px-1.5 rounded-full text-white text-[10px] font-black flex items-center justify-center ${
-                                                                !online ? 'bg-amber-600' : 'bg-blue-600'
-                                                            }`}>
-                                                                {totalPendingChanges > 99 ? '99+' : totalPendingChanges}
-                                                            </span>
-                                                        )}
-                                                    </button>
-                                                </div>
+                                                        <div>
+                                                            <p className="text-xs font-bold text-gray-900">Sincronizar</p>
+                                                            <p className="text-[11px] text-gray-500">
+                                                                {isCurrentlySyncing
+                                                                    ? 'Sincronizando...'
+                                                                    : !online
+                                                                    ? 'Sin conexión'
+                                                                    : totalPendingChanges > 0
+                                                                    ? `${totalPendingChanges} cambio${totalPendingChanges !== 1 ? 's' : ''} pendiente${totalPendingChanges !== 1 ? 's' : ''}`
+                                                                    : showSyncedNotice
+                                                                    ? 'Todo sincronizado'
+                                                                    : 'Pedidos y cola de impresión'}
+                                                            </p>
+                                                        </div>
+                                                    </div>
+                                                    {totalPendingChanges > 0 && (
+                                                        <span className={`min-w-[20px] h-5 px-1.5 rounded-full text-white text-[10px] font-black flex items-center justify-center ${
+                                                            !online ? 'bg-amber-600' : 'bg-blue-600'
+                                                        }`}>
+                                                            {totalPendingChanges > 99 ? '99+' : totalPendingChanges}
+                                                        </span>
+                                                    )}
+                                                </button>
                                             </div>
                                         )}
                                     </div>
@@ -4214,6 +4135,8 @@ export default function TodayOrdersPage() {
                             updatingStoreStatus={updatingStoreStatus}
                             onSetStoreStatus={handleSetStoreStatus}
                             onSaveSchedule={handleSaveStoreSchedule}
+                            updatingDeliveryTime={updatingDeliveryTime}
+                            onUpdateDeliveryTime={handleUpdateDeliveryTime}
                         />
                     )}
 

@@ -1212,6 +1212,14 @@ export function WhatsAppChatPreorderView({
                 aiPaused: data.aiPaused === true,
                 aiPausedUntilMillis:
                   typeof data.aiPausedUntilMillis === 'number' ? data.aiPausedUntilMillis : null,
+                contactPresence:
+                  data.contactPresence === 'composing' || data.contactPresence === 'recording'
+                    ? data.contactPresence
+                    : null,
+                contactPresenceUpdatedAtMillis:
+                  typeof data.contactPresenceUpdatedAtMillis === 'number'
+                    ? data.contactPresenceUpdatedAtMillis
+                    : null,
               },
             })
           },
@@ -1233,6 +1241,8 @@ export function WhatsAppChatPreorderView({
       createdAt: number
       mediaUrl?: string
       mediaType?: 'image' | 'sticker'
+      quotedText?: string
+      quotedFromMe?: boolean
       linkPreview?: {
         url: string
         matchedText?: string
@@ -1244,10 +1254,163 @@ export function WhatsAppChatPreorderView({
     }>
   >([])
 
-  // Limpiar mensajes optimistas al cambiar de chat
+  const [replyingToMessage, setReplyingToMessage] = useState<{
+    id: string
+    waMsgId?: string
+    text: string
+    fromMe: boolean
+    mediaType?: string
+  } | null>(null)
+  const [highlightedMsgKey, setHighlightedMsgKey] = useState<string | null>(null)
+  const msgElementRefs = useRef<Record<string, HTMLDivElement | null>>({})
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const [presenceNowMs, setPresenceNowMs] = useState<number>(() => Date.now())
+
+  const activeContactPresence = useMemo<'composing' | 'recording' | null>(() => {
+    const p = conversation.contactPresence
+    if (p !== 'composing' && p !== 'recording') return null
+    const updatedAt = Number(conversation.contactPresenceUpdatedAtMillis || 0)
+    if (!updatedAt || presenceNowMs - updatedAt > 25_000) return null
+    return p
+  }, [conversation.contactPresence, conversation.contactPresenceUpdatedAtMillis, presenceNowMs])
+
+  useEffect(() => {
+    const p = conversation.contactPresence
+    const updatedAt = Number(conversation.contactPresenceUpdatedAtMillis || 0)
+    if ((p !== 'composing' && p !== 'recording') || !updatedAt) return
+    const remaining = 25_500 - (Date.now() - updatedAt)
+    if (remaining <= 0) {
+      setPresenceNowMs(Date.now())
+      return
+    }
+    const timer = setTimeout(() => setPresenceNowMs(Date.now()), remaining)
+    return () => clearTimeout(timer)
+  }, [conversation.contactPresence, conversation.contactPresenceUpdatedAtMillis])
+
+  // Suscribirse a la presencia ("Escribiendo...") del contacto al abrir una conversación de WhatsApp
+  useEffect(() => {
+    if (!businessId || !conversation.docId) return
+    const isIg =
+      conversation.channel === 'instagram' ||
+      conversation.sourcePackage === 'instagram' ||
+      conversation.docId.startsWith('ig:')
+    if (isIg) return
+    const targetPhone = conversation.phone || conversation.rawPhone || ''
+    let cancelled = false
+    void (async () => {
+      try {
+        const idToken = await auth.currentUser?.getIdToken().catch(() => undefined)
+        if (cancelled) return
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+        if (idToken) headers.Authorization = `Bearer ${idToken}`
+        if (businessId === 'fuddi_admin') headers['x-fuddi-admin'] = 'authenticated'
+        await fetch('/api/whatsapp/bridge', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            action: 'subscribe-presence',
+            businessId,
+            docId: conversation.docId,
+            phone: targetPhone,
+          }),
+        })
+      } catch {
+        // Ignorar fallo silencioso de presencia
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [businessId, conversation.docId, conversation.channel, conversation.sourcePackage, conversation.phone, conversation.rawPhone])
+
+  // Limpiar mensajes optimistas y cita activa al cambiar de chat
   useEffect(() => {
     setOptimisticReplies([])
+    setReplyingToMessage(null)
+    setHighlightedMsgKey(null)
   }, [conversation.docId])
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current)
+    }
+  }, [])
+
+  const getQuotedSummaryText = useCallback((msg: any): string => {
+    const clean = String(msg?.text || '').trim()
+    if (clean) return clean.slice(0, 300)
+    if (msg?.mediaType === 'image') return '📷 Imagen'
+    if (msg?.mediaType === 'video') return '🎬 Video'
+    if (msg?.mediaType === 'gif') return '🎞️ GIF'
+    if (msg?.mediaType === 'audio') return '🎵 Audio'
+    if (msg?.mediaType === 'sticker') return '💟 Sticker'
+    if (msg?.mediaType === 'document') return msg?.fileName ? `📄 ${msg.fileName}` : '📄 Documento'
+    if (msg?.mediaType === 'location') return '📍 Ubicación'
+    if (msg?.mediaType === 'order') return '🛒 Pedido del catálogo'
+    if (msg?.mediaType === 'contact') return '👤 Contacto'
+    return 'Mensaje'
+  }, [])
+
+  const handleSelectReplyToMessage = useCallback(
+    (msg: any) => {
+      const id = String(msg?.id || '').trim()
+      const waMsgId = String(msg?.waMsgId || '').trim() || undefined
+      if (!id && !waMsgId) return
+      setReplyingToMessage({
+        id: id || waMsgId || '',
+        waMsgId,
+        text: getQuotedSummaryText(msg),
+        fromMe: Boolean(msg?.fromMe),
+        mediaType: msg?.mediaType ? String(msg.mediaType) : undefined,
+      })
+      setOpenReactionMsgKey(null)
+      requestAnimationFrame(() => {
+        replyInputRef.current?.focus()
+      })
+    },
+    [getQuotedSummaryText]
+  )
+
+  const handleJumpToQuotedMessage = useCallback(
+    (quotedMessageId?: string, quotedText?: string) => {
+      const targetId = String(quotedMessageId || '').trim()
+      const targetText = String(quotedText || '').trim().toLowerCase()
+      const refs = msgElementRefs.current
+      let matchedKey: string | null = null
+
+      if (targetId) {
+        const directEl = refs[`id:${targetId}`]
+        if (directEl) {
+          matchedKey = directEl.dataset.msgKey || null
+        }
+      }
+      if (!matchedKey && targetText) {
+        const hist = Array.isArray(conversation.chatHistory) ? conversation.chatHistory : []
+        for (let i = hist.length - 1; i >= 0; i--) {
+          const item = hist[i]
+          const itemText = String(item?.text || '').trim().toLowerCase()
+          if (itemText && (itemText === targetText || itemText.startsWith(targetText.slice(0, 40)))) {
+            const candidateEl = refs[`id:${item.waMsgId || item.id}`] || refs[`id:${item.id}`]
+            if (candidateEl) {
+              matchedKey = candidateEl.dataset.msgKey || null
+              break
+            }
+          }
+        }
+      }
+
+      if (!matchedKey) return
+      const targetEl = refs[`key:${matchedKey}`]
+      if (!targetEl) return
+      targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      setHighlightedMsgKey(matchedKey)
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current)
+      highlightTimerRef.current = setTimeout(() => {
+        setHighlightedMsgKey(null)
+      }, 1800)
+    },
+    [conversation.chatHistory]
+  )
 
   // Eliminar automáticamente cada mensaje optimista cuando ya aparezca confirmado en Firestore
   useEffect(() => {
@@ -1549,6 +1712,8 @@ export function WhatsAppChatPreorderView({
   const handleSendSavedSticker = async (sticker: { id: string; url: string }) => {
     if (!businessId || !sticker?.url || sendingReply) return
     setShowStickerPicker(false)
+    const quotedToSend = replyingToMessage
+    setReplyingToMessage(null)
     const replyId = `stk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
     const nowSent = Date.now()
     setSendingReply(true)
@@ -1560,6 +1725,9 @@ export function WhatsAppChatPreorderView({
         createdAt: nowSent,
         mediaUrl: sticker.url,
         mediaType: 'sticker',
+        ...(quotedToSend
+          ? { quotedText: quotedToSend.text, quotedFromMe: quotedToSend.fromMe }
+          : {}),
       },
     ])
     setTimeout(() => {
@@ -1587,6 +1755,7 @@ export function WhatsAppChatPreorderView({
           replyId,
           mediaUrl: sticker.url,
           mediaType: 'sticker',
+          ...(quotedToSend ? { quotedMessage: quotedToSend } : {}),
         }),
       })
       const data = await res.json().catch(() => ({}))
@@ -2551,10 +2720,12 @@ export function WhatsAppChatPreorderView({
     const previewToSend = dismissedPreviewUrl
       ? null
       : draftLinkPreview || undefined
+    const quotedToSend = replyingToMessage
     setReplyText('')
     setIsAiGeneratedDraft(false)
     setDraftLinkPreview(null)
     setDraftMediaAttachment(null)
+    setReplyingToMessage(null)
     setLoadingLinkPreview(false)
     setDismissedPreviewUrl(null)
     setSendingReply(true)
@@ -2567,6 +2738,9 @@ export function WhatsAppChatPreorderView({
         text: cleanText,
         createdAt: nowSent,
         ...(attachmentToSend ? { mediaUrl: attachmentToSend.url } : {}),
+        ...(quotedToSend
+          ? { quotedText: quotedToSend.text, quotedFromMe: quotedToSend.fromMe }
+          : {}),
         linkPreview: previewToSend || null,
       },
     ])
@@ -2631,6 +2805,7 @@ export function WhatsAppChatPreorderView({
             replyId,
             ...(attachmentToSend ? { mediaUrl: attachmentToSend.url } : {}),
             ...(previewToSend !== undefined ? { linkPreview: previewToSend } : {}),
+            ...(quotedToSend ? { quotedMessage: quotedToSend } : {}),
           }),
         })
         if (res.ok) {
@@ -4190,6 +4365,25 @@ export function WhatsAppChatPreorderView({
                   </h2>
                   <i className="bi bi-chevron-right text-[10px] text-slate-400 group-hover:text-rose-500 shrink-0 transition-colors"></i>
                 </button>
+                {activeContactPresence && (
+                  <div className="flex items-center gap-1.5 mt-0.5 text-[11px] font-semibold text-emerald-600 leading-none">
+                    {activeContactPresence === 'recording' ? (
+                      <>
+                        <i className="bi bi-mic-fill text-[10px] animate-pulse"></i>
+                        <span>Grabando audio...</span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="inline-flex items-center gap-0.5" aria-hidden="true">
+                          <span className="w-1 h-1 rounded-full bg-emerald-500 animate-bounce [animation-delay:-0.3s]" />
+                          <span className="w-1 h-1 rounded-full bg-emerald-500 animate-bounce [animation-delay:-0.15s]" />
+                          <span className="w-1 h-1 rounded-full bg-emerald-500 animate-bounce" />
+                        </span>
+                        <span>Escribiendo...</span>
+                      </>
+                    )}
+                  </div>
+                )}
                 {localLabels.length > 0 && (
                   <div className="flex items-center gap-2 flex-wrap mt-0.5">
                     {localLabels.map((lbl) => (
@@ -4806,11 +5000,67 @@ export function WhatsAppChatPreorderView({
               })()
 
               const msgIdStr = String(msg?.id || '')
+              const isInstagramChat =
+                conversation.channel === 'instagram' ||
+                conversation.sourcePackage === 'instagram' ||
+                conversation.docId?.startsWith('ig:')
               const canReactToMsg =
                 Boolean(msgIdStr) &&
                 !msgIdStr.startsWith('fallback-') &&
                 !msgIdStr.startsWith('in_') &&
                 (Boolean(msg?.waMsgId) || !msgIdStr.startsWith('web_'))
+              const canQuoteMsg = !isInstagramChat && canReactToMsg
+              const quotedTextVal = String((msg as any)?.quotedText || '').trim()
+              const quotedMsgIdVal = String((msg as any)?.quotedMessageId || '').trim()
+              const quotedFromMeVal =
+                typeof (msg as any)?.quotedFromMe === 'boolean'
+                  ? Boolean((msg as any).quotedFromMe)
+                  : quotedMsgIdVal
+                    ? conversation.chatHistory?.find(
+                        (h) => h?.id === quotedMsgIdVal || h?.waMsgId === quotedMsgIdVal
+                      )?.fromMe
+                    : undefined
+              const isStoryReplyVal = Boolean((msg as any)?.isStoryReply)
+              const quotedAuthorLabel = isStoryReplyVal
+                ? 'Historia de WhatsApp'
+                : quotedFromMeVal === true
+                  ? 'Tú'
+                  : quotedFromMeVal === false
+                    ? displayName
+                    : 'Mensaje citado'
+              const quotedAccentBorder =
+                quotedFromMeVal === true ? 'border-l-[#465945]' : 'border-l-[#C11640]'
+              const quotedAccentText =
+                quotedFromMeVal === true ? 'text-[#465945]' : 'text-[#C11640]'
+              const quotedBlockNode =
+                quotedTextVal || quotedMsgIdVal ? (
+                  <button
+                    type="button"
+                    style={{ minHeight: 0 }}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      handleJumpToQuotedMessage(quotedMsgIdVal, quotedTextVal)
+                    }}
+                    title={quotedMsgIdVal ? 'Ir al mensaje citado' : undefined}
+                    className={`w-full text-left rounded-lg border-l-[3px] ${quotedAccentBorder} px-2 py-1.5 transition-colors cursor-pointer ${
+                      msg.fromMe
+                        ? 'bg-emerald-950/[0.06] hover:bg-emerald-950/[0.1]'
+                        : 'bg-slate-100/90 hover:bg-slate-200/75'
+                    }`}
+                  >
+                    <div className="flex items-center gap-1 min-w-0">
+                      {isStoryReplyVal && (
+                        <i className={`bi bi-circle-half text-[10px] ${quotedAccentText} shrink-0`}></i>
+                      )}
+                      <span className={`text-[11px] font-bold leading-tight truncate ${quotedAccentText}`}>
+                        {quotedAuthorLabel}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-600 line-clamp-2 leading-snug break-words mt-0.5">
+                      {quotedTextVal || 'Mensaje original'}
+                    </p>
+                  </button>
+                ) : null
               const baseReactions: Array<{ emoji: string; fromMe: boolean }> = Array.isArray(msg?.reactions)
                 ? msg.reactions
                 : []
@@ -4890,6 +5140,7 @@ export function WhatsAppChatPreorderView({
                 </div>
               ) : msg.fromMe ? (
                 <div className="bg-[#dcf8c6] border border-emerald-200/90 rounded-xl rounded-tr-xs px-3 py-1.5 text-xs text-slate-800 shadow-2xs space-y-1.5">
+                  {quotedBlockNode}
                   {msg.mediaUrl && msg.mediaType === 'gif' && (
                     <div className="rounded-lg overflow-hidden border border-emerald-200/80 bg-black/5 max-w-[240px]">
                       <video
@@ -5146,6 +5397,7 @@ export function WhatsAppChatPreorderView({
                 </div>
               ) : isImageOnlyMsg ? (
                 <div className="w-[240px] sm:w-[270px] bg-white border border-slate-200/90 rounded-xl overflow-hidden shadow-2xs">
+                  {quotedBlockNode && <div className="p-1.5 pb-0">{quotedBlockNode}</div>}
                   <button
                     type="button"
                     style={{ minHeight: 0 }}
@@ -5189,6 +5441,7 @@ export function WhatsAppChatPreorderView({
                 </div>
               ) : (
                 <div className="text-left bg-white border border-slate-200/90 rounded-xl px-2.5 py-1.5 text-[13px] leading-snug text-slate-800 whitespace-pre-wrap break-words shadow-2xs space-y-1.5 select-text">
+                  {quotedBlockNode}
                   {msg.mediaUrl && msg.mediaType === 'gif' && (
                     <div className="overflow-hidden rounded-lg border border-slate-200 bg-black/5 max-w-[240px]">
                       <video
@@ -5359,9 +5612,19 @@ export function WhatsAppChatPreorderView({
                 <React.Fragment key={entry.key}>
                   {daySeparatorNode}
                   <div
+                    ref={(el) => {
+                      msgElementRefs.current[`key:${entry.key}`] = el
+                      if (msgIdStr) msgElementRefs.current[`id:${msgIdStr}`] = el
+                      if (msg?.waMsgId) msgElementRefs.current[`id:${msg.waMsgId}`] = el
+                    }}
+                    data-msg-key={entry.key}
                     onClick={(e) => e.stopPropagation()}
-                    className={`group/msg relative flex flex-col max-w-[92%] sm:max-w-[80%] ${
+                    className={`group/msg relative flex flex-col max-w-[92%] sm:max-w-[80%] rounded-xl transition-all duration-300 ${
                       msg.fromMe ? 'self-end items-end' : 'self-start items-start'
+                    } ${
+                      highlightedMsgKey === entry.key
+                        ? 'ring-2 ring-amber-400 bg-amber-100/40 p-1 -m-1'
+                        : ''
                     }`}
                   >
                   <div
@@ -5371,7 +5634,7 @@ export function WhatsAppChatPreorderView({
                   >
                     {bubbleNode}
 
-                    {(locationPreview || matchedCatalogItems.length > 0 || sharedContact || canReactToMsg) && (
+                    {(locationPreview || matchedCatalogItems.length > 0 || sharedContact || canReactToMsg || canQuoteMsg) && (
                       <div className="flex flex-col items-center gap-1.5 shrink-0">
                         {sharedContact && (
                           <button
@@ -5453,26 +5716,50 @@ export function WhatsAppChatPreorderView({
                           </button>
                         )}
 
-                        {canReactToMsg && (
-                          <div className="relative shrink-0">
-                            <button
-                              type="button"
-                              style={{ minHeight: 0, minWidth: 0 }}
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                setOpenReactionMsgKey((prev) =>
-                                  prev === entry.key ? null : entry.key
-                                )
-                              }}
-                              title="Reaccionar"
-                              className={`w-6 h-6 rounded-full bg-white/90 hover:bg-slate-100 border border-slate-200/80 text-slate-400 hover:text-slate-700 shadow-2xs inline-flex items-center justify-center transition-opacity cursor-pointer ${
-                                isReactionPickerOpen
-                                  ? 'opacity-100'
-                                  : 'opacity-40 sm:opacity-0 sm:group-hover/msg:opacity-100'
-                              }`}
-                            >
-                              <i className="bi bi-emoji-smile text-[11px]"></i>
-                            </button>
+                        {(canQuoteMsg || canReactToMsg) && (
+                          <div className="relative flex items-center gap-1 shrink-0">
+                            {canQuoteMsg && (
+                              <button
+                                type="button"
+                                style={{ minHeight: 0, minWidth: 0 }}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  handleSelectReplyToMessage(msg)
+                                }}
+                                title="Responder / Citar mensaje"
+                                aria-label="Responder / Citar mensaje"
+                                className={`w-6 h-6 rounded-full bg-white/90 hover:bg-slate-100 border border-slate-200/80 text-slate-400 hover:text-slate-700 shadow-2xs inline-flex items-center justify-center transition-opacity cursor-pointer ${
+                                  replyingToMessage &&
+                                  (replyingToMessage.id === msgIdStr ||
+                                    (msg?.waMsgId && replyingToMessage.waMsgId === msg.waMsgId))
+                                    ? 'opacity-100 text-[#C11640] border-rose-200 bg-rose-50'
+                                    : 'opacity-40 sm:opacity-0 sm:group-hover/msg:opacity-100'
+                                }`}
+                              >
+                                <i className="bi bi-reply-fill text-[11px]"></i>
+                              </button>
+                            )}
+
+                            {canReactToMsg && (
+                              <button
+                                type="button"
+                                style={{ minHeight: 0, minWidth: 0 }}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  setOpenReactionMsgKey((prev) =>
+                                    prev === entry.key ? null : entry.key
+                                  )
+                                }}
+                                title="Reaccionar"
+                                className={`w-6 h-6 rounded-full bg-white/90 hover:bg-slate-100 border border-slate-200/80 text-slate-400 hover:text-slate-700 shadow-2xs inline-flex items-center justify-center transition-opacity cursor-pointer ${
+                                  isReactionPickerOpen
+                                    ? 'opacity-100'
+                                    : 'opacity-40 sm:opacity-0 sm:group-hover/msg:opacity-100'
+                                }`}
+                              >
+                                <i className="bi bi-emoji-smile text-[11px]"></i>
+                              </button>
+                            )}
 
                             {isReactionPickerOpen && (
                               <div
@@ -5584,6 +5871,24 @@ export function WhatsAppChatPreorderView({
                   key={opt.id}
                   className="self-end max-w-[88%] sm:max-w-[75%] bg-[#dcf8c6]/80 border border-emerald-200 rounded-xl rounded-tr-xs px-3 py-1.5 text-xs text-slate-800 shadow-2xs space-y-1"
                 >
+                  {opt.quotedText && (
+                    <div
+                      className={`rounded-lg border-l-[3px] ${
+                        opt.quotedFromMe ? 'border-l-[#465945]' : 'border-l-[#C11640]'
+                      } bg-emerald-950/[0.06] px-2 py-1`}
+                    >
+                      <p
+                        className={`text-[11px] font-bold leading-tight truncate ${
+                          opt.quotedFromMe ? 'text-[#465945]' : 'text-[#C11640]'
+                        }`}
+                      >
+                        {opt.quotedFromMe ? 'Tú' : displayName}
+                      </p>
+                      <p className="text-[11px] text-slate-600 line-clamp-2 leading-snug break-words">
+                        {opt.quotedText}
+                      </p>
+                    </div>
+                  )}
                   {opt.mediaUrl && (
                     <img
                       src={opt.mediaUrl}
@@ -5623,6 +5928,25 @@ export function WhatsAppChatPreorderView({
                   </a>
                 )}
               </div>
+            </div>
+          )}
+          {activeContactPresence && (
+            <div className="self-start inline-flex items-center gap-2 bg-white border border-slate-200/90 rounded-xl rounded-tl-xs px-3 py-2 shadow-2xs animate-in fade-in slide-in-from-bottom-1 duration-150">
+              {activeContactPresence === 'recording' ? (
+                <>
+                  <i className="bi bi-mic-fill text-xs text-emerald-600 animate-pulse"></i>
+                  <span className="text-xs font-semibold text-emerald-700">Grabando audio...</span>
+                </>
+              ) : (
+                <>
+                  <span className="inline-flex items-center gap-1" aria-hidden="true">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-bounce [animation-delay:-0.3s]" />
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-bounce [animation-delay:-0.15s]" />
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-bounce" />
+                  </span>
+                  <span className="text-[11px] font-semibold text-slate-500">Escribiendo...</span>
+                </>
+              )}
             </div>
           )}
         </div>
@@ -6756,6 +7080,45 @@ export function WhatsAppChatPreorderView({
           </div>
           )}
 
+          {/* Mensaje citado seleccionado para responder */}
+          {replyingToMessage && (
+            <div className="mb-2 flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/90 px-2.5 py-1.5 text-xs animate-in fade-in slide-in-from-bottom-1 duration-150">
+              <div
+                className={`min-w-0 flex-1 border-l-[3px] pl-2 ${
+                  replyingToMessage.fromMe ? 'border-l-[#465945]' : 'border-l-[#C11640]'
+                }`}
+              >
+                <div className="flex items-center gap-1 text-[11px] font-bold leading-tight">
+                  <i
+                    className={`bi bi-reply-fill text-[11px] ${
+                      replyingToMessage.fromMe ? 'text-[#465945]' : 'text-[#C11640]'
+                    }`}
+                  ></i>
+                  <span
+                    className={`truncate ${
+                      replyingToMessage.fromMe ? 'text-[#465945]' : 'text-[#C11640]'
+                    }`}
+                  >
+                    {replyingToMessage.fromMe ? 'Respondiendo a ti' : `Respondiendo a ${displayName}`}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-600 line-clamp-2 leading-snug break-words mt-0.5">
+                  {replyingToMessage.text}
+                </p>
+              </div>
+              <button
+                type="button"
+                style={{ minHeight: 0, minWidth: 0 }}
+                onClick={() => setReplyingToMessage(null)}
+                className="w-6 h-6 rounded-full text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 inline-flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+                title="Cancelar respuesta"
+                aria-label="Cancelar respuesta"
+              >
+                <i className="bi bi-x-lg text-[10px]"></i>
+              </button>
+            </div>
+          )}
+
           {/* Vista previa de enlace en vivo al escribir una URL (igual que WhatsApp) */}
           {draftMediaAttachment && (
             <div className="mb-2 flex items-center gap-2.5 rounded-lg border border-gray-200 bg-gray-50 px-2.5 py-1.5 text-xs">
@@ -7450,6 +7813,11 @@ export function WhatsAppChatPreorderView({
                       setQuickReplyDismissed(true)
                       return
                     }
+                  }
+                  if (e.key === 'Escape' && replyingToMessage) {
+                    e.preventDefault()
+                    setReplyingToMessage(null)
+                    return
                   }
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault()

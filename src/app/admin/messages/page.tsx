@@ -118,6 +118,14 @@ function mapConversation(id: string, data: Record<string, any>): PendingWhatsApp
       : [],
     aiPaused: Boolean(data.aiPaused),
     aiPausedUntilMillis: typeof data.aiPausedUntilMillis === 'number' ? data.aiPausedUntilMillis : null,
+    contactPresence:
+      data.contactPresence === 'composing' || data.contactPresence === 'recording'
+        ? data.contactPresence
+        : null,
+    contactPresenceUpdatedAtMillis:
+      typeof data.contactPresenceUpdatedAtMillis === 'number'
+        ? data.contactPresenceUpdatedAtMillis
+        : null,
   } as PendingWhatsAppConversation
 }
 

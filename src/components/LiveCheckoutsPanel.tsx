@@ -2365,7 +2365,28 @@ function WhatsAppConversationCard({
                 {/* Second row: Last 3 messages (client + mine) left + circular create-order button with progress ring right */}
                 <div className="flex items-center justify-between gap-2.5">
                     <div className="flex-1 min-w-0 space-y-0.5">
-                        {previewMessages.map((msg, idx) => {
+                        {(conversation.contactPresence === 'composing' || conversation.contactPresence === 'recording') &&
+                        typeof conversation.contactPresenceUpdatedAtMillis === 'number' &&
+                        Date.now() - conversation.contactPresenceUpdatedAtMillis < 25_000 ? (
+                            <p className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-600 leading-snug py-0.5">
+                                {conversation.contactPresence === 'recording' ? (
+                                    <>
+                                        <i className="bi bi-mic-fill text-[10px] animate-pulse"></i>
+                                        <span>Grabando audio...</span>
+                                    </>
+                                ) : (
+                                    <>
+                                        <span className="inline-flex items-center gap-0.5" aria-hidden="true">
+                                            <span className="w-1 h-1 rounded-full bg-emerald-500 animate-bounce [animation-delay:-0.3s]" />
+                                            <span className="w-1 h-1 rounded-full bg-emerald-500 animate-bounce [animation-delay:-0.15s]" />
+                                            <span className="w-1 h-1 rounded-full bg-emerald-500 animate-bounce" />
+                                        </span>
+                                        <span>Escribiendo...</span>
+                                    </>
+                                )}
+                            </p>
+                        ) : (
+                        previewMessages.map((msg, idx) => {
                             const isUnreadLatest =
                                 (conversation.unreadCount || 0) > 0 &&
                                 !msg.fromMe &&
@@ -2396,7 +2417,8 @@ function WhatsAppConversationCard({
                                     {formatWhatsAppMessageText(msg.text)}
                                 </p>
                             );
-                        })}
+                        })
+                        )}
                     </div>
                     <div className="shrink-0 flex items-center gap-1.5 self-end">
                         {activeOrder ? (

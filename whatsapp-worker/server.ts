@@ -135,6 +135,16 @@ const server = http.createServer(async (req, res) => {
             body && Object.prototype.hasOwnProperty.call(body, 'linkPreview')
               ? body.linkPreview
               : undefined
+          const quotedMessage =
+            body?.quotedMessage && typeof body.quotedMessage === 'object'
+              ? {
+                  id: String(body.quotedMessage.id || '').trim(),
+                  waMsgId: String(body.quotedMessage.waMsgId || '').trim() || undefined,
+                  text: String(body.quotedMessage.text || '').trim().slice(0, 300),
+                  fromMe: Boolean(body.quotedMessage.fromMe),
+                  mediaType: String(body.quotedMessage.mediaType || '').trim() || undefined,
+                }
+              : undefined
 
           const result = await manager.sendOutgoingMessage(
             businessId,
@@ -144,7 +154,8 @@ const server = http.createServer(async (req, res) => {
             replyId,
             linkPreview,
             mediaUrl,
-            mediaType
+            mediaType,
+            quotedMessage
           )
           return sendJson(res, 200, result)
         }
@@ -180,6 +191,13 @@ const server = http.createServer(async (req, res) => {
             phone,
             messageIds
           )
+          return sendJson(res, 200, result)
+        }
+
+        if (action === 'subscribe-presence') {
+          const docId = String(body?.docId || '').trim()
+          const phone = String(body?.phone || '').trim()
+          const result = await manager.subscribeContactPresence(businessId, docId, phone)
           return sendJson(res, 200, result)
         }
 
