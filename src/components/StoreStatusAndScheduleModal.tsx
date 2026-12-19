@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import type { Business } from '@/types'
 import { isStoreOpen, getStoreStatusDescription, normalizeTime } from '@/lib/store-utils'
 
@@ -59,8 +59,9 @@ interface StoreStatusAndScheduleModalProps {
     onClose: () => void
     business: Business
     updatingStoreStatus: boolean
+    savingSchedule?: boolean
     onSetStoreStatus: (mode: 'open' | 'closed' | null, reason?: string | null) => Promise<void> | void
-    onSaveSchedule: (schedule: ScheduleMap) => Promise<void>
+    onSaveSchedule: (schedule: ScheduleMap) => Promise<void> | void
     updatingDeliveryTime?: boolean
     onUpdateDeliveryTime?: (minutes: number) => Promise<void> | void
 }
@@ -70,6 +71,7 @@ export default function StoreStatusAndScheduleModal({
     onClose,
     business,
     updatingStoreStatus,
+    savingSchedule = false,
     onSetStoreStatus,
     onSaveSchedule,
     updatingDeliveryTime = false,
@@ -78,28 +80,78 @@ export default function StoreStatusAndScheduleModal({
     const [scheduleDraft, setScheduleDraft] = useState<ScheduleMap>(() =>
         buildInitialSchedule(business.schedule)
     )
-    const [savingSchedule, setSavingSchedule] = useState(false)
     const [savedFeedback, setSavedFeedback] = useState(false)
     const [errorMessage, setErrorMessage] = useState<string | null>(null)
     const [showManualCloseForm, setShowManualCloseForm] = useState(false)
     const [closeReasonDraft, setCloseReasonDraft] = useState('')
     const [reasonSavedFeedback, setReasonSavedFeedback] = useState(false)
 
+    const initialSchedule = useMemo(
+        () => buildInitialSchedule(business.schedule),
+        [business.schedule]
+    )
+    const initialScheduleSnapshot = useMemo(
+        () => JSON.stringify(initialSchedule),
+        [initialSchedule]
+    )
+
+    const wasOpenRef = useRef(false)
+    const lastBusinessIdRef = useRef(business.id)
+    const lastSyncedScheduleSnapshotRef = useRef(initialScheduleSnapshot)
+    const lastSyncedReasonRef = useRef(business.manualCloseReason || '')
+    const isMountedRef = useRef(true)
+
     useEffect(() => {
-        if (isOpen) {
-            setScheduleDraft(buildInitialSchedule(business.schedule))
+        isMountedRef.current = true
+        return () => {
+            isMountedRef.current = false
+        }
+    }, [])
+
+    useEffect(() => {
+        const justOpened = isOpen && !wasOpenRef.current
+        const businessChanged = business.id !== lastBusinessIdRef.current
+        wasOpenRef.current = isOpen
+        lastBusinessIdRef.current = business.id
+
+        if (!isOpen) return
+
+        if (justOpened || businessChanged) {
+            setScheduleDraft(initialSchedule)
+            lastSyncedScheduleSnapshotRef.current = initialScheduleSnapshot
             setSavedFeedback(false)
             setErrorMessage(null)
             setShowManualCloseForm(false)
-            setCloseReasonDraft(business.manualCloseReason || '')
+            const reason = business.manualCloseReason || ''
+            setCloseReasonDraft(reason)
+            lastSyncedReasonRef.current = reason
             setReasonSavedFeedback(false)
+            return
         }
-    }, [isOpen, business.id, business.schedule, business.manualCloseReason])
 
-    const initialScheduleSnapshot = useMemo(
-        () => JSON.stringify(buildInitialSchedule(business.schedule)),
-        [business.schedule]
-    )
+        // Si el horario se actualizó externamente (o tras un guardado optimista) y no hay cambios locales sin guardar,
+        // sincronizar el borrador sin borrar el feedback de guardado.
+        if (initialScheduleSnapshot !== lastSyncedScheduleSnapshotRef.current) {
+            setScheduleDraft((currentDraft) => {
+                const currentDraftSnapshot = JSON.stringify(currentDraft)
+                const hadNoUnsavedEdits = currentDraftSnapshot === lastSyncedScheduleSnapshotRef.current
+                const matchesNewSchedule = currentDraftSnapshot === initialScheduleSnapshot
+                return hadNoUnsavedEdits || matchesNewSchedule ? initialSchedule : currentDraft
+            })
+            lastSyncedScheduleSnapshotRef.current = initialScheduleSnapshot
+        }
+
+        const nextReason = business.manualCloseReason || ''
+        if (nextReason !== lastSyncedReasonRef.current) {
+            setCloseReasonDraft((currentReason) =>
+                currentReason === lastSyncedReasonRef.current || currentReason.trim() === nextReason.trim()
+                    ? nextReason
+                    : currentReason
+            )
+            lastSyncedReasonRef.current = nextReason
+        }
+    }, [isOpen, business.id, initialSchedule, initialScheduleSnapshot, business.manualCloseReason])
+
     const hasScheduleChanges = useMemo(
         () => JSON.stringify(scheduleDraft) !== initialScheduleSnapshot,
         [scheduleDraft, initialScheduleSnapshot]
@@ -140,18 +192,18 @@ export default function StoreStatusAndScheduleModal({
                 ? 'Siguiendo el horario configurado abajo'
                 : 'Control manual activo'
 
-    const handleSelectAuto = async () => {
+    const handleSelectAuto = () => {
         setShowManualCloseForm(false)
         setReasonSavedFeedback(false)
         if (!isManualActive) return
-        await onSetStoreStatus(null, null)
+        void Promise.resolve(onSetStoreStatus(null, null)).catch(() => {})
     }
 
-    const handleSelectManualOpen = async () => {
+    const handleSelectManualOpen = () => {
         setShowManualCloseForm(false)
         setReasonSavedFeedback(false)
         if (isManualOpen) return
-        await onSetStoreStatus('open', null)
+        void Promise.resolve(onSetStoreStatus('open', null)).catch(() => {})
     }
 
     const handleSelectManualClose = () => {
@@ -161,20 +213,24 @@ export default function StoreStatusAndScheduleModal({
         setShowManualCloseForm(true)
     }
 
-    const handleConfirmManualClose = async () => {
+    const handleConfirmManualClose = () => {
         const clean = closeReasonDraft.trim() || null
-        await onSetStoreStatus('closed', clean)
         setShowManualCloseForm(false)
+        void Promise.resolve(onSetStoreStatus('closed', clean)).catch(() => {})
     }
 
-    const handleUpdateCloseReason = async () => {
+    const handleUpdateCloseReason = () => {
         const clean = closeReasonDraft.trim() || null
-        await onSetStoreStatus('closed', clean)
-        setReasonSavedFeedback(true)
+        void Promise.resolve(onSetStoreStatus('closed', clean))
+            .then(() => {
+                if (isMountedRef.current) setReasonSavedFeedback(true)
+            })
+            .catch(() => {})
     }
 
     const handleToggleDay = (dayKey: string) => {
         setSavedFeedback(false)
+        setErrorMessage(null)
         setScheduleDraft((prev) => ({
             ...prev,
             [dayKey]: {
@@ -186,6 +242,7 @@ export default function StoreStatusAndScheduleModal({
 
     const handleTimeChange = (dayKey: string, field: 'open' | 'close', value: string) => {
         setSavedFeedback(false)
+        setErrorMessage(null)
         setScheduleDraft((prev) => ({
             ...prev,
             [dayKey]: {
@@ -195,17 +252,24 @@ export default function StoreStatusAndScheduleModal({
         }))
     }
 
-    const handleSave = async () => {
-        setSavingSchedule(true)
+    const handleSave = () => {
+        if (!hasScheduleChanges) return
         setErrorMessage(null)
-        try {
-            await onSaveSchedule(scheduleDraft)
-            setSavedFeedback(true)
-        } catch (err) {
-            setErrorMessage((err as Error)?.message || 'No se pudo guardar el horario.')
-        } finally {
-            setSavingSchedule(false)
-        }
+        setSavedFeedback(false)
+        const scheduleToSave = scheduleDraft
+        // Guardado en segundo plano: onSaveSchedule aplica el cambio optimistamente al instante
+        // y persiste en Firestore sin bloquear la interfaz ni el cierre del modal.
+        void Promise.resolve(onSaveSchedule(scheduleToSave))
+            .then(() => {
+                if (isMountedRef.current) {
+                    setSavedFeedback(true)
+                }
+            })
+            .catch((err) => {
+                if (isMountedRef.current) {
+                    setErrorMessage((err as Error)?.message || 'No se pudo guardar el horario.')
+                }
+            })
     }
 
     return (
@@ -499,12 +563,17 @@ export default function StoreStatusAndScheduleModal({
                             <span className="text-xs font-extrabold uppercase tracking-wider text-[#6E655D]">
                                 Horario semanal
                             </span>
-                            {savedFeedback && !hasScheduleChanges && (
+                            {savingSchedule && !hasScheduleChanges ? (
+                                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#6E655D]">
+                                    <span className="w-3 h-3 border-2 border-[#6E655D]/30 border-t-[#6E655D] rounded-full animate-spin" />
+                                    Guardando...
+                                </span>
+                            ) : savedFeedback && !hasScheduleChanges ? (
                                 <span className="inline-flex items-center gap-1 text-xs font-bold text-[#465945]">
                                     <i className="bi bi-check-circle-fill"></i>
                                     Horario guardado
                                 </span>
-                            )}
+                            ) : null}
                         </div>
 
                         <div className="divide-y divide-[#E8E1D3]/70">
@@ -592,17 +661,15 @@ export default function StoreStatusAndScheduleModal({
                     >
                         Cerrar
                     </button>
-                    <button
-                        type="button"
-                        onClick={handleSave}
-                        disabled={savingSchedule || !hasScheduleChanges}
-                        className="px-5 py-2.5 rounded-full text-sm font-bold text-white bg-[#C11640] hover:bg-[#A31135] disabled:opacity-45 disabled:hover:bg-[#C11640] transition-colors shadow-[0_6px_16px_rgba(193,22,64,0.22)] inline-flex items-center gap-2"
-                    >
-                        {savingSchedule && (
-                            <span className="w-4 h-4 border-2 border-white/40 border-t-white rounded-full animate-spin" />
-                        )}
-                        Guardar horario
-                    </button>
+                    {hasScheduleChanges && (
+                        <button
+                            type="button"
+                            onClick={handleSave}
+                            className="px-5 py-2.5 rounded-full text-sm font-bold text-white bg-[#C11640] hover:bg-[#A31135] transition-colors shadow-[0_6px_16px_rgba(193,22,64,0.22)] inline-flex items-center gap-2"
+                        >
+                            Guardar horario
+                        </button>
+                    )}
                 </div>
             </div>
         </div>

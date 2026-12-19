@@ -168,6 +168,7 @@ export default function TodayOrdersPage() {
     const [showBusinessDropdown, setShowBusinessDropdown] = useState(false)
     const [showMoreMenu, setShowMoreMenu] = useState(false)
     const [updatingStoreStatus, setUpdatingStoreStatus] = useState(false)
+    const [savingStoreSchedule, setSavingStoreSchedule] = useState(false)
     const [updatingDeliveryTime, setUpdatingDeliveryTime] = useState(false)
     const [checkoutCount, setCheckoutCount] = useState(0)
     const [activeCheckoutCount, setActiveCheckoutCount] = useState(0)
@@ -190,11 +191,18 @@ export default function TodayOrdersPage() {
     const [isSyncingOrders, setIsSyncingOrders] = useState(false)
     const [ordersRefreshTrigger, setOrdersRefreshTrigger] = useState(0)
     const [toast, setToast] = useState<{ show: boolean; message: string; icon?: string } | null>(null)
+    const toastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+    const businessesRef = useRef<Business[]>(businesses)
+    businessesRef.current = businesses
 
     const showToastMessage = (message: string, icon: string = 'bi-printer') => {
+        if (toastTimeoutRef.current) {
+            clearTimeout(toastTimeoutRef.current)
+        }
         setToast({ show: true, message, icon })
-        setTimeout(() => {
+        toastTimeoutRef.current = setTimeout(() => {
             setToast(null)
+            toastTimeoutRef.current = null
         }, 2500)
     }
     const { queueStatus, retryFailed, clearFailed } = useOfflineQueue()
@@ -1074,7 +1082,7 @@ export default function TodayOrdersPage() {
         const fromAccess = cachedFromAccess
             ? ([...cachedFromAccess.ownedBusinesses, ...cachedFromAccess.adminBusinesses].find(b => b.id === businessId))
             : null
-        const cached = getCachedBusinessById(businessId) || fromAccess || businesses.find(b => b.id === businessId)
+        const cached = getCachedBusinessById(businessId) || businessesRef.current.find(b => b.id === businessId) || fromAccess
         if (cached) {
             setBusiness(cached)
         }
@@ -1094,7 +1102,7 @@ export default function TodayOrdersPage() {
         return () => {
             unsubscribe()
         }
-    }, [businessId, businesses, user?.uid])
+    }, [businessId, user?.uid])
 
     // Auto-repair & cleanup effect for manual store status
     useEffect(() => {
@@ -1835,83 +1843,128 @@ export default function TodayOrdersPage() {
         setBusinessId(newBusinessId);
     }
 
-    const handleSetStoreStatus = async (newStatus: 'open' | 'closed' | null, reason?: string | null) => {
-        if (!business?.id) return
+    const handleSetStoreStatus = (newStatus: 'open' | 'closed' | null, reason?: string | null) => {
+        if (!business?.id) return Promise.resolve()
+        const targetBusinessId = business.id
+        const previousState = {
+            manualStoreStatus: business.manualStoreStatus,
+            manualStatusExpiry: business.manualStatusExpiry,
+            manualCloseReason: business.manualCloseReason,
+        }
+
+        let expiryTime: Date | null = null
+        if (newStatus !== null) {
+            expiryTime = calculateManualStatusExpiry(business)
+        }
+
+        const cleanedReason =
+            newStatus === 'closed' && typeof reason === 'string' && reason.trim().length > 0
+                ? reason.trim().slice(0, 240)
+                : null
+
+        const optimisticPatch = {
+            manualStoreStatus: newStatus,
+            manualStatusExpiry: expiryTime || undefined,
+            manualCloseReason: cleanedReason,
+        }
+
+        const applyStatus = (patch: Partial<Business>) => {
+            setBusiness(prev => prev?.id === targetBusinessId ? { ...prev, ...patch } : prev)
+            setBusinesses(prev => prev.map(b => b.id === targetBusinessId ? { ...b, ...patch } : b))
+        }
+
+        // Actualización optimista inmediata + guardado en segundo plano
+        applyStatus(optimisticPatch)
         setUpdatingStoreStatus(true)
-        try {
-            // Calculate expiry time for manual control (if needed)
-            let expiryTime: Date | null = null
-            if (newStatus !== null) {
-                expiryTime = calculateManualStatusExpiry(business)
-            }
 
-            const cleanedReason =
-                newStatus === 'closed' && typeof reason === 'string' && reason.trim().length > 0
-                    ? reason.trim().slice(0, 240)
-                    : null
+        const updateData: any = {
+            manualStoreStatus: newStatus,
+            manualStatusExpiry: expiryTime,
+            manualCloseReason: cleanedReason
+        }
 
-            console.log('🔄 Store status update:', {
-                businessId: business.id,
-                newStatus,
-                expiryTime: expiryTime?.toLocaleString('es-EC'),
-                manualCloseReason: cleanedReason
+        return updateBusiness(targetBusinessId, updateData)
+            .then(() => {
+                showToastMessage('Estado de tienda actualizado', 'bi-check-circle-fill')
             })
-
-            const updateData: any = {
-                manualStoreStatus: newStatus,
-                manualStatusExpiry: expiryTime,
-                manualCloseReason: cleanedReason
-            }
-
-            await updateBusiness(business.id, updateData)
-
-            console.log('✅ Firebase update completed, updating local state')
-            setBusiness(prev => prev ? {
-                ...prev,
-                manualStoreStatus: newStatus,
-                manualStatusExpiry: expiryTime || undefined,
-                manualCloseReason: cleanedReason
-            } : null)
-        } catch (e) {
-            console.error('❌ Error updating store status:', e)
-            alert('Error updating store status: ' + (e as Error).message)
-        } finally {
-            setUpdatingStoreStatus(false)
-        }
+            .catch((e) => {
+                console.error('❌ Error updating store status:', e)
+                applyStatus(previousState)
+                showToastMessage('No se pudo actualizar el estado de la tienda', 'bi-exclamation-triangle')
+                throw e
+            })
+            .finally(() => {
+                setUpdatingStoreStatus(false)
+            })
     }
 
-    const handleSaveStoreSchedule = async (updatedSchedule: Business['schedule']) => {
-        if (!business?.id) return
-        await updateBusiness(business.id, { schedule: updatedSchedule })
-        const updatedBusiness = { ...business, schedule: updatedSchedule }
-        setBusiness(updatedBusiness)
-        if (editedBusiness?.id === business.id) {
-            setEditedBusiness(prev => prev ? { ...prev, schedule: updatedSchedule } : prev)
+    const handleSaveStoreSchedule = (updatedSchedule: Business['schedule']) => {
+        if (!business?.id) return Promise.resolve()
+        const targetBusinessId = business.id
+        const previousSchedule = business.schedule
+
+        const applySchedule = (schedule: Business['schedule']) => {
+            setBusiness(prev => prev?.id === targetBusinessId ? { ...prev, schedule } : prev)
+            setEditedBusiness(prev => prev?.id === targetBusinessId ? { ...prev, schedule } : prev)
+            setBusinesses(prev => prev.map(b => b.id === targetBusinessId ? { ...b, schedule } : b))
         }
-        setBusinesses(prev => prev.map(b => b.id === business.id ? updatedBusiness : b))
+
+        // Actualización optimista inmediata + guardado en segundo plano
+        applySchedule(updatedSchedule)
+        setSavingStoreSchedule(true)
+
+        return updateBusiness(targetBusinessId, { schedule: updatedSchedule })
+            .then(() => {
+                showToastMessage('Horario guardado', 'bi-check-circle-fill')
+            })
+            .catch((e) => {
+                console.error('❌ Error updating store schedule:', e)
+                applySchedule(previousSchedule)
+                showToastMessage('No se pudo guardar el horario', 'bi-exclamation-triangle')
+                throw e
+            })
+            .finally(() => {
+                setSavingStoreSchedule(false)
+            })
     }
 
-    const handleUpdateDeliveryTime = async (minutes: number) => {
-        if (!business?.id) return
+    const handleUpdateDeliveryTime = (minutes: number) => {
+        if (!business?.id) return Promise.resolve()
+        const targetBusinessId = business.id
+        const previousTimes = {
+            deliveryTime: business.deliveryTime,
+            defaultDeliveryTime: business.defaultDeliveryTime,
+        }
+
+        const baseTime = getConfiguredDeliveryTime(business)
+        const currentTime = business.deliveryTime ?? baseTime
+        const newTime = minutes === 0 ? baseTime : Math.max(1, currentTime + minutes)
+        const updateData: Partial<Business> = { deliveryTime: newTime }
+
+        if (business.defaultDeliveryTime == null) {
+            updateData.defaultDeliveryTime = baseTime
+        }
+
+        const applyTimes = (patch: Partial<Business>) => {
+            setBusiness(prev => prev?.id === targetBusinessId ? { ...prev, ...patch } : prev)
+            setBusinesses(prev => prev.map(b => b.id === targetBusinessId ? { ...b, ...patch } : b))
+        }
+
+        applyTimes(updateData)
         setUpdatingDeliveryTime(true)
-        try {
-            const baseTime = getConfiguredDeliveryTime(business)
-            const currentTime = business.deliveryTime ?? baseTime
-            const newTime = minutes === 0 ? baseTime : Math.max(1, currentTime + minutes)
-            const updateData: Partial<Business> = { deliveryTime: newTime }
 
-            if (business.defaultDeliveryTime == null) {
-                updateData.defaultDeliveryTime = baseTime
-            }
-
-            await updateBusiness(business.id, updateData)
-            setBusiness(prev => prev ? { ...prev, ...updateData } : null)
-        } catch (e) {
-            console.log(e);
-            alert('Error updating delivery time');
-        } finally {
-            setUpdatingDeliveryTime(false)
-        }
+        return updateBusiness(targetBusinessId, updateData)
+            .then(() => {
+                showToastMessage(`Tiempo de preparación: ${newTime} min`, 'bi-check-circle-fill')
+            })
+            .catch((e) => {
+                console.error('❌ Error updating delivery time:', e)
+                applyTimes(previousTimes)
+                showToastMessage('No se pudo actualizar el tiempo de preparación', 'bi-exclamation-triangle')
+            })
+            .finally(() => {
+                setUpdatingDeliveryTime(false)
+            })
     }
 
     const handleUpdatePreparationTime = async (orderId: string, minutes: number) => {
@@ -4133,6 +4186,7 @@ export default function TodayOrdersPage() {
                             onClose={() => setStoreStatusModalOpen(false)}
                             business={business}
                             updatingStoreStatus={updatingStoreStatus}
+                            savingSchedule={savingStoreSchedule}
                             onSetStoreStatus={handleSetStoreStatus}
                             onSaveSchedule={handleSaveStoreSchedule}
                             updatingDeliveryTime={updatingDeliveryTime}
