@@ -944,34 +944,79 @@ function RestaurantContent() {
   }, [])
 
 
-  // Cargar carrito específico de esta tienda desde localStorage (iniciando siempre en blanco al cargar la tienda)
-  useEffect(() => {
-    if (business?.id) {
-      // Al iniciar/cargar la tienda, siempre empezar con el carrito en blanco
-      try {
-        const savedCarts = localStorage.getItem('carts')
-        if (savedCarts) {
-          const allCarts = JSON.parse(savedCarts)
-          if (allCarts[business.id]) {
-            delete allCarts[business.id]
-            localStorage.setItem('carts', JSON.stringify(allCarts))
-            window.dispatchEvent(new Event('storage'))
-            window.dispatchEvent(new Event('cart-updated'))
-          }
-        }
-      } catch (e) {
-        console.error('Error clearing previous cart on store load:', e)
-      }
-      setCart([])
-      setPremioAgregado(false)
+  const initializedCartBusinessIdRef = useRef<string | null>(null)
+  const isSyncingCartRef = useRef(false)
+  const businessCartMetaRef = useRef<{
+    id?: string
+    name?: string
+    image?: string
+    rewardSettings?: Business['rewardSettings']
+  }>({})
+  businessCartMetaRef.current = {
+    id: business?.id,
+    name: business?.name,
+    image: business?.image,
+    rewardSettings: business?.rewardSettings
+  }
 
-      const loadCartFromStorage = () => {
+  const rewardSettingsKey = useMemo(() => {
+    const rs = business?.rewardSettings
+    if (!rs) return ''
+    return JSON.stringify({
+      enabled: Boolean(rs.enabled),
+      name: rs.name || '',
+      description: rs.description || '',
+      ingredients: rs.ingredients || []
+    })
+  }, [
+    business?.rewardSettings?.enabled,
+    business?.rewardSettings?.name,
+    business?.rewardSettings?.description,
+    business?.rewardSettings?.ingredients
+  ])
+
+  // 1. Iniciar en blanco ÚNICAMENTE una vez al cargar la tienda por primera vez
+  // (nunca en actualizaciones en tiempo real de onSnapshot del negocio como incremento de visitas o cambios de metadata)
+  useEffect(() => {
+    if (!business?.id) return
+    if (initializedCartBusinessIdRef.current === business.id) return
+    initializedCartBusinessIdRef.current = business.id
+
+    try {
+      const savedCarts = localStorage.getItem('carts')
+      if (savedCarts) {
+        const allCarts = JSON.parse(savedCarts)
+        if (allCarts[business.id]) {
+          delete allCarts[business.id]
+          localStorage.setItem('carts', JSON.stringify(allCarts))
+        }
+      }
+    } catch (e) {
+      console.error('Error clearing previous cart on store load:', e)
+    }
+    setCart([])
+    setPremioAgregado(false)
+  }, [business?.id])
+
+  // 2. Sincronizar carrito con localStorage y premio automático sin vaciar nunca los productos del cliente
+  useEffect(() => {
+    const currentBusinessId = business?.id
+    if (!currentBusinessId) return
+
+    const syncCartFromStorage = () => {
+      if (isSyncingCartRef.current) return
+      isSyncingCartRef.current = true
+      try {
         const savedCarts = localStorage.getItem('carts')
         let businessCart: any[] = []
         if (savedCarts) {
           const allCarts = JSON.parse(savedCarts)
-          businessCart = allCarts[business.id] || []
+          businessCart = Array.isArray(allCarts[currentBusinessId]) ? [...allCarts[currentBusinessId]] : []
         }
+
+        const meta = businessCartMetaRef.current
+        const rewardSettings = meta.rewardSettings
+        let storageChanged = false
 
         // Verificar si hay productos normales en el carrito
         const tieneProductosReales = businessCart.some((item: any) => !item.esPremio)
@@ -981,11 +1026,11 @@ function RestaurantContent() {
         const tienePremio = premioIndex !== -1
 
         // Auto-agregar o actualizar premio según configuración dinámica SOLO si hay productos reales en el carrito
-        if (business.rewardSettings?.enabled && tieneProductosReales) {
-          const currentRewardName = `🎁 ${business.rewardSettings.name}`
-          const currentRewardDesc = business.rewardSettings.description || '¡Felicidades! Has reclamado tu premio especial gratis'
-          const currentIngredients = business.rewardSettings.ingredients || []
-          
+        if (rewardSettings?.enabled && tieneProductosReales) {
+          const currentRewardName = `🎁 ${rewardSettings.name}`
+          const currentRewardDesc = rewardSettings.description || '¡Felicidades! Has reclamado tu premio especial gratis'
+          const currentIngredients = rewardSettings.ingredients || []
+
           if (!tienePremio) {
             const premioEspecial = {
               id: 'premio-especial-auto',
@@ -997,14 +1042,14 @@ function RestaurantContent() {
               isAvailable: true,
               esPremio: true,
               quantity: 1,
-              image: business.image || 'https://via.placeholder.com/150?text=Premio',
-              businessId: business.id,
-              businessName: business.name,
-              businessImage: business.image,
+              image: meta.image || 'https://via.placeholder.com/150?text=Premio',
+              businessId: currentBusinessId,
+              businessName: meta.name,
+              businessImage: meta.image,
               ingredients: currentIngredients // Persistir ingredientes para consumo de stock
             }
             businessCart = [...businessCart, premioEspecial]
-            updateCartInStorage(business.id, businessCart)
+            storageChanged = true
             setPremioAgregado(true)
           } else {
             // Verificar si el nombre, descripción o ingredientes cambiaron
@@ -1021,32 +1066,50 @@ function RestaurantContent() {
                 description: currentRewardDesc,
                 ingredients: currentIngredients
               }
-              updateCartInStorage(business.id, businessCart)
+              storageChanged = true
             }
             setPremioAgregado(true)
           }
         } else if (tienePremio) {
           // Si no hay productos reales o el premio fue deshabilitado, quitarlo del carrito
           businessCart = businessCart.filter((item: any) => item.id !== 'premio-especial-auto')
-          updateCartInStorage(business.id, businessCart)
+          storageChanged = true
           setPremioAgregado(false)
         } else {
           setPremioAgregado(false)
         }
 
-        setCart(businessCart)
-      }
+        if (storageChanged) {
+          const raw = localStorage.getItem('carts')
+          const allCarts = raw ? JSON.parse(raw) : {}
+          if (businessCart.length === 0) {
+            delete allCarts[currentBusinessId]
+          } else {
+            allCarts[currentBusinessId] = businessCart
+          }
+          localStorage.setItem('carts', JSON.stringify(allCarts))
+        }
 
-      // Listen for storage changes and custom cart updates to sync state
-      window.addEventListener('storage', loadCartFromStorage)
-      window.addEventListener('cart-updated', loadCartFromStorage)
-      
-      return () => {
-        window.removeEventListener('storage', loadCartFromStorage)
-        window.removeEventListener('cart-updated', loadCartFromStorage)
+        setCart(businessCart)
+      } catch (e) {
+        console.error('Error syncing cart from storage:', e)
+      } finally {
+        isSyncingCartRef.current = false
       }
     }
-  }, [business?.id, business?.username, business?.rewardSettings])
+
+    // Re-evaluar el premio si cambió su configuración real (sin vaciar el carrito)
+    syncCartFromStorage()
+
+    // Listen for storage changes and custom cart updates to sync state
+    window.addEventListener('storage', syncCartFromStorage)
+    window.addEventListener('cart-updated', syncCartFromStorage)
+
+    return () => {
+      window.removeEventListener('storage', syncCartFromStorage)
+      window.removeEventListener('cart-updated', syncCartFromStorage)
+    }
+  }, [business?.id, rewardSettingsKey])
 
   // Función para mostrar notificaciones temporales
   const showNotification = (message: string, type: 'success' | 'error' = 'success') => {

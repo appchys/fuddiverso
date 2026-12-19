@@ -1,7 +1,7 @@
 'use client'
 
 import { useState, useEffect, useMemo, useCallback } from 'react'
-import { getAllClientsGlobal, getAllClientLocations, getAllOrders, FirestoreClient } from '@/lib/database'
+import { getAllClientsGlobal, getAllClientLocations, getAllOrders, forceLogoutClients, FirestoreClient } from '@/lib/database'
 import { ClientLocation, Order } from '@/types'
 import { GoogleMap } from '@/components/GoogleMap'
 
@@ -168,6 +168,12 @@ export default function AdminClientReferenceSearchPage() {
 
   // Feedback de copiado
   const [copiedId, setCopiedId] = useState<string | null>(null)
+
+  // Cierre de sesión remoto de clientes seleccionados
+  const [selectedClientKeys, setSelectedClientKeys] = useState<string[]>([])
+  const [forcingLogout, setForcingLogout] = useState(false)
+  const [logoutFeedback, setLogoutFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null)
+  const [confirmLogoutTargets, setConfirmLogoutTargets] = useState<Array<{ key: string; clientId?: string; name: string; phone: string }> | null>(null)
 
   // Acordeón de otras ubicaciones abiertas por item ID
   const [expandedLocations, setExpandedLocations] = useState<Record<string, boolean>>({})
@@ -456,6 +462,46 @@ export default function AdminClientReferenceSearchPage() {
     }
   }
 
+  const toggleClientSelection = (key: string) => {
+    setSelectedClientKeys((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
+    )
+  }
+
+  const handleConfirmForceLogout = async () => {
+    if (!confirmLogoutTargets || confirmLogoutTargets.length === 0) return
+    setForcingLogout(true)
+    setLogoutFeedback(null)
+    try {
+      const result = await forceLogoutClients(
+        confirmLogoutTargets.map((t) => ({ clientId: t.clientId, phone: t.phone }))
+      )
+      const targetKeys = new Set(confirmLogoutTargets.map((t) => t.key))
+      setSelectedClientKeys((prev) => prev.filter((k) => !targetKeys.has(k)))
+      if (result.updatedClientCount > 0) {
+        const msg =
+          result.updatedClientCount === 1
+            ? `Sesión cerrada para ${confirmLogoutTargets[0].name}. Deberá ingresar su número nuevamente.`
+            : `Sesión cerrada para ${result.updatedClientCount} clientes seleccionados.`
+        setLogoutFeedback({ type: 'success', message: msg })
+      } else {
+        setLogoutFeedback({
+          type: 'error',
+          message: 'No se encontró registro de cliente en Firestore para cerrar su sesión.',
+        })
+      }
+      setConfirmLogoutTargets(null)
+    } catch (err: any) {
+      console.error('Error forcing logout in admin/clients:', err)
+      setLogoutFeedback({
+        type: 'error',
+        message: err?.message || 'Error al cerrar sesión del cliente.',
+      })
+    } finally {
+      setForcingLogout(false)
+    }
+  }
+
   return (
     <div className="space-y-6 pb-12">
       {/* Encabezado Principal */}
@@ -544,6 +590,28 @@ export default function AdminClientReferenceSearchPage() {
       </div>
 
       {/* Barra de Búsqueda y Filtros */}
+      {logoutFeedback && (
+        <div
+          className={`flex items-center justify-between gap-3 px-4 py-3 rounded-2xl text-xs font-semibold border ${
+            logoutFeedback.type === 'success'
+              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+              : 'bg-rose-50 text-rose-800 border-rose-200'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            <i className={`bi ${logoutFeedback.type === 'success' ? 'bi-check-circle-fill text-emerald-600' : 'bi-exclamation-triangle-fill text-rose-600'} text-sm`}></i>
+            <span>{logoutFeedback.message}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setLogoutFeedback(null)}
+            className="opacity-70 hover:opacity-100"
+          >
+            <i className="bi bi-x-lg"></i>
+          </button>
+        </div>
+      )}
+
       <div className="bg-white rounded-3xl p-6 border border-gray-100 shadow-sm space-y-4">
         {/* Input Principal */}
         <div className="relative">
@@ -966,6 +1034,28 @@ export default function AdminClientReferenceSearchPage() {
                         </div>
                       )}
 
+                      {/* Cerrar sesión remoto del cliente */}
+                      {(item.clientId || item.clientPhone) && (
+                        <button
+                          type="button"
+                          disabled={forcingLogout}
+                          onClick={() =>
+                            setConfirmLogoutTargets([
+                              {
+                                key: item.clientId || item.clientPhone || item.id,
+                                clientId: item.clientId,
+                                name: item.clientName,
+                                phone: item.clientPhone,
+                              },
+                            ])
+                          }
+                          className="w-full flex items-center justify-center gap-1.5 bg-rose-50 hover:bg-[#C11640] text-[#C11640] hover:text-white py-2 rounded-xl text-[11px] font-bold border border-rose-200 hover:border-[#C11640] transition-colors disabled:opacity-50"
+                        >
+                          <i className="bi bi-box-arrow-right"></i>
+                          Cerrar sesión en la web
+                        </button>
+                      )}
+
                       {/* Otras ubicaciones del cliente (Acordeón) */}
                       {item.allOtherLocations.length > 0 && (
                         <div className="pt-2">
@@ -1017,18 +1107,71 @@ export default function AdminClientReferenceSearchPage() {
           {/* MODO 2: AGRUPADO POR CLIENTE */}
           {viewMode === 'grouped' && (
             <div className="space-y-4">
+              {selectedClientKeys.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-2xl bg-[#F9F5E9] border border-[#E8E1D3]">
+                  <div className="flex items-center gap-2 text-xs font-bold text-[#1F1A17]">
+                    <span className="inline-flex items-center justify-center min-w-6 h-6 px-1.5 rounded-full bg-[#465945] text-white text-[11px] font-black">
+                      {selectedClientKeys.length}
+                    </span>
+                    <span>
+                      {selectedClientKeys.length === 1 ? 'cliente seleccionado' : 'clientes seleccionados'}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedClientKeys([])}
+                      className="px-3.5 py-2 rounded-full text-xs font-semibold text-[#6E655D] hover:bg-[#F2ECE0] transition-colors"
+                    >
+                      Limpiar
+                    </button>
+                    <button
+                      type="button"
+                      disabled={forcingLogout}
+                      onClick={() => {
+                        const selectedSet = new Set(selectedClientKeys)
+                        const targets = groupedByClient
+                          .filter((g) => selectedSet.has(g.clientId || g.clientPhone))
+                          .map((g) => ({
+                            key: g.clientId || g.clientPhone,
+                            clientId: g.clientId,
+                            name: g.clientName,
+                            phone: g.clientPhone,
+                          }))
+                        if (targets.length > 0) setConfirmLogoutTargets(targets)
+                      }}
+                      className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-[#C11640] hover:bg-[#A31135] disabled:opacity-60 text-white text-xs font-bold shadow-sm transition-all active:scale-95"
+                    >
+                      <i className="bi bi-box-arrow-right"></i>
+                      Cerrar sesión ({selectedClientKeys.length})
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {groupedByClient.map((clientGroup) => {
+                const groupKey = clientGroup.clientId || clientGroup.clientPhone
+                const isSelected = selectedClientKeys.includes(groupKey)
                 const waPhone = cleanPhoneForWhatsApp(clientGroup.clientPhone)
                 const waUrl = waPhone ? `https://wa.me/${waPhone}` : ''
 
                 return (
                   <div
-                    key={clientGroup.clientId || clientGroup.clientPhone}
-                    className="bg-white rounded-3xl p-6 border border-gray-100 shadow-sm space-y-4"
+                    key={groupKey}
+                    className={`bg-white rounded-3xl p-6 border shadow-sm space-y-4 transition-colors ${
+                      isSelected ? 'border-[#C11640]/50 ring-2 ring-[#C11640]/10' : 'border-gray-100'
+                    }`}
                   >
                     {/* Header del Cliente */}
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-gray-100">
                       <div className="flex items-center gap-3">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleClientSelection(groupKey)}
+                          aria-label={`Seleccionar a ${clientGroup.clientName}`}
+                          className="w-4 h-4 rounded border-gray-300 text-[#C11640] focus:ring-[#C11640] cursor-pointer shrink-0"
+                        />
                         <div className="w-12 h-12 rounded-2xl bg-gradient-to-tr from-blue-600 to-indigo-600 text-white font-black flex items-center justify-center text-base shadow-md shadow-blue-600/10 shrink-0">
                           {clientGroup.clientPhotoUrl ? (
                             <img
@@ -1067,7 +1210,27 @@ export default function AdminClientReferenceSearchPage() {
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {(clientGroup.clientId || clientGroup.clientPhone) && (
+                          <button
+                            type="button"
+                            disabled={forcingLogout}
+                            onClick={() =>
+                              setConfirmLogoutTargets([
+                                {
+                                  key: groupKey,
+                                  clientId: clientGroup.clientId,
+                                  name: clientGroup.clientName,
+                                  phone: clientGroup.clientPhone,
+                                },
+                              ])
+                            }
+                            className="inline-flex items-center gap-1.5 bg-rose-50 hover:bg-[#C11640] text-[#C11640] hover:text-white border border-rose-200 hover:border-[#C11640] px-3.5 py-2 rounded-full text-xs font-bold transition-all active:scale-95 disabled:opacity-50"
+                          >
+                            <i className="bi bi-box-arrow-right"></i>
+                            Cerrar sesión
+                          </button>
+                        )}
                         {waUrl && (
                           <a
                             href={waUrl}
@@ -1228,6 +1391,26 @@ export default function AdminClientReferenceSearchPage() {
                             >
                               <i className="bi bi-clipboard text-sm"></i>
                             </button>
+                            {(item.clientId || item.clientPhone) && (
+                              <button
+                                type="button"
+                                disabled={forcingLogout}
+                                onClick={() =>
+                                  setConfirmLogoutTargets([
+                                    {
+                                      key: item.clientId || item.clientPhone || item.id,
+                                      clientId: item.clientId,
+                                      name: item.clientName,
+                                      phone: item.clientPhone,
+                                    },
+                                  ])
+                                }
+                                className="p-1.5 text-[#C11640] hover:bg-rose-50 rounded-lg transition-colors disabled:opacity-50"
+                                title="Cerrar sesión del cliente en la web"
+                              >
+                                <i className="bi bi-box-arrow-right text-sm"></i>
+                              </button>
+                            )}
                           </td>
                         </tr>
                       )
@@ -1341,6 +1524,81 @@ export default function AdminClientReferenceSearchPage() {
                 <span className="font-bold text-gray-900">Referencia: </span>
                 {photoModalData.title}
               </p>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL DE CONFIRMACIÓN DE CIERRE DE SESIÓN REMOTO */}
+      {confirmLogoutTargets && confirmLogoutTargets.length > 0 && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs"
+          onClick={() => !forcingLogout && setConfirmLogoutTargets(null)}
+        >
+          <div
+            className="bg-white rounded-3xl max-w-md w-full p-6 border border-[#E8E1D3] shadow-2xl space-y-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-11 h-11 rounded-2xl bg-rose-50 text-[#C11640] flex items-center justify-center shrink-0">
+                  <i className="bi bi-box-arrow-right text-xl"></i>
+                </div>
+                <div>
+                  <h3 className="text-lg font-black text-[#1F1A17] tracking-tight leading-tight">
+                    Cerrar sesión de {confirmLogoutTargets.length === 1 ? 'cliente' : `${confirmLogoutTargets.length} clientes`}
+                  </h3>
+                  <p className="text-xs font-medium text-[#6E655D] mt-0.5">
+                    Tendrán que volver a ingresar su número al abrir Fuddi o Checkout.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={forcingLogout}
+                onClick={() => setConfirmLogoutTargets(null)}
+                className="w-8 h-8 rounded-full hover:bg-[#F2ECE0] text-[#6E655D] flex items-center justify-center transition-colors shrink-0"
+              >
+                <i className="bi bi-x-lg text-xs"></i>
+              </button>
+            </div>
+
+            <div className="max-h-48 overflow-y-auto divide-y divide-[#E8E1D3]/70 border-y border-[#E8E1D3]/70">
+              {confirmLogoutTargets.map((target) => (
+                <div key={target.key} className="py-2.5 flex items-center justify-between gap-3 text-sm">
+                  <span className="font-bold text-[#1F1A17] truncate">{target.name}</span>
+                  <span className="font-mono text-xs text-[#6E655D] shrink-0">{formatDisplayPhone(target.phone)}</span>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={forcingLogout}
+                onClick={() => setConfirmLogoutTargets(null)}
+                className="px-4 py-2.5 rounded-full text-xs font-bold text-[#6E655D] hover:bg-[#F2ECE0] transition-colors"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={forcingLogout}
+                onClick={() => void handleConfirmForceLogout()}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-[#C11640] hover:bg-[#A31135] disabled:opacity-60 text-white text-xs font-bold shadow-[0_8px_20px_rgba(193,22,64,0.22)] transition-all active:scale-95"
+              >
+                {forcingLogout ? (
+                  <>
+                    <span className="w-3.5 h-3.5 border-2 border-white/40 border-t-white rounded-full animate-spin"></span>
+                    Cerrando...
+                  </>
+                ) : (
+                  <>
+                    <i className="bi bi-box-arrow-right"></i>
+                    Sí, cerrar sesión
+                  </>
+                )}
+              </button>
             </div>
           </div>
         </div>

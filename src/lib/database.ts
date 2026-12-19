@@ -1738,7 +1738,7 @@ export async function getBusinessByProduct(productId: string): Promise<Business 
   }
 }
 
-function generateShortOrderCode(length = 6): string {
+export function generateShortOrderCode(length = 6): string {
   const chars = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
   let result = ''
   for (let i = 0; i < length; i++) {
@@ -1747,9 +1747,28 @@ function generateShortOrderCode(length = 6): string {
   return result
 }
 
+const inFlightOrderCreations = new Map<string, Promise<string>>()
+const completedOrderIds = new Set<string>()
+
 // Funciones para Pedidos
-export async function createOrder(orderData: Omit<Order, 'id' | 'createdAt'>) {
-  try {
+export async function createOrder(
+  orderData: Omit<Order, 'id' | 'createdAt'>,
+  options?: { preferredOrderId?: string }
+): Promise<string> {
+  const preferredOrderId = options?.preferredOrderId?.trim() || undefined
+
+  if (preferredOrderId) {
+    if (completedOrderIds.has(preferredOrderId)) {
+      return preferredOrderId
+    }
+    const existingPromise = inFlightOrderCreations.get(preferredOrderId)
+    if (existingPromise) {
+      return existingPromise
+    }
+  }
+
+  const runCreateOrder = async (): Promise<string> => {
+    try {
     // Filtrar valores undefined antes de enviar a Firestore
     const cleanOrderData = cleanObject(orderData)
 
@@ -1916,9 +1935,10 @@ export async function createOrder(orderData: Omit<Order, 'id' | 'createdAt'>) {
       })
     }
 
-    const shortId = generateShortOrderCode(6)
+    const shortId = preferredOrderId || generateShortOrderCode(6)
     const docRef = doc(db, 'orders', shortId)
     await commitWrite(setDoc(docRef, standardizedOrder), { label: `createOrder:${shortId}` })
+    completedOrderIds.add(shortId)
 
     // Disparar notificación Push FCM de alta prioridad a la app Android de la tienda
     if (typeof window !== 'undefined') {
@@ -2066,11 +2086,21 @@ export async function createOrder(orderData: Omit<Order, 'id' | 'createdAt'>) {
       console.warn('⚠️ Excepción silenciada al confirmar conversación de WhatsApp:', waErr)
     }
 
-    return docRef.id
-  } catch (error) {
-    console.error('Error creating order:', error)
-    throw error
+      return docRef.id
+    } catch (error) {
+      console.error('Error creating order:', error)
+      throw error
+    }
   }
+
+  const promise = runCreateOrder()
+  if (preferredOrderId) {
+    inFlightOrderCreations.set(preferredOrderId, promise)
+    promise.finally(() => {
+      inFlightOrderCreations.delete(preferredOrderId)
+    })
+  }
+  return promise
 }
 
 export function normalizeWhatsAppConversationPhone(raw?: string | null): string {
@@ -3086,6 +3116,8 @@ export interface FirestoreClient {
   googleContactSynced?: boolean;
   googleContactSyncedAt?: any;
   notas?: string;
+  sessionVersion?: number;
+  forceLogoutAt?: any;
 }
 
 export interface ClientLocation {
@@ -3153,7 +3185,9 @@ export async function getClientById(clientId: string): Promise<FirestoreClient |
         fecha_de_registro: data.fecha_de_registro || '',
         pinHash: data.pinHash || null,
         notas: data.notas || '',
-        telegramChatId: data.telegramChatId || undefined
+        telegramChatId: data.telegramChatId || undefined,
+        sessionVersion: typeof data.sessionVersion === 'number' ? data.sessionVersion : 0,
+        forceLogoutAt: data.forceLogoutAt
       } as FirestoreClient
     }
     return null
@@ -3276,6 +3310,34 @@ export const invalidatePhoneClientCache = (phone?: string) => {
   }
 }
 
+// Helper compartido para normalizar teléfono generando variantes de formato (Ecuador)
+function normalizePhoneForSearch(p: string): string[] {
+  const clean = p.replace(/[\s\-\(\)]/g, '')
+  const variants = new Set<string>()
+
+  variants.add(clean)
+
+  if (clean.startsWith('+593')) {
+    variants.add('0' + clean.substring(4))
+    variants.add(clean.substring(4))
+  } else if (clean.startsWith('593')) {
+    variants.add('0' + clean.substring(3))
+    variants.add(clean.substring(3))
+  } else if (clean.startsWith('0') && clean.length === 10) {
+    variants.add('+593' + clean.substring(1))
+    variants.add('593' + clean.substring(1))
+    variants.add(clean.substring(1))
+    // Variante con espacios: 099 123 4567
+    variants.add(`${clean.slice(0, 3)} ${clean.slice(3, 6)} ${clean.slice(6)}`)
+  } else if (clean.startsWith('9') && clean.length === 9) {
+    variants.add('0' + clean)
+    variants.add('+593' + clean)
+    variants.add('593' + clean)
+  }
+
+  return Array.from(variants).filter(Boolean)
+}
+
 // Búsqueda ultra optimizada de cliente por teléfono: 1 sola consulta 'in' + caché en memoria
 export async function searchClientByPhone(phone: string, bypassCache = false): Promise<FirestoreClient | null> {
   try {
@@ -3288,34 +3350,6 @@ export async function searchClientByPhone(phone: string, bypassCache = false): P
       if (cached && (Date.now() - cached.timestamp < 300000)) { // 5 minutos
         return cached.client
       }
-    }
-
-    // Función para normalizar teléfono generando variantes de formato
-    const normalizePhoneForSearch = (p: string): string[] => {
-      const clean = p.replace(/[\s\-\(\)]/g, '')
-      const variants = new Set<string>()
-
-      variants.add(clean)
-
-      if (clean.startsWith('+593')) {
-        variants.add('0' + clean.substring(4))
-        variants.add(clean.substring(4))
-      } else if (clean.startsWith('593')) {
-        variants.add('0' + clean.substring(3))
-        variants.add(clean.substring(3))
-      } else if (clean.startsWith('0') && clean.length === 10) {
-        variants.add('+593' + clean.substring(1))
-        variants.add('593' + clean.substring(1))
-        variants.add(clean.substring(1))
-        // Variante con espacios: 099 123 4567
-        variants.add(`${clean.slice(0, 3)} ${clean.slice(3, 6)} ${clean.slice(6)}`)
-      } else if (clean.startsWith('9') && clean.length === 9) {
-        variants.add('0' + clean)
-        variants.add('+593' + clean)
-        variants.add('593' + clean)
-      }
-
-      return Array.from(variants).filter(Boolean)
     }
 
     const phoneVariants = normalizePhoneForSearch(cleanPhone)
@@ -3356,7 +3390,9 @@ export async function searchClientByPhone(phone: string, bypassCache = false): P
         fecha_de_registro: clientData.fecha_de_registro || new Date().toISOString(),
         pinHash: clientData.pinHash || null,
         notas: clientData.notas || '',
-        telegramChatId: clientData.telegramChatId || undefined
+        telegramChatId: clientData.telegramChatId || undefined,
+        sessionVersion: typeof clientData.sessionVersion === 'number' ? clientData.sessionVersion : 0,
+        forceLogoutAt: clientData.forceLogoutAt
       };
       
       const now = Date.now()
@@ -3496,7 +3532,8 @@ export async function createClient(clientData: { celular: string; nombres: strin
       nombres: clientData.nombres,
       fecha_de_registro: payload.fecha_de_registro,
       pinHash: clientData.pinHash,
-      notas: payload.notas || ''
+      notas: payload.notas || '',
+      sessionVersion: 0
     } as any;
   } catch (error) {
     console.error('❌ Error creating client:', error);
@@ -3532,6 +3569,96 @@ export async function updateClient(clientId: string, clientData: { celular?: str
     console.error('❌ Error updating client:', error);
     throw error;
   }
+}
+
+/**
+ * Fuerza el cierre de sesión remoto de un cliente específico (por ID y/o teléfono)
+ * incrementando `sessionVersion` en Firestore. El navegador del cliente detecta el cambio
+ * en tiempo real (o al volver a abrir Fuddi) y limpia su sesión local automáticamente.
+ */
+export async function forceLogoutClient(target: {
+  clientId?: string;
+  phone?: string;
+}): Promise<{ updatedIds: string[]; forceLogoutAt: Date }> {
+  const matchedIds = new Set<string>();
+
+  if (target.clientId && target.clientId.trim()) {
+    try {
+      const directSnap = await getDoc(doc(db, 'clients', target.clientId.trim()));
+      if (directSnap.exists()) {
+        matchedIds.add(directSnap.id);
+      }
+    } catch (err) {
+      console.warn('No se pudo verificar cliente por ID para forceLogout:', err);
+    }
+  }
+
+  if (target.phone && target.phone.trim()) {
+    const cleanPhone = target.phone.replace(/[\s\-\(\)]/g, '');
+    const variants = normalizePhoneForSearch(cleanPhone).slice(0, 10);
+    if (variants.length > 0) {
+      try {
+        const snap = await getDocs(
+          query(collection(db, 'clients'), where('celular', 'in', variants))
+        );
+        snap.docs.forEach((d) => matchedIds.add(d.id));
+      } catch (err) {
+        console.warn('No se pudo buscar clientes por teléfono para forceLogout:', err);
+      }
+    }
+  }
+
+  const updatedIds = Array.from(matchedIds);
+  if (updatedIds.length === 0) {
+    throw new Error('No se encontró ningún registro de cliente en Firestore para cerrar su sesión.');
+  }
+
+  await Promise.all(
+    updatedIds.map((docId) =>
+      updateDoc(doc(db, 'clients', docId), {
+        sessionVersion: firestoreIncrement(1),
+        forceLogoutAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    )
+  );
+
+  if (target.phone) {
+    invalidatePhoneClientCache(target.phone);
+  } else {
+    invalidatePhoneClientCache();
+  }
+
+  return { updatedIds, forceLogoutAt: new Date() };
+}
+
+/**
+ * Fuerza el cierre de sesión remoto de múltiples clientes seleccionados.
+ */
+export async function forceLogoutClients(
+  targets: Array<{ clientId?: string; phone?: string }>
+): Promise<{ updatedClientCount: number; updatedDocIds: string[]; failedCount: number; forceLogoutAt: Date }> {
+  const updatedDocIds = new Set<string>();
+  let updatedClientCount = 0;
+  let failedCount = 0;
+
+  for (const target of targets) {
+    try {
+      const res = await forceLogoutClient(target);
+      res.updatedIds.forEach((id) => updatedDocIds.add(id));
+      if (res.updatedIds.length > 0) updatedClientCount += 1;
+    } catch (err) {
+      console.warn('Error en forceLogoutClients para target:', target, err);
+      failedCount += 1;
+    }
+  }
+
+  return {
+    updatedClientCount,
+    updatedDocIds: Array.from(updatedDocIds),
+    failedCount,
+    forceLogoutAt: new Date(),
+  };
 }
 
 export async function getOrdersByClient(clientPhone: string): Promise<any[]> {

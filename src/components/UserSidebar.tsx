@@ -6,7 +6,7 @@ import { useRouter } from 'next/navigation'
 import { onAuthStateChanged, User as FirebaseUser } from 'firebase/auth'
 import { useAuth } from '@/contexts/AuthContext'
 import { auth } from '@/lib/firebase'
-import { Flame, User, Ticket, Headphones, Bell, Info, Store, Heart, Star, ChevronRight, ChevronUp, ChevronDown, X, ArrowLeft, ArrowRight, MapPin, Wallet, Settings, Map, LogOut, Trash2, ShoppingCart, CircleDollarSign, Clock, CheckCircle2, PackageCheck, Bike, AlertCircle, XCircle, Edit3, RotateCw, Sparkles, TrendingUp, BarChart2, Target, Zap, Award, Share2 } from 'lucide-react'
+import { Flame, User, Ticket, Headphones, Bell, Info, Store, Heart, Star, ChevronRight, ChevronUp, ChevronDown, X, ArrowLeft, ArrowRight, MapPin, Wallet, Settings, Map, LogOut, Trash2, CircleDollarSign, Clock, CheckCircle2, PackageCheck, Bike, AlertCircle, XCircle, Edit3, RotateCw, Sparkles, TrendingUp, BarChart2, Target, Zap, Award, Share2 } from 'lucide-react'
 import {
     searchClientByPhone, createClient, updateClient, getClientLocations,
     serverTimestamp, createClientLocation, deleteLocation,
@@ -139,133 +139,6 @@ function formatTimelineStepTime(timestamp: any) {
     return ''
   }
 }
-
-function CartMenuOption({ onClose }: { onClose: () => void }) {
-    const [activeCarts, setActiveCarts] = useState<{ [key: string]: any[] }>({})
-    const [showCarts, setShowCarts] = useState(false)
-
-    useEffect(() => {
-        const loadCarts = () => {
-            const cartsData = localStorage.getItem('carts')
-            if (cartsData) {
-                try {
-                    const allCarts = JSON.parse(cartsData)
-                    const filteredCarts: { [key: string]: any[] } = {}
-                    Object.entries(allCarts).forEach(([businessId, cart]: [string, any]) => {
-                        if (Array.isArray(cart) && cart.length > 0) {
-                            filteredCarts[businessId] = cart
-                        }
-                    })
-                    setActiveCarts(filteredCarts)
-                } catch (e) {
-                    console.error('Error parsing carts:', e)
-                }
-            }
-        }
-
-        loadCarts()
-        const handleStorageChange = () => loadCarts()
-        window.addEventListener('storage', handleStorageChange)
-        const interval = setInterval(loadCarts, 1000)
-
-        return () => {
-            window.removeEventListener('storage', handleStorageChange)
-            clearInterval(interval)
-        }
-    }, [])
-
-    const activeCartsCount = Object.keys(activeCarts).length
-    const totalItems = Object.values(activeCarts).reduce((total, cart) =>
-        total + cart.reduce((sum, item) => sum + item.quantity, 0), 0
-    )
-
-    const handleDeleteCart = (businessId: string) => {
-        try {
-            const cartsData = localStorage.getItem('carts')
-            if (!cartsData) return
-            const allCarts = JSON.parse(cartsData)
-            if (allCarts[businessId]) {
-                delete allCarts[businessId]
-                localStorage.setItem('carts', JSON.stringify(allCarts))
-                setActiveCarts(prev => {
-                    const copy = { ...prev }
-                    delete copy[businessId]
-                    return copy
-                })
-                window.dispatchEvent(new Event('storage'))
-            }
-        } catch (e) {
-            console.error('Error deleting cart:', e)
-        }
-    }
-
-    return (
-        <div className="space-y-3">
-            <button
-                onClick={() => setShowCarts(!showCarts)}
-                className="w-full flex items-center justify-between p-4 bg-white rounded-2xl shadow-sm border border-gray-100 hover:border-gray-900 group transition-all"
-            >
-                <div className="flex items-center gap-4">
-                    <div className="w-10 h-10 rounded-xl bg-gray-50 flex items-center justify-center text-gray-400 group-hover:bg-gray-900 group-hover:text-white transition-all">
-                        <ShoppingCart size={20} />
-                    </div>
-                    <span className="font-black text-gray-900">Mis Carritos</span>
-                </div>
-                <div className="flex items-center gap-3">
-                    {totalItems > 0 && (
-                        <span className="bg-orange-500 text-white text-[10px] rounded-full px-2 py-0.5 font-black">
-                            {totalItems}
-                        </span>
-                    )}
-                    {showCarts ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
-                </div>
-            </button>
-
-            {showCarts && activeCartsCount > 0 && (
-                <div className="space-y-3 animate-in fade-in slide-in-from-top-2 duration-300">
-                    {Object.entries(activeCarts).map(([businessId, cart]) => {
-                        const cartTotal = cart.reduce((sum, item) => sum + (item.price * item.quantity), 0)
-                        const cartItemsCount = cart.reduce((sum, item) => sum + item.quantity, 0)
-                        const businessName = cart[0]?.businessName || 'Tienda'
-                        const logo = cart[0]?.businessImage || '/default-restaurant-og.svg'
-
-                        return (
-                            <div key={businessId} className="bg-white p-4 rounded-2xl shadow-sm border border-gray-100 ml-4 border-l-4 border-l-gray-900">
-                                <div className="flex items-center justify-between mb-4">
-                                    <div className="flex items-center min-w-0">
-                                        <img src={logo} alt={businessName} className="w-10 h-10 rounded-xl object-cover mr-3 border border-gray-50" />
-                                        <div className="min-w-0">
-                                            <h4 className="font-black text-gray-900 text-sm truncate leading-tight">{businessName}</h4>
-                                            <p className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">{cartItemsCount} productos</p>
-                                        </div>
-                                    </div>
-                                    <div className="flex items-center gap-3">
-                                        <span className="text-sm font-black text-orange-500">${cartTotal.toFixed(2)}</span>
-                                        <button
-                                            onClick={() => handleDeleteCart(businessId)}
-                                            className="w-8 h-8 flex items-center justify-center text-gray-300 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all"
-                                        >
-                                            <Trash2 size={16} />
-                                        </button>
-                                    </div>
-                                </div>
-                                <Link
-                                    href={`/checkout?businessId=${businessId}`}
-                                    className="block w-full text-center text-[10px] font-black uppercase tracking-[0.2em] bg-gray-900 text-white py-3 rounded-xl hover:bg-gray-800 transition-all active:scale-[0.98]"
-                                    onClick={onClose}
-                                >
-                                    Finalizar Pedido
-                                </Link>
-                            </div>
-                        )
-                    })}
-                </div>
-            )}
-        </div>
-    )
-}
-
-
 
 function ClientReviewsSidebar({
     isOpen,

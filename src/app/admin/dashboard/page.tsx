@@ -23,7 +23,8 @@ import {
   updateOrder,
   updateBusiness,
   getCoverageZoneForLocation,
-  getCoverageZones
+  getCoverageZones,
+  forceLogoutClients
 } from '@/lib/database'
 import { normalizeEcuadorianPhone } from '@/lib/validation'
 import { isStoreOpen } from '@/lib/store-utils'
@@ -77,6 +78,11 @@ export default function AdminDashboard() {
   })
 
   const [customerSyncFilter, setCustomerSyncFilter] = useState<'all' | 'synced' | 'pending'>('all')
+  const [customerSearch, setCustomerSearch] = useState('')
+  const [selectedCustomerKeys, setSelectedCustomerKeys] = useState<string[]>([])
+  const [forcingLogout, setForcingLogout] = useState(false)
+  const [forceLogoutFeedback, setForceLogoutFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null)
+  const [confirmForceLogoutTargets, setConfirmForceLogoutTargets] = useState<Array<{ key: string; id?: string; name: string; phone: string }> | null>(null)
   const [customers, setCustomers] = useState<any[]>([])
   const [recommenders, setRecommenders] = useState<any[]>([])
   const [allReferralLinks, setAllReferralLinks] = useState<any[]>([])
@@ -512,7 +518,9 @@ export default function AdminDashboard() {
         processedCustomers.push({
           ...cust,
           id: globalClient?.id,
-          googleContactSynced: globalClient ? Boolean(globalClient.googleContactSynced) : false
+          googleContactSynced: globalClient ? Boolean(globalClient.googleContactSynced) : false,
+          sessionVersion: typeof globalClient?.sessionVersion === 'number' ? globalClient.sessionVersion : 0,
+          forceLogoutAt: globalClient?.forceLogoutAt || null,
         })
       })
 
@@ -524,12 +532,15 @@ export default function AdminDashboard() {
           processedCustomersPhoneSet.add(phone)
           if (norm) processedCustomersPhoneSet.add(norm)
           processedCustomers.push({
+            id: gc.id,
             name: gc.nombres || (gc as any).name || phone,
             phone: phone,
             totalOrders: 0,
             spent: 0,
             lastOrder: gc.fecha_de_registro || new Date().toISOString(),
-            googleContactSynced: Boolean(gc.googleContactSynced)
+            googleContactSynced: Boolean(gc.googleContactSynced),
+            sessionVersion: typeof gc.sessionVersion === 'number' ? gc.sessionVersion : 0,
+            forceLogoutAt: gc.forceLogoutAt || null,
           })
         }
       })
@@ -753,15 +764,125 @@ export default function AdminDashboard() {
     )
   }
 
+  const getCustomerRowKey = (c: any) => c.id || normalizeEcuadorianPhone(c.phone || '') || c.phone || c.name
+
+  const formatForceLogoutDate = (raw: any): string | null => {
+    if (!raw) return null
+    try {
+      const date =
+        raw instanceof Date
+          ? raw
+          : typeof raw?.toDate === 'function'
+            ? raw.toDate()
+            : typeof raw?.seconds === 'number'
+              ? new Date(raw.seconds * 1000)
+              : new Date(raw)
+      if (Number.isNaN(date.getTime())) return null
+      return date.toLocaleString('es-EC', {
+        day: '2-digit',
+        month: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+      })
+    } catch {
+      return null
+    }
+  }
+
+  const handleConfirmForceLogout = async () => {
+    if (!confirmForceLogoutTargets || confirmForceLogoutTargets.length === 0) return
+    setForcingLogout(true)
+    setForceLogoutFeedback(null)
+    try {
+      const result = await forceLogoutClients(
+        confirmForceLogoutTargets.map((t) => ({ clientId: t.id, phone: t.phone }))
+      )
+      const now = result.forceLogoutAt
+      const targetKeys = new Set(confirmForceLogoutTargets.map((t) => t.key))
+
+      setCustomers((prev) =>
+        prev.map((c) => {
+          const rowKey = getCustomerRowKey(c)
+          if (!targetKeys.has(rowKey)) return c
+          return {
+            ...c,
+            sessionVersion: (typeof c.sessionVersion === 'number' ? c.sessionVersion : 0) + 1,
+            forceLogoutAt: now,
+          }
+        })
+      )
+      setSelectedCustomerKeys((prev) => prev.filter((k) => !targetKeys.has(k)))
+
+      if (result.updatedClientCount > 0) {
+        const msg =
+          result.updatedClientCount === 1
+            ? `Sesión cerrada para ${confirmForceLogoutTargets[0].name}. Deberá ingresar su número nuevamente.`
+            : `Sesión cerrada para ${result.updatedClientCount} clientes seleccionados.${result.failedCount > 0 ? ` (${result.failedCount} sin registro en clientes)` : ''}`
+        setForceLogoutFeedback({ type: 'success', message: msg })
+      } else {
+        setForceLogoutFeedback({
+          type: 'error',
+          message: 'No se encontró registro activo en la colección de clientes para los seleccionados.',
+        })
+      }
+      setConfirmForceLogoutTargets(null)
+    } catch (err: any) {
+      console.error('Error forcing client logout:', err)
+      setForceLogoutFeedback({
+        type: 'error',
+        message: err?.message || 'Error al cerrar sesión del cliente.',
+      })
+    } finally {
+      setForcingLogout(false)
+    }
+  }
+
   const renderCustomersTab = () => {
+    const normalizeQuery = (text: string) =>
+      (text || '')
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .trim()
+
+    const queryNorm = normalizeQuery(customerSearch)
+    const queryDigits = customerSearch.replace(/\D/g, '')
+
     const filteredCustomers = customers.filter(c => {
-      if (customerSyncFilter === 'synced') return Boolean(c.googleContactSynced)
-      if (customerSyncFilter === 'pending') return !c.googleContactSynced
+      if (customerSyncFilter === 'synced' && !c.googleContactSynced) return false
+      if (customerSyncFilter === 'pending' && c.googleContactSynced) return false
+      if (queryNorm) {
+        const nameNorm = normalizeQuery(c.name || '')
+        const phoneDigits = String(c.phone || '').replace(/\D/g, '')
+        const matchesName = nameNorm.includes(queryNorm)
+        const matchesPhone = queryDigits ? phoneDigits.includes(queryDigits) : String(c.phone || '').toLowerCase().includes(queryNorm)
+        if (!matchesName && !matchesPhone) return false
+      }
       return true
     })
 
     const syncedCount = customers.filter(c => c.googleContactSynced).length
     const pendingCount = customers.filter(c => !c.googleContactSynced).length
+
+    const selectedSet = new Set(selectedCustomerKeys)
+    const visibleKeys = filteredCustomers.map(getCustomerRowKey)
+    const allVisibleSelected = visibleKeys.length > 0 && visibleKeys.every((k) => selectedSet.has(k))
+    const selectedCustomerObjects = customers.filter((c) => selectedSet.has(getCustomerRowKey(c)))
+
+    const toggleRowSelection = (key: string) => {
+      setSelectedCustomerKeys((prev) =>
+        prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
+      )
+    }
+
+    const toggleSelectAllVisible = () => {
+      if (allVisibleSelected) {
+        const visibleSet = new Set(visibleKeys)
+        setSelectedCustomerKeys((prev) => prev.filter((k) => !visibleSet.has(k)))
+      } else {
+        setSelectedCustomerKeys((prev) => Array.from(new Set([...prev, ...visibleKeys])))
+      }
+    }
 
     return (
       <div className="space-y-6">
@@ -773,106 +894,254 @@ export default function AdminDashboard() {
           <GoogleContactsSettings customersList={customers} onSyncComplete={loadData} />
         </Suspense>
 
-        <div className="bg-white rounded-lg shadow-sm border border-gray-200">
-          <div className="p-6 border-b border-gray-100 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div>
-              <h3 className="text-lg font-semibold text-gray-900">Base de Clientes</h3>
-              <p className="text-sm text-gray-500">
-                Mostrando {filteredCustomers.length} de {customers.length} clientes registrados
-                {customerSyncFilter !== 'all' && (
+        <div className="bg-white rounded-2xl shadow-sm border border-[#E8E1D3]">
+          <div className="p-6 border-b border-gray-100 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <h3 className="text-lg font-extrabold text-[#1F1A17]">Base de Clientes</h3>
+                <p className="text-sm text-[#6E655D]">
+                  Mostrando {filteredCustomers.length} de {customers.length} clientes registrados
+                  {(customerSyncFilter !== 'all' || customerSearch.trim()) && (
+                    <button
+                      onClick={() => {
+                        setCustomerSyncFilter('all')
+                        setCustomerSearch('')
+                      }}
+                      className="ml-2 text-xs font-bold text-[#C11640] hover:underline"
+                    >
+                      (Ver todos)
+                    </button>
+                  )}
+                </p>
+              </div>
+
+              {/* Badges / Filtros de estado */}
+              <div className="flex items-center gap-2 text-xs flex-wrap">
+                <button
+                  onClick={() => setCustomerSyncFilter('all')}
+                  className={`px-3.5 py-1.5 rounded-full font-semibold transition-all ${
+                    customerSyncFilter === 'all'
+                      ? 'bg-[#465945] text-white shadow-sm'
+                      : 'bg-white border border-[#E8E1D3] text-[#1F1A17] hover:bg-[#F2ECE0]'
+                  }`}
+                >
+                  Todos ({customers.length})
+                </button>
+
+                <button
+                  onClick={() => setCustomerSyncFilter(prev => prev === 'synced' ? 'all' : 'synced')}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full font-semibold transition-all ${
+                    customerSyncFilter === 'synced'
+                      ? 'bg-emerald-600 text-white shadow-sm'
+                      : 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'
+                  }`}
+                  title="Filtrar por clientes sincronizados"
+                >
+                  <span className={`w-1.5 h-1.5 rounded-full ${customerSyncFilter === 'synced' ? 'bg-white' : 'bg-emerald-500'}`}></span>
+                  {syncedCount} Sincronizados
+                </button>
+
+                <button
+                  onClick={() => setCustomerSyncFilter(prev => prev === 'pending' ? 'all' : 'pending')}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full font-semibold transition-all ${
+                    customerSyncFilter === 'pending'
+                      ? 'bg-amber-600 text-white shadow-sm'
+                      : 'bg-gray-50 text-gray-600 border border-gray-200 hover:bg-gray-100'
+                  }`}
+                  title="Filtrar por clientes pendientes de sincronizar"
+                >
+                  <span className={`w-1.5 h-1.5 rounded-full ${customerSyncFilter === 'pending' ? 'bg-white' : 'bg-gray-400'}`}></span>
+                  {pendingCount} Pendientes
+                </button>
+              </div>
+            </div>
+
+            {/* Buscador por nombre o teléfono */}
+            <div className="relative">
+              <i className="bi bi-search absolute left-3.5 top-1/2 -translate-y-1/2 text-[#6E655D]"></i>
+              <input
+                type="text"
+                value={customerSearch}
+                onChange={(e) => setCustomerSearch(e.target.value)}
+                placeholder="Buscar cliente por nombre o número de celular (ej. Olga, Madelyne, 099...)"
+                className="w-full pl-10 pr-10 py-2.5 rounded-xl bg-[#F9F5E9] border border-[#E8E1D3] text-sm text-[#1F1A17] placeholder:text-[#6E655D]/70 focus:outline-none focus:ring-2 focus:ring-[#C11640]/25 focus:border-[#C11640] transition-all"
+              />
+              {customerSearch && (
+                <button
+                  type="button"
+                  onClick={() => setCustomerSearch('')}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-[#6E655D] hover:text-[#1F1A17]"
+                  title="Limpiar búsqueda"
+                >
+                  <i className="bi bi-x-circle-fill"></i>
+                </button>
+              )}
+            </div>
+
+            {/* Feedback de cierre de sesión remoto */}
+            {forceLogoutFeedback && (
+              <div
+                className={`flex items-center justify-between gap-3 px-4 py-3 rounded-xl text-xs font-semibold border ${
+                  forceLogoutFeedback.type === 'success'
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                    : 'bg-rose-50 text-rose-800 border-rose-200'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  <i className={`bi ${forceLogoutFeedback.type === 'success' ? 'bi-check-circle-fill text-emerald-600' : 'bi-exclamation-triangle-fill text-rose-600'} text-sm`}></i>
+                  <span>{forceLogoutFeedback.message}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setForceLogoutFeedback(null)}
+                  className="opacity-70 hover:opacity-100"
+                >
+                  <i className="bi bi-x-lg"></i>
+                </button>
+              </div>
+            )}
+
+            {/* Barra de acciones para clientes seleccionados */}
+            {selectedCustomerObjects.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-2xl bg-[#F9F5E9] border border-[#E8E1D3]">
+                <div className="flex items-center gap-2 text-xs font-bold text-[#1F1A17]">
+                  <span className="inline-flex items-center justify-center min-w-6 h-6 px-1.5 rounded-full bg-[#465945] text-white text-[11px] font-black">
+                    {selectedCustomerObjects.length}
+                  </span>
+                  <span>
+                    {selectedCustomerObjects.length === 1
+                      ? 'cliente seleccionado'
+                      : 'clientes seleccionados'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
                   <button
-                    onClick={() => setCustomerSyncFilter('all')}
-                    className="ml-2 text-xs font-bold text-blue-600 hover:underline"
+                    type="button"
+                    onClick={() => setSelectedCustomerKeys([])}
+                    className="px-3.5 py-2 rounded-full text-xs font-semibold text-[#6E655D] hover:bg-[#F2ECE0] transition-colors"
                   >
-                    (Ver todos)
+                    Limpiar selección
                   </button>
-                )}
-              </p>
-            </div>
-
-            {/* Badges / Filtros de estado */}
-            <div className="flex items-center gap-2 text-xs flex-wrap">
-              <button
-                onClick={() => setCustomerSyncFilter('all')}
-                className={`px-3 py-1 rounded-full font-bold transition-all ${
-                  customerSyncFilter === 'all'
-                    ? 'bg-slate-900 text-white shadow-sm ring-2 ring-slate-400/20'
-                    : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
-                }`}
-              >
-                Todos ({customers.length})
-              </button>
-
-              <button
-                onClick={() => setCustomerSyncFilter(prev => prev === 'synced' ? 'all' : 'synced')}
-                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full font-bold transition-all ${
-                  customerSyncFilter === 'synced'
-                    ? 'bg-emerald-600 text-white shadow-sm ring-2 ring-emerald-400/30'
-                    : 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'
-                }`}
-                title="Filtrar por clientes sincronizados"
-              >
-                <span className={`w-1.5 h-1.5 rounded-full ${customerSyncFilter === 'synced' ? 'bg-white' : 'bg-emerald-500'}`}></span>
-                {syncedCount} Sincronizados
-              </button>
-
-              <button
-                onClick={() => setCustomerSyncFilter(prev => prev === 'pending' ? 'all' : 'pending')}
-                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full font-semibold transition-all ${
-                  customerSyncFilter === 'pending'
-                    ? 'bg-amber-600 text-white shadow-sm ring-2 ring-amber-400/30'
-                    : 'bg-gray-50 text-gray-600 border border-gray-200 hover:bg-gray-100'
-                }`}
-                title="Filtrar por clientes pendientes de sincronizar"
-              >
-                <span className={`w-1.5 h-1.5 rounded-full ${customerSyncFilter === 'pending' ? 'bg-white' : 'bg-gray-400'}`}></span>
-                {pendingCount} Pendientes
-              </button>
-            </div>
+                  <button
+                    type="button"
+                    disabled={forcingLogout}
+                    onClick={() =>
+                      setConfirmForceLogoutTargets(
+                        selectedCustomerObjects.map((c) => ({
+                          key: getCustomerRowKey(c),
+                          id: c.id,
+                          name: c.name || c.phone || 'Cliente',
+                          phone: c.phone || '',
+                        }))
+                      )
+                    }
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-[#C11640] hover:bg-[#A31135] disabled:opacity-60 text-white text-xs font-bold shadow-sm transition-all active:scale-95"
+                  >
+                    <i className="bi bi-box-arrow-right"></i>
+                    Cerrar sesión ({selectedCustomerObjects.length})
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="overflow-x-auto">
             <table className="min-w-full divide-y divide-gray-200">
               <thead className="bg-gray-50">
                 <tr>
-                  <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Cliente</th>
-                  <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Teléfono</th>
-                  <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider text-center">Órdenes</th>
-                  <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider text-center">Gastado Acum.</th>
-                  <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider text-center">Google Contacts</th>
-                  <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Última Compra</th>
+                  <th className="px-4 py-3 text-left w-10">
+                    <input
+                      type="checkbox"
+                      checked={allVisibleSelected}
+                      onChange={toggleSelectAllVisible}
+                      aria-label="Seleccionar todos los clientes visibles"
+                      className="w-4 h-4 rounded border-gray-300 text-[#C11640] focus:ring-[#C11640] cursor-pointer"
+                    />
+                  </th>
+                  <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Cliente</th>
+                  <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Teléfono</th>
+                  <th className="px-4 py-3 text-center text-xs font-medium text-gray-500 uppercase tracking-wider">Órdenes</th>
+                  <th className="px-4 py-3 text-center text-xs font-medium text-gray-500 uppercase tracking-wider">Gastado Acum.</th>
+                  <th className="px-4 py-3 text-center text-xs font-medium text-gray-500 uppercase tracking-wider">Google Contacts</th>
+                  <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Última Compra</th>
+                  <th className="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase tracking-wider">Sesión</th>
                 </tr>
               </thead>
               <tbody className="bg-white divide-y divide-gray-200">
                 {filteredCustomers.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="px-6 py-10 text-center text-xs text-gray-400 font-medium">
-                      No hay clientes para mostrar en esta categoría.
+                    <td colSpan={8} className="px-6 py-10 text-center text-xs text-gray-400 font-medium">
+                      No hay clientes para mostrar con estos filtros.
                     </td>
                   </tr>
                 ) : (
-                  filteredCustomers.map((c, idx) => (
-                    <tr key={idx} className="hover:bg-gray-50 transition-colors">
-                      <td className="px-6 py-4 whitespace-nowrap font-semibold text-gray-900">{c.name}</td>
-                      <td className="px-6 py-4 whitespace-nowrap text-gray-500 font-mono text-xs">{c.phone}</td>
-                      <td className="px-6 py-4 whitespace-nowrap text-center text-gray-900 font-bold">{c.totalOrders}</td>
-                      <td className="px-6 py-4 whitespace-nowrap text-center text-emerald-600 font-black">${c.spent.toFixed(2)}</td>
-                      <td className="px-6 py-4 whitespace-nowrap text-center">
-                        {c.googleContactSynced ? (
-                          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
-                            Sincronizado
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium bg-gray-50 text-gray-500 border border-gray-200">
-                            <span className="w-1.5 h-1.5 rounded-full bg-gray-300"></span>
-                            Pendiente
-                          </span>
-                        )}
-                      </td>
-                      <td className="px-6 py-4 whitespace-nowrap text-gray-500 text-xs">{new Date(c.lastOrder).toLocaleDateString()}</td>
-                    </tr>
-                  ))
+                  filteredCustomers.map((c, idx) => {
+                    const rowKey = getCustomerRowKey(c)
+                    const isSelected = selectedSet.has(rowKey)
+                    const lastLogoutLabel = formatForceLogoutDate(c.forceLogoutAt)
+                    return (
+                      <tr
+                        key={rowKey || idx}
+                        className={`transition-colors ${isSelected ? 'bg-[#F9F5E9]/70' : 'hover:bg-gray-50'}`}
+                      >
+                        <td className="px-4 py-4 whitespace-nowrap">
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={() => toggleRowSelection(rowKey)}
+                            aria-label={`Seleccionar a ${c.name || c.phone}`}
+                            className="w-4 h-4 rounded border-gray-300 text-[#C11640] focus:ring-[#C11640] cursor-pointer"
+                          />
+                        </td>
+                        <td className="px-4 py-4 whitespace-nowrap font-bold text-[#1F1A17]">{c.name}</td>
+                        <td className="px-4 py-4 whitespace-nowrap text-gray-600 font-mono text-xs">{c.phone}</td>
+                        <td className="px-4 py-4 whitespace-nowrap text-center text-gray-900 font-bold">{c.totalOrders}</td>
+                        <td className="px-4 py-4 whitespace-nowrap text-center text-emerald-600 font-black">${c.spent.toFixed(2)}</td>
+                        <td className="px-4 py-4 whitespace-nowrap text-center">
+                          {c.googleContactSynced ? (
+                            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+                              Sincronizado
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium bg-gray-50 text-gray-500 border border-gray-200">
+                              <span className="w-1.5 h-1.5 rounded-full bg-gray-300"></span>
+                              Pendiente
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-4 py-4 whitespace-nowrap text-gray-500 text-xs">{new Date(c.lastOrder).toLocaleDateString()}</td>
+                        <td className="px-4 py-4 whitespace-nowrap text-right">
+                          <div className="inline-flex flex-col items-end gap-1">
+                            <button
+                              type="button"
+                              disabled={forcingLogout}
+                              onClick={() =>
+                                setConfirmForceLogoutTargets([
+                                  {
+                                    key: rowKey,
+                                    id: c.id,
+                                    name: c.name || c.phone || 'Cliente',
+                                    phone: c.phone || '',
+                                  },
+                                ])
+                              }
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold text-[#C11640] bg-rose-50 hover:bg-[#C11640] hover:text-white border border-rose-200 hover:border-[#C11640] transition-all active:scale-95 disabled:opacity-50"
+                              title="Cerrar sesión en los navegadores de este cliente"
+                            >
+                              <i className="bi bi-box-arrow-right"></i>
+                              Cerrar sesión
+                            </button>
+                            {lastLogoutLabel && (
+                              <span className="text-[10px] font-medium text-[#6E655D]">
+                                Cerrada: {lastLogoutLabel}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    )
+                  })
                 )}
               </tbody>
             </table>
@@ -1739,6 +2008,81 @@ export default function AdminDashboard() {
                   })
                 )}
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal de confirmación de cierre de sesión remoto */}
+      {confirmForceLogoutTargets && confirmForceLogoutTargets.length > 0 && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs"
+          onClick={() => !forcingLogout && setConfirmForceLogoutTargets(null)}
+        >
+          <div
+            className="bg-white rounded-3xl max-w-md w-full p-6 border border-[#E8E1D3] shadow-2xl space-y-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-11 h-11 rounded-2xl bg-rose-50 text-[#C11640] flex items-center justify-center shrink-0">
+                  <i className="bi bi-box-arrow-right text-xl"></i>
+                </div>
+                <div>
+                  <h3 className="text-lg font-black text-[#1F1A17] tracking-tight leading-tight">
+                    Cerrar sesión de {confirmForceLogoutTargets.length === 1 ? 'cliente' : `${confirmForceLogoutTargets.length} clientes`}
+                  </h3>
+                  <p className="text-xs font-medium text-[#6E655D] mt-0.5">
+                    Tendrán que volver a ingresar su número al abrir Fuddi o Checkout.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={forcingLogout}
+                onClick={() => setConfirmForceLogoutTargets(null)}
+                className="w-8 h-8 rounded-full hover:bg-[#F2ECE0] text-[#6E655D] flex items-center justify-center transition-colors shrink-0"
+              >
+                <i className="bi bi-x-lg text-xs"></i>
+              </button>
+            </div>
+
+            <div className="max-h-48 overflow-y-auto divide-y divide-[#E8E1D3]/70 border-y border-[#E8E1D3]/70">
+              {confirmForceLogoutTargets.map((target) => (
+                <div key={target.key} className="py-2.5 flex items-center justify-between gap-3 text-sm">
+                  <span className="font-bold text-[#1F1A17] truncate">{target.name}</span>
+                  <span className="font-mono text-xs text-[#6E655D] shrink-0">{target.phone || 'Sin teléfono'}</span>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={forcingLogout}
+                onClick={() => setConfirmForceLogoutTargets(null)}
+                className="px-4 py-2.5 rounded-full text-xs font-bold text-[#6E655D] hover:bg-[#F2ECE0] transition-colors"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={forcingLogout}
+                onClick={() => void handleConfirmForceLogout()}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-[#C11640] hover:bg-[#A31135] disabled:opacity-60 text-white text-xs font-bold shadow-[0_8px_20px_rgba(193,22,64,0.22)] transition-all active:scale-95"
+              >
+                {forcingLogout ? (
+                  <>
+                    <span className="w-3.5 h-3.5 border-2 border-white/40 border-t-white rounded-full animate-spin"></span>
+                    Cerrando...
+                  </>
+                ) : (
+                  <>
+                    <i className="bi bi-box-arrow-right"></i>
+                    Sí, cerrar sesión
+                  </>
+                )}
+              </button>
             </div>
           </div>
         </div>

@@ -158,6 +158,8 @@ interface ManagedSession {
   excludedUnsub: (() => void) | null
   adminOrdersUnsub?: (() => void) | null
   adminFollowUpInterval?: ReturnType<typeof setInterval> | null
+  aiPauseSweepInterval?: ReturnType<typeof setInterval> | null
+  aiPauseSweepInFlight?: boolean
   deliveredOrdersUnsub: (() => void) | null
   processedDeliveredOrderIds: Set<string>
   excludedPhones: Set<string>
@@ -1737,6 +1739,10 @@ class WhatsAppBaileysManager {
           clearInterval(s.adminFollowUpInterval)
           s.adminFollowUpInterval = null
         }
+        if (s.aiPauseSweepInterval) {
+          clearInterval(s.aiPauseSweepInterval)
+          s.aiPauseSweepInterval = null
+        }
         s.deliveredOrdersUnsub?.()
       } catch {}
       try {
@@ -2010,6 +2016,12 @@ class WhatsAppBaileysManager {
         }, 60_000)
       }
       // Continuar: el Administrador también tiene buzón de Mensajes (excluidos y respuestas pendientes)
+    }
+
+    if (session.businessId !== ADMIN_WHATSAPP_SESSION_ID && !session.aiPauseSweepInterval) {
+      session.aiPauseSweepInterval = setInterval(() => {
+        void this.sweepExpiredAiPauses(session)
+      }, 60_000)
     }
 
     if (!session.excludedUnsub) {
@@ -3686,6 +3698,132 @@ class WhatsAppBaileysManager {
     session.aiDebounceTimers.set(docId, timer)
   }
 
+  private async sweepExpiredAiPauses(session: ManagedSession) {
+    if (!session.businessId || session.businessId === ADMIN_WHATSAPP_SESSION_ID) return
+    if (session.state.status !== 'connected' || !session.socket) return
+    if (session.aiPauseSweepInFlight) return
+
+    session.aiPauseSweepInFlight = true
+    try {
+      const db = ensureAdminDb()
+      if (!db) return
+
+      const aiConfig = await getAiAgentConfig(session.businessId).catch(() => null)
+      if (!aiConfig?.enabled || aiConfig.mode !== 'auto_reply' || !aiConfig.channels.whatsapp) {
+        return
+      }
+
+      const nowMs = Date.now()
+      const maxStaleMs = 12 * 60 * 60 * 1000 // No revivir chats con más de 12h sin actividad del cliente
+      const snap = await db
+        .collection('businesses')
+        .doc(toSafeFirestoreDocId(session.businessId))
+        .collection('whatsappPending')
+        .where('aiPaused', '==', true)
+        .get()
+        .catch(() => null)
+
+      if (!snap || snap.empty) return
+
+      for (const docSnap of snap.docs) {
+        if (session.state.status !== 'connected' || !session.socket) break
+        const data = (docSnap.data() || {}) as Record<string, any>
+        const docId = docSnap.id
+        const pausedUntil = Number(data.aiPausedUntilMillis || 0)
+
+        // Solo procesar pausas temporales ya vencidas (nunca pausas indefinidas sin fecha)
+        if (!pausedUntil || nowMs < pausedUntil) continue
+
+        // Respetar etiquetas ignoradas (Personal, Proveedor, Delivery, etc.)
+        const labelEval = evaluateChatAiPause({
+          labels: data.labels,
+          ignoredLabels: aiConfig.ignoredLabels,
+          aiPaused: false,
+        })
+
+        // Limpiar el flag temporal en Firestore antes de invocar al agente para evitar reprocesos
+        await docSnap.ref
+          .set(
+            {
+              aiPaused: false,
+              aiPausedUntilMillis: null,
+              aiResumedAtMillis: nowMs,
+            },
+            { merge: true }
+          )
+          .catch(() => {})
+
+        if (labelEval.pausedByLabel) continue
+        if (data.status === 'closed' || data.status === 'resolved') continue
+        if (data.confirmedOrderId) continue
+
+        const history: any[] = Array.isArray(data.chatHistory) ? data.chatHistory : []
+        const lastEntry = history.length > 0 ? history[history.length - 1] : null
+        // Si el último mensaje ya fue enviado por nosotros (humano o IA), no hay nada pendiente
+        if (!lastEntry || lastEntry.fromMe === true) continue
+
+        const lastClientTs = Number(lastEntry.timestampMillis || data.timestampMillis || 0)
+        if (!lastClientTs || nowMs - lastClientTs > maxStaleMs) continue
+
+        const normPhone = normalizeEcuadorPhone(data.phone || data.rawPhone || '')
+        const remoteJid = String(data.whatsappJid || '').trim() || (normPhone ? ecuadorPhoneToJid(normPhone, null) : '')
+        if (!remoteJid || remoteJid.endsWith('@g.us') || remoteJid === 'status@broadcast') continue
+
+        // Reunir todos los mensajes consecutivos sin responder del cliente
+        const trailingClientTexts: string[] = []
+        for (let i = history.length - 1; i >= 0; i--) {
+          const h = history[i]
+          if (!h) continue
+          if (h.fromMe) break
+          const t =
+            h.mediaType === 'audio' && h.audioTranscription?.text
+              ? `[Nota de voz transcrita]: ${String(h.audioTranscription.text).trim()}`
+              : String(h.text || '').trim()
+          if (t) trailingClientTexts.unshift(t)
+        }
+        const combinedIncomingText = trailingClientTexts.join('\n').trim()
+        if (!combinedIncomingText || /^\s*💟\s*sticker\s*$/i.test(combinedIncomingText)) continue
+
+        // Evitar colisionar si ya hay un timer o ejecución en curso para este chat
+        if (session.aiDebounceTimers.has(docId) || session.aiInFlightPromises.has(docId)) continue
+
+        const generation = (session.aiLatestGeneration.get(docId) || 0) + 1
+        session.aiLatestGeneration.set(docId, generation)
+
+        console.log(
+          `[Baileys] Retoma post-pausa iniciada para ${docId} (${session.businessId}): "${combinedIncomingText.slice(0, 60)}"`
+        )
+
+        const freshDataForEval = {
+          ...data,
+          aiPaused: false,
+          aiPausedUntilMillis: null,
+          aiResumedAtMillis: nowMs,
+        }
+
+        await this.processAiAutoReplyForIncomingMessage(
+          session,
+          docSnap.ref,
+          docId,
+          normPhone,
+          remoteJid,
+          freshDataForEval,
+          history,
+          combinedIncomingText,
+          generation,
+          String(data.displayName || data.effectiveName || '').trim() || undefined,
+          String(data.fuddiClientId || '').trim() || undefined,
+          undefined,
+          true
+        )
+      }
+    } catch (err) {
+      console.warn('[Baileys] Error en barrido de pausas IA vencidas:', err)
+    } finally {
+      session.aiPauseSweepInFlight = false
+    }
+  }
+
   private isWithinAutoReplySchedule(
     daysOfWeek: number[],
     startTime: string,
@@ -4016,7 +4154,8 @@ class WhatsAppBaileysManager {
     generation: number,
     customerName?: string,
     customerClientId?: string,
-    receiptValidationNote?: string
+    receiptValidationNote?: string,
+    isPostPauseFollowUp?: boolean
   ) {
     if (!session.businessId || session.businessId === ADMIN_WHATSAPP_SESSION_ID) return
     if (!remoteJid || remoteJid.endsWith('@g.us') || remoteJid === 'status@broadcast') return
@@ -4033,7 +4172,7 @@ class WhatsAppBaileysManager {
     const aiConfig = await getAiAgentConfig(session.businessId).catch(() => null)
     if (session.aiLatestGeneration.get(docId) !== generation) return
 
-    const replyDelaySec = Number(aiConfig?.replyDelaySeconds || 0)
+    const replyDelaySec = isPostPauseFollowUp ? 0 : Number(aiConfig?.replyDelaySeconds || 0)
     if (aiConfig?.enabled && aiConfig.mode === 'auto_reply' && replyDelaySec > 0) {
       await this.waitCancellableAiDelay(session, docId, replyDelaySec * 1000)
       if (session.aiLatestGeneration.get(docId) !== generation) {
@@ -4085,6 +4224,7 @@ class WhatsAppBaileysManager {
         customerPhone: normPhone,
         customerClientId,
         receiptValidationNote,
+        isPostPauseFollowUp,
       })
 
       if (!aiResult?.ok || !aiResult.reply) {
@@ -6210,6 +6350,10 @@ export function getWhatsAppBaileysManager(): WhatsAppBaileysManager {
               if (s.adminFollowUpInterval) {
                 clearInterval(s.adminFollowUpInterval)
                 s.adminFollowUpInterval = null
+              }
+              if (s.aiPauseSweepInterval) {
+                clearInterval(s.aiPauseSweepInterval)
+                s.aiPauseSweepInterval = null
               }
               s.deliveredOrdersUnsub?.()
             } catch {}

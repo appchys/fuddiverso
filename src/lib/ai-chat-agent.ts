@@ -855,9 +855,12 @@ export async function createOrderFromAiPreorder(params: {
       })()
     : rawState
 
+  const canInferImmediateTiming =
+    state.timingType === '' && !state.scheduledTime && state.customerConfirmed === true
   const hasValidTiming =
     state.timingType === 'immediate' ||
-    (state.timingType === 'scheduled' && Boolean(state.scheduledDate && state.scheduledTime))
+    (state.timingType === 'scheduled' && Boolean(state.scheduledDate && state.scheduledTime)) ||
+    canInferImmediateTiming
   const hasValidPayment =
     state.paymentMethod === 'cash' ||
     state.paymentMethod === 'transfer' ||
@@ -1012,6 +1015,18 @@ export async function createOrderFromAiPreorder(params: {
   const businessSnap = await db.collection('businesses').doc(params.businessId).get()
   const business = businessSnap.data() || {}
 
+  // Si el pedido fue confirmado sin timingType explícito ni hora agendada, inferir "immediate" solo si la tienda está abierta
+  if (state.timingType === '' && !state.scheduledTime) {
+    if (isStoreOpen({ id: params.businessId, ...(business as any) })) {
+      state.timingType = 'immediate'
+    } else {
+      console.log(
+        `[AI Agent] No se creó orden (sin timingType definido y la tienda está cerrada) conv=${params.conversationId}`
+      )
+      return null
+    }
+  }
+
   // Validar que el método de pago esté habilitado en esta tienda
   const acceptsCash = business.paymentMethods?.cash !== false
   const acceptsTransfer = business.paymentMethods?.transfer !== false
@@ -1083,10 +1098,16 @@ export async function createOrderFromAiPreorder(params: {
     if (locationSnap.exists) selectedLocation = { id: locationSnap.id, ...(locationSnap.data() || {}) }
   }
 
-  // Extraer coordenadas reales incluso si customLocationInput vino como enlace de Google Maps
-  const rawLocationText = String(selectedLocation?.latlong || state.customLocationInput || '').trim()
+  // Extraer coordenadas reales incluso si customLocationInput vino como enlace de Google Maps.
+  // Nunca guardar texto plano (ej. "Centro medico municipal") en el campo latlong.
+  const rawStoredLatLong = String(selectedLocation?.latlong || '').trim()
+  const rawLocationText = String(rawStoredLatLong || state.customLocationInput || '').trim()
   const coordMatch = rawLocationText.match(/(-?\d{1,2}\.\d{3,})\s*,\s*(-?\d{1,3}\.\d{3,})/)
-  const latlong = coordMatch ? `${coordMatch[1]},${coordMatch[2]}` : rawLocationText
+  const latlong = coordMatch
+    ? `${coordMatch[1]},${coordMatch[2]}`
+    : parseLatLongStr(rawStoredLatLong)
+      ? rawStoredLatLong
+      : ''
 
   let coverageZones: Array<Record<string, any>> = []
   if (state.deliveryType === 'delivery') {
@@ -1118,7 +1139,7 @@ export async function createOrderFromAiPreorder(params: {
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
   const isKnownLandmarkLocation =
-    /\b(estadio|los daulis|shopping|terminal terrestre|municipio|municipalidad|destacamento|cte|hospital|colegio|escuela|iglesia)\b/.test(
+    /\b(estadio|los daulis|shopping|terminal(?:\s+terrestre)?|municipio|municipalidad|municipal|centro\s+medico|centro\s+de\s+salud|subcentro|clinica|dispensario|iess|destacamento|cte|hospital|colegio|escuela|unidad\s+educativa|iglesia|parroquia|catedral)\b/.test(
       locationTextForLandmarkCheck
     )
 
@@ -2698,9 +2719,14 @@ function resolveDeliveryFeeForLocation(
     }
   }
 
+  const hasExplicitZoneFee =
+    matchingZone.deliveryFee !== undefined &&
+    matchingZone.deliveryFee !== null &&
+    String(matchingZone.deliveryFee).trim() !== ''
+  const parsedZoneFee = hasExplicitZoneFee ? Number(matchingZone.deliveryFee) : NaN
   return {
     zoneName: String(matchingZone.name || ''),
-    fee: Math.max(0, Number(matchingZone.deliveryFee || 0)),
+    fee: Number.isFinite(parsedZoneFee) && parsedZoneFee >= 0 ? parsedZoneFee : 1.25,
     outOfCoverage: false,
     ...evalMeta,
   }
@@ -4352,6 +4378,8 @@ export async function generateAiChatReply(params: {
   testMessage?: string
   extractPreorder?: boolean
   receiptValidationNote?: string
+  /** True cuando el agente retoma un chat automáticamente tras vencer una pausa humana */
+  isPostPauseFollowUp?: boolean
 }): Promise<GenerateAiReplyResult> {
   const startedAt = Date.now()
   const effectiveChannel: 'whatsapp' | 'instagram' = params.channel === 'instagram' ? 'instagram' : 'whatsapp'
@@ -4387,6 +4415,33 @@ export async function generateAiChatReply(params: {
     coverageZones,
   })
 
+  const hasActiveOrderInCustomerContext =
+    Boolean(params.confirmedOrderId) ||
+    (typeof customerContextText === 'string' &&
+      (customerContextText.includes('Órdenes activas') || customerContextText.includes('Orden activa')))
+
+  if (params.isPostPauseFollowUp) {
+    if (hasActiveOrderInCustomerContext) {
+      console.log(
+        `[AI Agent] Retoma post-pausa omitida conv=${params.conversationId || 'unknown'}: el cliente ya tiene un pedido creado/activo`
+      )
+      return { ok: false, error: 'post_pause_order_exists' }
+    }
+    const historyForFollowUp = Array.isArray(params.chatHistory) ? params.chatHistory : []
+    const lastEntryForFollowUp =
+      historyForFollowUp.length > 0 ? historyForFollowUp[historyForFollowUp.length - 1] : null
+    if (!lastEntryForFollowUp || lastEntryForFollowUp.fromMe === true) {
+      return { ok: false, error: 'post_pause_already_replied' }
+    }
+    const latestClientMsg = String(lastEntryForFollowUp.text || '').trim()
+    if (!latestClientMsg || /^\s*💟\s*sticker\s*$/i.test(latestClientMsg) || isPassiveAckOrClosingMessage(latestClientMsg)) {
+      console.log(
+        `[AI Agent] Retoma post-pausa omitida conv=${params.conversationId || 'unknown'}: último mensaje de cierre/pasivo ("${latestClientMsg.slice(0, 40)}")`
+      )
+      return { ok: false, error: 'post_pause_closing_message' }
+    }
+  }
+
   // Evaluar elegibilidad de retiro en tienda (pickup) según la configuración de la tienda y el historial del cliente
   const pickupEligibility = await evaluateCustomerPickupEligibility({
     bizData,
@@ -4419,7 +4474,7 @@ export async function generateAiChatReply(params: {
     typeof bizData?.username === 'string' ? bizData.username : undefined
   )
 
-  const systemPrompt = buildSystemPrompt({
+  const baseSystemPrompt = buildSystemPrompt({
     storeName,
     storeContextText: effectiveStoreContextText,
     customerContextText,
@@ -4431,6 +4486,9 @@ export async function generateAiChatReply(params: {
     receiptValidationNote: params.receiptValidationNote,
     antiRepetitionNotes,
   })
+  const systemPrompt = params.isPostPauseFollowUp
+    ? `${baseSystemPrompt}\n\n# MODO RETOMA TRAS PAUSA HUMANA (CRÍTICO)\nEstuviste pausado mientras un humano atendía esta conversación y la pausa temporal acaba de vencer.\nRevisa TODO el contexto del historial (incluyendo lo que ya dijo el humano: falta de stock, respuestas parciales, acuerdos o despedidas).\n- Si la conversación ya quedó resuelta, cerrada, sin stock, el cliente ya tiene un pedido creado, solo aceptó/se despidió (ej. "ok", "gracias", "está bien", "oki"), o NO necesita una respuesta adicional tuya, responde EXACTAMENTE:\n[NO_REPLY]\nsin ningún texto adicional, ni saludos, ni etiquetas.\n- SOLO responde normalmente si el cliente dejó una pregunta, solicitud o pedido pendiente sin atender.`
+    : baseSystemPrompt
 
   const messages = formatConversationMessages(params.chatHistory, params.testMessage)
   const errors: string[] = []
@@ -4554,6 +4612,12 @@ export async function generateAiChatReply(params: {
         .trim()
         .slice(0, MAX_REPLY_CHARS)
       if (!cleanedReply) continue
+      if (params.isPostPauseFollowUp && /^\[?\s*NO_REPLY\s*\]?\.?$/i.test(cleanedReply)) {
+        console.log(
+          `[AI Agent] Retoma post-pausa: el modelo decidió no responder ([NO_REPLY]) conv=${params.conversationId || 'unknown'}`
+        )
+        return { ok: false, error: 'post_pause_no_reply' }
+      }
 
       // Preparar foto de referencia de la tienda para retiro si aplica
       const mediaToSend: AiOutgoingMedia[] = []
@@ -5103,6 +5167,8 @@ export async function evaluateAndGenerateAutoAiReply(params: {
   customerPhone?: string
   customerClientId?: string
   receiptValidationNote?: string
+  /** True cuando el agente retoma un chat automáticamente tras vencer una pausa humana */
+  isPostPauseFollowUp?: boolean
 }): Promise<GenerateAiReplyResult | null> {
   const {
     businessId,
@@ -5115,6 +5181,7 @@ export async function evaluateAndGenerateAutoAiReply(params: {
     customerPhone,
     customerClientId,
     receiptValidationNote,
+    isPostPauseFollowUp,
   } = params
 
   if (!businessId || !incomingText.trim()) return null
@@ -5237,5 +5304,6 @@ export async function evaluateAndGenerateAutoAiReply(params: {
     configOverride: config,
     extractPreorder: true,
     receiptValidationNote,
+    isPostPauseFollowUp,
   })
 }

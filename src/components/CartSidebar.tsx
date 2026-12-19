@@ -1,27 +1,18 @@
 'use client'
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import Link from 'next/link'
 import { usePathname, useRouter } from 'next/navigation'
 import { useAuth } from '@/contexts/AuthContext'
-import { QRCode, UserQRProgress, Product } from '@/types'
+import { Product } from '@/types'
 import {
-    getQRCodesByBusiness,
-    getUserQRProgress,
-    redeemQRCodePrize,
     unredeemQRCodePrize,
-    searchClientByPhone,
-    setClientPin,
-    clearClientPin,
-    registerClientForgotPin,
-    createClient,
-    updateClient,
     getProductsByBusiness,
     getIngredientStockSummary,
     IngredientStockSummary
 } from '@/lib/database'
-import { normalizeEcuadorianPhone, validateEcuadorianPhone } from '@/lib/validation'
-import { formatPrice, getProductPublicPrice, getPriceMetadata, ensureCartItemMetadata, getPackagingFee } from '@/lib/price-utils'
+import { normalizeEcuadorianPhone } from '@/lib/validation'
+import { formatPrice, getProductPublicPrice, getPriceMetadata, ensureCartItemMetadata } from '@/lib/price-utils'
 import { isCartItemEffectivelyAvailable } from '@/lib/stock-utils'
 import { CheckoutContent } from '@/components/CheckoutContent'
 import { CheckoutErrorBoundary } from '@/components/CheckoutErrorBoundary'
@@ -54,7 +45,7 @@ export default function CartSidebar({
     onShowProductDetails,
     products
 }: CartSidebarProps) {
-    const { user, login } = useAuth()
+    const { user } = useAuth()
     const pathname = usePathname() ?? ''
     const router = useRouter()
 
@@ -66,11 +57,10 @@ export default function CartSidebar({
     const [localClientId, setLocalClientId] = useState<string | null>(null)
     const [localClientProfile, setLocalClientProfile] = useState<any | null>(null)
 
-    const [qrCodes, setQrCodes] = useState<QRCode[]>([])
-
     // Estados y lógica para Añadidos Rápidos y Stock
     const [allProducts, setAllProducts] = useState<Product[]>([])
     const [stockMap, setStockMap] = useState<Map<string, IngredientStockSummary>>(new Map())
+    const [stockLoaded, setStockLoaded] = useState(false)
 
     useEffect(() => {
         if (products && products.length > 0) {
@@ -104,6 +94,7 @@ export default function CartSidebar({
                         }
                     })
                     setStockMap(map)
+                    setStockLoaded(true)
                 } catch (e) {
                     console.error('Error fetching stock summary in CartSidebar:', e)
                 }
@@ -176,28 +167,8 @@ export default function CartSidebar({
             addItemToCart(enriched);
         }
     }
-    const [qrProgress, setQrProgress] = useState<UserQRProgress | null>(null)
-    const [loadingQr, setLoadingQr] = useState(false)
-    const [redeemingQrId, setRedeemingQrId] = useState<string | null>(null)
-    const [qrError, setQrError] = useState<string>('')
-    const [lastQrPrizeIdInCart, setLastQrPrizeIdInCart] = useState<string[]>([])
-
-    // Login states
-    const [customerData, setCustomerData] = useState({ name: '', phone: '' })
-    const [loginPin, setLoginPin] = useState('')
-    const [loginPinError, setLoginPinError] = useState('')
-    const [loginPinLoading, setLoginPinLoading] = useState(false)
-    const [pinAttempted, setPinAttempted] = useState(false)
-    const [clientFound, setClientFound] = useState<any | null>(null)
-    const [clientSearching, setClientSearching] = useState(false)
-    const [showNameField, setShowNameField] = useState(false)
-    const [registerPin, setRegisterPin] = useState('')
-    const [registerPinConfirm, setRegisterPinConfirm] = useState('')
-    const [registerError, setRegisterError] = useState('')
-    const [registerLoading, setRegisterLoading] = useState(false)
-
+    const prevQrPrizeIdsRef = useRef<string[]>([])
     const cartTotal = cart.reduce((sum, item) => sum + (item.price * item.quantity), 0)
-    const cartItemsCount = cart.reduce((sum, item) => sum + item.quantity, 0)
 
     useEffect(() => {
         if (isOpen) {
@@ -268,53 +239,6 @@ export default function CartSidebar({
     const clientId = rawClientId ? normalizeEcuadorianPhone(rawClientId) : undefined
     const businessId = business?.id as string | undefined
 
-    useEffect(() => {
-        const loadQrData = async () => {
-            if (!isOpen) return
-            if (!businessId || !clientId) {
-                setQrCodes([])
-                setQrProgress(null)
-                setQrError('')
-                return
-            }
-
-            try {
-                setLoadingQr(true)
-                setQrError('')
-                const [codes, progress] = await Promise.all([
-                    getQRCodesByBusiness(businessId, true),
-                    getUserQRProgress(clientId, businessId)
-                ])
-                setQrCodes(codes)
-                setQrProgress(progress)
-            } catch (e) {
-                console.error('Error loading QR data for cart sidebar:', e)
-                setQrCodes([])
-                setQrProgress(null)
-                setQrError('No se pudieron cargar tus tarjetas')
-            } finally {
-                setLoadingQr(false)
-            }
-        }
-
-        void loadQrData()
-    }, [isOpen, businessId, clientId])
-
-    const eligibleQrPrizes = useMemo(() => {
-        if (!qrProgress) return []
-        const redeemed = qrProgress.redeemedPrizeCodes || []
-        return qrCodes
-            .filter(c => qrProgress.scannedCodes?.includes(c.id))
-            .filter(c => !!c.prize?.trim())
-            .filter(c => !redeemed.includes(c.id))
-    }, [qrCodes, qrProgress])
-
-    const scannedQrCards = useMemo(() => {
-        if (!qrProgress) return []
-        const scanned = qrProgress.scannedCodes || []
-        return qrCodes.filter(c => scanned.includes(c.id))
-    }, [qrCodes, qrProgress])
-
     const qrPrizeIdsInCart = useMemo(() => {
         return cart
             .filter((i: any) => i?.esPremio === true && (i?.qrCodeId || String(i?.id || '').startsWith('premio-qr-')))
@@ -326,326 +250,22 @@ export default function CartSidebar({
             .filter(Boolean) as string[]
     }, [cart])
 
-    const hasQrPrizeInCart = useMemo(() => qrPrizeIdsInCart.length > 0, [qrPrizeIdsInCart])
-
-    const visibleQrCards = useMemo(() => {
-        const redeemed = qrProgress?.redeemedPrizeCodes || []
-        return scannedQrCards.filter((c) => {
-            const isRedeemed = redeemed.includes(c.id)
-            if (!isRedeemed) return true
-            return qrPrizeIdsInCart.includes(c.id)
-        })
-    }, [qrProgress, scannedQrCards, qrPrizeIdsInCart])
-
+    // Liberar premio QR si el cliente lo elimina del carrito (sin lecturas redundantes a Firestore)
     useEffect(() => {
-        if (!isOpen) return
-        setLastQrPrizeIdInCart(qrPrizeIdsInCart)
-    }, [isOpen, qrPrizeIdsInCart])
+        if (!isOpen) {
+            prevQrPrizeIdsRef.current = qrPrizeIdsInCart
+            return
+        }
+        const prevIds = prevQrPrizeIdsRef.current
+        prevQrPrizeIdsRef.current = qrPrizeIdsInCart
 
-    useEffect(() => {
-        if (!isOpen) return
-        if (!businessId || !clientId) return
-
-        const prevIds = lastQrPrizeIdInCart
-        const currentIds = qrPrizeIdsInCart
-        const removedIds = prevIds.filter((id: string) => !currentIds.includes(id))
+        if (!businessId || !clientId || prevIds.length === 0) return
+        const removedIds = prevIds.filter((id: string) => !qrPrizeIdsInCart.includes(id))
         if (removedIds.length === 0) return
 
         void Promise.all(removedIds.map((id: string) => unredeemQRCodePrize(clientId, businessId, id)))
             .catch((e) => console.error('Error auto-unredeeming QR prizes from cart sidebar:', e))
-            .finally(() => {
-                void getUserQRProgress(clientId, businessId)
-                    .then((p) => setQrProgress(p))
-                    .catch((e) => console.error('Error refreshing QR progress after auto-unredeem:', e))
-                setLastQrPrizeIdInCart(currentIds)
-            })
-    }, [isOpen, businessId, clientId, lastQrPrizeIdInCart, qrPrizeIdsInCart])
-
-    useEffect(() => {
-        if (!isOpen) return
-        if (!businessId || !clientId) return
-
-        void getUserQRProgress(clientId, businessId)
-            .then((p) => setQrProgress(p))
-            .catch((e) => console.error('Error refreshing QR progress after cart change:', e))
-    }, [isOpen, businessId, clientId, cart])
-
-    const handleRedeemQrPrize = async (qrCode: QRCode) => {
-        if (!businessId || !clientId) return
-        if (!qrCode.prize?.trim()) {
-            setQrError('Este código no tiene premio configurado')
-            return
-        }
-
-        if (qrPrizeIdsInCart.includes(qrCode.id)) {
-            setQrError('Esta tarjeta ya está agregada en tu carrito')
-            return
-        }
-
-        setRedeemingQrId(qrCode.id)
-        setQrError('')
-        try {
-            const result = await redeemQRCodePrize(clientId, businessId, qrCode.id)
-            if (!result.success) {
-                setQrError(result.message || 'No se pudo canjear la tarjeta')
-                return
-            }
-
-            const premioId = `premio-qr-${qrCode.id}`
-            addItemToCart({
-                id: premioId,
-                name: `🎁 ${qrCode.prize}`,
-                variantName: null,
-                productName: `🎁 ${qrCode.prize}`,
-                description: `Premio canjeado por tarjeta: ${qrCode.name}`,
-                price: 0,
-                isAvailable: true,
-                esPremio: true,
-                quantity: 1,
-                image: business?.image || 'https://via.placeholder.com/150?text=Premio',
-                businessId: businessId,
-                businessName: business?.name,
-                businessImage: business?.image,
-                qrCodeId: qrCode.id
-            })
-
-            const refreshed = await getUserQRProgress(clientId, businessId)
-            setQrProgress(refreshed)
-        } catch (e) {
-            console.error('Error redeeming QR prize from cart sidebar:', e)
-            setQrError('Error al canjear la tarjeta')
-        } finally {
-            setRedeemingQrId(null)
-        }
-    }
-
-    // Función para hashear el PIN de manera consistente (misma lógica que CheckoutContent)
-    const hashPin = async (pin: string): Promise<string> => {
-        // Implementación de hash simple pero consistente
-        const simpleHash = (str: string): string => {
-            let hash = 0
-            for (let i = 0; i < str.length; i++) {
-                const char = str.charCodeAt(i)
-                hash = ((hash << 5) - hash) + char
-                hash = hash & hash // Convierte a 32bit entero
-            }
-            return Math.abs(hash).toString(16).padStart(8, '0')
-        }
-
-        // Para compatibilidad con hashes existentes, intentar usar SHA-256
-        try {
-            if (typeof window !== 'undefined' && window.crypto?.subtle?.digest) {
-                // Si el hash existente del cliente tiene 64 caracteres, asumimos SHA-256
-                if (clientFound?.pinHash?.length === 64) {
-                    const encoder = new TextEncoder()
-                    const data = encoder.encode(pin)
-                    const hashBuffer = await window.crypto.subtle.digest('SHA-256', data)
-                    const hashArray = Array.from(new Uint8Array(hashBuffer))
-                    return hashArray.map(b => b.toString(16).padStart(2, '0')).join('')
-                }
-            }
-        } catch (e) {
-            console.warn('Error usando Web Crypto API, usando hash simple', e)
-        }
-
-        // Por defecto, usar el hash simple
-        return simpleHash(pin)
-    }
-
-    // Función para buscar cliente por teléfono (Misma lógica que CheckoutContent)
-    async function handlePhoneSearch(phone: string) {
-        if (!phone.trim()) {
-            setClientFound(null);
-            setShowNameField(false);
-            return;
-        }
-
-        const normalizedPhone = normalizeEcuadorianPhone(phone);
-        setPinAttempted(false);
-
-        if (!validateEcuadorianPhone(normalizedPhone)) {
-            setClientFound(null);
-            setShowNameField(false);
-            return;
-        }
-
-        setClientSearching(true);
-        try {
-            const client = await searchClientByPhone(normalizedPhone);
-            if (client) {
-                setClientFound(client);
-                setCustomerData(prev => ({
-                    ...prev,
-                    name: client.pinHash ? (client.nombres || '') : '',
-                    phone: normalizedPhone
-                }));
-                setShowNameField(!client.pinHash);
-            } else {
-                setClientFound(null);
-                setShowNameField(true);
-                setCustomerData(prev => ({
-                    ...prev,
-                    name: '',
-                    phone: normalizedPhone
-                }));
-            }
-        } catch (error) {
-            console.error('Error searching client in cart:', error);
-            setClientFound(null);
-            setShowNameField(true);
-        } finally {
-            setClientSearching(false);
-        }
-    }
-
-    // Handle registering or setting PIN from cart (Misma lógica que CheckoutContent)
-    const handleCheckoutRegisterOrSetPin = async () => {
-        setRegisterError('')
-        const requireName = !clientFound || (clientFound && !clientFound.pinHash)
-        if (requireName && (!customerData.name || !customerData.name.trim())) {
-            setRegisterError('Ingresa tu nombre')
-            return
-        }
-        if (!/^[0-9]{4,6}$/.test(registerPin)) {
-            setRegisterError('El PIN debe contener entre 4 y 6 dígitos')
-            return
-        }
-        if (registerPin !== registerPinConfirm) {
-            setRegisterError('Los PIN no coinciden')
-            return
-        }
-
-        setRegisterLoading(true)
-        try {
-            const pinHash = await hashPin(registerPin)
-            const normalizedPhone = normalizeEcuadorianPhone(customerData.phone)
-
-            if (clientFound && clientFound.id) {
-                try {
-                    if (customerData.name && customerData.name.trim()) {
-                        await updateClient(clientFound.id, { nombres: customerData.name.trim() })
-                    }
-                } catch (e) {
-                    console.warn('Could not update client name before setting PIN in cart', e)
-                }
-                await setClientPin(clientFound.id, pinHash)
-                const updated = await searchClientByPhone(normalizedPhone)
-                if (updated) {
-                    login(updated as any)
-                    setClientFound(updated)
-                    setShowNameField(false)
-
-                    // Actualizar sesión local
-                    localStorage.setItem('loginPhone', normalizedPhone)
-                    localStorage.setItem('clientData', JSON.stringify(updated))
-                    setLocalClientId(normalizedPhone)
-                    setLocalClientProfile(updated)
-                }
-            } else {
-                const newClient = await createClient({ celular: normalizedPhone, nombres: customerData.name, pinHash })
-                login(newClient as any)
-                setClientFound(newClient as any)
-                setShowNameField(false)
-
-                // Actualizar sesión local
-                localStorage.setItem('loginPhone', normalizedPhone)
-                localStorage.setItem('clientData', JSON.stringify(newClient))
-                setLocalClientId(normalizedPhone)
-                setLocalClientProfile(newClient)
-            }
-        } catch (e: any) {
-            console.error('Error in cart registration:', e)
-            setRegisterError('Error al procesar el registro: ' + (e.message || 'Intenta de nuevo'))
-        } finally {
-            setRegisterLoading(false)
-        }
-    }
-
-    // Función para login con PIN
-    const handleCheckoutLoginWithPin = async () => {
-        if (!loginPin || loginPin.length < 4) {
-            setLoginPinError('El PIN debe tener al menos 4 dígitos')
-            setPinAttempted(true)
-            return
-        }
-
-        setLoginPinLoading(true)
-        setLoginPinError('')
-
-        try {
-            const normalizedPhone = normalizeEcuadorianPhone(customerData.phone)
-
-            // Ya deberíamos tener clientFound por handlePhoneSearch, pero por seguridad verificamos
-            const client = clientFound || await searchClientByPhone(normalizedPhone)
-
-            if (!client) {
-                setLoginPinError('No se encontró un cliente con este teléfono')
-                setPinAttempted(true)
-                setLoginPinLoading(false)
-                return
-            }
-
-            if (!client.pinHash) {
-                setLoginPinError('Este cliente no tiene un PIN configurado')
-                setPinAttempted(true)
-                setLoginPinLoading(false)
-                return
-            }
-
-            const currentHash = await hashPin(loginPin)
-
-            if (currentHash === client.pinHash) {
-                // Éxito
-                localStorage.setItem('loginPhone', normalizedPhone)
-                localStorage.setItem('clientData', JSON.stringify(client))
-                setLocalClientId(normalizedPhone)
-                setLocalClientProfile(client)
-
-                // Sincronizar con AuthContext global
-                login(client)
-
-                // Resetear estados locales
-                setLoginPin('')
-                setLoginPinError('')
-                setPinAttempted(false)
-            } else {
-                setLoginPinError('PIN incorrecto')
-                setPinAttempted(true)
-            }
-        } catch (error) {
-            console.error('Error during checkout login:', error)
-            setLoginPinError('Ocurrió un error al verificar el PIN')
-        } finally {
-            setLoginPinLoading(false)
-        }
-    }
-
-    // Función para resetear PIN (Misma lógica que CheckoutContent)
-    const handleCheckoutResetPin = async () => {
-        if (!clientFound?.id) return;
-
-        const confirmReset = confirm('¿Estás seguro de que quieres resetear tu PIN? Se eliminará tu PIN actual y deberás crear uno nuevo.')
-        if (!confirmReset) return
-
-        try {
-            setLoginPinLoading(true)
-            await registerClientForgotPin(clientFound.id)
-            await clearClientPin(clientFound.id)
-
-            // Refrescar UI para mostrar flujo de crear PIN
-            setClientFound((prev: any | null) => (prev ? { ...prev, pinHash: null } : prev))
-            setLoginPin('')
-            setLoginPinError('')
-            setShowNameField(true)
-
-            alert('Tu PIN ha sido eliminado. Ahora puedes crear uno nuevo.')
-        } catch (e) {
-            console.error('Error al limpiar PIN en carrito:', e)
-            setLoginPinError('No se pudo restablecer el PIN. Intenta nuevamente.')
-        } finally {
-            setLoginPinLoading(false)
-        }
-    }
+    }, [isOpen, businessId, clientId, qrPrizeIdsInCart])
 
     const clientProfile = (user as any) || localClientProfile
     const clientDisplayName = (clientProfile?.nombres || '').trim() || 'Cliente'
@@ -655,17 +275,6 @@ export default function CartSidebar({
         .slice(0, 2)
         .map((p: string) => p[0]?.toUpperCase())
         .join('')
-
-    const isDarkColor = (hex?: string) => {
-        if (!hex) return false
-        const c = hex.replace('#', '')
-        if (c.length !== 6) return false
-        const r = parseInt(c.slice(0, 2), 16)
-        const g = parseInt(c.slice(2, 4), 16)
-        const b = parseInt(c.slice(4, 6), 16)
-        const luminance = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255
-        return luminance < 0.55
-    }
 
     if (!isOpen) return null
 
@@ -772,11 +381,13 @@ export default function CartSidebar({
                                         }}
                                         onOrderCreated={(orderId) => {
                                             clearCart()
+                                            setView('cart')
                                             setCreatedOrderId(orderId)
                                             setOrderSidebarOpen(true)
                                         }}
                                         onAddItem={addItemToCart}
                                         products={allProducts}
+                                        initialStockMap={stockLoaded ? stockMap : undefined}
                                     />
                                 </CheckoutErrorBoundary>
                             ) : cart.length === 0 ? (
@@ -1022,9 +633,9 @@ export default function CartSidebar({
                                     <div className="space-y-3">
                                         <button
                                             type="button"
-                                            disabled={cart.some((item: any) => !isCartItemEffectivelyAvailable(item, allProducts, stockMap))}
+                                            disabled={hasUnavailableItems}
                                             className={`block w-full py-4 rounded-2xl text-center font-bold text-lg transition-all duration-200 transform ${
-                                                cart.some((item: any) => !isCartItemEffectivelyAvailable(item, allProducts, stockMap))
+                                                hasUnavailableItems
                                                     ? 'bg-gray-200 text-gray-400 cursor-not-allowed shadow-none active:scale-100'
                                                     : 'bg-gray-900 text-white hover:bg-gray-800 shadow-xl shadow-gray-200 active:scale-[0.98]'
                                             }`}

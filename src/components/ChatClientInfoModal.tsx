@@ -3,7 +3,7 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { doc, getDoc } from 'firebase/firestore'
 import { db } from '@/lib/firebase'
-import type { ClientLocation } from '@/lib/database'
+import { forceLogoutClient, type ClientLocation } from '@/lib/database'
 import { ChatAvatar } from '@/components/ChatAvatar'
 
 export interface ChatClientInfoModalProps {
@@ -108,8 +108,12 @@ export function ChatClientInfoModal({
     email?: string
     notes?: string
     registeredAt?: Date | null
+    forceLogoutAt?: Date | null
   } | null>(null)
   const [loadingExtra, setLoadingExtra] = useState(false)
+  const [confirmingForceLogout, setConfirmingForceLogout] = useState(false)
+  const [forcingLogout, setForcingLogout] = useState(false)
+  const [logoutFeedback, setLogoutFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
 
   useEffect(() => {
     if (!isOpen) return
@@ -121,6 +125,10 @@ export function ChatClientInfoModal({
   }, [isOpen, onClose])
 
   useEffect(() => {
+    if (!isOpen) {
+      setConfirmingForceLogout(false)
+      setLogoutFeedback(null)
+    }
     if (!isOpen || !clientId) {
       setExtraClientData(null)
       return
@@ -136,6 +144,7 @@ export function ChatClientInfoModal({
             email: typeof data.email === 'string' ? data.email.trim() : undefined,
             notes: typeof data.notas === 'string' ? data.notas.trim() : undefined,
             registeredAt: parseTimestampToDate(data.fecha_de_registro || data.createdAt),
+            forceLogoutAt: parseTimestampToDate(data.forceLogoutAt),
           })
         }
       } catch {
@@ -194,6 +203,34 @@ export function ChatClientInfoModal({
       setTimeout(() => setCopiedPhone(false), 1800)
     } catch {
       // Ignorar si el navegador bloquea clipboard
+    }
+  }
+
+  const handleForceLogout = async () => {
+    if (!clientId && !formattedPhone) return
+    setForcingLogout(true)
+    setLogoutFeedback(null)
+    try {
+      const res = await forceLogoutClient({
+        clientId: clientId || undefined,
+        phone: formattedPhone || phone || undefined,
+      })
+      setExtraClientData((prev) => ({
+        ...(prev || {}),
+        forceLogoutAt: res.forceLogoutAt,
+      }))
+      setConfirmingForceLogout(false)
+      setLogoutFeedback({
+        type: 'success',
+        text: 'Sesión cerrada. El cliente deberá volver a ingresar su número en Fuddi.',
+      })
+    } catch (err: any) {
+      setLogoutFeedback({
+        type: 'error',
+        text: err?.message || 'No se pudo cerrar la sesión de este cliente.',
+      })
+    } finally {
+      setForcingLogout(false)
     }
   }
 
@@ -303,6 +340,73 @@ export function ChatClientInfoModal({
                 </button>
               )}
             </div>
+            {/* Cerrar sesión remota en la web (clientes registrados) */}
+            {(isRegistered || clientId) && (
+              <div className="mt-3 pt-3 border-t border-slate-100 space-y-2">
+                {!confirmingForceLogout ? (
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-bold text-gray-700">Sesión en Fuddi Web</p>
+                      {extraClientData?.forceLogoutAt && (
+                        <p className="text-[10px] font-medium text-gray-400">
+                          Último cierre: {formatShortDate(extraClientData.forceLogoutAt)}
+                        </p>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      style={{ minHeight: 0 }}
+                      disabled={forcingLogout}
+                      onClick={() => {
+                        setLogoutFeedback(null)
+                        setConfirmingForceLogout(true)
+                      }}
+                      className="h-8 px-3 rounded-full bg-rose-50 hover:bg-[#C11640] text-[#C11640] hover:text-white border border-rose-200 hover:border-[#C11640] text-[11px] font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 disabled:opacity-50"
+                    >
+                      <i className="bi bi-box-arrow-right"></i>
+                      <span>Cerrar sesión</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="rounded-xl bg-rose-50/70 border border-rose-200 p-2.5 space-y-2">
+                    <p className="text-[11px] font-semibold text-rose-900 leading-relaxed">
+                      ¿Cerrar la sesión web de <span className="font-bold">{displayName}</span>? Tendrá que escribir su número nuevamente en Checkout.
+                    </p>
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        style={{ minHeight: 0 }}
+                        disabled={forcingLogout}
+                        onClick={() => setConfirmingForceLogout(false)}
+                        className="h-7 px-3 rounded-full text-[11px] font-bold text-slate-600 hover:bg-white transition-colors cursor-pointer"
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        type="button"
+                        style={{ minHeight: 0 }}
+                        disabled={forcingLogout}
+                        onClick={() => void handleForceLogout()}
+                        className="h-7 px-3 rounded-full bg-[#C11640] hover:bg-[#A31135] text-white text-[11px] font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+                      >
+                        {forcingLogout ? 'Cerrando...' : 'Sí, cerrar sesión'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {logoutFeedback && (
+                  <p
+                    className={`text-[11px] font-semibold ${
+                      logoutFeedback.type === 'success' ? 'text-emerald-700' : 'text-rose-700'
+                    }`}
+                  >
+                    <i className={`bi ${logoutFeedback.type === 'success' ? 'bi-check-circle-fill' : 'bi-exclamation-triangle-fill'} me-1`}></i>
+                    {logoutFeedback.text}
+                  </p>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Métricas rápidas */}

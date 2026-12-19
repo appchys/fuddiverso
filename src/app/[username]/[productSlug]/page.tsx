@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { useParams, useSearchParams } from 'next/navigation'
 import Link from 'next/link'
 import { getProduct, getProductBySlug, getBusinessByProduct, getProductsByBusiness, unredeemQRCodePrize, trackReferralClick, getIngredientStockSummary } from '@/lib/database'
@@ -44,6 +44,7 @@ export default function ProductPageByUsername() {
   const [isUserSidebarOpen, setIsUserSidebarOpen] = useState(false)
   const [showLoginModal, setShowLoginModal] = useState(false)
   const [clientPhone, setClientPhone] = useState<string | null>(null)
+  const initializedCartBusinessIdRef = useRef<string | null>(null)
 
   useEffect(() => {
     const loadProduct = async () => {
@@ -147,8 +148,11 @@ export default function ProductPageByUsername() {
   }, [])
 
   useEffect(() => {
-    if (business?.id) {
-      // Iniciar siempre en blanco al cargar la página
+    if (!business?.id) return
+
+    if (initializedCartBusinessIdRef.current !== business.id) {
+      initializedCartBusinessIdRef.current = business.id
+      // Iniciar en blanco una sola vez al cargar la página del producto
       try {
         const savedCarts = localStorage.getItem('carts')
         if (savedCarts) {
@@ -156,34 +160,32 @@ export default function ProductPageByUsername() {
           if (allCarts[business.id]) {
             delete allCarts[business.id]
             localStorage.setItem('carts', JSON.stringify(allCarts))
-            window.dispatchEvent(new Event('storage'))
-            window.dispatchEvent(new Event('cart-updated'))
           }
         }
       } catch (e) {
         console.error('Error clearing cart on mount:', e)
       }
       setCart([])
+    }
 
-      const loadCart = () => {
-        const savedCarts = localStorage.getItem('carts')
-        if (savedCarts) {
-          const allCarts = JSON.parse(savedCarts)
-          const businessCart = allCarts[business.id] || []
-          setCart(businessCart)
-        } else {
-          setCart([])
-        }
+    const loadCart = () => {
+      const savedCarts = localStorage.getItem('carts')
+      if (savedCarts) {
+        const allCarts = JSON.parse(savedCarts)
+        const businessCart = allCarts[business.id] || []
+        setCart(businessCart)
+      } else {
+        setCart([])
       }
+    }
 
-      const handleStorageChange = () => loadCart()
-      window.addEventListener('storage', handleStorageChange)
-      window.addEventListener('cart-updated', handleStorageChange)
+    const handleStorageChange = () => loadCart()
+    window.addEventListener('storage', handleStorageChange)
+    window.addEventListener('cart-updated', handleStorageChange)
 
-      return () => {
-        window.removeEventListener('storage', handleStorageChange)
-        window.removeEventListener('cart-updated', handleStorageChange)
-      }
+    return () => {
+      window.removeEventListener('storage', handleStorageChange)
+      window.removeEventListener('cart-updated', handleStorageChange)
     }
   }, [business?.id])
 
