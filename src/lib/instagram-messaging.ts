@@ -1,7 +1,7 @@
 import crypto from 'crypto'
 import { cacheExternalProfilePictureToStorage, ensureAdminDb } from '@/lib/firebase-admin'
 import { getEcuadorDate, isStoreOpen } from '@/lib/store-utils'
-import { createOrderFromAiPreorder, evaluateAndGenerateAutoAiReply } from '@/lib/ai-chat-agent'
+import { evaluateAndGenerateAutoAiReply, settleAiOrderBeforeSend } from '@/lib/ai-chat-agent'
 import { updateAiAgentLogOutcome } from '@/lib/ai-agent-logs'
 import { processChatImageReceiptForBusiness } from '@/lib/ai-receipt-validator'
 import { processChatAudioTranscriptionForBusiness } from '@/lib/ai-audio-transcriber'
@@ -643,15 +643,31 @@ export async function processIncomingInstagramWebhook(body: any): Promise<{ proc
           }).catch(() => null)
 
           if (!aiResult?.ok || !aiResult.reply) return
+          const settled = await settleAiOrderBeforeSend({
+            businessId,
+            conversationId: docId,
+            channel: 'instagram',
+            reply: aiResult.reply,
+            preorderState: aiResult.preorderState,
+            customerName: aiResult.createdClient?.nombres || effectiveName,
+            customerPhone:
+              aiResult.createdClient?.celular ||
+              String(existing?.phone || existing?.rawPhone || '').trim() ||
+              undefined,
+            customerClientId:
+              aiResult.createdClient?.id ||
+              String(existing?.fuddiClientId || '').trim() ||
+              undefined,
+          })
           const sendRes = await sendInstagramDirectMessage({
             businessId,
             docId,
             recipientId: customerIgId,
-            text: aiResult.reply,
+            text: settled.reply,
             sourceOverride: 'ai_agent',
           })
           if (sendRes.ok) {
-            if (Array.isArray(aiResult.mediaToSend) && aiResult.mediaToSend.length > 0) {
+            if (!settled.handedOff && Array.isArray(aiResult.mediaToSend) && aiResult.mediaToSend.length > 0) {
               for (const media of aiResult.mediaToSend) {
                 if (!media?.url) continue
                 try {
@@ -675,9 +691,6 @@ export async function processIncomingInstagramWebhook(body: any): Promise<{ proc
                   aiPausedUntilMillis: null,
                   aiLastRepliedAtMillis: Date.now(),
                   aiLastProvider: aiResult.provider || null,
-                  ...(aiResult.preorderState !== undefined
-                    ? { preorderState: aiResult.preorderState }
-                    : {}),
                   ...(aiResult.createdClient
                     ? {
                         fuddiClientId: aiResult.createdClient.id,
@@ -686,34 +699,23 @@ export async function processIncomingInstagramWebhook(body: any): Promise<{ proc
                         isUnregistered: false,
                       }
                     : {}),
+                  ...settled.conversationUpdates,
                 },
                 { merge: true }
               )
               .catch(() => {})
-            let createdOrderId: string | null = null
-            if (aiResult.preorderState) {
-              const orderRes = await createOrderFromAiPreorder({
-                businessId,
-                conversationId: docId,
-                channel: 'instagram',
-                preorderState: aiResult.preorderState,
-                customerName: aiResult.createdClient?.nombres || effectiveName,
-                customerClientId: aiResult.createdClient?.id,
-              }).catch((err) => {
-                console.warn('[Instagram] No se pudo crear orden por IA:', err)
-                return null
-              })
-              if (typeof orderRes === 'string' && orderRes.trim()) {
-                createdOrderId = orderRes.trim()
-              } else if (orderRes && (orderRes as any).orderId) {
-                createdOrderId = String((orderRes as any).orderId)
-              }
-            }
             void updateAiAgentLogOutcome({
               businessId,
               logId: aiResult.logId,
               status: 'sent',
-              createdOrderId,
+              createdOrderId: settled.createdOrderId,
+              ...(settled.handedOff && settled.orderResult?.reason
+                ? {
+                    statusDetail: `Handoff por bloqueo al crear orden: ${settled.orderResult.reason}${
+                      settled.orderResult.detail ? ` (${settled.orderResult.detail})` : ''
+                    }`,
+                  }
+                : {}),
             })
           } else {
             void updateAiAgentLogOutcome({

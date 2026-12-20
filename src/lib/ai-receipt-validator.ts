@@ -167,12 +167,17 @@ export async function analyzeChatImage(params: {
     )
     .join('\n')
 
+  const now = new Date()
   const todayEc = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'America/Guayaquil',
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
-  }).format(new Date())
+  }).format(now)
+  const todayWeekdayEc = new Intl.DateTimeFormat('es-EC', {
+    timeZone: 'America/Guayaquil',
+    weekday: 'long',
+  }).format(now)
 
   const prompt = [
     'Eres un clasificador y auditor estricto de imágenes enviadas por clientes a una tienda de comida/delivery en Ecuador.',
@@ -185,7 +190,7 @@ export async function analyzeChatImage(params: {
     '4. "order_capture": Captura de pantalla del resumen/confirmación de una orden o carrito de pedido recién realizado.',
     '5. "other": Cualquier otra imagen que no encaje en las 4 anteriores.',
     '',
-    `Fecha actual en Ecuador: ${todayEc}`,
+    `Fecha actual en Ecuador: ${todayEc} (${todayWeekdayEc})`,
     params.expectedAmount && params.expectedAmount > 0
       ? `Monto esperado si fuera transferencia: $${params.expectedAmount.toFixed(2)}`
       : 'Monto esperado si fuera transferencia: no especificado todavía.',
@@ -214,7 +219,7 @@ export async function analyzeChatImage(params: {
     '- Si imageCategory NO es "receipt", pon "isReceipt": false y deja los campos bancarios en null.',
     '- Para "bankName", identifica el banco DESTINO donde llegó la transferencia (revisando "Banco destino", "Institución financiera destino", "Beneficiario", número de cuenta destino comparado con las cuentas válidas listadas arriba, y también logos/encabezados/colores corporativos). Si el comprobante es un pago por Deuna / Deuna!, devuelve "Deuna!". Si es una transferencia interbancaria (ej. desde Banco Guayaquil hacia la cuenta de Banco Pichincha de la tienda), pon el banco DESTINO en "bankName" ("Banco Pichincha") y el banco emisor en "originBankName" ("Banco Guayaquil"). Si no se distingue un banco destino separado, usa el banco visible del comprobante.',
     '- accountMatches debe ser true si la cuenta o el titular destino coincide con alguna de las cuentas válidas listadas arriba (incluso si el banco enmascara dígitos como ****7517); false si claramente pertenece a OTRA persona/cuenta distinta; null si el comprobante no muestra cuenta ni titular destino.',
-    '- isRecentDate debe ser true si la fecha es de hoy o ayer; false si es de hace varios días/meses; null si no se ve fecha.',
+    '- isRecentDate debe ser true si la fecha es de hoy, de ayer, O corresponde al próximo día hábil/laborable cercano (hasta 4 días hacia adelante desde hoy). MUY IMPORTANTE: en Ecuador, varios bancos emiten comprobantes hechos en sábado, domingo, viernes fuera de horario o días feriados con la fecha contable del lunes o del siguiente día laborable; eso es completamente normal y válido (pon isRecentDate: true y NO lo agregues como problema en "reasons"). Pon isRecentDate: false ÚNICAMENTE si la fecha es claramente antigua (2 o más días en el pasado, semanas o meses atrás) o una fecha futura irreal (más de 4 días adelante). Pon null si no se ve fecha.',
   ].join('\n')
 
   const candidateModels = Array.from(

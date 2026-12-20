@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { ensureAdminAuth, ensureAdminDb } from '@/lib/firebase-admin'
-import { createOrderFromAiPreorder, generateAiChatReply, type ChatHistoryEntry } from '@/lib/ai-chat-agent'
+import { generateAiChatReply, settleAiOrderBeforeSend, type ChatHistoryEntry } from '@/lib/ai-chat-agent'
 import { updateAiAgentLogOutcome } from '@/lib/ai-agent-logs'
 
 export const runtime = 'nodejs'
@@ -207,14 +207,33 @@ export async function POST(req: NextRequest) {
     //    para que siga respondiendo automáticamente los siguientes mensajes del cliente).
     // 2) Persistir preorden / cliente creado si aplica.
     let aiResumed = false
+    let finalReply = result.reply
+    let orderIssue: { reason: string; detail?: string } | undefined
     if (docId && !testMessage && adminDb) {
+      const settled = await settleAiOrderBeforeSend({
+        businessId,
+        conversationId: docId,
+        channel,
+        reply: result.reply || '',
+        preorderState: result.preorderState,
+        customerName: result.createdClient?.nombres || customerName,
+        customerPhone: result.createdClient?.celular || customerPhone,
+        customerClientId: result.createdClient?.id || customerClientId,
+      })
+      finalReply = settled.reply
+      if (settled.handedOff && settled.orderResult?.reason) {
+        orderIssue = {
+          reason: settled.orderResult.reason,
+          ...(settled.orderResult.detail ? { detail: settled.orderResult.detail } : {}),
+        }
+      }
+
       const resumedNowMs = Date.now()
       const convUpdates: Record<string, any> = {
         aiPaused: false,
         aiPausedUntilMillis: null,
         aiPausedBy: null,
         aiResumedAtMillis: resumedNowMs,
-        ...(result.preorderState !== undefined ? { preorderState: result.preorderState } : {}),
         ...(result.createdClient
           ? {
               fuddiClientId: result.createdClient.id,
@@ -223,6 +242,7 @@ export async function POST(req: NextRequest) {
               isUnregistered: false,
             }
           : {}),
+        ...settled.conversationUpdates,
       }
 
       await adminDb
@@ -232,44 +252,24 @@ export async function POST(req: NextRequest) {
         .doc(docId)
         .set(convUpdates, { merge: true })
         .then(() => {
-          aiResumed = true
+          aiResumed = !settled.handedOff
         })
         .catch(() => {})
 
-      // Cuando la IA ya reunió todos los datos, crear la orden sin requerir el check manual.
-      // La función valida integridad y evita duplicados por conversación.
-      if (result.preorderState) {
-        const orderRes = await createOrderFromAiPreorder({
+      if (settled.createdOrderId && result.logId) {
+        void updateAiAgentLogOutcome({
           businessId,
-          conversationId: docId,
-          channel,
-          preorderState: result.preorderState,
-          customerName: result.createdClient?.nombres || customerName,
-          customerPhone: result.createdClient?.celular || customerPhone,
-          customerClientId: result.createdClient?.id || customerClientId,
-        }).catch((err) => {
-          console.warn('[AI Agent] No se pudo crear orden automática:', err)
-          return null
+          logId: result.logId,
+          createdOrderId: settled.createdOrderId,
         })
-        const resolvedOrderId =
-          typeof orderRes === 'string' && orderRes.trim()
-            ? orderRes.trim()
-            : orderRes && (orderRes as any).orderId
-              ? String((orderRes as any).orderId)
-              : ''
-        if (resolvedOrderId && result.logId) {
-          void updateAiAgentLogOutcome({
-            businessId,
-            logId: result.logId,
-            createdOrderId: resolvedOrderId,
-          })
-        }
       }
     }
 
     return NextResponse.json({
       ...result,
+      ...(finalReply !== undefined ? { reply: finalReply } : {}),
       ...(aiResumed ? { aiResumed: true } : {}),
+      ...(orderIssue ? { orderIssue } : {}),
     })
   } catch (err: any) {
     console.error('[API POST /api/ai-agent/reply] Error:', err)

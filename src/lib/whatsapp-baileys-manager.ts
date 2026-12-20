@@ -14,7 +14,13 @@ import {
   uploadWhatsAppMediaToStorage,
 } from '@/lib/firebase-admin'
 import { getEcuadorDate, isStoreOpen } from '@/lib/store-utils'
-import { createOrderFromAiPreorder, evaluateAndGenerateAutoAiReply, getAiAgentConfig } from '@/lib/ai-chat-agent'
+import {
+  createOrderFromAiPreorderDetailed,
+  evaluateAndGenerateAutoAiReply,
+  getAiAgentConfig,
+  isBlockingAiOrderSkip,
+  settleAiOrderBeforeSend,
+} from '@/lib/ai-chat-agent'
 import { updateAiAgentLogOutcome } from '@/lib/ai-agent-logs'
 import { evaluateCompletedOrderInsight, getAiInsightsConfig } from '@/lib/ai-agent-insights'
 import { evaluateChatAiPause } from '@/lib/ai-pause-utils'
@@ -4377,10 +4383,7 @@ class WhatsAppBaileysManager {
         // Si en auditoría post-pausa Iris decidió no escribir ([NO_REPLY]) pero generó/completó
         // una preorden lista para guardar o corregir en silencio, sincronizar la orden en Firestore.
         if (isPostPauseFollowUp && aiResult?.error === 'post_pause_no_reply' && aiResult.preorderState) {
-          await docRef
-            .set({ preorderState: aiResult.preorderState }, { merge: true })
-            .catch(() => {})
-          await createOrderFromAiPreorder({
+          const silentOrderRes = await createOrderFromAiPreorderDetailed({
             businessId: session.businessId,
             conversationId: docId,
             channel: 'whatsapp',
@@ -4390,7 +4393,31 @@ class WhatsAppBaileysManager {
             customerClientId: aiResult.createdClient?.id || customerClientId,
           }).catch((err) => {
             console.warn('[Baileys AI] No se pudo sincronizar orden silenciosa post-pausa:', err)
+            return null
           })
+          if (silentOrderRes?.orderId) {
+            await docRef
+              .set({ preorderState: null, aiOrderIssue: null }, { merge: true })
+              .catch(() => {})
+          } else if (isBlockingAiOrderSkip(silentOrderRes)) {
+            await docRef
+              .set(
+                {
+                  preorderState: aiResult.preorderState,
+                  aiOrderIssue: {
+                    reason: silentOrderRes!.reason,
+                    ...(silentOrderRes?.detail ? { detail: silentOrderRes.detail } : {}),
+                    atMillis: Date.now(),
+                  },
+                },
+                { merge: true }
+              )
+              .catch(() => {})
+          } else {
+            await docRef
+              .set({ preorderState: aiResult.preorderState }, { merge: true })
+              .catch(() => {})
+          }
         }
         if (lastMemMs > 0) {
           session.autoReplyCooldowns.set(memKey, lastMemMs)
@@ -4439,16 +4466,29 @@ class WhatsAppBaileysManager {
         }
       }
 
+      // Cerrar el ciclo de preorden/orden ANTES de enviar el mensaje al cliente para que nunca
+      // se envíe un falso "ya pasó a cocina" si la orden no pudo registrarse en Firestore.
+      const settled = await settleAiOrderBeforeSend({
+        businessId: session.businessId,
+        conversationId: docId,
+        channel: 'whatsapp',
+        reply: aiResult.reply,
+        preorderState: aiResult.preorderState,
+        customerName: aiResult.createdClient?.nombres || customerName,
+        customerPhone: aiResult.createdClient?.celular || normPhone,
+        customerClientId: aiResult.createdClient?.id || customerClientId,
+      })
+
       const sendRes = await this.sendOutgoingMessage(
         session.businessId,
         docId,
         normPhone,
-        aiResult.reply,
+        settled.reply,
         `ai_${Date.now()}`
       )
 
       if (sendRes.ok) {
-        if (Array.isArray(aiResult.mediaToSend) && aiResult.mediaToSend.length > 0) {
+        if (!settled.handedOff && Array.isArray(aiResult.mediaToSend) && aiResult.mediaToSend.length > 0) {
           for (const media of aiResult.mediaToSend) {
             if (!media?.url) continue
             try {
@@ -4474,9 +4514,6 @@ class WhatsAppBaileysManager {
               aiPausedUntilMillis: null,
               aiLastRepliedAtMillis: Date.now(),
               aiLastProvider: aiResult.provider || null,
-              ...(aiResult.preorderState !== undefined
-                ? { preorderState: aiResult.preorderState }
-                : {}),
               ...(aiResult.createdClient
                 ? {
                     fuddiClientId: aiResult.createdClient.id,
@@ -4485,38 +4522,28 @@ class WhatsAppBaileysManager {
                     isUnregistered: false,
                   }
                 : {}),
+              ...settled.conversationUpdates,
             },
             { merge: true }
           )
           .catch(() => {})
-        let createdOrderId: string | null = null
-        if (aiResult.preorderState) {
-          const orderRes = await createOrderFromAiPreorder({
-            businessId: session.businessId,
-            conversationId: docId,
-            channel: 'whatsapp',
-            preorderState: aiResult.preorderState,
-            customerName: aiResult.createdClient?.nombres || customerName,
-            customerPhone: aiResult.createdClient?.celular || normPhone,
-            customerClientId: aiResult.createdClient?.id || customerClientId,
-          }).catch((err) => {
-            console.warn('[Baileys] No se pudo crear orden por IA:', err)
-            return null
-          })
-          if (typeof orderRes === 'string' && orderRes.trim()) {
-            createdOrderId = orderRes.trim()
-          } else if (orderRes && (orderRes as any).orderId) {
-            createdOrderId = String((orderRes as any).orderId)
-          }
-        }
         void updateAiAgentLogOutcome({
           businessId: session.businessId,
           logId: aiResult.logId,
           status: 'sent',
-          createdOrderId,
+          createdOrderId: settled.createdOrderId,
+          ...(settled.handedOff && settled.orderResult?.reason
+            ? {
+                statusDetail: `Handoff por bloqueo al crear orden: ${settled.orderResult.reason}${
+                  settled.orderResult.detail ? ` (${settled.orderResult.detail})` : ''
+                }`,
+              }
+            : {}),
         })
         console.log(
-          `[Baileys] Agente IA respondió business=${session.businessId} doc=${docId} provider=${aiResult.provider}`
+          `[Baileys] Agente IA respondió business=${session.businessId} doc=${docId} provider=${aiResult.provider}${
+            settled.handedOff ? ` handoff=${settled.orderResult?.reason || 'unknown'}` : ''
+          }`
         )
       } else {
         void updateAiAgentLogOutcome({
