@@ -3,6 +3,7 @@ import crypto from 'node:crypto'
 import { URL } from 'node:url'
 import { getWhatsAppBaileysManager } from '@/lib/whatsapp-baileys-manager'
 import { processDueScheduledWhatsAppMessages } from '@/lib/scheduled-whatsapp-messages'
+import { runPeriodicAiInsightsTick } from '@/lib/ai-agent-insights'
 
 const PORT = Number(process.env.PORT || 3005)
 const HOST = process.env.HOST || '127.0.0.1'
@@ -280,6 +281,11 @@ const scheduledDispatcher = setInterval(() => {
   void processDueScheduledWhatsAppMessages()
 }, 30_000)
 
+// Auditoría post-cierre de conversaciones sin venta y Resumen Diario de Iris (cada 5 minutos)
+const aiInsightsScheduler = setInterval(() => {
+  void runPeriodicAiInsightsTick()
+}, 5 * 60_000)
+
 const MAX_RSS_MB = Number(process.env.WORKER_MAX_RSS_MB || 520)
 
 // Watchdog cada 60s para recuperar sesiones caídas por errores de red transitorios
@@ -292,6 +298,7 @@ const watchdog = setInterval(() => {
     )
     clearInterval(watchdog)
     clearInterval(scheduledDispatcher)
+    clearInterval(aiInsightsScheduler)
     try {
       manager.shutdownForUpgrade()
     } catch {

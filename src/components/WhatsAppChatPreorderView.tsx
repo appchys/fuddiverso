@@ -2583,6 +2583,20 @@ export function WhatsAppChatPreorderView({
         conversation.sourcePackage === 'instagram' ||
         conversation.docId?.startsWith('ig:')
 
+      const baseHistory = Array.isArray(conversation.chatHistory) ? conversation.chatHistory : []
+      const pendingManualHistory = optimisticReplies
+        .filter((opt) => String(opt.text || '').trim().length > 0)
+        .map((opt) => ({
+          id: opt.id,
+          text: opt.text,
+          timestampMillis: opt.createdAt,
+          fromMe: true,
+          source: opt.id.startsWith('ai_') ? 'ai_agent' : 'web',
+          ...(opt.mediaUrl ? { mediaUrl: opt.mediaUrl } : {}),
+          ...(opt.quotedText ? { quotedText: opt.quotedText } : {}),
+        }))
+      const combinedChatHistory = [...baseHistory, ...pendingManualHistory]
+
       const res = await fetch('/api/ai-agent/reply', {
         method: 'POST',
         headers: {
@@ -2608,7 +2622,8 @@ export function WhatsAppChatPreorderView({
             resolvedProfile?.clientId ||
             conversation.fuddiClientId ||
             '',
-          chatHistory: conversation.chatHistory || [],
+          confirmedOrderId: conversation.confirmedOrderId || '',
+          chatHistory: combinedChatHistory,
         }),
       })
 
@@ -2617,6 +2632,10 @@ export function WhatsAppChatPreorderView({
         throw new Error(data?.error || 'No se pudo generar la respuesta con IA.')
       }
 
+      // Al generar respuesta con ✨, el servidor reactiva el agente en la conversación
+      setAiPausedFlag(false)
+      setAiPausedUntilMillis(null)
+      setAiPauseClockMs(Date.now())
       setIsAiGeneratedDraft(true)
       setReplyText(String(data.reply))
       setTimeout(() => replyInputRef.current?.focus(), 30)

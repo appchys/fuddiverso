@@ -561,6 +561,16 @@ export function AiAgentDiaryPanel({
                     >
                       {log.contextSnapshot?.isRegisteredClient ? 'Registrado' : 'Nuevo'}
                     </span>
+                    {Array.isArray(log.contextSnapshot?.chatLabels) &&
+                      log.contextSnapshot.chatLabels.map((lbl) => (
+                        <span
+                          key={lbl}
+                          className="inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200/80"
+                        >
+                          <i className="bi bi-tag-fill text-[9px]" />
+                          {lbl}
+                        </span>
+                      ))}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">

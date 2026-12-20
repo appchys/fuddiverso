@@ -27,6 +27,7 @@ import {
   listAiAgentLogs,
   updateAiAgentLogReview,
 } from '@/lib/ai-agent-logs'
+import { tryHandleSuperAdminInsightsCommand } from '@/lib/ai-agent-insights'
 import {
   SUPERADMIN_READ_TYPES,
   SUPERADMIN_WRITE_TYPES,
@@ -4364,6 +4365,24 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
   const now = new Date()
   const ecParts = toEcuadorDateParts(now)
   const dayName = DAY_NAMES_ES[ecParts.dayOfWeek]
+
+  // Super-admin: comandos directos de aprobación de propuestas o resumen diario de Iris (#aprobar todo, #aprobar P1, #resumen-iris)
+  if (isSuperAdmin) {
+    const insightsCmd = await tryHandleSuperAdminInsightsCommand({
+      senderPhone: params.senderPhone,
+      incomingText: rawIncomingText,
+    })
+    if (insightsCmd.handled && insightsCmd.reply) {
+      const nowMs = Date.now()
+      memory.messages.push({ role: 'user', content: rawIncomingText, at: nowMs })
+      memory.messages.push({ role: 'assistant', content: insightsCmd.reply, at: nowMs })
+      if (memory.messages.length > MAX_MEMORY_MESSAGES) {
+        memory.messages = memory.messages.slice(-MAX_MEMORY_MESSAGES)
+      }
+      memory.lastReplyAt = nowMs
+      return { handled: true, senderType, reply: insightsCmd.reply, matchedBusinesses: [] }
+    }
+  }
 
   // Super-admin: resolver confirmaciones pendientes (SÍ / NO) antes de llamar a la IA
   if (isSuperAdmin && hasPendingConfirmation(phoneKey)) {

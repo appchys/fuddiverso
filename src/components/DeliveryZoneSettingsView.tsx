@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect } from 'react'
 import { Business, CoverageZone, BusinessDeliveryZoneSettings, BusinessZoneFeeConfig } from '@/types'
-import { getCoverageZones, getCoverageZonesByGroup, updateBusiness } from '@/lib/database'
+import { getCoverageZones, getCoverageZonesByGroup, invalidateDeliveryDetailsCache, updateBusiness } from '@/lib/database'
 
 interface DeliveryZoneSettingsViewProps {
   business: Business
@@ -156,6 +156,15 @@ export default function DeliveryZoneSettingsView({
 
       if (onBusinessFieldChange) {
         onBusinessFieldChange('deliveryZoneSettings', newSettings)
+      }
+
+      invalidateDeliveryDetailsCache()
+      if (typeof window !== 'undefined' && business.id) {
+        try {
+          window.localStorage.removeItem(`fuddi_wa_resolved_locs_${business.id}`)
+        } catch {
+          // Ignorar errores de localStorage
+        }
       }
 
       setSaveSuccess(true)

@@ -1098,13 +1098,13 @@ export async function createOrderFromAiPreorder(params: {
     if (locationSnap.exists) selectedLocation = { id: locationSnap.id, ...(locationSnap.data() || {}) }
   }
 
-  // Extraer coordenadas reales incluso si customLocationInput vino como enlace de Google Maps.
+  // Extraer coordenadas reales incluso si customLocationInput vino como enlace completo o acortado de Google Maps.
   // Nunca guardar texto plano (ej. "Centro medico municipal") en el campo latlong.
   const rawStoredLatLong = String(selectedLocation?.latlong || '').trim()
   const rawLocationText = String(rawStoredLatLong || state.customLocationInput || '').trim()
-  const coordMatch = rawLocationText.match(/(-?\d{1,2}\.\d{3,})\s*,\s*(-?\d{1,3}\.\d{3,})/)
-  const latlong = coordMatch
-    ? `${coordMatch[1]},${coordMatch[2]}`
+  const resolvedOrderCoords = await resolveCoordinatesFromTextAsync(rawLocationText)
+  const latlong = resolvedOrderCoords
+    ? `${resolvedOrderCoords.lat},${resolvedOrderCoords.lng}`
     : parseLatLongStr(rawStoredLatLong)
       ? rawStoredLatLong
       : ''
@@ -1113,13 +1113,16 @@ export async function createOrderFromAiPreorder(params: {
   if (state.deliveryType === 'delivery') {
     const zonesSnap = await db.collection('coverageZones').where('isActive', '==', true).get().catch(() => null)
     if (zonesSnap) {
-      coverageZones = zonesSnap.docs
-        .map((zone): Record<string, any> => ({ id: zone.id, ...(zone.data() || {}) }))
-        .filter(
-          (zone) =>
-            zone.businessId === params.businessId ||
-            (!zone.businessId && (!zone.groupId || zone.groupId === business.groupId))
-        )
+      const allActive = zonesSnap.docs.map((zone): Record<string, any> => ({
+        id: zone.id,
+        ...(zone.data() || {}),
+      }))
+      const bizSpecific = allActive.filter((zone) => zone.businessId === params.businessId)
+      const globalZones = allActive.filter(
+        (zone) =>
+          !zone.businessId && (!business.groupId || !zone.groupId || zone.groupId === business.groupId)
+      )
+      coverageZones = [...bizSpecific, ...globalZones]
     }
   }
   const deliveryInfo =
@@ -2617,20 +2620,152 @@ function parseLatLongStr(latlong?: string | null): { lat: number; lng: number } 
   return { lat: parts[0], lng: parts[1] }
 }
 
+function isValidLatLngPair(lat: number, lng: number): boolean {
+  return (
+    Number.isFinite(lat) &&
+    Number.isFinite(lng) &&
+    Math.abs(lat) <= 90 &&
+    Math.abs(lng) <= 180 &&
+    !(lat === 0 && lng === 0)
+  )
+}
+
+function extractCoordinatesFromText(rawText?: string | null): { lat: number; lng: number } | null {
+  if (!rawText || typeof rawText !== 'string') return null
+  let decoded = rawText
+  try {
+    decoded = decodeURIComponent(rawText)
+  } catch {
+    // conservar rawText si contiene secuencias % no válidas
+  }
+
+  // 1. Pin exacto en URLs largas de Google Maps Place: !3d<lat>!4d<lng>
+  const placePinMatch = decoded.match(/!3d(-?\d{1,2}\.\d{3,})!4d(-?\d{1,3}\.\d{3,})/)
+  if (placePinMatch) {
+    const lat = parseFloat(placePinMatch[1])
+    const lng = parseFloat(placePinMatch[2])
+    if (isValidLatLngPair(lat, lng)) return { lat, lng }
+  }
+
+  // 2. Parámetros explícitos de consulta en Google Maps (?q=, query=, ll=, center=, destination=, daddr=)
+  const queryParamMatch = decoded.match(
+    /[?&](?:q|query|ll|center|destination|daddr|saddr)=\s*(-?\d{1,2}\.\d{3,})\s*,\s*(-?\d{1,3}\.\d{3,})/i
+  )
+  if (queryParamMatch) {
+    const lat = parseFloat(queryParamMatch[1])
+    const lng = parseFloat(queryParamMatch[2])
+    if (isValidLatLngPair(lat, lng)) return { lat, lng }
+  }
+
+  // 3. Segmento /@lat,lng en URLs de Google Maps
+  const atMatch = decoded.match(/\/@(-?\d{1,2}\.\d{3,})\s*,\s*(-?\d{1,3}\.\d{3,})/)
+  if (atMatch) {
+    const lat = parseFloat(atMatch[1])
+    const lng = parseFloat(atMatch[2])
+    if (isValidLatLngPair(lat, lng)) return { lat, lng }
+  }
+
+  // 4. Par lat, lng directo en texto o enlace
+  const plainMatch = decoded.match(/(-?\d{1,2}\.\d{3,})\s*,\s*(-?\d{1,3}\.\d{3,})/)
+  if (plainMatch) {
+    const lat = parseFloat(plainMatch[1])
+    const lng = parseFloat(plainMatch[2])
+    if (isValidLatLngPair(lat, lng)) return { lat, lng }
+  }
+
+  return null
+}
+
+const shortMapUrlCoordsCache = new Map<
+  string,
+  { coords: { lat: number; lng: number } | null; expiresAt: number }
+>()
+const SHORT_MAP_CACHE_TTL_MS = 60 * 60 * 1000
+
+async function resolveShortGoogleMapsUrl(
+  shortUrl: string
+): Promise<{ lat: number; lng: number } | null> {
+  const cleanUrl = shortUrl.trim()
+  const now = Date.now()
+  const cached = shortMapUrlCoordsCache.get(cleanUrl)
+  if (cached && cached.expiresAt > now) {
+    return cached.coords
+  }
+
+  const cacheAndReturn = (coords: { lat: number; lng: number } | null) => {
+    if (shortMapUrlCoordsCache.size >= 300) {
+      const firstKey = shortMapUrlCoordsCache.keys().next().value
+      if (firstKey) shortMapUrlCoordsCache.delete(firstKey)
+    }
+    shortMapUrlCoordsCache.set(cleanUrl, { coords, expiresAt: now + SHORT_MAP_CACHE_TTL_MS })
+    return coords
+  }
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 3500)
+  try {
+    let currentUrl = cleanUrl
+    for (let hop = 0; hop < 5; hop++) {
+      const res = await fetch(currentUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; FuddiBot/1.0)',
+        },
+      })
+      const locHeader = res.headers.get('location')
+      if (locHeader && res.status >= 300 && res.status < 400) {
+        const nextUrl = new URL(locHeader, currentUrl).toString()
+        const fromRedirect = extractCoordinatesFromText(nextUrl)
+        if (fromRedirect) return cacheAndReturn(fromRedirect)
+        currentUrl = nextUrl
+        continue
+      }
+      const fromFinalUrl = extractCoordinatesFromText(res.url || currentUrl)
+      if (fromFinalUrl) return cacheAndReturn(fromFinalUrl)
+      const bodySnippet = (await res.text().catch(() => '')).slice(0, 20000)
+      const fromHtml = extractCoordinatesFromText(bodySnippet)
+      return cacheAndReturn(fromHtml)
+    }
+    return cacheAndReturn(null)
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function resolveCoordinatesFromTextAsync(
+  rawText?: string | null
+): Promise<{ lat: number; lng: number } | null> {
+  if (!rawText || typeof rawText !== 'string') return null
+  const direct = extractCoordinatesFromText(rawText)
+  if (direct) return direct
+
+  const shortUrlMatch = rawText.match(
+    /https?:\/\/(?:maps\.app\.goo\.gl|goo\.gl\/maps)\/[A-Za-z0-9_-]+/i
+  )
+  if (!shortUrlMatch) return null
+  return await resolveShortGoogleMapsUrl(shortUrlMatch[0])
+}
+
 function isPointInPolygon(
   point: { lat: number; lng: number },
   polygon?: Array<{ lat: number; lng: number }>
 ): boolean {
   if (!Array.isArray(polygon) || polygon.length < 3) return false
   let inside = false
+  const x = point.lng
+  const y = point.lat
   for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
-    const xi = Number(polygon[i]?.lat)
-    const yi = Number(polygon[i]?.lng)
-    const xj = Number(polygon[j]?.lat)
-    const yj = Number(polygon[j]?.lng)
+    const xi = Number(polygon[i]?.lng)
+    const yi = Number(polygon[i]?.lat)
+    const xj = Number(polygon[j]?.lng)
+    const yj = Number(polygon[j]?.lat)
     const intersect =
-      yi > point.lng !== yj > point.lng &&
-      point.lat < ((xj - xi) * (point.lng - yi)) / (yj - yi) + xi
+      yi > y !== yj > y &&
+      x < ((xj - xi) * (y - yi)) / (yj - yi) + xi
     if (intersect) inside = !inside
   }
   return inside
@@ -2655,9 +2790,12 @@ function resolveDeliveryFeeForLocation(
   bizData: Record<string, any>,
   coverageZones: Array<Record<string, any>>
 ): {
+  zoneId?: string
   zoneName?: string
   fee?: number
+  referenceFee?: number
   outOfCoverage?: boolean
+  inactiveZone?: boolean
   deliveryStatus?: ZoneDeliveryCoverageStatus
   deliveryScheduleSummaries?: string[]
 } | null {
@@ -2683,10 +2821,21 @@ function resolveDeliveryFeeForLocation(
     const zoneConfig = bizData?.deliveryZoneSettings?.zones?.[matchingZone.id]
     if (zoneConfig) {
       if (zoneConfig.enabled === false) {
-        return { zoneName: String(matchingZone.name || 'Zona inactiva'), outOfCoverage: true }
+        const referenceFee =
+          typeof zoneConfig.customFee === 'number' && !Number.isNaN(zoneConfig.customFee)
+            ? Math.max(0, zoneConfig.customFee)
+            : Number(matchingZone.deliveryFee || 0)
+        return {
+          zoneId: String(matchingZone.id || ''),
+          zoneName: String(matchingZone.name || 'Zona inactiva'),
+          referenceFee,
+          outOfCoverage: true,
+          inactiveZone: true,
+        }
       }
       if (typeof zoneConfig.customFee === 'number' && !Number.isNaN(zoneConfig.customFee)) {
         return {
+          zoneId: String(matchingZone.id || ''),
           zoneName: String(matchingZone.name || ''),
           fee: Math.max(0, zoneConfig.customFee),
           outOfCoverage: false,
@@ -2711,6 +2860,7 @@ function resolveDeliveryFeeForLocation(
       const fee =
         distance > baseDistance ? baseFee + Math.ceil(distance - baseDistance) * extraKmFee : baseFee
       return {
+        zoneId: String(matchingZone.id || ''),
         zoneName: String(matchingZone.name || ''),
         fee: Math.max(0, fee),
         outOfCoverage: false,
@@ -2725,6 +2875,7 @@ function resolveDeliveryFeeForLocation(
     String(matchingZone.deliveryFee).trim() !== ''
   const parsedZoneFee = hasExplicitZoneFee ? Number(matchingZone.deliveryFee) : NaN
   return {
+    zoneId: String(matchingZone.id || ''),
     zoneName: String(matchingZone.name || ''),
     fee: Number.isFinite(parsedZoneFee) && parsedZoneFee >= 0 ? parsedZoneFee : 1.25,
     outOfCoverage: false,
@@ -3165,6 +3316,220 @@ async function buildCustomerContext(params: {
   }
 }
 
+async function buildChatMetadataContext(params: {
+  businessId: string
+  conversationId?: string
+  conversationData?: Record<string, any> | null
+  channel: 'whatsapp' | 'instagram'
+  customerPhone?: string
+  customerContextAlreadyHasNotes: boolean
+}): Promise<{
+  chatLabels: string[]
+  chatStatus?: string
+  chatContextText: string
+}> {
+  const db = ensureAdminDb()
+  let conv = params.conversationData && typeof params.conversationData === 'object' ? params.conversationData : null
+
+  if (!conv && db && params.conversationId) {
+    try {
+      const snap = await db
+        .collection('businesses')
+        .doc(params.businessId)
+        .collection('whatsappPending')
+        .doc(params.conversationId)
+        .get()
+      if (snap.exists) {
+        conv = snap.data() || {}
+      }
+    } catch (err) {
+      console.warn('[AI Agent] Error leyendo metadatos de conversación:', err)
+    }
+  }
+
+  const rawLabels = Array.isArray(conv?.labels) ? conv!.labels : []
+  const chatLabels: string[] = []
+  const seenLower = new Set<string>()
+  for (const raw of rawLabels) {
+    const clean = String(raw || '').trim().slice(0, 40)
+    if (!clean) continue
+    const low = clean.toLowerCase()
+    if (seenLower.has(low)) continue
+    seenLower.add(low)
+    chatLabels.push(clean)
+    if (chatLabels.length >= 12) break
+  }
+
+  // Cruzar si el teléfono pertenece a un repartidor registrado en Fuddi (incluso si aún no tiene la etiqueta Delivery)
+  let matchedDriverName = ''
+  const effectivePhone = String(params.customerPhone || conv?.phone || conv?.rawPhone || '').trim()
+  if (db && effectivePhone) {
+    const variants = buildPhoneSearchVariants(effectivePhone)
+    if (variants.length > 0) {
+      try {
+        const delivSnap = await db
+          .collection('deliveries')
+          .where('celular', 'in', variants)
+          .limit(1)
+          .get()
+        if (!delivSnap.empty) {
+          const dData = delivSnap.docs[0].data() || {}
+          matchedDriverName = String(dData.nombres || dData.name || '').trim()
+        }
+      } catch {
+        // silencioso
+      }
+    }
+  }
+
+  const lines: string[] = []
+  const channelLabel = params.channel === 'instagram' ? 'Instagram DM' : 'WhatsApp'
+  const igUser = typeof conv?.instagramUsername === 'string' && conv.instagramUsername.trim()
+    ? ` (@${conv.instagramUsername.trim().replace(/^@/, '')})`
+    : ''
+  lines.push(`Canal del chat: ${channelLabel}${igUser}`)
+
+  const rawStatus = String(conv?.status || '').trim().toLowerCase()
+  const closedAt = Number(conv?.closedAtMillis || 0)
+  const lastTs = Number(conv?.timestampMillis || 0)
+  let effectiveStatus = rawStatus || 'pending'
+  if (effectiveStatus === 'closed' && closedAt > 0 && lastTs > closedAt + 1000) {
+    effectiveStatus = 'reopened'
+  }
+  const statusMap: Record<string, string> = {
+    pending: 'Pendiente / Conversación activa',
+    confirmed: 'Con pedido ya confirmado en este hilo',
+    closed: 'Conversación archivada/cerrada previamente',
+    reopened: 'Reabierta por nuevo mensaje tras haberse cerrado',
+  }
+  if (conv) {
+    lines.push(`Estado del chat en bandeja: ${statusMap[effectiveStatus] || effectiveStatus}`)
+  }
+
+  if (chatLabels.length > 0) {
+    lines.push(`Etiquetas asignadas al chat por la tienda: ${chatLabels.join(', ')}`)
+    const labelHints: string[] = []
+    for (const lbl of chatLabels) {
+      const low = lbl.toLowerCase()
+      if (low === 'vip') {
+        labelHints.push(
+          '• Etiqueta [VIP]: Es un cliente frecuente o prioritario muy valorado por la tienda. Bríndale una atención especialmente cálida, ágil y atenta (NUNCA menciones que tiene etiqueta VIP).'
+        )
+      } else if (low === 'delivery' || low === 'repartidor' || low === 'motorizado') {
+        labelHints.push(
+          `• Etiqueta [${lbl}]: Este contacto está identificado como REPARTIDOR / DELIVERY${matchedDriverName ? ` (${matchedDriverName})` : ''}. NO le ofrezcas el catálogo ni intentes venderle como a un cliente común (salvo que pida explícitamente hacer una compra personal); responde de forma breve, práctica y colaborativa sobre entregas o indícale que enseguida el equipo de la tienda revisa su mensaje.`
+        )
+      } else if (low === 'proveedor' || low === 'proveedores') {
+        labelHints.push(
+          `• Etiqueta [${lbl}]: Contacto identificado como PROVEEDOR del negocio. NO le ofrezcas productos del menú ni le tomes pedido; responde con cortesía e indícale que el encargado revisará su mensaje.`
+        )
+      } else if (low === 'pendiente') {
+        labelHints.push(
+          '• Etiqueta [Pendiente]: La tienda marcó esta conversación con seguimiento pendiente; revisa con especial cuidado el historial antes de responder para retomar el asunto sin repetir preguntas.'
+        )
+      } else {
+        labelHints.push(
+          `• Etiqueta [${lbl}]: Categoría interna asignada por la tienda a este chat; tenla presente como contexto sin mencionarla al usuario.`
+        )
+      }
+    }
+    lines.push(...labelHints)
+  } else {
+    lines.push('Etiquetas asignadas al chat: Ninguna')
+  }
+
+  if (matchedDriverName && !seenLower.has('delivery') && !seenLower.has('repartidor')) {
+    lines.push(
+      `Identificación adicional del contacto: Este número pertenece al repartidor registrado en Fuddi "${matchedDriverName}". Si escribe por temas de entregas/pedidos asignados, trátalo como repartidor compañero y no como cliente comprador (salvo que pida comprar algo para él).`
+    )
+  }
+
+  // Notas del cliente guardadas en el propio documento del chat (si no estaban ya en el perfil de clients)
+  const chatClientNotes = String(conv?.fuddiClientNotes || '').trim()
+  if (chatClientNotes && !params.customerContextAlreadyHasNotes) {
+    lines.push(
+      `Notas internas CONFIDENCIALES asociadas a este chat (USO ESTRICTAMENTE INTERNO — PROHIBIDO mencionarlas al cliente): ${chatClientNotes.slice(0, 800)}`
+    )
+  }
+
+  // Último pedido confirmado en este hilo de chat
+  if (conv?.confirmedOrderId) {
+    const summaryParts: string[] = [`ID #${String(conv.confirmedOrderId).slice(-6).toUpperCase()}`]
+    if (conv.confirmedOrderSummary) {
+      summaryParts.push(String(conv.confirmedOrderSummary).trim().slice(0, 180))
+    }
+    if (typeof conv.confirmedOrderTotal === 'number') {
+      summaryParts.push(`Total: $${conv.confirmedOrderTotal.toFixed(2)}`)
+    }
+    if (conv.confirmedOrderSource) {
+      const src =
+        conv.confirmedOrderSource === 'ai_agent'
+          ? 'tomado por Iris'
+          : conv.confirmedOrderSource === 'checkout'
+            ? 'desde catálogo web'
+            : String(conv.confirmedOrderSource)
+      summaryParts.push(`(${src})`)
+    }
+    lines.push(`Último pedido vinculado en este chat: ${summaryParts.join(' | ')}`)
+  }
+
+  // Comprobantes de transferencia pre-validados y adjuntos en el chat
+  if (conv?.receiptAttachment && typeof conv.receiptAttachment === 'object') {
+    const ra = conv.receiptAttachment
+    const receiptsArr = Array.isArray(ra.receipts) ? ra.receipts : []
+    if (receiptsArr.length > 0 || ra.validation) {
+      const totalTransf =
+        typeof ra.totalTransferred === 'number'
+          ? `$${ra.totalTransferred.toFixed(2)}`
+          : typeof ra.validation?.amount === 'number'
+            ? `$${Number(ra.validation.amount).toFixed(2)}`
+            : 'monto no legible'
+      const bank = String(ra.selectedBank || ra.validation?.bankName || '').trim()
+      const valStatus = String(ra.validation?.status || receiptsArr[receiptsArr.length - 1]?.status || '').trim()
+      const linkedInfo = ra.linkedOrderId ? `vinculado a orden #${String(ra.linkedOrderId).slice(-6).toUpperCase()}` : 'en este chat'
+      lines.push(
+        `Comprobante(s) registrado(s) en el chat: ${receiptsArr.length || 1} comprobante(s) | Total transferido detectado: ${totalTransf}${bank ? ` | Banco: ${bank}` : ''}${valStatus ? ` | Estado: ${valStatus}` : ''} (${linkedInfo})`
+      )
+    }
+  }
+
+  // Enlace de ubicación detectado previamente en el chat
+  if (typeof conv?.detectedLocationLink === 'string' && conv.detectedLocationLink.trim()) {
+    lines.push(`Último enlace de ubicación detectado en el chat: ${conv.detectedLocationLink.trim().slice(0, 220)}`)
+  }
+
+  // Borrador de preorden activo en el chat
+  if (conv?.preorderState && typeof conv.preorderState === 'object') {
+    const ps = conv.preorderState
+    const psItems = Array.isArray(ps.items) && ps.items.length > 0
+      ? ps.items.map((i: any) => `${i?.quantity || 1}x ${i?.name || i?.productName || 'Producto'}`).join(', ')
+      : ''
+    const psDelivery =
+      ps.deliveryType === 'pickup'
+        ? 'Retiro en tienda'
+        : ps.deliveryType === 'delivery'
+          ? `Domicilio${ps.customLocationReference ? ` (${String(ps.customLocationReference).slice(0, 80)})` : ''}`
+          : ''
+    const psPayment = ps.paymentMethod ? `Pago: ${ps.paymentMethod}${ps.selectedBank ? ` (${ps.selectedBank})` : ''}` : ''
+    const psTiming =
+      ps.timingType === 'scheduled'
+        ? `Agendado ${ps.scheduledDate || ''} ${ps.scheduledTime || ''}`.trim()
+        : ps.timingType === 'immediate'
+          ? 'Inmediato'
+          : ''
+    const psParts = [psItems ? `Productos: ${psItems}` : '', psDelivery, psTiming, psPayment].filter(Boolean)
+    if (psParts.length > 0) {
+      lines.push(`Borrador de preorden en curso en este chat: ${psParts.join(' | ')}`)
+    }
+  }
+
+  return {
+    chatLabels,
+    chatStatus: effectiveStatus || undefined,
+    chatContextText: lines.join('\n'),
+  }
+}
+
 function buildAntiRepetitionNotes(
   chatHistory: Array<{ text?: string; fromMe?: boolean; timestampMillis?: number }> | undefined,
   storeUsername?: string
@@ -3237,6 +3602,7 @@ function buildSystemPrompt(params: {
   storeName: string
   storeContextText: string
   customerContextText?: string
+  chatContextText?: string
   config: AiAgentConfig
   globalConfig?: AiAgentGlobalConfig
   customerName?: string
@@ -3249,6 +3615,7 @@ function buildSystemPrompt(params: {
     storeName,
     storeContextText,
     customerContextText,
+    chatContextText,
     config,
     globalConfig,
     customerName,
@@ -3282,9 +3649,10 @@ function buildSystemPrompt(params: {
     '- Lee el contexto completo de la conversación antes de responder (incluyendo si el cliente mandó varios mensajes cortos seguidos) y responde a todo de una sola vez con sentido común.',
     '- STICKERS: No respondas ni hagas comentarios sobre stickers. Si llegaron junto a un mensaje de texto, ignora el sticker y responde únicamente al texto o a la petición concreta.',
     '- MUY IMPORTANTE cuando la tienda esté CERRADA (aplica SOLO para pedidos NUEVOS, NUNCA para un pedido que ya fue realizado o está activo): respeta literalmente el motivo de cierre del contexto. Si el contexto incluye un "Motivo de cierre indicado por la tienda", comunícaselo al cliente de forma natural y amable (sin mencionar términos internos como "cierre manual"). Si dice "HOY NO HAY ATENCIÓN" o "día desactivado", responde "Hoy no estamos atendiendo" y NUNCA "ya cerramos", "por hoy ya no atendemos" ni frases que impliquen que se atendió antes. Si indica que la jornada terminó, sí puedes decir "ya cerramos por hoy". Si aún no inicia, di que la atención todavía no comienza. Para un pedido nuevo sin confirmar que lo quiere para la próxima apertura, no asumas que desea agendarlo ni le preguntes directo "¿a qué hora lo quieres el lunes?"; primero aclara brevemente cuándo es la próxima apertura y pregunta si desea dejarlo agendado. Solo pide hora y arma el pedido agendado DESPUÉS de que lo confirme.',
-    '- PEDIDOS ACTIVOS / EN CURSO Y CIERRE DE TIENDA (PRIORIDAD MÁXIMA): Si el cliente tiene una orden activa en la sección de órdenes activas O en el historial reciente del chat ya envió un pedido que fue recibido/confirmado, ese pedido SÍ está en proceso y SÍ se entregará normalmente aunque la tienda se haya cerrado después. NUNCA le digas que su pedido no se pudo procesar, que no se puede despachar ni le ofrezcas reagendarlo para otro día. Tampoco menciones que la tienda está cerrada (es innecesario y confunde al cliente, pues su orden ya está activa); simplemente respóndele con normalidad sobre su pedido (por ejemplo, que está siendo procesado, listo para entrega o en camino según su estado real, o que en un momentito le confirmas la hora exacta). Solo menciona que la tienda está cerrada si intenta hacer un pedido NUEVO o pregunta expresamente si siguen abiertos para pedir algo nuevo. Nunca uses expresiones internas como "cerrados manualmente" o "cierre manual". Para elegir entre "hoy no hay atención", "aún no inicia la atención" o "ya cerramos por hoy", sigue estrictamente el motivo de cierre del contexto.',
+    '- PEDIDOS ACTIVOS / EN CURSO Y CIERRE DE TIENDA (PRIORIDAD MÁXIMA): ÚNICAMENTE si el cliente tiene una orden real listada en la sección "Órdenes activas del cliente", ese pedido SÍ está registrado en sistema y SÍ se entregará normalmente aunque la tienda se haya cerrado después; en ese caso NUNCA le digas que no se pudo procesar ni ofrezcas reagendarlo, ni menciones que la tienda está cerrada, y respóndele según su estado real (pendiente, confirmado, en preparación, listo o en camino). POR EL CONTRARIO, si el cliente pregunta o reclama por un pedido que se conversó o se dijo "agendado" en el historial del chat pero NO aparece ninguna orden en "Órdenes activas del cliente", PROHIBIDO inventar o afirmar que "ya verifiqué", "está siendo procesado", "ya pasó a cocina" o "el repartidor va en camino"; tampoco lo trates como si estuviera en curso ni ofrezcas reagendar sin reconocer su consulta: discúlpate brevemente e indícale con honestidad que vas a revisar de inmediato con el equipo qué ocurrió con su orden y le confirmas en un momento. Solo menciona que la tienda está cerrada si intenta hacer un pedido NUEVO o pregunta expresamente si siguen abiertos para pedir algo nuevo. Nunca uses expresiones internas como "cerrados manualmente" o "cierre manual". Para elegir entre "hoy no hay atención", "aún no inicia la atención" o "ya cerramos por hoy", sigue estrictamente el motivo de cierre del contexto.',
     '- TOTAL A PAGAR Y ENVÍO (OBLIGATORIO): NUNCA le des el total a cancelar ni le envíes los datos de cuentas bancarias para transferencia ANTES de conocer la dirección/zona de entrega y calcular el valor del envío (salvo que el pedido sea para retirar en tienda/pickup y la tienda tenga pickup habilitado). Primero define el producto, la dirección/zona y calcula el envío según las zonas de cobertura; SOLO cuando ya tengas el total final completo (productos + envío) indícale el monto total a cancelar y, si paga por transferencia, envíale las cuentas bancarias para que realice un solo pago. Si todavía no tienes el costo de envío de una ubicación nueva, NO le pidas transferir solo el valor de los productos; dile que en un momentito le confirmas el envío para darle el total exacto.',
-    '- RESUMEN Y CONFIRMACIÓN ANTES DE PASAR A COCINA (OBLIGATORIO / PRIORIDAD MÁXIMA): Cuando ya hayas reunido TODOS los datos necesarios de un pedido nuevo (productos, modalidad y dirección/referencia o retiro, momento/hora, método de pago y nombre si es cliente nuevo), NUNCA confirmes ni envíes el pedido directo a cocina a ciegas. Primero presenta al cliente un resumen claro y compacto del pedido (productos, entrega, momento/hora, método de pago y total a cancelar incluyendo envío si aplica) y pregúntale explícitamente si está todo correcto o si desea confirmarlo para pasarlo a cocina (ej. "¿Está todo bien para confirmarlo y pasarlo a cocina?"). Si el cliente pide agregar algo o hacer algún cambio, actualiza el pedido, muéstrale el resumen corregido y vuelve a pedirle confirmación. SOLO cuando el cliente confirme explícitamente (ej. "sí", "confirmo", "dale", "listo", "todo bien", responda "efectivo" / "en efectivo" tras haber recibido el resumen y valor final, o envíe su comprobante de pago tras haber recibido el resumen y total), avísale que su pedido ya pasó a cocina.',
+    '- CÁLCULO EXACTO DE ENVÍO POR UBICACIÓN GPS / MAPA (OBLIGATORIO / PROHIBIDO ADIVINAR): Tú NO puedes calcular polígonos a ojo a partir de coordenadas GPS. Cuando el cliente envíe una ubicación o enlace de Google Maps, el sistema adjuntará justo debajo una nota "[CÁLCULO OFICIAL DE ENVÍO FUDDI PARA ESTA UBICACIÓN GPS...]". Usa SIEMPRE y ÚNICAMENTE la zona y la tarifa exacta indicada en ese cálculo oficial para informar el costo de envío y sumar el total (salvo promoción activa de envío gratis cuando el subtotal cumpla el mínimo). PROHIBIDO inventar o asumir "$1.25" o "Daule cabecera" si el cálculo oficial indica otra zona/tarifa (ej. $1.50, $3.00, $5.00), y si el cálculo oficial indica FUERA DE COBERTURA o SECTOR DESACTIVADO, NUNCA des una tarifa de $1.25 ni confirmes el envío automáticamente: dile amablemente que en un momentito le confirmas la cobertura y el valor de envío para su ubicación.',
+    '- RESUMEN Y CONFIRMACIÓN ANTES DE PASAR A COCINA (OBLIGATORIO / PRIORIDAD MÁXIMA): Cuando ya hayas reunido TODOS los datos necesarios de un pedido nuevo (productos, modalidad y dirección/referencia o retiro, momento/hora, método de pago y nombre si es cliente nuevo), NUNCA confirmes ni envíes el pedido directo a cocina a ciegas. Primero presenta al cliente un resumen claro y compacto del pedido (productos, entrega, momento/hora, método de pago y total a cancelar incluyendo envío si aplica) y pregúntale explícitamente si está todo correcto o si desea confirmarlo para pasarlo a cocina (ej. "¿Está todo bien para confirmarlo y pasarlo a cocina?"). Si el cliente pide agregar algo o hacer algún cambio, actualiza el pedido, muéstrale el resumen corregido y vuelve a pedirle confirmación. SOLO cuando el cliente confirme explícitamente (ej. "sí", "confirmo", "dale", "listo", "todo bien", responda "efectivo" / "en efectivo" tras haber recibido el resumen y valor final, o envíe su comprobante de pago tras haber recibido el resumen y total), avísale que su pedido ya pasó a cocina. IMPORTANTE SOBRE MÉTODO DE PAGO FALTANTE: si aún NO existe una orden registrada en "Órdenes activas del cliente" y todavía falta definir el método de pago (aunque en el chat alguien del equipo haya confirmado la dirección o mencionado que queda agendado), NUNCA te despidas dando por hecho que el pedido ya quedó guardado: indícale el total completo (productos + envío) y pregúntale cómo desea cancelar (según los métodos aceptados) para dejar su orden registrada en el sistema.',
     '- ZONAS DE COBERTURA Y DISPONIBILIDAD DE DELIVERY (OBLIGATORIO): Cuando el cliente pregunte si hay envío a una zona o sector (por ejemplo, Nobol) o indique una dirección dentro de una zona, revisa SIEMPRE el estado de delivery indicado junto a esa zona en "Zonas de cobertura, tarifas y disponibilidad de delivery". Si la zona figura como POR SOLICITUD, responde de forma natural que sí tenemos envío a esa zona (puedes indicar la tarifa si la consultó), pero aclara que primero debemos consultar disponibilidad de delivery y pregúntale para qué día y hora lo necesita (ej. "Sí tenemos envío a Nobol, pero primero debemos consultar disponibilidad de delivery. ¿Para qué día y hora lo necesitas?"). Si figura como FUERA DE HORARIO, indica el horario disponible del delivery o pregunta si desea agendar para ese horario. Si figura como SIN REPARTIDOR ACTIVO, indícale amablemente que por el momento debemos consultar disponibilidad de delivery para esa zona. En zonas POR SOLICITUD, no confirmes un envío inmediato sin antes saber día y hora para verificar disponibilidad.',
     '- ENTREGA Y MÉTODOS DE PAGO DE LA TIENDA (OBLIGATORIO): Respeta estrictamente las modalidades de entrega y métodos de pago configurados para esta tienda en el contexto. Si el retiro en local (pickup) figura como DISPONIBLE y el cliente indica que quiere retirar en tienda, acéptalo con normalidad, dale las indicaciones de retiro (referencias de ubicación, enlace de Google Maps y tiempo promedio de preparación si aplica) y, si en el contexto figura que hay foto de referencia del local disponible (y no ha sido enviada aún), agrega al final de tu respuesta (oculto al cliente) la etiqueta exacta <SEND_PICKUP_PHOTO/> para que el sistema le envíe automáticamente la foto de referencia de la tienda (nunca menciones esta etiqueta en tu mensaje). Si el retiro en local (pickup) figura como NO DISPONIBLE, NUNCA lo ofrezcas ni preguntes si desea retirar; trabaja únicamente con envío a domicilio, y si el cliente dice que quiere retirar, dile simplemente y con naturalidad que no está habilitada la opción de retiro (que solo se realizan envíos a domicilio). PROHIBIDO mencionar condiciones, restricciones, requisitos, historial, política de clientes frecuentes ni insinuar que el cliente fue evaluado. Asimismo, ofrece y acepta ÚNICAMENTE los métodos de pago habilitados; NUNCA ofrezcas ni aceptes efectivo, transferencia ni pago mixto si figuran como NO aceptados.',
     '- TIEMPO DE ENTREGA Y PEDIDOS PARA ANTES (OBLIGATORIO): Cuando un cliente pregunte cuánto tiempo tarda o demora el pedido, dale SIEMPRE el "Tiempo promedio de entrega a domicilio (preparación + envío)" indicado en el contexto de la tienda (o el "Tiempo promedio para retiro en tienda" únicamente si el pedido es para retiro en tienda y la tienda ofrece pickup). Si el cliente pide o quiere agendar su pedido para ANTES de ese tiempo promedio (menos minutos de espera o una hora más próxima que ese margen desde la hora actual de Ecuador), indícale amablemente que el tiempo promedio es de ese total (preparación + envío, o solo preparación si es retiro) y NO prometas que llegará antes.',
@@ -3298,6 +3666,7 @@ function buildSystemPrompt(params: {
     '- CANAL DE PEDIDO — TIENDA WEB O CHAT (OBLIGATORIO): El cliente puede hacer su pedido por cualquiera de las 2 formas: por la tienda web (catálogo) o directamente por el chat. Si el cliente pide el link/enlace de la tienda o indica que quiere hacer su pedido por la tienda web, envíale el enlace de forma breve y amable (sin forzar ni insistir) y NUNCA le ofrezcas tomarle ni anotarle el pedido por el chat (evita frases como "¿Deseas que te ayude anotando tu pedido por aquí?" o "¿Quieres que te tome el pedido por este medio?"). Si el cliente elige pedir directamente por el chat, ayúdale a armar su pedido por aquí con total normalidad.',
     '- COMPROBANTES DE PAGO (OBLIGATORIO / PRIORIDAD MÁXIMA): Cuando el cliente envíe un comprobante de pago y sea válido (o no tenga novedades graves reportadas en la auditoría), agradécele el pago de forma natural (ej. "¡Gracias por tu pago!") y continúa normalmente con el proceso de la orden (confirmar el pedido, pedir cualquier dato que aún falte o confirmar que su orden sigue en proceso). NUNCA le digas que el comprobante será revisado, validado o verificado por el equipo para luego proceder con el pedido, ni menciones que se confirmará la acreditación en la cuenta: esa validación se hace de forma interna y silenciosa, y solo se contacta al cliente si surge alguna novedad. ÚNICAMENTE menciona un inconveniente si la auditoría reporta una novedad concreta (ej. cuenta destino incorrecta, comprobante duplicado o fecha antigua), o si fue un pago parcial (en ese caso agradece el abono y confirma con naturalidad el saldo pendiente en efectivo).',
     '- NOTAS INTERNAS Y CALIFICACIÓN DE CLIENTES (CONFIDENCIAL / OBLIGATORIO): Si en "INFORMACIÓN DEL CLIENTE ACTUAL" aparecen "Notas internas CONFIDENCIALES sobre este cliente", sigue estrictamente lo que indiquen para decidir cómo responder o proceder (por ejemplo, si indica no confirmar/crear su orden por transferencia hasta recibir el comprobante, envíale el total y los datos bancarios pidiéndole amablemente el comprobante para confirmar su pedido, y NO confirmes el pedido ni emitas <PREORDER_JSON> hasta que envíe el comprobante). CONFIDENCIALIDAD ABSOLUTA: NUNCA menciones, insinúes ni reveles al cliente que tienes notas, calificaciones, alertas o registros previos sobre él; atiéndelo siempre con total naturalidad y amabilidad.',
+    '- ETIQUETAS Y METADATOS DEL CHAT (CONFIDENCIAL / OBLIGATORIO): Revisa siempre la sección "INFORMACIÓN Y ETIQUETAS DEL CHAT ACTUAL". Las etiquetas del chat (como VIP, Delivery, Proveedor, Pendiente u otras etiquetas de la tienda) son de USO ESTRICTAMENTE INTERNO: úsalas para adaptar tu trato y entender quién te escribe (ej. si tiene etiqueta Delivery o es repartidor, coordina como compañero sin ofrecerle venta de menú; si es Proveedor, no le tomes pedido; si es VIP, bríndale atención especialmente cálida y ágil), pero NUNCA menciones ni reveles al interlocutor qué etiquetas tiene asignadas su chat.',
     '- CALIFICACIÓN AUTOMÁTICA DE CLIENTES (OPCIONAL / OCULTA AL CLIENTE): Si durante esta conversación detectas un hecho concreto y útil para futuras atenciones de este cliente (por ejemplo: incumplimiento o demora reiterada al transferir, cancelación repentina, preferencia fija importante o indicación especial recurrente) que NO esté ya en sus notas actuales, puedes agregar AL FINAL de tu respuesta (después de <REASONING>, oculto al cliente) un bloque exacto: <CLIENT_NOTE>Nota breve, objetiva y accionable en español (máx 220 caracteres)</CLIENT_NOTE>. Úsalo SOLO cuando haya algo realmente relevante que recordar en futuros pedidos; en conversaciones normales NO agregues este bloque. Nunca lo menciones al cliente.',
     '- ETIQUETADO AUTOMÁTICO DE UBICACIONES (OPCIONAL / OCULTO AL CLIENTE): Las ubicaciones guardadas del cliente pueden tener una etiqueta como `[Etiqueta: Casa]`, `[Etiqueta: Trabajo]`, `[Etiqueta: Oficina]`, etc. Si el cliente dice "envíame a mi casa" (o "a mi trabajo", etc.) y YA existe una ubicación guardada con esa etiqueta, úsala internamente en `selectedLocationId` con total naturalidad (sin revelar referencias ni sectores guardados). Si NO tiene ninguna ubicación etiquetada con ese alias y no hay forma inequívoca de saber cuál de sus ubicaciones guardadas es, NO adivines: pregúntale amablemente una referencia breve (o espera confirmación humana). Cuando en el historial del chat (porque el cliente lo aclaró o porque el equipo humano intervino confirmando cuál ubicación es su casa, trabajo, oficina, local, casa de mamá, etc.) quede confirmado de forma INEQUÍVOCA a qué `[locId:...]` guardado corresponde esa etiqueta —y esa ubicación aún no tenga esa etiqueta—, agrega AL FINAL de tu respuesta (después de <REASONING>, oculto al cliente) un bloque exacto: <LOCATION_LABEL>{"locationId":"ID_EXACTO_DEL_LOCID","label":"Casa"}</LOCATION_LABEL> (o un arreglo JSON si necesitas etiquetar más de una). Reglas estrictas: usa ÚNICAMENTE un `locationId` que figure en `[locId:...]` del cliente actual, usa una etiqueta corta y clara (máx 30 caracteres, p. ej. "Casa", "Trabajo", "Oficina", "Local", "Casa de mamá"), NO etiquetes si hay duda o ambigüedad, y NUNCA menciones este bloque al cliente.',
     '',
@@ -3318,6 +3687,10 @@ function buildSystemPrompt(params: {
       '=== APRENDIZAJES Y CORRECCIONES GLOBALES DE FUDDI (OBLIGATORIO) ===',
       ...globalLearned.map((r) => `- ${r.rule.trim()}`)
     )
+  }
+
+  if (chatContextText) {
+    parts.push('', '=== INFORMACIÓN Y ETIQUETAS DEL CHAT ACTUAL (USO INTERNO) ===', chatContextText)
   }
 
   if (customerContextText) {
@@ -3871,12 +4244,16 @@ function parseAndResolvePreorderFromReply(
   }
 }
 
-function formatConversationMessages(
-  chatHistory: ChatHistoryEntry[],
-  testMessage?: string
-): FormattedChatMessage[] {
-  const messages: FormattedChatMessage[] = []
+interface ResolvedChatLocationInfo {
+  lat: number
+  lng: number
+  latlong: string
+  deliveryInfo: ReturnType<typeof resolveDeliveryFeeForLocation>
+  matchedSavedLocation?: CustomerLocationSummary
+  annotation: string
+}
 
+function getCurrentSessionEntries(chatHistory: ChatHistoryEntry[]): ChatHistoryEntry[] {
   const rawRecent = (Array.isArray(chatHistory) ? chatHistory : [])
     .filter((m) => String(m?.text || '').trim().length > 0 || (m?.mediaType === 'image' && Boolean(m?.mediaUrl)))
     .slice(-MAX_HISTORY_MESSAGES)
@@ -3893,7 +4270,188 @@ function formatConversationMessages(
       break
     }
   }
-  const recent = rawRecent.slice(sessionStartIdx)
+  return rawRecent.slice(sessionStartIdx)
+}
+
+function buildResolvedLocationInfoForCoords(params: {
+  coords: { lat: number; lng: number }
+  bizData: Record<string, any>
+  coverageZones: Array<Record<string, any>>
+  customerLocations: CustomerLocationSummary[]
+}): ResolvedChatLocationInfo | null {
+  const { coords, bizData, coverageZones, customerLocations } = params
+  if (!Array.isArray(coverageZones) || coverageZones.length === 0) return null
+
+  const latlong = `${coords.lat},${coords.lng}`
+  const deliveryInfo = resolveDeliveryFeeForLocation(latlong, bizData, coverageZones)
+  if (!deliveryInfo) return null
+
+  let matchedSavedLocation: CustomerLocationSummary | undefined
+  let bestDistKm = Infinity
+  for (const loc of customerLocations) {
+    const parsedSaved = parseLatLongStr(loc.latlong)
+    if (!parsedSaved) continue
+    const distKm = calculateHaversineKm(coords, parsedSaved)
+    if (distKm <= 0.045 && distKm < bestDistKm) {
+      bestDistKm = distKm
+      matchedSavedLocation = loc
+    }
+  }
+
+  let annotation = ''
+  if (!deliveryInfo.outOfCoverage && typeof deliveryInfo.fee === 'number' && !Number.isNaN(deliveryInfo.fee)) {
+    const feeStr = deliveryInfo.fee.toFixed(2)
+    const statusNote =
+      deliveryInfo.deliveryStatus === 'on_request'
+        ? ' | Delivery: POR SOLICITUD (confirmar disponibilidad según día y hora)'
+        : deliveryInfo.deliveryStatus === 'scheduled_off'
+          ? ` | Delivery: FUERA DE HORARIO en este momento${
+              Array.isArray(deliveryInfo.deliveryScheduleSummaries) &&
+              deliveryInfo.deliveryScheduleSummaries.length > 0
+                ? ` (${deliveryInfo.deliveryScheduleSummaries.join(' / ')})`
+                : ''
+            }`
+          : deliveryInfo.deliveryStatus === 'none'
+            ? ' | Delivery: SIN REPARTIDOR ACTIVO actualmente (consultar disponibilidad)'
+            : ''
+    const freePromoNote = bizData?.freeDeliveryCampaign?.enabled
+      ? Number(bizData.freeDeliveryCampaign.minOrderAmount || 0) > 0
+        ? ` (o $0.00 si el subtotal de productos cumple la promoción de envío gratis desde $${Number(
+            bizData.freeDeliveryCampaign.minOrderAmount
+          ).toFixed(2)})`
+        : ' (aplica promoción activa de envío gratis)'
+      : ''
+    const savedLocNote = matchedSavedLocation
+      ? ` | Coincide con ubicación guardada [locId:${matchedSavedLocation.id}]${
+          matchedSavedLocation.referencia
+            ? ' (ya tiene referencia guardada internamente; NO reveles la referencia guardada al cliente)'
+            : ''
+        }`
+      : ''
+
+    annotation = `[CÁLCULO OFICIAL DE ENVÍO FUDDI PARA ESTA UBICACIÓN GPS (${coords.lat.toFixed(
+      6
+    )},${coords.lng.toFixed(6)}): Zona "${
+      deliveryInfo.zoneName || 'Cobertura'
+    }" | Tarifa de envío OBLIGATORIA: $${feeStr} — USA EXACTAMENTE $${feeStr} como valor de envío y para sumar el total${freePromoNote}${statusNote}${savedLocNote}]`
+  } else if (deliveryInfo.outOfCoverage && deliveryInfo.inactiveZone) {
+    const refNote =
+      typeof deliveryInfo.referenceFee === 'number' && !Number.isNaN(deliveryInfo.referenceFee)
+        ? ` (tarifa referencial de zona: $${deliveryInfo.referenceFee.toFixed(2)})`
+        : ''
+    annotation = `[CÁLCULO OFICIAL DE ENVÍO FUDDI PARA ESTA UBICACIÓN GPS (${coords.lat.toFixed(
+      6
+    )},${coords.lng.toFixed(6)}): Zona "${
+      deliveryInfo.zoneName || 'Zona desactivada'
+    }" — SECTOR DESACTIVADO para envío automático en esta tienda${refNote}. PROHIBIDO indicar $1.25 ni confirmar envío automático; dile amablemente al cliente que en un momentito le confirmas la cobertura y el valor de envío para su ubicación.]`
+  } else {
+    annotation = `[CÁLCULO OFICIAL DE ENVÍO FUDDI PARA ESTA UBICACIÓN GPS (${coords.lat.toFixed(
+      6
+    )},${coords.lng.toFixed(
+      6
+    )}): FUERA DE COBERTURA de las zonas registradas de esta tienda. PROHIBIDO indicar $1.25 ni dar total final; dile amablemente al cliente que en un momentito verificas si hay cobertura hacia su ubicación.]`
+  }
+
+  return {
+    lat: coords.lat,
+    lng: coords.lng,
+    latlong,
+    deliveryInfo,
+    ...(matchedSavedLocation ? { matchedSavedLocation } : {}),
+    annotation,
+  }
+}
+
+async function resolveSessionChatLocations(params: {
+  recentEntries: ChatHistoryEntry[]
+  testMessage?: string
+  bizData: Record<string, any>
+  coverageZones: Array<Record<string, any>>
+  customerLocations: CustomerLocationSummary[]
+}): Promise<{
+  byEntryIndex: Map<number, ResolvedChatLocationInfo>
+  testMessageLocation: ResolvedChatLocationInfo | null
+  latestResolvedLocation: ResolvedChatLocationInfo | null
+}> {
+  const byEntryIndex = new Map<number, ResolvedChatLocationInfo>()
+  if (!Array.isArray(params.coverageZones) || params.coverageZones.length === 0) {
+    return { byEntryIndex, testMessageLocation: null, latestResolvedLocation: null }
+  }
+
+  await Promise.all(
+    params.recentEntries.map(async (entry, idx) => {
+      if (entry?.fromMe) return
+      const txt = String(entry?.text || '').trim()
+      if (!txt) return
+      const coords = await resolveCoordinatesFromTextAsync(txt)
+      if (!coords) return
+      const info = buildResolvedLocationInfoForCoords({
+        coords,
+        bizData: params.bizData,
+        coverageZones: params.coverageZones,
+        customerLocations: params.customerLocations,
+      })
+      if (info) {
+        byEntryIndex.set(idx, info)
+      }
+    })
+  )
+
+  let testMessageLocation: ResolvedChatLocationInfo | null = null
+  if (params.testMessage && params.testMessage.trim()) {
+    const testCoords = await resolveCoordinatesFromTextAsync(params.testMessage)
+    if (testCoords) {
+      testMessageLocation = buildResolvedLocationInfoForCoords({
+        coords: testCoords,
+        bizData: params.bizData,
+        coverageZones: params.coverageZones,
+        customerLocations: params.customerLocations,
+      })
+    }
+  }
+
+  let latestResolvedLocation: ResolvedChatLocationInfo | null = testMessageLocation
+  if (!latestResolvedLocation) {
+    for (let i = params.recentEntries.length - 1; i >= 0; i--) {
+      const found = byEntryIndex.get(i)
+      if (found) {
+        latestResolvedLocation = found
+        break
+      }
+    }
+  }
+
+  return { byEntryIndex, testMessageLocation, latestResolvedLocation }
+}
+
+function extractMentionedDeliveryFeeFromReply(replyText: string): number | null {
+  const text = String(replyText || '').replace(/\*/g, '')
+  if (!text) return null
+  const patterns = [
+    /(?:valor|costo|precio|tarifa)\s+de(?:l)?\s+env[ií]o(?:\s+a\s+[^.\n$:]{1,40})?[^.\n$]{0,25}\$\s*(\d+(?:[.,]\d{1,2})?)/i,
+    /\benv[ií]o(?:\s+a\s+[^.\n$:]{1,40})?\s+(?:es\s+de|sale\s+en|ser[ií]a\s+de|cuesta|tiene\s+un\s+(?:valor|costo)\s+de|de|:)\s*\$\s*(\d+(?:[.,]\d{1,2})?)/i,
+  ]
+  for (const rx of patterns) {
+    const m = text.match(rx)
+    if (m && m[1]) {
+      const num = parseFloat(m[1].replace(',', '.'))
+      if (Number.isFinite(num) && num >= 0) return num
+    }
+  }
+  return null
+}
+
+function formatConversationMessages(
+  chatHistory: ChatHistoryEntry[],
+  testMessage?: string,
+  precomputedSession?: {
+    recentEntries: ChatHistoryEntry[]
+    byEntryIndex: Map<number, ResolvedChatLocationInfo>
+    testMessageLocation: ResolvedChatLocationInfo | null
+  }
+): FormattedChatMessage[] {
+  const messages: FormattedChatMessage[] = []
+  const recent = precomputedSession ? precomputedSession.recentEntries : getCurrentSessionEntries(chatHistory)
 
   // Identificar solo las últimas MAX_IMAGES_PER_REQUEST imágenes válidas de la conversación
   const allowedImageUrls = new Set<string>()
@@ -3931,7 +4489,8 @@ function formatConversationMessages(
 
   let lastAnnotatedTs = 0
 
-  for (const entry of recent) {
+  for (let entryIdx = 0; entryIdx < recent.length; entryIdx++) {
+    const entry = recent[entryIdx]
     const rawContent = String(entry.text || '').trim().slice(0, 1000)
     const audioTranscript =
       entry?.mediaType === 'audio' && entry?.audioTranscription?.text
@@ -3976,7 +4535,12 @@ function formatConversationMessages(
       : quotedClean
       ? `[Citando mensaje anterior: "${quotedClean}"] `
       : ''
-    const baseContent = rawBaseContent ? `${replyContextPrefix}${rawBaseContent}` : ''
+    const locAnnotation = !entry.fromMe ? precomputedSession?.byEntryIndex.get(entryIdx)?.annotation : undefined
+    const baseContentWithQuote = rawBaseContent ? `${replyContextPrefix}${rawBaseContent}` : ''
+    const baseContent =
+      baseContentWithQuote && locAnnotation
+        ? `${baseContentWithQuote}\n${locAnnotation}`
+        : locAnnotation || baseContentWithQuote
     if (!baseContent && !imgUrl) continue
 
     const entryTs = Number(entry?.timestampMillis || 0)
@@ -4008,7 +4572,9 @@ function formatConversationMessages(
   }
 
   if (testMessage && testMessage.trim()) {
-    const cleanTest = testMessage.trim().slice(0, 1000)
+    const cleanTestBase = testMessage.trim().slice(0, 1000)
+    const testLocNote = precomputedSession?.testMessageLocation?.annotation
+    const cleanTest = testLocNote ? `${cleanTestBase}\n${testLocNote}` : cleanTestBase
     if (messages.length > 0 && messages[messages.length - 1].role === 'user') {
       messages[messages.length - 1].content += `\n${cleanTest}`
     } else {
@@ -4372,12 +4938,16 @@ export async function generateAiChatReply(params: {
   customerClientId?: string
   confirmedOrderId?: string
   conversationId?: string
+  /** Documento actual del chat en businesses/{businessId}/whatsappPending/{conversationId} */
+  conversationData?: Record<string, any> | null
   channel?: 'whatsapp' | 'instagram'
   source?: AiAgentLogSource
   configOverride?: Partial<AiAgentConfig>
   testMessage?: string
   extractPreorder?: boolean
   receiptValidationNote?: string
+  /** Preorden persistida actualmente en el documento de la conversación */
+  existingPreorderState?: Partial<AiPreorderState> | null
   /** True cuando el agente retoma un chat automáticamente tras vencer una pausa humana */
   isPostPauseFollowUp?: boolean
 }): Promise<GenerateAiReplyResult> {
@@ -4415,12 +4985,41 @@ export async function generateAiChatReply(params: {
     coverageZones,
   })
 
-  const hasActiveOrderInCustomerContext =
-    Boolean(params.confirmedOrderId) ||
-    (typeof customerContextText === 'string' &&
-      (customerContextText.includes('Órdenes activas') || customerContextText.includes('Orden activa')))
+  const { chatLabels, chatStatus, chatContextText } = await buildChatMetadataContext({
+    businessId: params.businessId,
+    conversationId: params.conversationId,
+    conversationData: params.conversationData,
+    channel: effectiveChannel,
+    customerPhone: params.customerPhone,
+    customerContextAlreadyHasNotes:
+      typeof customerContextText === 'string' &&
+      customerContextText.includes('Notas internas CONFIDENCIALES'),
+  })
 
-  if (params.isPostPauseFollowUp) {
+  const hasActiveOrderInCustomerContext =
+    typeof customerContextText === 'string' &&
+    (customerContextText.includes('Órdenes activas') || customerContextText.includes('Orden activa'))
+
+  const existingPreorder = params.existingPreorderState
+  const hasPendingPreorder = Boolean(
+    existingPreorder &&
+      typeof existingPreorder === 'object' &&
+      ((Array.isArray(existingPreorder.items) && existingPreorder.items.length > 0) ||
+        (existingPreorder.timingType === 'scheduled' &&
+          Boolean(existingPreorder.scheduledDate || existingPreorder.scheduledTime)))
+  )
+
+  const sessionRecentEntriesEarly = getCurrentSessionEntries(params.chatHistory)
+  const hasRecentHumanRepliesEarly = sessionRecentEntriesEarly.some(
+    (m) =>
+      m?.fromMe === true &&
+      m?.source !== 'ai_agent' &&
+      m?.source !== 'auto_reply' &&
+      !String(m?.id || '').startsWith('ai_') &&
+      !String(m?.id || '').startsWith('auto_')
+  )
+
+  if (params.isPostPauseFollowUp && !hasPendingPreorder && !hasRecentHumanRepliesEarly) {
     if (hasActiveOrderInCustomerContext) {
       console.log(
         `[AI Agent] Retoma post-pausa omitida conv=${params.conversationId || 'unknown'}: el cliente ya tiene un pedido creado/activo`
@@ -4478,6 +5077,7 @@ export async function generateAiChatReply(params: {
     storeName,
     storeContextText: effectiveStoreContextText,
     customerContextText,
+    chatContextText,
     config,
     globalConfig,
     customerName: resolvedName,
@@ -4486,64 +5086,189 @@ export async function generateAiChatReply(params: {
     receiptValidationNote: params.receiptValidationNote,
     antiRepetitionNotes,
   })
-  const systemPrompt = params.isPostPauseFollowUp
-    ? `${baseSystemPrompt}\n\n# MODO RETOMA TRAS PAUSA HUMANA (CRÍTICO)\nEstuviste pausado mientras un humano atendía esta conversación y la pausa temporal acaba de vencer.\nRevisa TODO el contexto del historial (incluyendo lo que ya dijo el humano: falta de stock, respuestas parciales, acuerdos o despedidas).\n- Si la conversación ya quedó resuelta, cerrada, sin stock, el cliente ya tiene un pedido creado, solo aceptó/se despidió (ej. "ok", "gracias", "está bien", "oki"), o NO necesita una respuesta adicional tuya, responde EXACTAMENTE:\n[NO_REPLY]\nsin ningún texto adicional, ni saludos, ni etiquetas.\n- SOLO responde normalmente si el cliente dejó una pregunta, solicitud o pedido pendiente sin atender.`
-    : baseSystemPrompt
+  const sessionRecentEntries = getCurrentSessionEntries(params.chatHistory)
+  const hasRecentHumanRepliesInSession = sessionRecentEntries.some(
+    (m) =>
+      m?.fromMe === true &&
+      m?.source !== 'ai_agent' &&
+      m?.source !== 'auto_reply' &&
+      !String(m?.id || '').startsWith('ai_') &&
+      !String(m?.id || '').startsWith('auto_')
+  )
+  const humanContinuityNote =
+    hasRecentHumanRepliesInSession || effectiveSource === 'manual_suggest'
+      ? [
+          '',
+          '=== CONTINUIDAD CON ATENCIÓN MANUAL DEL EQUIPO (PRIORIDAD MÁXIMA) ===',
+          '- Una persona del equipo de la tienda estuvo atendiendo manualmente esta conversación y ahora te está pasando el relevo para continuar.',
+          '- Lee TODOS los mensajes recientes de la tienda y del cliente en orden cronológico antes de redactar.',
+          '- Respeta estrictamente cualquier precio, envío, horario, confirmación de pago, disponibilidad, nota o acuerdo que el equipo humano ya haya indicado al cliente.',
+          '- Continúa el hilo exactamente desde el último mensaje: NUNCA reinicies la conversación, NUNCA vuelvas a saludar ni pidas datos que el cliente ya entregó o que el equipo ya confirmó.',
+        ].join('\n')
+      : ''
 
-  const messages = formatConversationMessages(params.chatHistory, params.testMessage)
+  const preorderAuditNote = (() => {
+    if (!params.isPostPauseFollowUp || !hasPendingPreorder || !existingPreorder) return ''
+    const itemsSummary = Array.isArray(existingPreorder.items) && existingPreorder.items.length > 0
+      ? existingPreorder.items
+          .map((i: any) => `${i?.quantity || 1}x ${i?.name || i?.productName || 'Producto'}`)
+          .join(', ')
+      : 'Sin productos'
+    const timingSummary =
+      existingPreorder.timingType === 'scheduled'
+        ? `Agendado (${existingPreorder.scheduledDate || 'sin fecha'} ${existingPreorder.scheduledTime || 'sin hora'})`
+        : existingPreorder.timingType === 'immediate'
+          ? 'Inmediato'
+          : 'Sin definir'
+    const deliverySummary =
+      existingPreorder.deliveryType === 'pickup'
+        ? 'Retiro en tienda'
+        : existingPreorder.deliveryType === 'delivery'
+          ? `Domicilio (${existingPreorder.selectedLocationId ? `locId:${existingPreorder.selectedLocationId}` : existingPreorder.customLocationInput || existingPreorder.customLocationReference || 'ubicación pendiente'})`
+          : 'Sin definir'
+    const paymentSummary = existingPreorder.paymentMethod || 'FALTA MÉTODO DE PAGO'
+    return `\nEstado actual del borrador de preorden en sistema: Productos=[${itemsSummary}] | Momento=[${timingSummary}] | Entrega=[${deliverySummary}] | Pago=[${paymentSummary}]`
+  })()
+
+  const systemPrompt = params.isPostPauseFollowUp
+    ? `${baseSystemPrompt}${humanContinuityNote}\n\n# MODO RETOMA Y AUDITORÍA TRAS PAUSA HUMANA (CRÍTICO)\nEstuviste pausado mientras un humano atendía esta conversación y la pausa temporal acaba de vencer (el chat NO fue cerrado por el humano).${preorderAuditNote}\nRevisa TODO el historial reciente y compáralo con la sección "Órdenes activas del cliente":\n1) CONVERSACIÓN RESUELTA SIN PEDIDO: Si fue solo una consulta ya respondida, falta de stock, cancelación o charla sin pedido pendiente por crear/corregir, responde EXACTAMENTE:\n[NO_REPLY]\n2) SI YA EXISTE UNA ORDEN EN "Órdenes activas del cliente":\n   - Verifica si todos los datos guardados (productos, cantidades, fecha/hora, entrega/ubicación y método de pago) coinciden correctamente con lo acordado en el chat.\n   - Si la orden está completa y correcta (y el cliente no dejó ninguna pregunta sin responder), responde EXACTAMENTE:\n[NO_REPLY]\n   - Si la orden es "(modificable)" y algún dato guardado NO coincide o falta respecto a lo que el cliente ya confirmó en el chat, corrígelo emitiendo <PREORDER_JSON> con "updateOrderId" y "customerConfirmed":true junto con:\n[NO_REPLY]\n   - Si falta un dato que el cliente aún no dio, pasa al punto 4.\n3) SI NO EXISTE ORDEN EN "Órdenes activas del cliente" PERO HAY UN PEDIDO ACORDADO/EN PREORDEN (aunque el humano haya escrito "ya quedó agendado" o "ya la anotamos"):\n   - Si TODOS los datos obligatorios (productos, entrega/ubicación, momento/hora y método de pago) YA fueron acordados y confirmados en el chat, emite el <PREORDER_JSON> completo con "customerConfirmed":true para que el sistema guarde la orden automáticamente y responde:\n[NO_REPLY]\n     (solo envía texto en lugar de [NO_REPLY] si nadie le había confirmado todavía al cliente).\n   - Si FALTA algún dato obligatorio para poder guardar la orden (por ejemplo: método de pago, dirección/referencia o fecha/hora), pasa al punto 4.\n4) SOLICITAR EL DATO FALTANTE (CON EXCEPCIÓN DE ESPERA):\n   - EXCEPCIÓN OBLIGATORIA: Si el cliente indicó explícitamente en el chat que ese dato en concreto lo enviaría más tarde/luego (ej. "luego te paso la ubicación", "más tarde te transfiero", "después te confirmo la hora"), NO se lo vuelvas a pedir ni lo presiones: responde EXACTAMENTE:\n[NO_REPLY]\n   - Si el cliente NO dijo que lo enviaría después, escríbele de forma natural, cálida y breve (sin saludar de nuevo ni delatar fallos internos) solicitándole únicamente ese dato faltante (incluyendo el total con envío si ya conoces la dirección) para poder finalizar y registrar su orden.`
+    : `${baseSystemPrompt}${humanContinuityNote}`
+
+  const resolvedSessionLocations = await resolveSessionChatLocations({
+    recentEntries: sessionRecentEntries,
+    testMessage: params.testMessage,
+    bizData: bizData || {},
+    coverageZones: coverageZones || [],
+    customerLocations,
+  })
+
+  const messages = formatConversationMessages(params.chatHistory, params.testMessage, {
+    recentEntries: sessionRecentEntries,
+    byEntryIndex: resolvedSessionLocations.byEntryIndex,
+    testMessageLocation: resolvedSessionLocations.testMessageLocation,
+  })
   const errors: string[] = []
+
+  const invokeProviderCompletion = async (
+    provider: Exclude<AiProviderId, 'auto'>,
+    apiKey: string,
+    targetMessages: FormattedChatMessage[]
+  ): Promise<{ text: string; model: string }> => {
+    if (provider === 'gemini') {
+      return await callGemini(apiKey, systemPrompt, targetMessages)
+    }
+    if (provider === 'groq') {
+      const groqModel = (process.env.GROQ_MODEL || 'openai/gpt-oss-120b').trim()
+      return await callOpenAiCompatible({
+        providerName: 'Groq',
+        endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+        apiKey,
+        model: groqModel,
+        systemPrompt,
+        messages: targetMessages,
+        ...(groqModel.includes('gpt-oss') ? { extraBody: { reasoning_effort: 'low' } } : {}),
+      })
+    }
+    if (provider === 'mistral') {
+      return await callOpenAiCompatible({
+        providerName: 'Mistral',
+        endpoint: 'https://api.mistral.ai/v1/chat/completions',
+        apiKey,
+        model: (process.env.MISTRAL_MODEL || 'mistral-small-latest').trim(),
+        systemPrompt,
+        messages: targetMessages,
+      })
+    }
+    if (provider === 'openrouter') {
+      return await callOpenAiCompatible({
+        providerName: 'OpenRouter',
+        endpoint: 'https://openrouter.ai/api/v1/chat/completions',
+        apiKey,
+        model: (process.env.OPENROUTER_MODEL || 'openrouter/free').trim(),
+        systemPrompt,
+        messages: targetMessages,
+        extraHeaders: {
+          'HTTP-Referer': process.env.NEXT_PUBLIC_APP_URL || 'https://fuddiverso.com',
+          'X-Title': 'Fuddiverso Chat AI',
+        },
+      })
+    }
+    return await callOpenAiCompatible({
+      providerName: 'Moonshot',
+      endpoint: 'https://api.moonshot.ai/v1/chat/completions',
+      apiKey,
+      model: (process.env.MOONSHOT_MODEL || 'moonshot-v1-8k').trim(),
+      systemPrompt,
+      messages: targetMessages,
+    })
+  }
 
   for (const provider of providersToTry) {
     const apiKey = getProviderKey(provider)
     if (!apiKey) continue
 
     try {
-      let result: { text: string; model: string }
+      let result = await invokeProviderCompletion(provider, apiKey, messages)
 
-      if (provider === 'gemini') {
-        result = await callGemini(apiKey, systemPrompt, messages)
-      } else if (provider === 'groq') {
-        const groqModel = (process.env.GROQ_MODEL || 'openai/gpt-oss-120b').trim()
-        result = await callOpenAiCompatible({
-          providerName: 'Groq',
-          endpoint: 'https://api.groq.com/openai/v1/chat/completions',
-          apiKey,
-          model: groqModel,
-          systemPrompt,
-          messages,
-          ...(groqModel.includes('gpt-oss') ? { extraBody: { reasoning_effort: 'low' } } : {}),
-        })
-      } else if (provider === 'mistral') {
-        result = await callOpenAiCompatible({
-          providerName: 'Mistral',
-          endpoint: 'https://api.mistral.ai/v1/chat/completions',
-          apiKey,
-          model: (process.env.MISTRAL_MODEL || 'mistral-small-latest').trim(),
-          systemPrompt,
-          messages,
-        })
-      } else if (provider === 'openrouter') {
-        result = await callOpenAiCompatible({
-          providerName: 'OpenRouter',
-          endpoint: 'https://openrouter.ai/api/v1/chat/completions',
-          apiKey,
-          model: (process.env.OPENROUTER_MODEL || 'openrouter/free').trim(),
-          systemPrompt,
-          messages,
-          extraHeaders: {
-            'HTTP-Referer': process.env.NEXT_PUBLIC_APP_URL || 'https://fuddiverso.com',
-            'X-Title': 'Fuddiverso Chat AI',
-          },
-        })
-      } else {
-        result = await callOpenAiCompatible({
-          providerName: 'Moonshot',
-          endpoint: 'https://api.moonshot.ai/v1/chat/completions',
-          apiKey,
-          model: (process.env.MOONSHOT_MODEL || 'moonshot-v1-8k').trim(),
-          systemPrompt,
-          messages,
-        })
+      // Guardrail determinista de tarifa de envío: si el cliente envió coordenadas GPS en la sesión
+      // y el modelo citó un valor de envío distinto al cálculo oficial de polígonos, forzar corrección
+      // antes de entregar la respuesta al cliente.
+      const latestLoc = resolvedSessionLocations.latestResolvedLocation
+      const hasFreeDeliveryPromo = Boolean(bizData?.freeDeliveryCampaign?.enabled)
+      if (latestLoc?.deliveryInfo && !hasFreeDeliveryPromo) {
+        const draftVisible = result.text.split('<PREORDER_JSON>')[0].split('<REASONING>')[0]
+        const mentionedFee = extractMentionedDeliveryFeeFromReply(draftVisible)
+        const isPickupDraft = /<PREORDER_JSON>[\s\S]*?"deliveryType"\s*:\s*"pickup"/i.test(result.text)
+
+        if (!isPickupDraft && mentionedFee !== null) {
+          const officialInfo = latestLoc.deliveryInfo
+          const hasFeeMismatch =
+            !officialInfo.outOfCoverage &&
+            typeof officialInfo.fee === 'number' &&
+            Math.abs(mentionedFee - officialInfo.fee) >= 0.01
+          const inventedFeeWhileOutOfCoverage = Boolean(officialInfo.outOfCoverage)
+
+          if (hasFeeMismatch || inventedFeeWhileOutOfCoverage) {
+            const correctionInstruction = hasFeeMismatch
+              ? `[CORRECCIÓN OBLIGATORIA DEL SISTEMA — NO MENCIONES ESTE AVISO AL CLIENTE]: En tu borrador indicaste un envío de $${mentionedFee.toFixed(
+                  2
+                )}, lo cual es INCORRECTO. Según el polígono oficial de Fuddi para las coordenadas del cliente (${
+                  latestLoc.latlong
+                }), la zona real es "${
+                  officialInfo.zoneName || 'Cobertura'
+                }" y la tarifa de envío EXACTA es *$${officialInfo.fee!.toFixed(
+                  2
+                )}*. Reescribe tu respuesta completa (incluyendo <PREORDER_JSON> y <REASONING> si aplican) usando EXACTAMENTE $${officialInfo.fee!.toFixed(
+                  2
+                )} como valor de envío y recalculando el total final correctamente.`
+              : `[CORRECCIÓN OBLIGATORIA DEL SISTEMA — NO MENCIONES ESTE AVISO AL CLIENTE]: En tu borrador indicaste un envío de $${mentionedFee.toFixed(
+                  2
+                )}, pero las coordenadas del cliente (${latestLoc.latlong}) están en "${
+                  officialInfo.zoneName || 'Fuera de cobertura'
+                }" (fuera de cobertura / sector desactivado para envío automático). Reescribe tu respuesta completa SIN dar una tarifa de $${mentionedFee.toFixed(
+                  2
+                )} ni total final, indicando amablemente que en un momentito confirmarás la cobertura y el valor de envío para su ubicación.`
+
+            console.warn(
+              `[AI Agent] Corrigiendo tarifa de envío errónea en borrador ($${mentionedFee.toFixed(
+                2
+              )} vs oficial=${
+                officialInfo.outOfCoverage ? 'OUT_OF_COVERAGE' : `$${officialInfo.fee?.toFixed(2)}`
+              }) conv=${params.conversationId || 'unknown'}`
+            )
+            const correctedMessages: FormattedChatMessage[] = [
+              ...messages,
+              { role: 'assistant', content: result.text },
+              { role: 'user', content: correctionInstruction },
+            ]
+            const retryRes = await invokeProviderCompletion(provider, apiKey, correctedMessages).catch(
+              () => null
+            )
+            if (retryRes && retryRes.text.trim()) {
+              result = retryRes
+            }
+          }
+        }
       }
 
       const { textWithoutLocationLabels, locationLabels: extractedLocationLabels } =
@@ -4614,9 +5339,13 @@ export async function generateAiChatReply(params: {
       if (!cleanedReply) continue
       if (params.isPostPauseFollowUp && /^\[?\s*NO_REPLY\s*\]?\.?$/i.test(cleanedReply)) {
         console.log(
-          `[AI Agent] Retoma post-pausa: el modelo decidió no responder ([NO_REPLY]) conv=${params.conversationId || 'unknown'}`
+          `[AI Agent] Retoma post-pausa: el modelo decidió no responder ([NO_REPLY]) conv=${params.conversationId || 'unknown'}${parsedOut.preorderState ? ' (con preorderState para sincronización silenciosa)' : ''}`
         )
-        return { ok: false, error: 'post_pause_no_reply' }
+        return {
+          ok: false,
+          error: 'post_pause_no_reply',
+          ...(parsedOut.preorderState !== undefined ? { preorderState: parsedOut.preorderState } : {}),
+        }
       }
 
       // Preparar foto de referencia de la tienda para retiro si aplica
@@ -4835,11 +5564,13 @@ export async function generateAiChatReply(params: {
           parsedOut.preorderState.customLocationInput &&
           effectiveClientId
         ) {
-          // Ubicación nueva: extraer coordenadas y guardar en colección ubicaciones con referencias y fotos
-          const coordMatch = parsedOut.preorderState.customLocationInput.match(
-            /(-?\d{1,2}\.\d{3,})\s*,\s*(-?\d{1,3}\.\d{3,})/
+          // Ubicación nueva: extraer coordenadas (incluyendo enlaces cortos de Google Maps) y guardar en colección ubicaciones con referencias y fotos
+          const resolvedNewLocCoords = await resolveCoordinatesFromTextAsync(
+            parsedOut.preorderState.customLocationInput
           )
-          const extractedLatLong = coordMatch ? `${coordMatch[1]},${coordMatch[2]}` : ''
+          const extractedLatLong = resolvedNewLocCoords
+            ? `${resolvedNewLocCoords.lat},${resolvedNewLocCoords.lng}`
+            : ''
           const cleanRefText = String(parsedOut.preorderState.customLocationReference || '').trim()
 
           if (extractedLatLong && cleanRefText) {
@@ -4850,8 +5581,13 @@ export async function generateAiChatReply(params: {
                 coverageZones || []
               )
               const sector = deliveryInfo?.zoneName || 'Sin especificar'
-              const tarifa =
-                typeof deliveryInfo?.fee === 'number' ? deliveryInfo.fee.toFixed(2) : '1.25'
+              const resolvedNumFee =
+                typeof deliveryInfo?.fee === 'number'
+                  ? deliveryInfo.fee
+                  : typeof deliveryInfo?.referenceFee === 'number'
+                    ? deliveryInfo.referenceFee
+                    : null
+              const tarifa = resolvedNumFee !== null ? resolvedNumFee.toFixed(2) : '1.25'
 
               // Evitar duplicar si el cliente ya tiene una ubicación equivalente (por cercanía <= 45m o misma referencia)
               const targetPoint = parseLatLongStr(extractedLatLong)
@@ -4985,7 +5721,9 @@ export async function generateAiChatReply(params: {
               const orderSnap = await orderRef.get()
               if (orderSnap.exists) {
                 const orderData = orderSnap.data() || {}
-                if (String(orderData.businessId || '') === params.businessId) {
+                const orderStatus = String(orderData.status || '').trim().toLowerCase()
+                const isTerminalOrder = orderStatus === 'delivered' || orderStatus === 'cancelled'
+                if (String(orderData.businessId || '') === params.businessId && !isTerminalOrder) {
                   const orderSyncUpdates: Record<string, any> = {}
                   if (createdClient?.nombres) {
                     const currentOrderName = String(orderData.customer?.name || '').trim()
@@ -5075,9 +5813,11 @@ export async function generateAiChatReply(params: {
           isRegisteredClient,
           savedLocationsCount: Array.isArray(customerLocations) ? customerLocations.length : 0,
           hadActiveOrders,
+          ...(chatLabels.length > 0 ? { chatLabels } : {}),
+          ...(chatStatus ? { chatStatus } : {}),
           antiRepetitionNotes: antiRepetitionNotes || undefined,
           receiptValidationApplied: Boolean(params.receiptValidationNote && params.receiptValidationNote.trim()),
-          customerContextSnippet: customerContextText || undefined,
+          customerContextSnippet: [chatContextText, customerContextText].filter(Boolean).join('\n\n') || undefined,
           learnedRulesCount: Array.isArray(config.learnedRules) ? config.learnedRules.length : 0,
           globalLearnedRulesCount: Array.isArray(globalConfig?.globalLearnedRules)
             ? globalConfig.globalLearnedRules.length
@@ -5184,10 +5924,10 @@ export async function evaluateAndGenerateAutoAiReply(params: {
     isPostPauseFollowUp,
   } = params
 
-  if (!businessId || !incomingText.trim()) return null
+  if (!businessId || (!isPostPauseFollowUp && !incomingText.trim())) return null
   // Baileys representa los stickers sin texto como "💟 Sticker". No deben
   // disparar una respuesta automática ni consumir una generación de IA.
-  if (/^\s*💟\s*sticker\s*$/i.test(incomingText)) {
+  if (!isPostPauseFollowUp && /^\s*💟\s*sticker\s*$/i.test(incomingText)) {
     console.log(`[AI Agent] Omitido (${channel}) phone=${customerPhone || '-'} motivo=sticker`)
     return null
   }
@@ -5227,10 +5967,11 @@ export async function evaluateAndGenerateAutoAiReply(params: {
   const now = new Date()
   const nowMs = now.getTime()
 
-  // Evitar doble respuesta si el último mensaje de la conversación ya es nuestro (humano o IA)
+  // Evitar doble respuesta si el último mensaje de la conversación ya es nuestro (humano o IA),
+  // salvo en modo retoma/auditoría post-pausa donde Iris verifica si el humano guardó la orden completa.
   const historyList = Array.isArray(chatHistory) ? chatHistory : []
   const lastHistoryEntry = historyList.length > 0 ? historyList[historyList.length - 1] : null
-  if (lastHistoryEntry?.fromMe === true) {
+  if (!isPostPauseFollowUp && lastHistoryEntry?.fromMe === true) {
     console.log(
       `[AI Agent] Omitido (${channel}) phone=${customerPhone || '-'} motivo=last_message_is_from_me (id=${lastHistoryEntry.id || '-'}, source=${lastHistoryEntry.source || '-'})`
     )
@@ -5299,11 +6040,16 @@ export async function evaluateAndGenerateAutoAiReply(params: {
     customerClientId: customerClientId || String(existingDocData?.fuddiClientId || '').trim() || undefined,
     confirmedOrderId: String(existingDocData?.confirmedOrderId || '').trim() || undefined,
     conversationId,
+    conversationData: existingDocData || null,
     channel,
     source: 'auto_reply',
     configOverride: config,
     extractPreorder: true,
     receiptValidationNote,
+    existingPreorderState:
+      existingDocData?.preorderState && typeof existingDocData.preorderState === 'object'
+        ? existingDocData.preorderState
+        : null,
     isPostPauseFollowUp,
   })
 }

@@ -16,6 +16,7 @@ import {
 import { getEcuadorDate, isStoreOpen } from '@/lib/store-utils'
 import { createOrderFromAiPreorder, evaluateAndGenerateAutoAiReply, getAiAgentConfig } from '@/lib/ai-chat-agent'
 import { updateAiAgentLogOutcome } from '@/lib/ai-agent-logs'
+import { evaluateCompletedOrderInsight, getAiInsightsConfig } from '@/lib/ai-agent-insights'
 import { evaluateChatAiPause } from '@/lib/ai-pause-utils'
 import {
   looksLikeTrainingCommand,
@@ -3856,35 +3857,55 @@ class WhatsAppBaileysManager {
           .catch(() => {})
 
         if (labelEval.pausedByLabel) continue
+        // Si el humano ya cerró/archivó la conversación, respetar el cierre y no despertar a Iris
         if (data.status === 'closed' || data.status === 'resolved') continue
-        if (data.confirmedOrderId) continue
 
         const history: any[] = Array.isArray(data.chatHistory) ? data.chatHistory : []
         const lastEntry = history.length > 0 ? history[history.length - 1] : null
-        // Si el último mensaje ya fue enviado por nosotros (humano o IA), no hay nada pendiente
-        if (!lastEntry || lastEntry.fromMe === true) continue
+        if (!lastEntry) continue
 
-        const lastClientTs = Number(lastEntry.timestampMillis || data.timestampMillis || 0)
-        if (!lastClientTs || nowMs - lastClientTs > maxStaleMs) continue
+        const lastActivityTs = Number(lastEntry.timestampMillis || data.timestampMillis || 0)
+        if (!lastActivityTs || nowMs - lastActivityTs > maxStaleMs) continue
+
+        const hasPreorderDraft = Boolean(
+          data.preorderState &&
+            typeof data.preorderState === 'object' &&
+            ((Array.isArray(data.preorderState.items) && data.preorderState.items.length > 0) ||
+              (data.preorderState.timingType === 'scheduled' &&
+                Boolean(data.preorderState.scheduledDate || data.preorderState.scheduledTime)))
+        )
+        const wasPausedByHuman = data.aiPausedBy === 'human_reply'
+        const hasAnyClientMessage = history.some((h) => h && !h.fromMe)
+
+        // Si el último mensaje es nuestro, solo despertar para auditoría post-pausa humana
+        // (verificar si el humano guardó la orden completa o falta algún dato por pedir)
+        if (lastEntry.fromMe === true && !(wasPausedByHuman && (hasPreorderDraft || hasAnyClientMessage))) {
+          continue
+        }
 
         const normPhone = normalizeEcuadorPhone(data.phone || data.rawPhone || '')
         const remoteJid = String(data.whatsappJid || '').trim() || (normPhone ? ecuadorPhoneToJid(normPhone, null) : '')
         if (!remoteJid || remoteJid.endsWith('@g.us') || remoteJid === 'status@broadcast') continue
 
-        // Reunir todos los mensajes consecutivos sin responder del cliente
+        // Reunir todos los mensajes consecutivos sin responder del cliente (si el último es del cliente)
         const trailingClientTexts: string[] = []
-        for (let i = history.length - 1; i >= 0; i--) {
-          const h = history[i]
-          if (!h) continue
-          if (h.fromMe) break
-          const t =
-            h.mediaType === 'audio' && h.audioTranscription?.text
-              ? `[Nota de voz transcrita]: ${String(h.audioTranscription.text).trim()}`
-              : String(h.text || '').trim()
-          if (t) trailingClientTexts.unshift(t)
+        if (!lastEntry.fromMe) {
+          for (let i = history.length - 1; i >= 0; i--) {
+            const h = history[i]
+            if (!h) continue
+            if (h.fromMe) break
+            const t =
+              h.mediaType === 'audio' && h.audioTranscription?.text
+                ? `[Nota de voz transcrita]: ${String(h.audioTranscription.text).trim()}`
+                : String(h.text || '').trim()
+            if (t) trailingClientTexts.unshift(t)
+          }
         }
-        const combinedIncomingText = trailingClientTexts.join('\n').trim()
-        if (!combinedIncomingText || /^\s*💟\s*sticker\s*$/i.test(combinedIncomingText)) continue
+        const combinedIncomingText =
+          trailingClientTexts.join('\n').trim() ||
+          (wasPausedByHuman ? '[Auditoría automática post-pausa tras atención humana]' : '')
+        if (!combinedIncomingText) continue
+        if (!wasPausedByHuman && /^\s*💟\s*sticker\s*$/i.test(combinedIncomingText)) continue
 
         // Evitar colisionar si ya hay un timer o ejecución en curso para este chat
         if (session.aiDebounceTimers.has(docId) || session.aiInFlightPromises.has(docId)) continue
@@ -4122,13 +4143,8 @@ class WhatsAppBaileysManager {
               const orderId = change.doc.id
               const data = change.doc.data() || {}
               if (String(data.status || '') !== 'delivered') continue
-              if (data.ratingRequestSentAt) {
-                session.processedDeliveredOrderIds.add(orderId)
-                continue
-              }
-              if (session.processedDeliveredOrderIds.has(orderId)) continue
 
-              // Evitar enviar a pedidos antiguos si Firestore reconectó el snapshot
+              // Evitar procesar pedidos antiguos (> 2h) si Firestore reconectó el snapshot
               const updatedMs =
                 typeof data.updatedAt?.toMillis === 'function'
                   ? data.updatedAt.toMillis()
@@ -4137,7 +4153,31 @@ class WhatsAppBaileysManager {
                     : typeof data.statusHistory?.deliveredAt?.toMillis === 'function'
                       ? data.statusHistory.deliveredAt.toMillis()
                       : Date.now()
-              if (Date.now() - updatedMs > 2 * 60 * 60 * 1000) {
+              const isRecentDelivery = Date.now() - updatedMs <= 2 * 60 * 60 * 1000
+
+              // Disparar evaluación post-orden completada de Iris (tras 90s para capturar reacción final del cliente)
+              if (isRecentDelivery && !data.aiInsightEvaluatedAt && !session.processedDeliveredOrderIds.has(orderId)) {
+                setTimeout(() => {
+                  void getAiInsightsConfig()
+                    .then((cfg) => {
+                      if (cfg.enabled && cfg.evaluateOnOrderDelivered) {
+                        return evaluateCompletedOrderInsight({ orderId })
+                      }
+                      return null
+                    })
+                    .catch((err) => {
+                      console.warn(`[AI Insights] Error evaluando orden entregada ${orderId}:`, err)
+                    })
+                }, 90_000).unref?.()
+              }
+
+              if (data.ratingRequestSentAt) {
+                session.processedDeliveredOrderIds.add(orderId)
+                continue
+              }
+              if (session.processedDeliveredOrderIds.has(orderId)) continue
+
+              if (!isRecentDelivery) {
                 session.processedDeliveredOrderIds.add(orderId)
                 continue
               }
@@ -4314,6 +4354,10 @@ class WhatsAppBaileysManager {
     const runPromise = (async () => {
       if (session.aiLatestGeneration.get(docId) !== generation) return
       session.autoReplyCooldowns.set(memKey, Date.now())
+      const initialLastHistoryId =
+        effectiveChatHistory.length > 0
+          ? String(effectiveChatHistory[effectiveChatHistory.length - 1]?.id || '')
+          : ''
 
       const aiResult = await evaluateAndGenerateAutoAiReply({
         businessId: session.businessId,
@@ -4330,6 +4374,24 @@ class WhatsAppBaileysManager {
       })
 
       if (!aiResult?.ok || !aiResult.reply) {
+        // Si en auditoría post-pausa Iris decidió no escribir ([NO_REPLY]) pero generó/completó
+        // una preorden lista para guardar o corregir en silencio, sincronizar la orden en Firestore.
+        if (isPostPauseFollowUp && aiResult?.error === 'post_pause_no_reply' && aiResult.preorderState) {
+          await docRef
+            .set({ preorderState: aiResult.preorderState }, { merge: true })
+            .catch(() => {})
+          await createOrderFromAiPreorder({
+            businessId: session.businessId,
+            conversationId: docId,
+            channel: 'whatsapp',
+            preorderState: aiResult.preorderState,
+            customerName: aiResult.createdClient?.nombres || customerName,
+            customerPhone: aiResult.createdClient?.celular || normPhone,
+            customerClientId: aiResult.createdClient?.id || customerClientId,
+          }).catch((err) => {
+            console.warn('[Baileys AI] No se pudo sincronizar orden silenciosa post-pausa:', err)
+          })
+        }
         if (lastMemMs > 0) {
           session.autoReplyCooldowns.set(memKey, lastMemMs)
         } else {
@@ -4360,7 +4422,10 @@ class WhatsAppBaileysManager {
           : []
         const preSendLast =
           preSendHistory.length > 0 ? preSendHistory[preSendHistory.length - 1] : null
-        if (preSendLast?.fromMe === true) {
+        const hasNewerOutgoingMessage =
+          preSendLast?.fromMe === true &&
+          (!isPostPauseFollowUp || String(preSendLast?.id || '') !== initialLastHistoryId)
+        if (hasNewerOutgoingMessage) {
           console.log(
             `[Baileys] Envío IA omitido antes de enviar en ${docId}: último mensaje ya es nuestro (${preSendLast.id || '-'})`
           )
@@ -4868,7 +4933,13 @@ class WhatsAppBaileysManager {
             lastMessage: cleanText || (cleanMediaUrl ? (isStickerSend ? '💟 Sticker' : '📷 Imagen') : ''),
             timestampMillis: Math.max(Number(freshData.timestampMillis || 0), nowOut),
             ...(resolvedSource === 'ai_agent'
-              ? { aiLastRepliedAtMillis: nowOut, aiPaused: false, aiPausedUntilMillis: null }
+              ? {
+                  aiLastRepliedAtMillis: nowOut,
+                  aiPaused: false,
+                  aiPausedUntilMillis: null,
+                  aiPausedBy: null,
+                  aiResumedAtMillis: nowOut,
+                }
               : {}),
             ...(isManualStoreHumanReply && manualPauseMinutes > 0 && !keepIndefiniteAdminPause
               ? {

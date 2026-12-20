@@ -84,6 +84,44 @@ async function verifyBusinessAccess(
   return { ok: true, uid }
 }
 
+function mergeClientAndServerChatHistory(
+  serverHistory: ChatHistoryEntry[],
+  clientHistory: ChatHistoryEntry[]
+): ChatHistoryEntry[] {
+  const merged: ChatHistoryEntry[] = []
+  const seenIds = new Set<string>()
+
+  const pushEntry = (entry: ChatHistoryEntry) => {
+    if (!entry || typeof entry !== 'object') return
+    const text = String(entry.text || '').trim()
+    const hasMedia = Boolean(entry.mediaUrl || entry.mediaType)
+    if (!text && !hasMedia) return
+
+    const id = String(entry.id || '').trim()
+    if (id && seenIds.has(id)) return
+
+    const ts = Number(entry.timestampMillis || 0)
+    const fromMe = Boolean(entry.fromMe)
+    // Evitar duplicados entre mensajes optimistas del cliente (web_/pending_) y el mensaje ya guardado en Firestore
+    const isNearDuplicate = merged.some((existing) => {
+      if (Boolean(existing.fromMe) !== fromMe) return false
+      const existingText = String(existing.text || '').trim()
+      if (!text || existingText !== text) return false
+      const existingTs = Number(existing.timestampMillis || 0)
+      return ts > 0 && existingTs > 0 && Math.abs(existingTs - ts) < 25_000
+    })
+    if (isNearDuplicate) return
+
+    if (id) seenIds.add(id)
+    merged.push(entry)
+  }
+
+  for (const item of serverHistory) pushEntry(item)
+  for (const item of clientHistory) pushEntry(item)
+
+  return merged.sort((a, b) => Number(a?.timestampMillis || 0) - Number(b?.timestampMillis || 0))
+}
+
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json()
@@ -95,7 +133,8 @@ export async function POST(req: NextRequest) {
     let customerPhone = typeof body?.customerPhone === 'string' ? body.customerPhone.trim() : ''
     let customerClientId = typeof body?.customerClientId === 'string' ? body.customerClientId.trim() : ''
     let confirmedOrderId = typeof body?.confirmedOrderId === 'string' ? body.confirmedOrderId.trim() : ''
-    let chatHistory: ChatHistoryEntry[] = Array.isArray(body?.chatHistory) ? body.chatHistory : []
+    const clientChatHistory: ChatHistoryEntry[] = Array.isArray(body?.chatHistory) ? body.chatHistory : []
+    let chatHistory: ChatHistoryEntry[] = clientChatHistory
 
     if (!businessId) {
       return NextResponse.json({ error: 'businessId es requerido' }, { status: 400 })
@@ -104,34 +143,37 @@ export async function POST(req: NextRequest) {
     const authCheck = await verifyBusinessAccess(req, businessId)
     if (!authCheck.ok) return authCheck.response
 
-    // Si faltan datos o historial, leerlos de Firestore usando docId
-    if ((chatHistory.length === 0 || !customerPhone || !customerClientId || !confirmedOrderId) && docId) {
-      const adminDb = ensureAdminDb()
-      if (adminDb) {
-        const convSnap = await adminDb
-          .collection('businesses')
-          .doc(businessId)
-          .collection('whatsappPending')
-          .doc(docId)
-          .get()
-          .catch(() => null)
-        if (convSnap?.exists) {
-          const data = convSnap.data() || {}
-          if (chatHistory.length === 0 && Array.isArray(data.chatHistory)) {
-            chatHistory = data.chatHistory
-          }
-          if (!customerName) {
-            customerName = String(data.fuddiClientName || data.effectiveName || data.displayName || '').trim()
-          }
-          if (!customerPhone) {
-            customerPhone = String(data.phone || data.rawPhone || '').trim()
-          }
-          if (!customerClientId) {
-            customerClientId = String(data.fuddiClientId || '').trim()
-          }
-          if (!confirmedOrderId && data.confirmedOrderId) {
-            confirmedOrderId = String(data.confirmedOrderId).trim()
-          }
+    // Leer SIEMPRE el documento fresco de Firestore cuando viene docId (y no es test),
+    // para garantizar historial completo (mensajes manuales desde WhatsApp móvil/web/Android,
+    // mensajes citados, transcripciones de audio, análisis de imágenes, orden confirmada, etc.)
+    const adminDb = ensureAdminDb()
+    let loadedConversationData: Record<string, any> | null = null
+    if (docId && !testMessage && adminDb) {
+      const convSnap = await adminDb
+        .collection('businesses')
+        .doc(businessId)
+        .collection('whatsappPending')
+        .doc(docId)
+        .get()
+        .catch(() => null)
+      if (convSnap?.exists) {
+        const data = convSnap.data() || {}
+        loadedConversationData = data
+        const serverHistory: ChatHistoryEntry[] = Array.isArray(data.chatHistory) ? data.chatHistory : []
+        if (serverHistory.length > 0) {
+          chatHistory = mergeClientAndServerChatHistory(serverHistory, clientChatHistory)
+        }
+        if (!customerName) {
+          customerName = String(data.fuddiClientName || data.effectiveName || data.displayName || '').trim()
+        }
+        if (!customerPhone) {
+          customerPhone = String(data.phone || data.rawPhone || '').trim()
+        }
+        if (!customerClientId) {
+          customerClientId = String(data.fuddiClientId || '').trim()
+        }
+        if (!confirmedOrderId && data.confirmedOrderId) {
+          confirmedOrderId = String(data.confirmedOrderId).trim()
         }
       }
     }
@@ -144,6 +186,11 @@ export async function POST(req: NextRequest) {
       customerClientId: customerClientId || undefined,
       confirmedOrderId: confirmedOrderId || undefined,
       conversationId: docId || undefined,
+      conversationData: loadedConversationData,
+      existingPreorderState:
+        loadedConversationData?.preorderState && typeof loadedConversationData.preorderState === 'object'
+          ? loadedConversationData.preorderState
+          : null,
       channel,
       source: testMessage ? 'test' : 'manual_suggest',
       configOverride: body?.configOverride && typeof body.configOverride === 'object' ? body.configOverride : undefined,
@@ -155,64 +202,75 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(result, { status: 422 })
     }
 
-    // Si el agente detectó o actualizó datos de la preorden o creó el cliente, persistirlos en la conversación para que el chat web se actualice en tiempo real
-    if (docId && (result.preorderState !== undefined || result.createdClient)) {
-      const adminDb = ensureAdminDb()
-      if (adminDb) {
-        await adminDb
-          .collection('businesses')
-          .doc(businessId)
-          .collection('whatsappPending')
-          .doc(docId)
-          .set(
-            {
-              ...(result.preorderState !== undefined ? { preorderState: result.preorderState } : {}),
-              ...(result.createdClient
-                ? {
-                    fuddiClientId: result.createdClient.id,
-                    fuddiClientName: result.createdClient.nombres,
-                    effectiveName: result.createdClient.nombres,
-                    isUnregistered: false,
-                  }
-                : {}),
-            },
-            { merge: true }
-          )
-          .catch(() => {})
+    // Al generar una respuesta con ✨ en una conversación real:
+    // 1) Reactivar inmediatamente el agente IA en el chat (despausar y actualizar aiResumedAtMillis
+    //    para que siga respondiendo automáticamente los siguientes mensajes del cliente).
+    // 2) Persistir preorden / cliente creado si aplica.
+    let aiResumed = false
+    if (docId && !testMessage && adminDb) {
+      const resumedNowMs = Date.now()
+      const convUpdates: Record<string, any> = {
+        aiPaused: false,
+        aiPausedUntilMillis: null,
+        aiPausedBy: null,
+        aiResumedAtMillis: resumedNowMs,
+        ...(result.preorderState !== undefined ? { preorderState: result.preorderState } : {}),
+        ...(result.createdClient
+          ? {
+              fuddiClientId: result.createdClient.id,
+              fuddiClientName: result.createdClient.nombres,
+              effectiveName: result.createdClient.nombres,
+              isUnregistered: false,
+            }
+          : {}),
+      }
 
-        // Cuando la IA ya reunió todos los datos, crear la orden sin requerir el check manual.
-        // La función valida integridad y evita duplicados por conversación.
-        if (result.preorderState) {
-          const orderRes = await createOrderFromAiPreorder({
+      await adminDb
+        .collection('businesses')
+        .doc(businessId)
+        .collection('whatsappPending')
+        .doc(docId)
+        .set(convUpdates, { merge: true })
+        .then(() => {
+          aiResumed = true
+        })
+        .catch(() => {})
+
+      // Cuando la IA ya reunió todos los datos, crear la orden sin requerir el check manual.
+      // La función valida integridad y evita duplicados por conversación.
+      if (result.preorderState) {
+        const orderRes = await createOrderFromAiPreorder({
+          businessId,
+          conversationId: docId,
+          channel,
+          preorderState: result.preorderState,
+          customerName: result.createdClient?.nombres || customerName,
+          customerPhone: result.createdClient?.celular || customerPhone,
+          customerClientId: result.createdClient?.id || customerClientId,
+        }).catch((err) => {
+          console.warn('[AI Agent] No se pudo crear orden automática:', err)
+          return null
+        })
+        const resolvedOrderId =
+          typeof orderRes === 'string' && orderRes.trim()
+            ? orderRes.trim()
+            : orderRes && (orderRes as any).orderId
+              ? String((orderRes as any).orderId)
+              : ''
+        if (resolvedOrderId && result.logId) {
+          void updateAiAgentLogOutcome({
             businessId,
-            conversationId: docId,
-            channel,
-            preorderState: result.preorderState,
-            customerName: result.createdClient?.nombres || customerName,
-            customerPhone: result.createdClient?.celular || customerPhone,
-            customerClientId: result.createdClient?.id || customerClientId,
-          }).catch((err) => {
-            console.warn('[AI Agent] No se pudo crear orden automática:', err)
-            return null
+            logId: result.logId,
+            createdOrderId: resolvedOrderId,
           })
-          const resolvedOrderId =
-            typeof orderRes === 'string' && orderRes.trim()
-              ? orderRes.trim()
-              : orderRes && (orderRes as any).orderId
-                ? String((orderRes as any).orderId)
-                : ''
-          if (resolvedOrderId && result.logId) {
-            void updateAiAgentLogOutcome({
-              businessId,
-              logId: result.logId,
-              createdOrderId: resolvedOrderId,
-            })
-          }
         }
       }
     }
 
-    return NextResponse.json(result)
+    return NextResponse.json({
+      ...result,
+      ...(aiResumed ? { aiResumed: true } : {}),
+    })
   } catch (err: any) {
     console.error('[API POST /api/ai-agent/reply] Error:', err)
     return NextResponse.json(

@@ -391,11 +391,21 @@ export function LiveCheckoutsPanel({
         });
     }, [rawCheckouts, orders, dismissedCheckoutIds, startOfTodayMillis]);
 
-    // Vista principal: conversaciones de hoy (no archivadas) + siempre visible el chat con el agente Fuddi (0995661584).
+    // Vista principal: conversaciones de hoy (no archivadas) + conversaciones con preorden pendiente (sin importar el día) + siempre visible el chat con el agente Fuddi (0995661584).
     const activeWhatsAppConversations = useMemo(() => {
+        const hasPendingPreorder = (c: PendingWhatsAppConversation): boolean => {
+            if ((c.status || 'pending') === 'closed') return false;
+            const p = c.preorderState;
+            if (!p || typeof p !== 'object') return false;
+            const hasItems = Array.isArray(p.items) && p.items.length > 0;
+            const hasScheduled = p.timingType === 'scheduled' && Boolean(p.scheduledDate || p.scheduledTime);
+            return hasItems || hasScheduled;
+        };
+
         const filtered = whatsappConversations.filter(c => {
             if (isFuddiAgentConversation(c)) return true;
             if ((c.status || 'pending') === 'closed') return false;
+            if (hasPendingPreorder(c)) return true;
             const effectiveTs = getConversationActivityMillis(c);
             return effectiveTs >= startOfTodayMillis;
         });

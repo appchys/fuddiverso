@@ -2279,6 +2279,15 @@ export default function TodayOrdersPage() {
         return [toKey(c.rawPhone), toKey(c.phone), toKey(c.docId), toKey(c.id)].includes('995661584')
     }
 
+    const hasPendingPreorder = (c: PendingWhatsAppConversation): boolean => {
+        if ((c.status || 'pending') === 'closed') return false
+        const p = c.preorderState
+        if (!p || typeof p !== 'object') return false
+        const hasItems = Array.isArray(p.items) && p.items.length > 0
+        const hasScheduled = p.timingType === 'scheduled' && Boolean(p.scheduledDate || p.scheduledTime)
+        return hasItems || hasScheduled
+    }
+
     const whatsappActivePendingCount = useMemo(() => {
         const startOfToday = new Date()
         startOfToday.setHours(0, 0, 0, 0)
@@ -2286,6 +2295,7 @@ export default function TodayOrdersPage() {
         return whatsappPendingConversations.filter((c) => {
             if (isFuddiSupportChat(c)) return false
             if ((c.status || 'pending') !== 'pending') return false
+            if (hasPendingPreorder(c)) return true
             const activityTs = Math.max(c.timestampMillis || 0, c.reopenedAtMillis || 0, c.confirmedAtMillis || 0)
             return activityTs >= startOfTodayMs
         }).length
@@ -2298,6 +2308,7 @@ export default function TodayOrdersPage() {
         return whatsappPendingConversations.filter((c) => {
             if (isFuddiSupportChat(c)) return false
             if ((c.status || 'pending') === 'closed' || (c.unreadCount || 0) <= 0) return false
+            if (hasPendingPreorder(c)) return true
             const activityTs = Math.max(c.timestampMillis || 0, c.reopenedAtMillis || 0, c.confirmedAtMillis || 0)
             return activityTs >= startOfTodayMs
         }).length

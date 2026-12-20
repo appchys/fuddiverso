@@ -17,6 +17,8 @@ export interface AiAgentLogContextSnapshot {
   isRegisteredClient: boolean
   savedLocationsCount: number
   hadActiveOrders: boolean
+  chatLabels?: string[]
+  chatStatus?: string
   antiRepetitionNotes?: string
   receiptValidationApplied: boolean
   customerContextSnippet?: string
@@ -186,6 +188,18 @@ export async function recordAiAgentLog(params: {
         isRegisteredClient: Boolean(params.contextSnapshot?.isRegisteredClient),
         savedLocationsCount: Math.max(0, Number(params.contextSnapshot?.savedLocationsCount) || 0),
         hadActiveOrders: Boolean(params.contextSnapshot?.hadActiveOrders),
+        ...(Array.isArray(params.contextSnapshot?.chatLabels) &&
+        params.contextSnapshot.chatLabels.length > 0
+          ? {
+              chatLabels: params.contextSnapshot.chatLabels
+                .map((l) => cleanString(l, 40))
+                .filter(Boolean)
+                .slice(0, 12),
+            }
+          : {}),
+        ...(params.contextSnapshot?.chatStatus
+          ? { chatStatus: cleanString(params.contextSnapshot.chatStatus, 32) }
+          : {}),
         ...(params.contextSnapshot?.antiRepetitionNotes
           ? { antiRepetitionNotes: cleanString(params.contextSnapshot.antiRepetitionNotes, 400) }
           : {}),
@@ -425,6 +439,9 @@ export function formatAiDiaryForAssistant(
     const why = l.reasoning ? cleanString(l.reasoning.replace(/\s+/g, ' '), 200) : 'sin motivo registrado'
     const ctxFlags = [
       l.contextSnapshot?.isRegisteredClient ? 'registrado' : 'nuevo',
+      Array.isArray(l.contextSnapshot?.chatLabels) && l.contextSnapshot.chatLabels.length > 0
+        ? `etiquetas: [${l.contextSnapshot.chatLabels.join(', ')}]`
+        : '',
       l.contextSnapshot?.savedLocationsCount ? `${l.contextSnapshot.savedLocationsCount} ubic. guardadas` : '',
       l.contextSnapshot?.hadActiveOrders ? 'orden activa' : '',
       l.actionsTaken?.preorderSummary ? `preorden: ${l.actionsTaken.preorderSummary}` : '',

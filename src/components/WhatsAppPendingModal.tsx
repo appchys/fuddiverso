@@ -601,6 +601,15 @@ export default function WhatsAppPendingModal({
     return Math.max(c.timestampMillis || 0, c.reopenedAtMillis || 0, c.confirmedAtMillis || 0)
   }
 
+  const hasPendingPreorder = (c: PendingWhatsAppConversation): boolean => {
+    if ((c.status || 'pending') === 'closed') return false
+    const p = c.preorderState
+    if (!p || typeof p !== 'object') return false
+    const hasItems = Array.isArray(p.items) && p.items.length > 0
+    const hasScheduled = p.timingType === 'scheduled' && Boolean(p.scheduledDate || p.scheduledTime)
+    return hasItems || hasScheduled
+  }
+
   const unifiedHistoryItems = useMemo(() => {
     type HistoryItem =
       | { kind: 'whatsapp'; key: string; sortAt: number; conv: PendingWhatsAppConversation }
@@ -612,11 +621,12 @@ export default function WhatsAppPendingModal({
     for (const c of conversations) {
       const activityTs = getConversationActivityMillis(c)
       const isFromToday = activityTs >= startOfTodayMillis
+      const keepInActive = isFromToday || hasPendingPreorder(c)
       if (activeSection === 'active') {
-        if (c.status === 'closed' || !isFromToday) continue
+        if (c.status === 'closed' || !keepInActive) continue
       } else {
-        // Historial: mensajes de días anteriores (cualquier estado) o conversaciones de hoy archivadas manualmente
-        if (isFromToday && c.status !== 'closed') continue
+        // Historial: mensajes de días anteriores (sin preorden pendiente) o conversaciones archivadas manualmente
+        if (keepInActive && c.status !== 'closed') continue
       }
       if (q) {
         const title = cleanConversationTitle(c).toLowerCase()

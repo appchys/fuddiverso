@@ -18,6 +18,13 @@ import {
   formatMinutesLabel,
   parseAnyTimestamp,
 } from '@/lib/order-timing-metrics'
+import {
+  applyAiReportProposals,
+  formatDailyReportForWhatsApp,
+  generateDailyAiReport,
+  getDailyAiReport,
+  listConversationInsights,
+} from '@/lib/ai-agent-insights'
 
 // ============================================================================
 // Herramientas avanzadas del Asistente SUPER-ADMIN por WhatsApp
@@ -59,6 +66,9 @@ const READABLE_ROOT_COLLECTIONS = new Set([
   'telegramTemplates',
   'telegramBroadcasts',
   'scheduledWhatsAppMessages',
+  'aiConversationInsights',
+  'aiDailyReports',
+  'aiStoreCloseAudits',
 ])
 
 /** Colecciones raíz que se pueden CREAR / EDITAR (siempre con confirmación). */
@@ -243,6 +253,12 @@ export type SuperAdminReadAction =
       toDate?: string
       includeOrderDetails?: boolean
     }
+  | {
+      type: 'get_iris_daily_insights'
+      dateKey?: string
+      businessId?: string
+      generateIfMissing?: boolean
+    }
 
 export type SuperAdminWriteAction =
   | { type: 'update_document'; collection: string; docId: string; updates: Record<string, any> }
@@ -266,6 +282,12 @@ export type SuperAdminWriteAction =
       text: string
     }
   | { type: 'revert_iris_global_prompt'; field: 'baseRules' | 'extraGlobalInstructions' }
+  | {
+      type: 'apply_iris_proposals'
+      dateKey?: string
+      proposalIds: string[] | 'all'
+      decision: 'approve' | 'reject'
+    }
 
 export const SUPERADMIN_READ_TYPES = new Set([
   'query_documents',
@@ -274,6 +296,7 @@ export const SUPERADMIN_READ_TYPES = new Set([
   'list_capabilities',
   'list_scheduled_messages',
   'get_order_timing_stats',
+  'get_iris_daily_insights',
 ])
 export const SUPERADMIN_WRITE_TYPES = new Set([
   'update_document',
@@ -285,6 +308,7 @@ export const SUPERADMIN_WRITE_TYPES = new Set([
   'revert_assistant_instructions',
   'update_iris_global_prompt',
   'revert_iris_global_prompt',
+  'apply_iris_proposals',
 ])
 
 // ============================================================================
@@ -575,6 +599,40 @@ export async function executeSuperAdminRead(action: SuperAdminReadAction): Promi
       return await executeOrderTimingStats(db, action)
     }
 
+    if (action.type === 'get_iris_daily_insights') {
+      const targetDate =
+        action.dateKey && /^\d{4}-\d{2}-\d{2}$/.test(action.dateKey.trim())
+          ? action.dateKey.trim()
+          : toEcuadorDateKey(new Date())
+      let report = await getDailyAiReport(targetDate)
+      if (!report && action.generateIfMissing !== false) {
+        const gen = await generateDailyAiReport({
+          dateKey: targetDate,
+          runPendingEvaluations: true,
+          sendWhatsApp: false,
+        })
+        report = gen.report || null
+      }
+      const items = await listConversationInsights({
+        dateKey: targetDate,
+        businessId: action.businessId,
+        limit: 30,
+      })
+      const header = report
+        ? formatDailyReportForWhatsApp(report)
+        : `(Aún no hay resumen consolidado para ${targetDate})`
+      const itemLines = items.slice(0, 15).map((it, idx) => {
+        if (it.type === 'completed_order') {
+          return `${idx + 1}. [ORDEN COMPLETADA | ${it.storeName}] ${it.customerName} ($${it.orderTotal.toFixed(2)}) | Score ${it.attentionScore}/5 | Rapidez: ${it.speedRating} (${it.avgAgentResponseSeconds ?? '?'}s) | Satisfacción: ${it.satisfactionRating} | Bien: ${it.whatWentWell.join('; ')} | Ayudó a buscar: ${it.searchHelpers.join('; ') || 'N/A'}`
+        }
+        return `${idx + 1}. [SIN VENTA | ${it.storeName}] ${it.customerName} | Etapa: ${it.dropOffStage} | Motivo: ${it.dropOffReason} | Mejorar: ${it.whatToImprove.join('; ') || 'N/A'} | Info faltante: ${it.missingInformation.join('; ') || 'Ninguna'}`
+      })
+      return `${header}\n\n[DETALLE DE CONVERSACIONES EVALUADAS (${items.length})]\n${itemLines.join('\n') || '(Sin registros todavía)'}`.slice(
+        0,
+        9000
+      )
+    }
+
     const check = checkCollectionPath((action as any).collection, 'read')
     if (!check.ok) return `ERROR: ${check.error}`
     const colRef = db.collection(check.segments.join('/'))
@@ -662,6 +720,13 @@ export function describeWriteAction(action: SuperAdminWriteAction): string {
       }:\n   "${String(action.text || '').slice(0, 600)}"`
     case 'revert_iris_global_prompt':
       return `↩️ Restaurar ${action.field === 'baseRules' ? 'las reglas base' : 'las instrucciones generales'} de Iris a la versión anterior`
+    case 'apply_iris_proposals': {
+      const targetLabel =
+        action.proposalIds === 'all'
+          ? 'TODAS las propuestas pendientes'
+          : action.proposalIds.join(', ')
+      return `🚀 ${action.decision === 'reject' ? 'Descartar' : 'Aprobar y aplicar'} propuestas del resumen de Iris (${targetLabel})${action.dateKey ? ` del ${action.dateKey}` : ''}`
+    }
     default:
       return `Acción ${(action as any)?.type}`
   }
@@ -859,6 +924,23 @@ export async function executeSuperAdminWrite(
       return { ok: true, summary: `${field === 'baseRules' ? 'Reglas base' : 'Instrucciones generales'} de Iris actualizadas para todas las tiendas` }
     }
 
+    if (action.type === 'apply_iris_proposals') {
+      const res = await applyAiReportProposals({
+        dateKey: action.dateKey,
+        proposalIds: action.proposalIds,
+        action: action.decision === 'reject' ? 'reject' : 'approve',
+        actorLabel: 'Super-Admin WhatsApp',
+        actorPhone: deps.senderPhone,
+      })
+      if (!res.ok && res.applied.length === 0) {
+        return { ok: false, summary: res.error || 'No se pudieron aplicar las propuestas' }
+      }
+      return {
+        ok: true,
+        summary: res.applied.map((a) => a.summary).join(' | '),
+      }
+    }
+
     return { ok: false, summary: `Acción no soportada: ${(action as any)?.type}` }
   } catch (err: any) {
     return { ok: false, summary: String(err?.message || err).slice(0, 300) }
@@ -930,6 +1012,8 @@ export function buildSuperAdminToolsPrompt(startIndex: number): string {
     `${n++}. Cancelar un mensaje programado (usa el ID de [SCHED:ID]): {"type":"cancel_scheduled_message","messageId":"ID"}`,
     `${n++}. AUTOMEJORA — editar tus propias instrucciones: {"type":"update_assistant_instructions","mode":"append","text":"..."} (mode "replace" para reescribirlas). Deshacer: {"type":"revert_assistant_instructions"}`,
     `${n++}. Editar el prompt global de Iris (todas las tiendas): {"type":"update_iris_global_prompt","field":"baseRules|extraGlobalInstructions","mode":"append|replace","text":"..."}. Deshacer: {"type":"revert_iris_global_prompt","field":"baseRules"}`,
+    `${n++}. Consultar o generar el Resumen Diario de Aprendizaje de Iris (órdenes completadas: qué salió bien, rapidez, satisfacción; conversaciones sin venta: qué mejorar, qué info faltó; estrategias y propuestas P1..Pn): {"type":"get_iris_daily_insights","dateKey":"YYYY-MM-DD (opcional, default hoy)","businessId":"opcional","generateIfMissing":true}`,
+    `${n++}. Aprobar o descartar propuestas del Resumen Diario de Iris (reglas aprendidas y avisos automatizados a tiendas): {"type":"apply_iris_proposals","dateKey":"YYYY-MM-DD (opcional)","proposalIds":["P1","P2"] o "all","decision":"approve|reject"}`,
     '',
     'REGLAS DE LAS HERRAMIENTAS AVANZADAS:',
     '- Las lecturas se ejecutan al instante. Si necesitas datos que no están en el contexto, CONSULTA primero (emite solo las acciones de lectura, sin texto de respuesta final) y responde cuando recibas [RESULTADO_HERRAMIENTAS]. Nunca inventes datos.',

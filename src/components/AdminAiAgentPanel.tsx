@@ -11,6 +11,7 @@ import type {
 } from '@/lib/ai-chat-agent'
 import type { StoreAssistantConfig } from '@/lib/store-assistant-agent'
 import { AiAgentDiaryPanel } from '@/components/AiAgentDiaryPanel'
+import { AiAgentInsightsPanel } from '@/components/AiAgentInsightsPanel'
 
 function CircularQuotaRing({ item }: { item: AiProviderUsageItem }) {
   const size = 78
@@ -93,6 +94,7 @@ const DYNAMIC_CONTEXT_ITEMS = [
   { icon: 'bi-bank', title: 'Cuentas para transferencia', desc: 'Cuentas propias de la tienda o cuentas oficiales de Fuddi según su configuración.' },
   { icon: 'bi-geo-alt', title: 'Ubicación, pickup y zonas de envío', desc: 'Dirección, Google Maps del local y tarifas de envío personalizadas por zona.' },
   { icon: 'bi-person-vcard', title: 'Identificación del cliente', desc: 'Nombre registrado, celular y ubicaciones guardadas del cliente con su tarifa real.' },
+  { icon: 'bi-tags', title: 'Etiquetas y estado del chat', desc: 'Conoce las etiquetas del chat (VIP, Delivery, Proveedor, Pendiente), preorden activa, comprobantes y estado en bandeja.' },
   { icon: 'bi-image', title: 'Lectura de imágenes', desc: 'Analiza comprobantes de pago, capturas de productos o mapas enviados en el chat.' },
 ]
 
@@ -105,7 +107,7 @@ const STORE_ASSISTANT_CAPABILITIES = [
 ]
 
 export function AdminAiAgentPanel({ embedded = false }: { embedded?: boolean }) {
-  const [activeTab, setActiveTab] = useState<'clients' | 'stores' | 'diary'>('clients')
+  const [activeTab, setActiveTab] = useState<'clients' | 'stores' | 'diary' | 'insights'>('clients')
   const [config, setConfig] = useState<AiAgentGlobalConfig>({
     baseRules: '',
     extraGlobalInstructions: '',
@@ -327,7 +329,7 @@ export function AdminAiAgentPanel({ embedded = false }: { embedded?: boolean }) 
       )}
 
       {/* Selector de pestañas */}
-      <div className="bg-slate-100/90 p-1 rounded-2xl border border-slate-200/80 grid grid-cols-1 sm:grid-cols-3 gap-1">
+      <div className="bg-slate-100/90 p-1 rounded-2xl border border-slate-200/80 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-1">
         <button
           type="button"
           onClick={() => setActiveTab('clients')}
@@ -373,9 +375,23 @@ export function AdminAiAgentPanel({ embedded = false }: { embedded?: boolean }) 
           <i className="bi bi-journal-text text-amber-600"></i>
           <span>Diario / Logs de Iris</span>
         </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('insights')}
+          className={`px-4 py-2.5 rounded-xl text-xs sm:text-sm font-black tracking-tight transition-all cursor-pointer inline-flex items-center justify-center gap-2 ${
+            activeTab === 'insights'
+              ? 'bg-white text-gray-900 shadow-xs'
+              : 'text-gray-500 hover:text-gray-800'
+          }`}
+        >
+          <i className="bi bi-mortarboard-fill text-[#C11640]"></i>
+          <span>Aprendizaje y Resumen</span>
+        </button>
       </div>
 
-      {activeTab === 'diary' ? (
+      {activeTab === 'insights' ? (
+        <AiAgentInsightsPanel onRulesChanged={() => void loadAll()} />
+      ) : activeTab === 'diary' ? (
         <AiAgentDiaryPanel isAdmin onRuleCreated={() => void loadAll()} />
       ) : activeTab === 'clients' ? (
         <>
