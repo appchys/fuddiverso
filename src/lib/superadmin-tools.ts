@@ -2,7 +2,11 @@ import { FieldValue, Timestamp } from 'firebase-admin/firestore'
 import { ensureAdminDb } from '@/lib/firebase-admin'
 import {
   getGlobalAiAgentConfig,
+  sanitizeIrisReadPermissions,
   saveGlobalAiAgentConfig,
+  validateIrisPermissionCollection,
+  type IrisReadPermission,
+  type IrisReadPermissionScope,
 } from '@/lib/ai-chat-agent'
 import {
   cancelScheduledWhatsAppMessage,
@@ -259,6 +263,7 @@ export type SuperAdminReadAction =
       businessId?: string
       generateIfMissing?: boolean
     }
+  | { type: 'list_iris_read_permissions' }
 
 export type SuperAdminWriteAction =
   | { type: 'update_document'; collection: string; docId: string; updates: Record<string, any> }
@@ -288,6 +293,19 @@ export type SuperAdminWriteAction =
       proposalIds: string[] | 'all'
       decision: 'approve' | 'reject'
     }
+  | {
+      type: 'grant_iris_read_permission'
+      collection: string
+      allowedFields?: string[]
+      scope: IrisReadPermissionScope
+      description?: string
+      maxLimit?: number
+      enabled?: boolean
+    }
+  | {
+      type: 'revoke_iris_read_permission'
+      collectionOrId: string
+    }
 
 export const SUPERADMIN_READ_TYPES = new Set([
   'query_documents',
@@ -297,6 +315,7 @@ export const SUPERADMIN_READ_TYPES = new Set([
   'list_scheduled_messages',
   'get_order_timing_stats',
   'get_iris_daily_insights',
+  'list_iris_read_permissions',
 ])
 export const SUPERADMIN_WRITE_TYPES = new Set([
   'update_document',
@@ -309,6 +328,8 @@ export const SUPERADMIN_WRITE_TYPES = new Set([
   'update_iris_global_prompt',
   'revert_iris_global_prompt',
   'apply_iris_proposals',
+  'grant_iris_read_permission',
+  'revoke_iris_read_permission',
 ])
 
 // ============================================================================
@@ -332,7 +353,8 @@ function applyWhere(
 export const CAPABILITIES_TEXT = [
   'PUEDO LEER: ' + Array.from(READABLE_ROOT_COLLECTIONS).join(', ') + ' y businesses/{id}/whatsappPending.',
   'PUEDO ESCRIBIR (con tu confirmación): ' + Array.from(WRITABLE_ROOT_COLLECTIONS).join(', ') + ' y businesses/{id}/whatsappPending.',
-  'NO PUEDO: borrar documentos (no está programado, para evitar pérdidas), tocar credenciales/tokens (whatsappAuth, magic_links, conexiones de Instagram/Google), cambiar dueños/permisos/correos de cuentas, crear usuarios de Firebase Auth, subir imágenes a Storage, mover dinero real, ni cambiar el código o desplegar la app.',
+  'PUEDO GESTIONAR A IRIS (con tu confirmación): editar reglas globales, aprobar propuestas del resumen diario, y otorgar o revocar permisos dinámicos de lectura a Iris sobre colecciones y campos seguros de Firestore (con aislamiento por tienda o cliente).',
+  'NO PUEDO: borrar documentos de negocio, dar acceso a Iris a credenciales/tokens/finanzas privadas, cambiar dueños/permisos/correos de cuentas, crear usuarios de Firebase Auth, subir imágenes a Storage, mover dinero real, ni cambiar el código o desplegar la app.',
 ].join('\n')
 
 function toEcuadorDateKey(d: Date): string {
@@ -595,6 +617,21 @@ export async function executeSuperAdminRead(action: SuperAdminReadAction): Promi
         .join('\n')
     }
 
+    if (action.type === 'list_iris_read_permissions') {
+      const cfg = await getGlobalAiAgentConfig(true)
+      const perms = Array.isArray(cfg.readPermissions) ? cfg.readPermissions : []
+      if (perms.length === 0) {
+        return 'Iris no tiene permisos dinámicos de lectura adicionales configurados todavía (solo usa su contexto base de tienda, catálogo, cliente y chat).'
+      }
+      return [
+        `Permisos dinámicos de lectura de Iris (${perms.length}):`,
+        ...perms.map(
+          (p, i) =>
+            `${i + 1}. [${p.enabled ? 'ACTIVO' : 'INACTIVO'}] ${p.collection} | alcance: ${p.scope} | campos: ${p.allowedFields.length > 0 ? p.allowedFields.join(', ') : '(todos los públicos)'} | máx ${p.maxLimit}${p.description ? ` — ${p.description}` : ''}`
+        ),
+      ].join('\n')
+    }
+
     if (action.type === 'get_order_timing_stats') {
       return await executeOrderTimingStats(db, action)
     }
@@ -727,6 +764,15 @@ export function describeWriteAction(action: SuperAdminWriteAction): string {
           : action.proposalIds.join(', ')
       return `🚀 ${action.decision === 'reject' ? 'Descartar' : 'Aprobar y aplicar'} propuestas del resumen de Iris (${targetLabel})${action.dateKey ? ` del ${action.dateKey}` : ''}`
     }
+    case 'grant_iris_read_permission': {
+      const fieldsDesc =
+        Array.isArray(action.allowedFields) && action.allowedFields.length > 0
+          ? action.allowedFields.join(', ')
+          : 'todos los campos públicos (sin datos sensibles)'
+      return `🔓 Dar permiso de lectura a Iris sobre *${action.collection}* (alcance: ${action.scope || 'business'} | campos: ${fieldsDesc})${action.description ? `\n   Uso: "${action.description}"` : ''}`
+    }
+    case 'revoke_iris_read_permission':
+      return `🔒 Revocar permiso de lectura de Iris sobre *${action.collectionOrId}*`
     default:
       return `Acción ${(action as any)?.type}`
   }
@@ -941,6 +987,61 @@ export async function executeSuperAdminWrite(
       }
     }
 
+    if (action.type === 'grant_iris_read_permission') {
+      const colCheck = validateIrisPermissionCollection(String(action.collection || ''))
+      if (!colCheck.ok) {
+        return { ok: false, summary: 'error' in colCheck ? colCheck.error : 'Colección no permitida' }
+      }
+      const cfg = await getGlobalAiAgentConfig(true)
+      const currentPerms = Array.isArray(cfg.readPermissions) ? [...cfg.readPermissions] : []
+      const nowMs = Date.now()
+      const idx = currentPerms.findIndex(
+        (p) => p.collection.toLowerCase() === colCheck.normalized.toLowerCase()
+      )
+      const candidate: IrisReadPermission = {
+        id: idx >= 0 ? currentPerms[idx].id : `perm_${nowMs}_${Math.random().toString(36).slice(2, 6)}`,
+        collection: colCheck.normalized,
+        allowedFields: Array.isArray(action.allowedFields) ? action.allowedFields : [],
+        scope: action.scope || 'business',
+        description: String(action.description || '').trim(),
+        maxLimit: Number(action.maxLimit) || 10,
+        enabled: action.enabled !== false,
+        createdAtMillis: idx >= 0 ? currentPerms[idx].createdAtMillis : nowMs,
+        updatedAtMillis: nowMs,
+      }
+      const nextRaw =
+        idx >= 0
+          ? currentPerms.map((p, i) => (i === idx ? candidate : p))
+          : [...currentPerms, candidate]
+      const sanitized = sanitizeIrisReadPermissions(nextRaw, 25)
+      const saved = await saveGlobalAiAgentConfig({ readPermissions: sanitized })
+      const finalPerm = saved.readPermissions.find(
+        (p) => p.collection.toLowerCase() === colCheck.normalized.toLowerCase()
+      )
+      return {
+        ok: true,
+        summary: `Permiso de lectura para Iris ${idx >= 0 ? 'actualizado' : 'otorgado'} en "${finalPerm?.collection || colCheck.normalized}" (alcance: ${finalPerm?.scope || candidate.scope}, campos: ${finalPerm && finalPerm.allowedFields.length > 0 ? finalPerm.allowedFields.join(', ') : 'públicos'})`,
+      }
+    }
+
+    if (action.type === 'revoke_iris_read_permission') {
+      const needle = String(action.collectionOrId || '').trim().toLowerCase()
+      if (!needle) return { ok: false, summary: 'Indica la colección o ID del permiso a revocar' }
+      const cfg = await getGlobalAiAgentConfig(true)
+      const currentPerms = Array.isArray(cfg.readPermissions) ? [...cfg.readPermissions] : []
+      const nextPerms = currentPerms.filter(
+        (p) => p.id.toLowerCase() !== needle && p.collection.toLowerCase() !== needle
+      )
+      if (nextPerms.length === currentPerms.length) {
+        return { ok: false, summary: `No encontré un permiso de Iris para "${action.collectionOrId}"` }
+      }
+      await saveGlobalAiAgentConfig({ readPermissions: nextPerms })
+      return {
+        ok: true,
+        summary: `Permiso de lectura de Iris revocado para "${action.collectionOrId}"`,
+      }
+    }
+
     return { ok: false, summary: `Acción no soportada: ${(action as any)?.type}` }
   } catch (err: any) {
     return { ok: false, summary: String(err?.message || err).slice(0, 300) }
@@ -1014,6 +1115,10 @@ export function buildSuperAdminToolsPrompt(startIndex: number): string {
     `${n++}. Editar el prompt global de Iris (todas las tiendas): {"type":"update_iris_global_prompt","field":"baseRules|extraGlobalInstructions","mode":"append|replace","text":"..."}. Deshacer: {"type":"revert_iris_global_prompt","field":"baseRules"}`,
     `${n++}. Consultar o generar el Resumen Diario de Aprendizaje de Iris (órdenes completadas: qué salió bien, rapidez, satisfacción; conversaciones sin venta: qué mejorar, qué info faltó; estrategias y propuestas P1..Pn): {"type":"get_iris_daily_insights","dateKey":"YYYY-MM-DD (opcional, default hoy)","businessId":"opcional","generateIfMissing":true}`,
     `${n++}. Aprobar o descartar propuestas del Resumen Diario de Iris (reglas aprendidas y avisos automatizados a tiendas): {"type":"apply_iris_proposals","dateKey":"YYYY-MM-DD (opcional)","proposalIds":["P1","P2"] o "all","decision":"approve|reject"}`,
+    `${n++}. Ver qué permisos dinámicos de lectura de Firestore tiene Iris actualmente (lectura inmediata): {"type":"list_iris_read_permissions"}`,
+    `${n++}. Dar o actualizar permiso de lectura a Iris sobre una colección/subcolección y campos específicos (siempre con aislamiento seguro): {"type":"grant_iris_read_permission","collection":"qrCodes o userCredits o businesses/{businessId}/ingredientLibrary","allowedFields":["campo1","campo2"],"scope":"business|client|public_global","description":"Cuándo y para qué usarla","maxLimit":10}`,
+    '   Alcances: "business" (filtra solo datos de la tienda actual), "client" (filtra solo datos del cliente actual que escribe), "public_global" (colecciones globales no sensibles). Colecciones de credenciales, tokens, gastos o liquidaciones están bloqueadas por seguridad.',
+    `${n++}. Revocar permiso de lectura de Iris: {"type":"revoke_iris_read_permission","collectionOrId":"nombre de colección o ID"}`,
     '',
     'REGLAS DE LAS HERRAMIENTAS AVANZADAS:',
     '- Las lecturas se ejecutan al instante. Si necesitas datos que no están en el contexto, CONSULTA primero (emite solo las acciones de lectura, sin texto de respuesta final) y responde cuando recibas [RESULTADO_HERRAMIENTAS]. Nunca inventes datos.',

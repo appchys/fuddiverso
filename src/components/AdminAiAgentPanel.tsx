@@ -8,6 +8,7 @@ import type {
   AiProviderUsageItem,
   AiTone,
   AvailableAiProviders,
+  IrisReadPermissionScope,
 } from '@/lib/ai-chat-agent'
 import type { StoreAssistantConfig } from '@/lib/store-assistant-agent'
 import { AiAgentDiaryPanel } from '@/components/AiAgentDiaryPanel'
@@ -113,9 +114,14 @@ export function AdminAiAgentPanel({ embedded = false }: { embedded?: boolean }) 
     extraGlobalInstructions: '',
     globalLearnedRules: [],
     globalTrainerPhones: [],
+    readPermissions: [],
   })
   const [newGlobalRule, setNewGlobalRule] = useState('')
   const [newGlobalTrainerPhone, setNewGlobalTrainerPhone] = useState('')
+  const [newPermCollection, setNewPermCollection] = useState('')
+  const [newPermFields, setNewPermFields] = useState('')
+  const [newPermScope, setNewPermScope] = useState<IrisReadPermissionScope>('business')
+  const [newPermDescription, setNewPermDescription] = useState('')
   const [storeAssistantConfig, setStoreAssistantConfig] = useState<StoreAssistantConfig>({
     enabled: false,
     provider: 'auto',
@@ -690,6 +696,172 @@ export function AdminAiAgentPanel({ embedded = false }: { embedded?: boolean }) 
                     className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white text-xs font-bold cursor-pointer shrink-0"
                   >
                     Agregar
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Permisos dinámicos de lectura de Firestore para Iris */}
+            <div className="pt-4 border-t border-[#E8E1D3] space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-black text-[#1F1A17] tracking-tight flex items-center gap-1.5">
+                    <i className="bi bi-shield-lock-fill text-[#C11640]"></i>
+                    <span>Permisos dinámicos de lectura de Iris</span>
+                  </h3>
+                  <p className="text-xs font-medium text-[#6E655D] leading-relaxed">
+                    Colecciones y campos extra que Iris puede consultar en tiempo real. También puedes otorgarlos o revocarlos desde el WhatsApp Admin.
+                  </p>
+                </div>
+                <span className="px-2.5 py-0.5 rounded-full bg-[#F2ECE0] border border-[#E8E1D3] text-[11px] font-bold text-[#1F1A17]">
+                  {(config.readPermissions || []).filter((p) => p.enabled !== false).length} activo(s)
+                </span>
+              </div>
+
+              {(config.readPermissions || []).length > 0 ? (
+                <div className="space-y-2">
+                  {(config.readPermissions || []).map((perm) => (
+                    <div
+                      key={perm.id}
+                      className="flex flex-wrap items-start justify-between gap-3 p-3 rounded-xl border border-[#E8E1D3] bg-white"
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <code className="text-xs font-black text-[#1F1A17]">{perm.collection}</code>
+                          <span className="px-2 py-0.5 rounded-full bg-[#465945]/10 text-[#374736] text-[10px] font-bold">
+                            {perm.scope === 'client'
+                              ? 'Solo cliente actual'
+                              : perm.scope === 'business'
+                                ? 'Solo tienda actual'
+                                : 'Global público'}
+                          </span>
+                          {!perm.enabled && (
+                            <span className="px-2 py-0.5 rounded-full bg-[#F2ECE0] text-[#6E655D] text-[10px] font-bold">
+                              Pausado
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] font-medium text-[#6E655D]">
+                          Campos:{' '}
+                          <span className="text-[#1F1A17] font-semibold">
+                            {perm.allowedFields.length > 0
+                              ? perm.allowedFields.join(', ')
+                              : 'Todos los campos públicos'}
+                          </span>
+                          {perm.description ? ` · ${perm.description}` : ''}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setConfig((prev) => ({
+                              ...prev,
+                              readPermissions: (prev.readPermissions || []).map((p) =>
+                                p.id === perm.id ? { ...p, enabled: !p.enabled } : p
+                              ),
+                            }))
+                          }
+                          className={`px-3 py-1 rounded-full text-[11px] font-bold border cursor-pointer ${
+                            perm.enabled
+                              ? 'bg-[#465945] border-[#465945] text-white'
+                              : 'bg-white border-[#E8E1D3] text-[#6E655D]'
+                          }`}
+                        >
+                          {perm.enabled ? 'Activo' : 'Inactivo'}
+                        </button>
+                        <button
+                          type="button"
+                          title="Eliminar permiso"
+                          onClick={() =>
+                            setConfig((prev) => ({
+                              ...prev,
+                              readPermissions: (prev.readPermissions || []).filter(
+                                (p) => p.id !== perm.id
+                              ),
+                            }))
+                          }
+                          className="p-1.5 rounded-full text-[#6E655D] hover:text-[#C11640] cursor-pointer"
+                        >
+                          <i className="bi bi-trash3 text-xs"></i>
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs font-medium text-[#6E655D] italic">
+                  Sin colecciones extra habilitadas todavía (ej. <code>userCredits</code>, <code>qrCodes</code>, <code>businesses/{'{businessId}'}/ingredientLibrary</code>).
+                </p>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 pt-1">
+                <input
+                  type="text"
+                  value={newPermCollection}
+                  onChange={(e) => setNewPermCollection(e.target.value)}
+                  placeholder="Colección (ej. userCredits)"
+                  className="px-3 py-2 rounded-xl border border-[#E8E1D3] bg-white text-xs font-medium text-[#1F1A17] focus:outline-none focus:ring-2 focus:ring-[#C11640]/25 focus:border-[#C11640]"
+                />
+                <input
+                  type="text"
+                  value={newPermFields}
+                  onChange={(e) => setNewPermFields(e.target.value)}
+                  placeholder="Campos separados por coma"
+                  className="px-3 py-2 rounded-xl border border-[#E8E1D3] bg-white text-xs font-medium text-[#1F1A17] focus:outline-none focus:ring-2 focus:ring-[#C11640]/25 focus:border-[#C11640]"
+                />
+                <select
+                  value={newPermScope}
+                  onChange={(e) => setNewPermScope(e.target.value as IrisReadPermissionScope)}
+                  className="px-3 py-2 rounded-xl border border-[#E8E1D3] bg-white text-xs font-bold text-[#1F1A17] focus:outline-none focus:ring-2 focus:ring-[#C11640]/25 focus:border-[#C11640]"
+                >
+                  <option value="business">Solo tienda actual</option>
+                  <option value="client">Solo cliente actual</option>
+                  <option value="public_global">Global público</option>
+                </select>
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={newPermDescription}
+                    onChange={(e) => setNewPermDescription(e.target.value)}
+                    placeholder="Para qué usarla..."
+                    className="flex-1 min-w-0 px-3 py-2 rounded-xl border border-[#E8E1D3] bg-white text-xs font-medium text-[#1F1A17] focus:outline-none focus:ring-2 focus:ring-[#C11640]/25 focus:border-[#C11640]"
+                  />
+                  <button
+                    type="button"
+                    disabled={!newPermCollection.trim()}
+                    onClick={() => {
+                      const col = newPermCollection.trim()
+                      if (!col) return
+                      const fields = newPermFields
+                        .split(/[,;\n]+/)
+                        .map((s) => s.trim())
+                        .filter(Boolean)
+                      setConfig((prev) => ({
+                        ...prev,
+                        readPermissions: [
+                          ...(prev.readPermissions || []).filter(
+                            (p) => p.collection.toLowerCase() !== col.toLowerCase()
+                          ),
+                          {
+                            id: `perm_${Date.now()}`,
+                            collection: col,
+                            allowedFields: fields,
+                            scope: newPermScope,
+                            description: newPermDescription.trim(),
+                            maxLimit: 10,
+                            enabled: true,
+                            createdAtMillis: Date.now(),
+                          },
+                        ],
+                      }))
+                      setNewPermCollection('')
+                      setNewPermFields('')
+                      setNewPermDescription('')
+                    }}
+                    className="px-4 py-2 rounded-full bg-[#465945] hover:bg-[#374736] disabled:opacity-40 text-white text-xs font-bold cursor-pointer shrink-0"
+                  >
+                    Dar permiso
                   </button>
                 </div>
               </div>

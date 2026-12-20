@@ -79,11 +79,31 @@ export const DEFAULT_AI_AGENT_CONFIG: AiAgentConfig = {
   },
 }
 
+export type IrisReadPermissionScope = 'business' | 'client' | 'public_global'
+
+export interface IrisReadPermission {
+  id: string
+  /** Colección raíz (ej. "qrCodes", "userCredits") o subcolección de la tienda (ej. "businesses/{businessId}/ingredientLibrary") */
+  collection: string
+  /** Campos permitidos (lista blanca). Vacío = todos excepto campos sensibles bloqueados */
+  allowedFields: string[]
+  /** Aislamiento de seguridad obligatorio */
+  scope: IrisReadPermissionScope
+  /** Cuándo y para qué debe consultar Iris esta colección */
+  description: string
+  /** Límite máximo de documentos por consulta (1..20) */
+  maxLimit: number
+  enabled: boolean
+  createdAtMillis: number
+  updatedAtMillis?: number
+}
+
 export interface AiAgentGlobalConfig {
   baseRules: string
   extraGlobalInstructions: string
   globalLearnedRules: AiLearnedRule[]
   globalTrainerPhones: string[]
+  readPermissions: IrisReadPermission[]
   updatedAtMillis?: number
 }
 
@@ -112,6 +132,126 @@ export const DEFAULT_GLOBAL_AI_CONFIG: AiAgentGlobalConfig = {
   extraGlobalInstructions: '',
   globalLearnedRules: [],
   globalTrainerPhones: [],
+  readPermissions: [],
+}
+
+/** Colecciones siempre prohibidas para Iris (credenciales, finanzas internas, auditorías, usuarios admin) */
+export const IRIS_FORBIDDEN_COLLECTIONS = new Set([
+  'whatsappauth',
+  'magic_links',
+  'instagramconnection',
+  'instagramaccountsindex',
+  'whatsappconnection',
+  'googlecontactsintegrations',
+  'debug_logs',
+  'settlements',
+  'deliverysettlements',
+  'expenses',
+  'scheduledwhatsappmessages',
+  'aiconversationinsights',
+  'aidailyreports',
+  'aistorecloseaudits',
+  'aiagentlogs',
+  'appsettings',
+  'admins',
+  'users',
+  'settings',
+])
+
+const IRIS_FORBIDDEN_FIELD_PATTERN =
+  /(token|secret|password|creds|apikey|api_key|privatekey|accesskey|ownerid|adminemails|administrators|fcmtokens)/i
+
+export function validateIrisPermissionCollection(rawCollection: string): {
+  ok: true
+  normalized: string
+} | {
+  ok: false
+  error: string
+} {
+  const clean = String(rawCollection || '').trim().replace(/^\/+|\/+$/g, '')
+  if (!clean) {
+    return { ok: false, error: 'Nombre de colección vacío' }
+  }
+  const segments = clean.split('/').map((s) => s.trim()).filter(Boolean)
+  if (segments.length === 0 || segments.length % 2 === 0 || segments.length > 3) {
+    return {
+      ok: false,
+      error: `Ruta inválida "${clean}". Usa una colección raíz (ej. "qrCodes") o subcolección de tienda ("businesses/{businessId}/subcoleccion").`,
+    }
+  }
+  for (const seg of segments) {
+    if (IRIS_FORBIDDEN_COLLECTIONS.has(seg.toLowerCase())) {
+      return {
+        ok: false,
+        error: `La colección "${seg}" contiene datos sensibles o internos y está bloqueada por seguridad para Iris.`,
+      }
+    }
+  }
+  if (segments.length === 3) {
+    if (segments[0] !== 'businesses') {
+      return {
+        ok: false,
+        error: 'Solo se permiten subcolecciones bajo "businesses/{businessId}/<subcoleccion>".',
+      }
+    }
+    return { ok: true, normalized: `businesses/{businessId}/${segments[2]}` }
+  }
+  return { ok: true, normalized: segments[0] }
+}
+
+const VALID_IRIS_SCOPES = new Set<IrisReadPermissionScope>(['business', 'client', 'public_global'])
+
+export function sanitizeIrisReadPermissions(raw: any, maxItems = 25): IrisReadPermission[] {
+  if (!Array.isArray(raw)) return []
+  const out: IrisReadPermission[] = []
+  const seenCollections = new Set<string>()
+  for (let i = 0; i < raw.length && out.length < maxItems; i++) {
+    const item = raw[i]
+    if (!item || typeof item !== 'object') continue
+    const colCheck = validateIrisPermissionCollection(String(item.collection || ''))
+    if (!colCheck.ok) continue
+    const colKey = colCheck.normalized.toLowerCase()
+    if (seenCollections.has(colKey)) continue
+    seenCollections.add(colKey)
+
+    const allowedFields: string[] = Array.isArray(item.allowedFields)
+      ? Array.from(
+          new Set(
+            item.allowedFields
+              .map((f: any) => String(f || '').trim().slice(0, 80))
+              .filter((f: string) => Boolean(f) && !IRIS_FORBIDDEN_FIELD_PATTERN.test(f))
+          )
+        ).slice(0, 30) as string[]
+      : []
+
+    let scope: IrisReadPermissionScope = VALID_IRIS_SCOPES.has(item.scope)
+      ? (item.scope as IrisReadPermissionScope)
+      : 'business'
+    // Subcolecciones de businesses/{businessId}/... siempre tienen alcance 'business'
+    if (colCheck.normalized.startsWith('businesses/{businessId}/')) {
+      scope = 'business'
+    }
+
+    const rawLimit = Number(item.maxLimit)
+    const maxLimit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(20, Math.round(rawLimit))) : 10
+    const id = String(item.id || '').trim().slice(0, 64) || `perm_${Date.now()}_${i}`
+
+    out.push({
+      id,
+      collection: colCheck.normalized,
+      allowedFields,
+      scope,
+      description: String(item.description || '').trim().slice(0, 260),
+      maxLimit,
+      enabled: item.enabled !== false,
+      createdAtMillis:
+        typeof item.createdAtMillis === 'number' && Number.isFinite(item.createdAtMillis)
+          ? item.createdAtMillis
+          : Date.now(),
+      ...(typeof item.updatedAtMillis === 'number' ? { updatedAtMillis: item.updatedAtMillis } : {}),
+    })
+  }
+  return out
 }
 
 let cachedGlobalAiConfig: { config: AiAgentGlobalConfig; fetchedAt: number } | null = null
@@ -183,12 +323,14 @@ export function sanitizeGlobalAiAgentConfig(raw?: Record<string, any> | null): A
       : ''
   const globalLearnedRules = sanitizeLearnedRules(data.globalLearnedRules, 50)
   const globalTrainerPhones = sanitizeTrainerPhones(data.globalTrainerPhones, 20)
+  const readPermissions = sanitizeIrisReadPermissions(data.readPermissions, 25)
 
   return {
     baseRules,
     extraGlobalInstructions,
     globalLearnedRules,
     globalTrainerPhones,
+    readPermissions,
     updatedAtMillis: typeof data.updatedAtMillis === 'number' ? data.updatedAtMillis : undefined,
   }
 }
@@ -3768,6 +3910,34 @@ function buildSystemPrompt(params: {
     )
   }
 
+  const activeReadPermissions = Array.isArray(globalConfig?.readPermissions)
+    ? globalConfig.readPermissions.filter((p) => p.enabled !== false)
+    : []
+  if (activeReadPermissions.length > 0) {
+    parts.push(
+      '',
+      '=== CONSULTAS DINÁMICAS PERMITIDAS EN BASE DE DATOS (OCULTAS AL CLIENTE) ===',
+      'El administrador te ha habilitado acceso de solo lectura a estas colecciones adicionales cuando necesites verificar un dato real que NO esté ya en el contexto:',
+      ...activeReadPermissions.map((p) => {
+        const scopeLabel =
+          p.scope === 'client'
+            ? 'solo registros del cliente actual'
+            : p.scope === 'business'
+              ? 'solo registros de esta tienda'
+              : 'colección global'
+        const fieldsLabel =
+          p.allowedFields.length > 0 ? p.allowedFields.join(', ') : 'campos públicos'
+        return `- "${p.collection}" (${scopeLabel} | campos: ${fieldsLabel} | máx ${p.maxLimit})${p.description ? ` — ${p.description}` : ''}`
+      }),
+      'Para consultar, responde ÚNICAMENTE con uno o más bloques exactos (sin texto para el cliente todavía):',
+      '<IRIS_QUERY>{"collection":"NOMBRE_EXACTO","where":[["campo","==","valor"]],"limit":5}</IRIS_QUERY>',
+      'Reglas estrictas:',
+      '- Usa <IRIS_QUERY> SOLO cuando el cliente pregunte algo que de verdad requiera esos datos y no esté ya arriba.',
+      '- Recibirás los datos en [RESULTADO_CONSULTA_BD] y en ese segundo paso redactarás tu respuesta final al cliente.',
+      '- NUNCA menciones nombres de colecciones, campos, base de datos ni <IRIS_QUERY> al cliente.'
+    )
+  }
+
   parts.push(
     '',
     '=== DIARIO INTERNO / RAZONAMIENTO (OCULTO AL CLIENTE) ===',
@@ -3777,6 +3947,191 @@ function buildSystemPrompt(params: {
   )
 
   return parts.join('\n')
+}
+
+function extractIrisQueriesFromReply(rawText: string): {
+  textWithoutQueries: string
+  queries: Array<{
+    collection: string
+    where?: Array<[string, string, any]>
+    limit?: number
+  }>
+} {
+  const regex = /<IRIS_QUERY>([\s\S]*?)<\/IRIS_QUERY>/gi
+  const queries: Array<{
+    collection: string
+    where?: Array<[string, string, any]>
+    limit?: number
+  }> = []
+  let match: RegExpExecArray | null
+  while ((match = regex.exec(rawText)) !== null) {
+    const rawJson = String(match[1] || '').trim()
+    if (!rawJson) continue
+    try {
+      const parsed = JSON.parse(rawJson)
+      if (parsed && typeof parsed === 'object' && typeof parsed.collection === 'string') {
+        queries.push({
+          collection: parsed.collection.trim(),
+          where: Array.isArray(parsed.where) ? parsed.where : undefined,
+          limit: typeof parsed.limit === 'number' ? parsed.limit : undefined,
+        })
+      }
+    } catch {
+      // ignorar JSON malformado
+    }
+    if (queries.length >= 3) break
+  }
+  const textWithoutQueries = rawText
+    .replace(/<IRIS_QUERY>[\s\S]*?(?:<\/IRIS_QUERY>|$)/gi, '')
+    .trim()
+  return { textWithoutQueries, queries }
+}
+
+function serializeIrisDocValue(value: any, depth = 0): any {
+  if (value === null || value === undefined) return value
+  if (value instanceof Timestamp) return value.toDate().toISOString()
+  if (value instanceof Date) return value.toISOString()
+  if (typeof value?.toDate === 'function') {
+    try {
+      return value.toDate().toISOString()
+    } catch {
+      return String(value)
+    }
+  }
+  if (depth > 4) return '[…]'
+  if (Array.isArray(value)) {
+    return value.slice(0, 15).map((v) => serializeIrisDocValue(v, depth + 1))
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, any> = {}
+    for (const [k, v] of Object.entries(value)) {
+      if (IRIS_FORBIDDEN_FIELD_PATTERN.test(k)) continue
+      out[k] = serializeIrisDocValue(v, depth + 1)
+    }
+    return out
+  }
+  if (typeof value === 'string' && value.length > 360) return value.slice(0, 360) + '…'
+  return value
+}
+
+function pickIrisAllowedFields(
+  data: Record<string, any>,
+  allowedFields: string[]
+): Record<string, any> {
+  if (!Array.isArray(allowedFields) || allowedFields.length === 0) {
+    return serializeIrisDocValue(data)
+  }
+  const out: Record<string, any> = {}
+  for (const fieldPath of allowedFields) {
+    if (IRIS_FORBIDDEN_FIELD_PATTERN.test(fieldPath)) continue
+    const parts = fieldPath.split('.')
+    let cur: any = data
+    for (const p of parts) {
+      cur = cur?.[p]
+    }
+    if (cur !== undefined) {
+      out[fieldPath] = serializeIrisDocValue(cur)
+    }
+  }
+  return out
+}
+
+const IRIS_SAFE_WHERE_OPS = new Set([
+  '==',
+  '!=',
+  '<',
+  '<=',
+  '>',
+  '>=',
+  'in',
+  'array-contains',
+])
+
+const CLIENT_OWNER_FIELD_BY_COLLECTION: Record<string, string> = {
+  usercredits: 'userId',
+  userqrprogress: 'userId',
+  wallettransactions: 'userId',
+  referrallinks: 'userId',
+  clientnotifications: 'clientId',
+  ubicaciones: 'id_cliente',
+  checkoutprogress: 'clientId',
+}
+
+async function executeIrisDynamicQuery(params: {
+  querySpec: { collection: string; where?: Array<[string, string, any]>; limit?: number }
+  permissions: IrisReadPermission[]
+  businessId: string
+  resolvedClientId?: string
+  customerPhone?: string
+}): Promise<string> {
+  const db = ensureAdminDb()
+  if (!db) return 'ERROR: base de datos no disponible'
+
+  const colCheck = validateIrisPermissionCollection(params.querySpec.collection)
+  if (!colCheck.ok) {
+    return `ERROR: ${'error' in colCheck ? colCheck.error : 'Colección no permitida'}`
+  }
+
+  const perm = params.permissions.find(
+    (p) => p.enabled !== false && p.collection.toLowerCase() === colCheck.normalized.toLowerCase()
+  )
+  if (!perm) {
+    return `ERROR: No tienes permiso habilitado para leer la colección "${colCheck.normalized}".`
+  }
+
+  const effectivePath = perm.collection.replace(/\{businessId\}/g, params.businessId)
+  const isSubcollection = effectivePath.includes('/')
+  let q: FirebaseFirestore.Query = db.collection(effectivePath)
+
+  // Aislamiento estricto por alcance
+  const lockedFields = new Set<string>()
+  if (perm.scope === 'business' && !isSubcollection) {
+    q = q.where('businessId', '==', params.businessId)
+    lockedFields.add('businessId')
+  } else if (perm.scope === 'client') {
+    const colLower = perm.collection.toLowerCase()
+    const ownerField = CLIENT_OWNER_FIELD_BY_COLLECTION[colLower] || 'clientId'
+    if (params.resolvedClientId) {
+      q = q.where(ownerField, '==', params.resolvedClientId)
+      lockedFields.add(ownerField)
+    } else if (colLower === 'clients' && params.customerPhone) {
+      const variants = buildPhoneSearchVariants(params.customerPhone)
+      if (variants.length === 0) return 'Cliente no registrado: sin datos personales para consultar.'
+      q = q.where('celular', 'in', variants)
+      lockedFields.add('celular')
+    } else {
+      return 'Cliente no registrado: no hay registros personales asociados a este cliente.'
+    }
+  }
+
+  // Aplicar filtros adicionales seguros solicitados por el modelo
+  const extraWhere = Array.isArray(params.querySpec.where) ? params.querySpec.where.slice(0, 4) : []
+  for (const clause of extraWhere) {
+    if (!Array.isArray(clause) || clause.length !== 3) continue
+    const [field, op, val] = clause
+    const fStr = String(field || '').trim()
+    const opStr = String(op || '').trim()
+    if (!fStr || lockedFields.has(fStr) || IRIS_FORBIDDEN_FIELD_PATTERN.test(fStr)) continue
+    if (!IRIS_SAFE_WHERE_OPS.has(opStr)) continue
+    if (perm.allowedFields.length > 0 && !perm.allowedFields.includes(fStr)) continue
+    q = q.where(fStr, opStr as FirebaseFirestore.WhereFilterOp, val)
+  }
+
+  const limit = Math.max(1, Math.min(Number(params.querySpec.limit) || perm.maxLimit, perm.maxLimit, 20))
+  try {
+    const snap = await q.limit(limit).get()
+    if (snap.empty) {
+      return `Sin resultados en ${perm.collection}.`
+    }
+    const rows = snap.docs.map((d) => ({
+      id: d.id,
+      ...pickIrisAllowedFields((d.data() || {}) as Record<string, any>, perm.allowedFields),
+    }))
+    const json = JSON.stringify(rows)
+    return `${rows.length} resultado(s) de ${perm.collection}:\n${json.length > 3500 ? json.slice(0, 3500) + '…' : json}`
+  } catch (err: any) {
+    return `ERROR consultando ${perm.collection}: ${String(err?.message || err).slice(0, 200)}`
+  }
 }
 
 function extractReasoningFromReply(rawText: string): {
@@ -5208,7 +5563,42 @@ export async function generateAiChatReply(params: {
     if (!apiKey) continue
 
     try {
-      let result = await invokeProviderCompletion(provider, apiKey, messages)
+      const enabledReadPermissions = Array.isArray(globalConfig?.readPermissions)
+        ? globalConfig.readPermissions.filter((p) => p.enabled !== false)
+        : []
+      let workingMessages: FormattedChatMessage[] = [...messages]
+      let result = await invokeProviderCompletion(provider, apiKey, workingMessages)
+
+      // Bucle seguro de lectura dinámica controlada (<IRIS_QUERY>) cuando el Admin otorgó permisos
+      if (enabledReadPermissions.length > 0) {
+        for (let qRound = 0; qRound < 2; qRound++) {
+          const { queries } = extractIrisQueriesFromReply(result.text)
+          if (queries.length === 0) break
+          const queryOutputs: string[] = []
+          for (const qSpec of queries) {
+            const out = await executeIrisDynamicQuery({
+              querySpec: qSpec,
+              permissions: enabledReadPermissions,
+              businessId: params.businessId,
+              resolvedClientId: resolvedClientId || params.customerClientId,
+              customerPhone: params.customerPhone,
+            })
+            queryOutputs.push(`▶ ${qSpec.collection}: ${out}`)
+          }
+          console.log(
+            `[AI Agent] Consulta dinámica (${qRound + 1}/2) conv=${params.conversationId || 'unknown'}: ${queries.map((q) => q.collection).join(', ')}`
+          )
+          workingMessages = [
+            ...workingMessages,
+            { role: 'assistant', content: result.text },
+            {
+              role: 'user',
+              content: `[RESULTADO_CONSULTA_BD]\n${queryOutputs.join('\n\n')}\n\nCon estos datos reales, redacta ahora tu respuesta final para el cliente (sin mencionar consultas ni colecciones).`,
+            },
+          ]
+          result = await invokeProviderCompletion(provider, apiKey, workingMessages)
+        }
+      }
 
       // Guardrail determinista de tarifa de envío: si el cliente envió coordenadas GPS en la sesión
       // y el modelo citó un valor de envío distinto al cálculo oficial de polígonos, forzar corrección
@@ -5271,8 +5661,9 @@ export async function generateAiChatReply(params: {
         }
       }
 
+      const { textWithoutQueries } = extractIrisQueriesFromReply(result.text)
       const { textWithoutLocationLabels, locationLabels: extractedLocationLabels } =
-        extractLocationLabelsFromReply(result.text)
+        extractLocationLabelsFromReply(textWithoutQueries)
       const { textWithoutClientNote, clientNote: extractedClientNote } =
         extractClientNoteFromReply(textWithoutLocationLabels)
       const { textWithoutReasoning, reasoning } = extractReasoningFromReply(textWithoutClientNote)

@@ -69,7 +69,8 @@ export async function POST(req: NextRequest) {
       typeof body?.baseRules === 'string' ||
       typeof body?.extraGlobalInstructions === 'string' ||
       Array.isArray(body?.globalLearnedRules) ||
-      Array.isArray(body?.globalTrainerPhones)
+      Array.isArray(body?.globalTrainerPhones) ||
+      Array.isArray(body?.readPermissions)
 
     let savedGlobal = undefined
     if (hasGlobalPayload) {
@@ -85,6 +86,9 @@ export async function POST(req: NextRequest) {
           : undefined,
         globalTrainerPhones: Array.isArray(payload?.globalTrainerPhones)
           ? payload.globalTrainerPhones
+          : undefined,
+        readPermissions: Array.isArray(payload?.readPermissions)
+          ? payload.readPermissions
           : undefined,
       })
     } else {
