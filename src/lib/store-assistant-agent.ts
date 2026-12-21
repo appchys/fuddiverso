@@ -7,6 +7,7 @@ import { evaluateProductStock, getAvailableStockUnits } from '@/lib/stock-utils'
 import type { IngredientStockSummary } from '@/lib/database'
 import type { Product, ProductVariant } from '@/types'
 import {
+  buildGeminiThinkingConfig,
   getAiAgentConfig,
   runTextCompletionWithProviders,
   saveAiAgentConfig,
@@ -4110,20 +4111,22 @@ export async function analyzeAdminWhatsAppImage(params: {
   }
 
   const visionPrompt = [
-    'Analiza esta imagen enviada por el dueño de una tienda de comida/restaurante en Ecuador al asistente de gestión de Fuddi.',
+    'Analiza esta imagen enviada por el administrador o dueño de una tienda en Fuddi (Ecuador) al asistente de gestión por WhatsApp.',
     params.caption ? `El usuario también escribió este texto junto a la imagen: "${params.caption}"` : '',
     'Responde ÚNICAMENTE con un JSON válido (sin markdown ni texto extra):',
     '{',
     '  "isProductPhoto": true/false,',
-    '  "summary": "Descripción detallada en español (máx 450 caracteres)"',
+    '  "summary": "Descripción y transcripción detallada en español (máx 1200 caracteres)"',
     '}',
     'Reglas:',
-    '- Pon "isProductPhoto": true si es una fotografía real de un plato, bebida, postre o producto que sirve como foto de catálogo en una app de comida.',
-    '- Pon "isProductPhoto": false si es una captura de pantalla de chat/app, una lista de precios/menú en texto, un comprobante de transferencia o un documento.',
+    '- Pon "isProductPhoto": true únicamente si es una fotografía real de un plato, bebida, postre o producto que sirve como foto de catálogo en una app de comida.',
+    '- Pon "isProductPhoto": false si es una captura de pantalla de chat/app/panel/error, una lista de precios/menú en texto, un comprobante de transferencia o un documento.',
     '- En "summary":',
-    '  • Si es foto de comida/producto: describe claramente qué plato o producto se ve, sus ingredientes visibles, acompañamientos y presentación para que el asistente pueda redactar una descripción apetitosa.',
+    '  • Si es una captura de chat (WhatsApp/Instagram): transcribe el nombre del contacto/chat, las horas y TODOS los mensajes visibles de forma fiel (indicando quién escribió cada mensaje, citas/respuestas y avisos).',
+    '  • Si es una captura de pantalla de app/panel/error: transcribe títulos, mensajes de error, montos, estados y datos de pedido o cliente visibles.',
+    '  • Si es un comprobante de pago: transcribe monto, banco, fecha/hora, ordenante, beneficiario y número de referencia.',
     '  • Si es un menú, flyer o lista de precios: transcribe TODOS los nombres de productos, variantes, precios y textos relevantes visibles.',
-    '  • Si es una captura o comprobante: resume los datos clave visibles (montos, nombres, textos).',
+    '  • Si es foto real de comida/producto: describe claramente qué plato o producto se ve, sus ingredientes visibles, acompañamientos y presentación para redactar una descripción apetitosa.',
   ]
     .filter(Boolean)
     .join('\n')
@@ -4132,9 +4135,10 @@ export async function analyzeAdminWhatsAppImage(params: {
     new Set(
       [
         (process.env.GEMINI_MODEL || '').trim(),
+        'gemini-3.6-flash',
+        'gemini-3.5-flash-lite',
         'gemini-3-flash-preview',
         'gemini-3.1-flash-lite',
-        'gemini-2.5-flash',
         'gemini-flash-latest',
       ].filter(Boolean)
     )
@@ -4144,6 +4148,7 @@ export async function analyzeAdminWhatsAppImage(params: {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
       model
     )}:generateContent?key=${encodeURIComponent(apiKey)}`
+    const thinkingConfig = buildGeminiThinkingConfig(model)
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), 18_000)
     try {
@@ -4162,9 +4167,9 @@ export async function analyzeAdminWhatsAppImage(params: {
           ],
           generationConfig: {
             temperature: 0.1,
-            maxOutputTokens: 512,
+            maxOutputTokens: 1024,
             responseMimeType: 'application/json',
-            thinkingConfig: { thinkingBudget: 0 },
+            ...(thinkingConfig ? { thinkingConfig } : {}),
           },
         }),
         signal: controller.signal,
@@ -4172,10 +4177,16 @@ export async function analyzeAdminWhatsAppImage(params: {
 
       const data = await res.json().catch(() => ({}))
       if (!res.ok) {
-        console.warn(
-          `[Store Assistant Vision] Gemini ${model} HTTP ${res.status}: ${String(data?.error?.message || '').slice(0, 200)}`
-        )
-        if (res.status === 404 || res.status === 429 || res.status === 503) continue
+        const errMsg = String(data?.error?.message || '').slice(0, 200)
+        console.warn(`[Store Assistant Vision] Gemini ${model} HTTP ${res.status}: ${errMsg}`)
+        if (
+          res.status === 404 ||
+          res.status === 429 ||
+          res.status >= 500 ||
+          (res.status === 400 && /thinking/i.test(errMsg))
+        ) {
+          continue
+        }
         break
       }
 
@@ -4191,14 +4202,14 @@ export async function analyzeAdminWhatsAppImage(params: {
         const summary = String(parsed?.summary || '').trim()
         if (summary) {
           return {
-            summary: summary.slice(0, 600),
+            summary: summary.slice(0, 1400),
             isProductPhoto: parsed?.isProductPhoto === true,
           }
         }
       } catch {
         return {
-          summary: rawText.slice(0, 600),
-          isProductPhoto: true,
+          summary: rawText.slice(0, 1400),
+          isProductPhoto: false,
         }
       }
     } catch (err) {
@@ -4212,7 +4223,7 @@ export async function analyzeAdminWhatsAppImage(params: {
 }
 
 interface StoreChatMemory {
-  messages: Array<{ role: 'user' | 'assistant'; content: string; at: number }>
+  messages: Array<{ role: 'user' | 'assistant'; content: string; imageUrls?: string[]; at: number }>
   recentImages: Array<{ url: string; summary: string; isProductPhoto: boolean; at: number }>
   lastReplyAt: number
 }
@@ -4325,7 +4336,7 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
       memory.recentImages = memory.recentImages.filter((existing) => existing.url !== cleanUrl)
       memory.recentImages.push({
         url: cleanUrl,
-        summary: String(img.summary || '').trim().slice(0, 300),
+        summary: String(img.summary || '').trim().slice(0, 1200),
         isProductPhoto: Boolean(img.isProductPhoto),
         at: nowImgMs,
       })
@@ -4333,6 +4344,55 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     if (memory.recentImages.length > 6) {
       memory.recentImages = memory.recentImages.slice(-6)
     }
+  }
+
+  const currentImageUrls = (params.attachedImages || [])
+    .map((img) => String(img?.url || '').trim())
+    .filter((u) => /^https?:\/\//i.test(u))
+    .slice(0, 2)
+
+  let turnImageUrls = [...currentImageUrls]
+  if (turnImageUrls.length === 0 && memory.recentImages.length > 0) {
+    const latestRecent = memory.recentImages[memory.recentImages.length - 1]
+    const ageMs = Date.now() - latestRecent.at
+    const referencesImage = /\b(?:captura|imagen|foto|pantalla|mira|observa|arriba|eso|ah[ií])\b/i.test(
+      rawIncomingText
+    )
+    if (ageMs < 5 * 60 * 1000 || (referencesImage && ageMs < 15 * 60 * 1000)) {
+      turnImageUrls = [latestRecent.url]
+    }
+  }
+
+  const buildMessagesWithCappedImages = (
+    history: StoreChatMemory['messages'],
+    currentContent: string
+  ): Array<{ role: 'user' | 'assistant'; content: string; imageUrls?: string[] }> => {
+    const draft: Array<{ role: 'user' | 'assistant'; content: string; imageUrls?: string[] }> = [
+      ...history.map((m) => ({
+        role: m.role,
+        content: m.content,
+        ...(Array.isArray(m.imageUrls) && m.imageUrls.length > 0 ? { imageUrls: [...m.imageUrls] } : {}),
+      })),
+      {
+        role: 'user',
+        content: currentContent,
+        ...(turnImageUrls.length > 0 ? { imageUrls: [...turnImageUrls] } : {}),
+      },
+    ]
+    let remaining = 2
+    for (let i = draft.length - 1; i >= 0; i--) {
+      const urls = draft[i].imageUrls
+      if (!urls || urls.length === 0) continue
+      if (remaining <= 0) {
+        delete draft[i].imageUrls
+      } else if (urls.length > remaining) {
+        draft[i].imageUrls = urls.slice(-remaining)
+        remaining = 0
+      } else {
+        remaining -= urls.length
+      }
+    }
+    return draft
   }
 
   if (
@@ -4469,15 +4529,14 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
       .filter(Boolean)
       .join('\n')
 
-    const customerMessages: Array<{ role: 'user' | 'assistant'; content: string }> = [
-      ...memory.messages.map((m) => ({ role: m.role, content: m.content })),
-      { role: 'user', content: incomingText },
-    ]
+    const customerMessages = buildMessagesWithCappedImages(memory.messages, incomingText)
 
     const completion = await runTextCompletionWithProviders({
       provider: config.provider,
       systemPrompt: customerSystemPrompt,
       messages: customerMessages,
+      maxOutputTokens: 1536,
+      timeoutMs: 22_000,
     })
 
     if (!completion.ok || !completion.text) {
@@ -4493,7 +4552,12 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     const { cleanReply } = extractActionsFromReply(completion.text)
     const reply = (cleanReply || completion.text).trim().slice(0, 3500)
     const nowMs = Date.now()
-    memory.messages.push({ role: 'user', content: incomingText, at: nowMs })
+    memory.messages.push({
+      role: 'user',
+      content: incomingText,
+      ...(currentImageUrls.length > 0 ? { imageUrls: currentImageUrls } : {}),
+      at: nowMs,
+    })
     memory.messages.push({ role: 'assistant', content: reply, at: nowMs })
     if (memory.messages.length > MAX_MEMORY_MESSAGES) {
       memory.messages = memory.messages.slice(-MAX_MEMORY_MESSAGES)
@@ -4579,6 +4643,7 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     '- Si el número está asociado a más de una tienda y la pregunta no especifica cuál, muestra el resumen separado por cada tienda (y si pide una acción sin especificar qué tienda, pregunta primero cuál tienda antes de ejecutarla).',
     '- CONSULTAS DE STOCK (RESPUESTA CONCISA POR DEFECTO): Cuando la tienda pregunte por el stock disponible (en general o de un ingrediente, ej. "¿cuánto stock tengo de Wantancitos?" o "¿cómo está mi stock?"), responde ÚNICAMENTE con la cantidad exacta del stock de ingredientes de [STOCK DE INGREDIENTES LIMITADOS] (o, si preguntó específicamente por un producto o variante concreto que NO sea un ingrediente, solo el stock de ese producto/variante). PROHIBIDO desglosar o calcular automáticamente cuántas unidades/porciones se pueden vender de cada producto o variante del menú según ese stock; entrega ese cálculo o desglose por producto/variante ÚNICAMENTE si el usuario te lo pide explícitamente (ej. "¿cuánto puedo vender por producto?", "¿para cuántas porciones me alcanza?", "dame el detalle por variantes"). Si preguntan por un producto que aparece como "sin límite configurado", indícale claramente que ese producto no tiene un límite numérico de stock configurado en Fuddi (no digas que no puedes ver el stock).',
     '- Cuando pregunten por tiempos de preparación, espera, despacho o entrega (promedios, medianas, mínimos/máximos o cuánto tardó un pedido concreto), usa los datos reales de [TIEMPOS DE PREPARACIÓN Y ENTREGA] y las etiquetas "Tiempos:" de cada pedido (calculados desde los timestamps reales de cada cambio de estado en statusHistory). Si como super-admin necesitas otro rango de fechas, comparativa entre todas las tiendas o el top de pedidos más lentos/rápidos, usa la herramienta get_order_timing_stats.',
+    '- ANÁLISIS DE IMÁGENES Y CAPTURAS DE CONTEXTO: Puedes ver directamente las imágenes y capturas de pantalla adjuntas por el usuario (chats de WhatsApp/Instagram, errores de pantalla, comprobantes, pedidos, menús, fotos de productos) para comprender el contexto exacto que te muestra. Cuando recibas una captura de un chat de cliente o de un error de Iris, lee los nombres, textos y horas directamente de la imagen y, si eres Super-Admin, usa query_documents (en businesses/{id}/whatsappPending, businesses/{id}/aiAgentLogs u orders) para investigar en la base de datos por qué ocurrió lo que muestra la captura antes de responder.',
     '',
     'GESTIÓN DE PEDIDOS NOTIFICADOS POR ESTE WHATSAPP:',
     '- Cada vez que una tienda recibe un pedido, se le envía un mensaje desde este WhatsApp con los detalles del pedido y el número de WhatsApp del cliente. La tienda puede responder directamente (o citando ese mensaje) para gestionar el pedido contigo.',
@@ -4713,16 +4778,15 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     .filter(Boolean)
     .join('\n')
 
-  const conversationMessages: Array<{ role: 'user' | 'assistant'; content: string }> = [
-    ...memory.messages.map((m) => ({ role: m.role, content: m.content })),
-    { role: 'user', content: incomingText },
-  ]
+  const conversationMessages = buildMessagesWithCappedImages(memory.messages, incomingText)
 
   // Bucle de herramientas: el super-admin puede encadenar lecturas antes de responder
   let completion = await runTextCompletionWithProviders({
     provider: config.provider,
     systemPrompt,
     messages: conversationMessages,
+    maxOutputTokens: 1536,
+    timeoutMs: 22_000,
   })
   let parsed = completion.ok && completion.text ? extractActionsFromReply(completion.text) : null
 
@@ -4743,6 +4807,8 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
       provider: config.provider,
       systemPrompt,
       messages: conversationMessages,
+      maxOutputTokens: 1536,
+      timeoutMs: 22_000,
     })
     parsed = completion.ok && completion.text ? extractActionsFromReply(completion.text) : null
   }
@@ -4830,7 +4896,12 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
 
   const reply = sanitizeVisibleReply(finalReply).slice(0, 3500)
   const nowMs = Date.now()
-  memory.messages.push({ role: 'user', content: incomingText, at: nowMs })
+  memory.messages.push({
+    role: 'user',
+    content: incomingText,
+    ...(currentImageUrls.length > 0 ? { imageUrls: currentImageUrls } : {}),
+    at: nowMs,
+  })
   memory.messages.push({ role: 'assistant', content: reply, at: nowMs })
   if (memory.messages.length > MAX_MEMORY_MESSAGES) {
     memory.messages = memory.messages.slice(-MAX_MEMORY_MESSAGES)

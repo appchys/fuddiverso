@@ -4527,22 +4527,23 @@ class WhatsAppBaileysManager {
             { merge: true }
           )
           .catch(() => {})
+        const handoffReason = settled.issueReason || settled.orderResult?.reason || 'unknown'
         void updateAiAgentLogOutcome({
           businessId: session.businessId,
           logId: aiResult.logId,
           status: 'sent',
           createdOrderId: settled.createdOrderId,
-          ...(settled.handedOff && settled.orderResult?.reason
+          ...(settled.handedOff
             ? {
-                statusDetail: `Handoff por bloqueo al crear orden: ${settled.orderResult.reason}${
-                  settled.orderResult.detail ? ` (${settled.orderResult.detail})` : ''
+                statusDetail: `Handoff por bloqueo al crear orden: ${handoffReason}${
+                  settled.orderResult?.detail ? ` (${settled.orderResult.detail})` : ''
                 }`,
               }
             : {}),
         })
         console.log(
           `[Baileys] Agente IA respondió business=${session.businessId} doc=${docId} provider=${aiResult.provider}${
-            settled.handedOff ? ` handoff=${settled.orderResult?.reason || 'unknown'}` : ''
+            settled.handedOff ? ` handoff=${handoffReason}` : ''
           }`
         )
       } else {
@@ -6191,7 +6192,7 @@ class WhatsAppBaileysManager {
     } else if (hasProcessableImage) {
       isCaptionlessImage = !rawCaptionOrText
       let analysisSummary = 'Imagen recibida (no se pudo analizar visualmente en este momento).'
-      let isProductPhoto = true
+      let isProductPhoto = false
       try {
         const analysis = await analyzeAdminWhatsAppImage({
           imageUrl: mediaUrl,
@@ -6329,6 +6330,28 @@ class WhatsAppBaileysManager {
     })
 
     if (!result.handled || !result.reply) {
+      if (
+        result.senderType !== 'customer' &&
+        String(result.reason || '').includes('No se pudo generar respuesta con IA') &&
+        session.socket === sock
+      ) {
+        const fallbackText =
+          '⚠️ Tuve un problema temporal al consultar la IA. Por favor intenta enviarme el mensaje de nuevo en unos segundos.'
+        try {
+          const fbRes = await this.sendOutgoingMessage(
+            session.businessId,
+            '',
+            senderPhone || lidFallback,
+            fallbackText,
+            `ai_admin_err_${Date.now()}`
+          )
+          if (!fbRes.ok) {
+            await sock.sendMessage(remoteJid, { text: fallbackText })
+          }
+        } catch (fbErr) {
+          console.warn('[Baileys Admin Assistant] Error enviando aviso de fallo temporal:', fbErr)
+        }
+      }
       return
     }
 

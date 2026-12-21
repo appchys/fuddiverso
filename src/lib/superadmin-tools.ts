@@ -354,7 +354,8 @@ export const CAPABILITIES_TEXT = [
   'PUEDO LEER: ' + Array.from(READABLE_ROOT_COLLECTIONS).join(', ') + ' y businesses/{id}/whatsappPending.',
   'PUEDO ESCRIBIR (con tu confirmación): ' + Array.from(WRITABLE_ROOT_COLLECTIONS).join(', ') + ' y businesses/{id}/whatsappPending.',
   'PUEDO GESTIONAR A IRIS (con tu confirmación): editar reglas globales, aprobar propuestas del resumen diario, y otorgar o revocar permisos dinámicos de lectura a Iris sobre colecciones y campos seguros de Firestore (con aislamiento por tienda o cliente).',
-  'NO PUEDO: borrar documentos de negocio, dar acceso a Iris a credenciales/tokens/finanzas privadas, cambiar dueños/permisos/correos de cuentas, crear usuarios de Firebase Auth, subir imágenes a Storage, mover dinero real, ni cambiar el código o desplegar la app.',
+  'PUEDO ANALIZAR IMÁGENES Y CAPTURAS: puedo ver y leer imágenes o capturas de pantalla enviadas por WhatsApp (chats, errores, comprobantes, menús, fotos de productos) como contexto para investigar o responder.',
+  'NO PUEDO: borrar documentos de negocio, dar acceso a Iris a credenciales/tokens/finanzas privadas, cambiar dueños/permisos/correos de cuentas, crear usuarios de Firebase Auth, subir imágenes nuevas a Storage por cuenta propia, mover dinero real, ni cambiar el código o desplegar la app.',
 ].join('\n')
 
 function toEcuadorDateKey(d: Date): string {

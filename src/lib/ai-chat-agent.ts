@@ -786,6 +786,7 @@ export type AiOrderSkipReason =
   | 'missing_phone'
   | 'delivery_not_validated'
   | 'receipt_required'
+  | 'no_preorder'
   | 'unknown'
 
 export interface AiOrderCreationResult {
@@ -1812,9 +1813,29 @@ export function replyClaimsOrderPlaced(text: string): boolean {
     .split(/(?<=[.!?\n])/)
     .map((s) => s.trim())
     .filter(Boolean)
-  const claimRe =
-    /(?:pas[oó]|pasamos|pasando|ingres[oó]|enviamos|envi[eé]|mand[eé]|qued[oó]|est[aá])\s+(?:ya\s+)?(?:a|en|para)\s+(?:la\s+)?cocina|(?:pedido|orden)\s+(?:ya\s+)?(?:est[aá]\s+|qued[oó]\s+|fue\s+)?(?:confirmad[oa]|registrad[oa]|agendad[oa])/i
-  return sentences.some((s) => !s.startsWith('¿') && !s.endsWith('?') && claimRe.test(s))
+  const negationRe =
+    /\b(?:no|nunca|a[uú]n\s+no|todav[ií]a\s+no|sin)\s+(?:se\s+)?(?:ha\s+|hemos\s+)?(?:(?:pas[oó]|pasamos|pasando|pasad[oa]|ingres[oó]|ingresad[oa]|enviamos|envi[eé]|envi[oó]|enviad[oa]|mand[eé]|mand[oó]|mandad[oa]|qued[oó]|est[aá]|encuentra)\s+(?:(?:tu|su|el|la)\s+(?:pedido|orden)\s+)?(?:a|en|para)\s+(?:la\s+)?cocina|(?:est[aá]|qued[oó]|fue)\s+(?:confirmad[oa]|registrad[oa]|agendad[oa])|(?:confirm[eé]|confirm[oó]|confirmamos|registr[eé]|registr[oó]|registramos|agend[eé]|agend[oó]|agendamos|dej[eé]|dejamos)\s+(?:tu|su|el|la)\s+(?:pedido|orden)|(?:confirmad[oa]|registrad[oa]|agendad[oa]))\b/i
+  const conditionalOrOfferRe =
+    /\b(?:cuando\s+(?:nos\s+|me\s+)?confirmes|en\s+cuanto\s+(?:nos\s+|me\s+)?confirmes|apenas\s+(?:nos\s+|me\s+)?confirmes|si\s+(?:nos\s+|me\s+)?confirmas|si\s+(?:deseas|quieres|gustas)\s+(?:que\s+(?:lo|la)\s+)?(?:pasemos|enviemos|agendemos|confirmemos|registremos|dejar|agendar|confirmar|registrar)|al\s+confirmar|hasta\s+(?:que\s+)?(?:confirmes|recibir)|puedes?\s+(?:dejar|agendar|confirmar|registrar)|podemos\s+(?:dejar|agendar|confirmar|registrar|pasar|enviar)|para\s+(?:poder\s+)?(?:dejar|agendar|confirmar|registrar|pasar|enviar))\b/i
+  const claimRe = new RegExp(
+    [
+      String.raw`\b(?:(?:ha|hemos)\s+(?:pasado|enviado|mandado|ingresado)|pas[oó]|pasamos|pasando|ingres[oó]|enviamos|envi[eé]|envi[oó]|mand[eé]|mand[oó]|qued[oó]|est[aá]|encuentra)\s+(?:(?:tu|su|el|la)\s+(?:pedido|orden)\s+)?(?:ya\s+)?(?:a|en|para)\s+(?:la\s+)?cocina\b`,
+      String.raw`\b(?:pedido|orden)\s+(?:ya\s+)?(?:est[aá]|qued[oó]|fue)\s+(?:ya\s+)?(?:confirmad[oa]|registrad[oa]|agendad[oa])\b`,
+      String.raw`\b(?:ya\s+)?(?:est[aá]|qued[oó]|fue)\s+(?:confirmad[oa]|registrad[oa]|agendad[oa])\s+(?:tu|su|el|la)\s+(?:pedido|orden)\b`,
+      String.raw`\b(?:pedido|orden)\s+(?:ya\s+)?se\s+(?:confirm[oó]|registr[oó]|agend[oó])(?![a-záéíóúüñ0-9_])`,
+      String.raw`\b(?:ya\s+)?se\s+(?:confirm[oó]|registr[oó]|agend[oó])\s+(?:tu|su|el|la)\s+(?:pedido|orden)\b`,
+      String.raw`\bya\s+(?:confirm[eé]|confirmamos|registr[eé]|registramos|agend[eé]|agendamos|dej[eé]|dejamos)\s+(?:tu|su|el|la)\s+(?:pedido|orden)\b`,
+    ].join('|'),
+    'i'
+  )
+  return sentences.some(
+    (s) =>
+      !s.startsWith('¿') &&
+      !s.endsWith('?') &&
+      !negationRe.test(s) &&
+      !conditionalOrOfferRe.test(s) &&
+      claimRe.test(s)
+  )
 }
 
 /** Mensaje neutro cuando Iris iba a afirmar algo que el sistema no pudo concretar. */
@@ -1844,6 +1865,7 @@ export async function settleAiOrderBeforeSend(params: {
   createdOrderId: string | null
   orderResult: AiOrderCreationResult | null
   handedOff: boolean
+  issueReason?: AiOrderSkipReason | null
   conversationUpdates: Record<string, any>
 }> {
   const conversationUpdates: Record<string, any> = {}
@@ -1876,6 +1898,7 @@ export async function settleAiOrderBeforeSend(params: {
       createdOrderId: orderResult.orderId,
       orderResult,
       handedOff: false,
+      issueReason: null,
       conversationUpdates,
     }
   }
@@ -1912,10 +1935,17 @@ export async function settleAiOrderBeforeSend(params: {
     customerConfirmed && isBlockingAiOrderSkip(orderResult) && orderResult?.reason !== 'incomplete'
 
   if (!falseClaim && !confirmedButBlocked) {
-    return { reply: params.reply, createdOrderId: null, orderResult, handedOff: false, conversationUpdates }
+    return {
+      reply: params.reply,
+      createdOrderId: null,
+      orderResult,
+      handedOff: false,
+      issueReason: null,
+      conversationUpdates,
+    }
   }
 
-  const reason = orderResult?.reason || 'unknown'
+  const reason: AiOrderSkipReason = orderResult?.reason || (falseClaim ? 'no_preorder' : 'unknown')
   console.warn(
     `[AI Agent] Pedido sin registrar tras respuesta de Iris conv=${params.conversationId} motivo=${reason}${
       orderResult?.detail ? ` (${orderResult.detail})` : ''
@@ -1938,6 +1968,7 @@ export async function settleAiOrderBeforeSend(params: {
     createdOrderId: null,
     orderResult,
     handedOff: true,
+    issueReason: reason,
     conversationUpdates,
   }
 }
@@ -2000,7 +2031,7 @@ const PROVIDER_DEFAULT_META: Record<
 > = {
   gemini: {
     label: 'Google Gemini',
-    defaultModel: () => (process.env.GEMINI_MODEL || 'gemini-3-flash-preview').trim(),
+    defaultModel: () => (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim(),
     dailyLimit: Number(process.env.GEMINI_DAILY_LIMIT || 1500),
   },
   groq: {
@@ -5308,16 +5339,33 @@ async function fetchImageAsInlineData(
   }
 }
 
+export function buildGeminiThinkingConfig(model: string): Record<string, any> | undefined {
+  const m = String(model || '').toLowerCase()
+  if (!m || m.startsWith('gemma')) return undefined
+  if (m.startsWith('gemini-2.5')) return { thinkingBudget: 0 }
+  if (
+    m.includes('flash-lite') ||
+    m.startsWith('gemini-3-flash-preview') ||
+    m.startsWith('gemini-3.6-flash')
+  ) {
+    return { thinkingLevel: 'minimal' }
+  }
+  return { thinkingLevel: 'low' }
+}
+
 async function callGemini(
   apiKey: string,
   systemPrompt: string,
-  messages: FormattedChatMessage[]
+  messages: FormattedChatMessage[],
+  options?: { maxOutputTokens?: number; timeoutMs?: number }
 ): Promise<{ text: string; model: string }> {
   const configured = (process.env.GEMINI_MODEL || '').trim()
   const candidateModels = Array.from(
     new Set(
       [
         configured,
+        'gemini-3.6-flash',
+        'gemini-3.5-flash-lite',
         'gemini-3-flash-preview',
         'gemini-3.1-flash-lite',
         'gemini-3.1-flash-lite-preview',
@@ -5326,6 +5374,8 @@ async function callGemini(
       ].filter(Boolean)
     )
   )
+  const maxOutputTokens = options?.maxOutputTokens || 1024
+  const timeoutMs = options?.timeoutMs || 20_000
 
   const contents = await Promise.all(
     messages.map(async (m) => {
@@ -5366,6 +5416,7 @@ async function callGemini(
         model
       )}:generateContent?key=${encodeURIComponent(apiKey)}`
 
+      const thinkingConfig = buildGeminiThinkingConfig(model)
       const payload: Record<string, any> = isGemma
         ? {
             contents: contents.map((c, idx) =>
@@ -5375,7 +5426,7 @@ async function callGemini(
             ),
             generationConfig: {
               temperature: 0.45,
-              maxOutputTokens: 1024,
+              maxOutputTokens,
             },
           }
         : {
@@ -5383,15 +5434,13 @@ async function callGemini(
             contents,
             generationConfig: {
               temperature: 0.45,
-              maxOutputTokens: 1024,
-              thinkingConfig: {
-                thinkingBudget: 0,
-              },
+              maxOutputTokens,
+              ...(thinkingConfig ? { thinkingConfig } : {}),
             },
           }
 
       const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), 18_000)
+      const timer = setTimeout(() => controller.abort(), timeoutMs)
       try {
         const res = await fetch(url, {
           method: 'POST',
@@ -5404,7 +5453,13 @@ async function callGemini(
         if (!res.ok) {
           lastError = data?.error?.message || `Gemini HTTP ${res.status} (${model})`
           if (res.status === 429) sawRateLimit = true
-          if (res.status === 404 || res.status === 429 || res.status === 503 || (isGemma && res.status === 400)) {
+          if (
+            res.status === 404 ||
+            res.status === 429 ||
+            res.status >= 500 ||
+            (isGemma && res.status === 400) ||
+            (res.status === 400 && /thinking/i.test(lastError))
+          ) {
             continue
           }
           throw new Error(lastError)
@@ -5419,6 +5474,14 @@ async function callGemini(
           continue
         }
         return { text, model }
+      } catch (err: any) {
+        const errMsg =
+          err?.name === 'AbortError'
+            ? `Timeout (${timeoutMs}ms) en ${model}`
+            : String(err?.message || err)
+        lastError = errMsg
+        console.warn(`[AI Agent] Falló modelo Gemini ${model}, probando siguiente:`, errMsg)
+        continue
       } finally {
         clearTimeout(timer)
       }
@@ -5504,7 +5567,9 @@ function resolveProviderOrder(preferred: AiProviderId): Array<Exclude<AiProvider
 export async function runTextCompletionWithProviders(params: {
   provider: AiProviderId
   systemPrompt: string
-  messages: Array<{ role: 'user' | 'assistant'; content: string }>
+  messages: Array<{ role: 'user' | 'assistant'; content: string; imageUrls?: string[] }>
+  maxOutputTokens?: number
+  timeoutMs?: number
 }): Promise<{
   ok: boolean
   text?: string
@@ -5524,6 +5589,7 @@ export async function runTextCompletionWithProviders(params: {
   const formattedMessages: FormattedChatMessage[] = params.messages.map((m) => ({
     role: m.role,
     content: m.content,
+    ...(Array.isArray(m.imageUrls) && m.imageUrls.length > 0 ? { imageUrls: m.imageUrls } : {}),
   }))
   const errors: string[] = []
 
@@ -5534,18 +5600,39 @@ export async function runTextCompletionWithProviders(params: {
     try {
       let result: { text: string; model: string }
       if (provider === 'gemini') {
-        result = await callGemini(apiKey, params.systemPrompt, formattedMessages)
+        result = await callGemini(apiKey, params.systemPrompt, formattedMessages, {
+          maxOutputTokens: params.maxOutputTokens,
+          timeoutMs: params.timeoutMs,
+        })
       } else if (provider === 'groq') {
         const groqModel = (process.env.GROQ_MODEL || 'openai/gpt-oss-120b').trim()
-        result = await callOpenAiCompatible({
-          providerName: 'Groq',
-          endpoint: 'https://api.groq.com/openai/v1/chat/completions',
-          apiKey,
-          model: groqModel,
-          systemPrompt: params.systemPrompt,
-          messages: formattedMessages,
-          ...(groqModel.includes('gpt-oss') ? { extraBody: { reasoning_effort: 'low' } } : {}),
-        })
+        try {
+          result = await callOpenAiCompatible({
+            providerName: 'Groq',
+            endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+            apiKey,
+            model: groqModel,
+            systemPrompt: params.systemPrompt,
+            messages: formattedMessages,
+            ...(groqModel.includes('gpt-oss') ? { extraBody: { reasoning_effort: 'low' } } : {}),
+          })
+        } catch (groqErr: any) {
+          const groqMsg = String(groqErr?.message || groqErr)
+          const isSizeOrTpmError =
+            /413|request too large|tokens per minute/i.test(groqMsg)
+          if (isSizeOrTpmError && groqModel !== 'llama-3.3-70b-versatile') {
+            result = await callOpenAiCompatible({
+              providerName: 'Groq',
+              endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+              apiKey,
+              model: 'llama-3.3-70b-versatile',
+              systemPrompt: params.systemPrompt,
+              messages: formattedMessages,
+            })
+          } else {
+            throw groqErr
+          }
+        }
       } else if (provider === 'mistral') {
         result = await callOpenAiCompatible({
           providerName: 'Mistral',

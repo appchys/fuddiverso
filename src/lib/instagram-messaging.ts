@@ -704,15 +704,16 @@ export async function processIncomingInstagramWebhook(body: any): Promise<{ proc
                 { merge: true }
               )
               .catch(() => {})
+            const handoffReason = settled.issueReason || settled.orderResult?.reason || 'unknown'
             void updateAiAgentLogOutcome({
               businessId,
               logId: aiResult.logId,
               status: 'sent',
               createdOrderId: settled.createdOrderId,
-              ...(settled.handedOff && settled.orderResult?.reason
+              ...(settled.handedOff
                 ? {
-                    statusDetail: `Handoff por bloqueo al crear orden: ${settled.orderResult.reason}${
-                      settled.orderResult.detail ? ` (${settled.orderResult.detail})` : ''
+                    statusDetail: `Handoff por bloqueo al crear orden: ${handoffReason}${
+                      settled.orderResult?.detail ? ` (${settled.orderResult.detail})` : ''
                     }`,
                   }
                 : {}),

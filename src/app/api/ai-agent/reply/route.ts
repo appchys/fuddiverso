@@ -221,10 +221,10 @@ export async function POST(req: NextRequest) {
         customerClientId: result.createdClient?.id || customerClientId,
       })
       finalReply = settled.reply
-      if (settled.handedOff && settled.orderResult?.reason) {
+      if (settled.handedOff) {
         orderIssue = {
-          reason: settled.orderResult.reason,
-          ...(settled.orderResult.detail ? { detail: settled.orderResult.detail } : {}),
+          reason: settled.issueReason || settled.orderResult?.reason || 'unknown',
+          ...(settled.orderResult?.detail ? { detail: settled.orderResult.detail } : {}),
         }
       }
 
@@ -256,11 +256,19 @@ export async function POST(req: NextRequest) {
         })
         .catch(() => {})
 
-      if (settled.createdOrderId && result.logId) {
+      if (result.logId && (settled.createdOrderId || settled.handedOff)) {
+        const handoffReason = settled.issueReason || settled.orderResult?.reason || 'unknown'
         void updateAiAgentLogOutcome({
           businessId,
           logId: result.logId,
           createdOrderId: settled.createdOrderId,
+          ...(settled.handedOff
+            ? {
+                statusDetail: `Handoff por bloqueo al crear orden: ${handoffReason}${
+                  settled.orderResult?.detail ? ` (${settled.orderResult.detail})` : ''
+                }`,
+              }
+            : {}),
         })
       }
     }
