@@ -1706,40 +1706,34 @@ exports.processScheduledBroadcasts = onSchedule("every 5 minutes", async (event)
 exports.sendDailyDeliveryClosureReports = onSchedule({
   schedule: "*/5 * * * *",
   timeZone: "America/Guayaquil",
-  retryCount: 0
+  retryCount: 0,
+  memory: "512MiB",
+  timeoutSeconds: 180
 }, async (event) => {
   console.log('⏰ [Delivery Cierre] Verificando cierres de tiendas para notificar a repartidores...');
   try {
+    const db = admin.firestore();
     const now = new Date();
-    // Obtener fecha actual en formato YYYY-MM-DD en Ecuador (America/Guayaquil, UTC-5)
-    const todayDateStr = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'America/Guayaquil',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit'
-    }).format(now);
+    // Ecuador es UTC-5 fijo todo el año (America/Guayaquil); evita el bug hour12:false -> 24 a medianoche
+    const nowEcuador = new Date(now.getTime() - (5 * 60 * 60 * 1000));
+    const ecYear = nowEcuador.getUTCFullYear();
+    const ecMonthIdx = nowEcuador.getUTCMonth();
+    const ecDay = nowEcuador.getUTCDate();
+    const ecHour = nowEcuador.getUTCHours();
+    const ecMinute = nowEcuador.getUTCMinutes();
 
-    // Obtener hora y minuto actual en Ecuador
-    const ecHour = parseInt(new Intl.DateTimeFormat('en-US', {
-      timeZone: 'America/Guayaquil',
-      hour: 'numeric',
-      hour12: false
-    }).format(now), 10);
-
-    const ecMinute = parseInt(new Intl.DateTimeFormat('en-US', {
-      timeZone: 'America/Guayaquil',
-      minute: 'numeric'
-    }).format(now), 10);
-
+    const todayDateStr = `${ecYear}-${String(ecMonthIdx + 1).padStart(2, '0')}-${String(ecDay).padStart(2, '0')}`;
     const currentMinutes = ecHour * 60 + ecMinute;
 
     const dayNamesEn = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
     const dayNamesEs = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
-    const ecDayIndex = new Date(now.toLocaleString('en-US', { timeZone: 'America/Guayaquil' })).getDay();
+    const ecDayIndex = nowEcuador.getUTCDay();
     const currentDayEn = dayNamesEn[ecDayIndex];
     const currentDayEs = dayNamesEs[ecDayIndex];
+    const currentDayEsClean = currentDayEs.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 
-    const businessesSnap = await admin.firestore().collection('businesses').get();
+    const businessesSnap = await db.collection('businesses').get();
+    const eligibleBusinesses = [];
 
     for (const bizDoc of businessesSnap.docs) {
       const business = bizDoc.data();
@@ -1753,14 +1747,14 @@ exports.sendDailyDeliveryClosureReports = onSchedule({
       const todayKey = scheduleKeys.find(k => {
         const lower = k.toLowerCase().trim();
         const clean = lower.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-        return lower === currentDayEn || lower === currentDayEs || clean === currentDayEs.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+        return lower === currentDayEn || lower === currentDayEs || clean === currentDayEsClean;
       });
 
       const todaySchedule = todayKey ? business.schedule[todayKey] : null;
       if (!todaySchedule || !todaySchedule.isOpen || !todaySchedule.close) continue;
 
       // Extraer hora de cierre (ej. "22:00", "23:30")
-      const cleanTime = todaySchedule.close.trim().split(' ')[0];
+      const cleanTime = String(todaySchedule.close).trim().split(' ')[0];
       const parts = cleanTime.split(':');
       if (parts.length < 2) continue;
       const closeH = parseInt(parts[0], 10);
@@ -1770,32 +1764,107 @@ exports.sendDailyDeliveryClosureReports = onSchedule({
       const closeMinutes = closeH * 60 + closeM;
       const targetMinutes = closeMinutes + 15;
 
-      // Evaluar si estamos dentro de la ventana de 15 a 45 minutos tras la hora de cierre
+      // Evaluar si estamos dentro de la ventana de 15 a 60 minutos tras la hora de cierre (targetMinutes .. targetMinutes + 45)
       if (currentMinutes < targetMinutes || currentMinutes > targetMinutes + 45) {
         continue;
       }
 
       // Evitar envíos duplicados en el mismo día
-      const closureDocRef = admin.firestore().collection('dailyDeliveryClosures').doc(`${businessId}_${todayDateStr}`);
+      const closureDocRef = db.collection('dailyDeliveryClosures').doc(`${businessId}_${todayDateStr}`);
       const closureDoc = await closureDocRef.get();
       if (closureDoc.exists) {
         continue;
       }
 
+      eligibleBusinesses.push({ businessId, business, todaySchedule, closureDocRef });
+    }
+
+    if (eligibleBusinesses.length === 0) {
+      return;
+    }
+
+    // Rango UTC correspondiente al día actual en Ecuador (00:00:00 - 23:59:59.999 UTC-5)
+    const startOfTodayUtc = new Date(Date.UTC(ecYear, ecMonthIdx, ecDay, 5, 0, 0, 0));
+    const endOfTodayUtc = new Date(Date.UTC(ecYear, ecMonthIdx, ecDay + 1, 4, 59, 59, 999));
+    const startTs = admin.firestore.Timestamp.fromDate(startOfTodayUtc);
+    const endTs = admin.firestore.Timestamp.fromDate(endOfTodayUtc);
+
+    // Consultas acotadas al día de hoy (campo único, auto-indexadas en Firestore) para evitar descargar todo el historial
+    const ordersRef = db.collection('orders');
+    const [createdTodaySnap, scheduledStrSnap, scheduledTsSnap] = await Promise.all([
+      ordersRef.where('createdAt', '>=', startTs).where('createdAt', '<=', endTs).get(),
+      ordersRef.where('timing.scheduledDate', '>=', todayDateStr).where('timing.scheduledDate', '<=', `${todayDateStr}\uf8ff`).get(),
+      ordersRef.where('timing.scheduledDate', '>=', startTs).where('timing.scheduledDate', '<=', endTs).get()
+    ]);
+
+    const todayCandidateOrders = new Map();
+    for (const snap of [createdTodaySnap, scheduledStrSnap, scheduledTsSnap]) {
+      for (const orderDoc of snap.docs) {
+        if (!todayCandidateOrders.has(orderDoc.id)) {
+          todayCandidateOrders.set(orderDoc.id, { id: orderDoc.id, ...orderDoc.data() });
+        }
+      }
+    }
+
+    // Helper para formatear valores numéricos
+    const formatMoney = (val) => {
+      const absVal = Math.abs(val || 0);
+      if (Number.isInteger(absVal) || absVal % 1 === 0) {
+        return absVal.toString();
+      }
+      return absVal.toFixed(2);
+    };
+
+    const getEffectiveOrderTotal = (o) => {
+      if (!o) return 0;
+      const itemsSubtotal = Array.isArray(o.items)
+        ? o.items.reduce((sum, item) => sum + ((item.price ?? item.product?.price ?? 0) * (item.quantity || 1)), 0)
+        : 0;
+      const subtotal = (typeof o.subtotal === 'number' && o.subtotal > 0) ? o.subtotal : itemsSubtotal;
+      const deliveryFee = o.delivery?.deliveryCost ?? 0;
+      const creditUsed = Number(o.creditUsed ?? o.payment?.creditsAmount ?? 0);
+      const grossTotal = subtotal + deliveryFee;
+      if (creditUsed > 0 && Math.abs((o.total ?? 0) - grossTotal) < 0.02) {
+        return Math.max(0, (o.total ?? 0) - creditUsed);
+      }
+      return o.total ?? 0;
+    };
+
+    const ecDateFormatter = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Guayaquil',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    });
+
+    for (const { businessId, business, todaySchedule, closureDocRef } of eligibleBusinesses) {
       const businessName = business.name || 'Tienda';
+
+      // Lock atómico ANTES de enviar cualquier mensaje para evitar duplicados por concurrencia o fallos
+      try {
+        await closureDocRef.create({
+          businessId: businessId,
+          businessName: businessName,
+          date: todayDateStr,
+          status: 'processing',
+          startedAt: admin.firestore.FieldValue.serverTimestamp()
+        });
+      } catch (lockErr) {
+        if (lockErr?.code === 6 || lockErr?.code === 'already-exists') {
+          console.log(`ℹ️ [Delivery Cierre] Cierre ya bloqueado/procesado para "${businessName}" (${businessId}), omitiendo.`);
+          continue;
+        }
+        throw lockErr;
+      }
+
       console.log(`🛵 [Delivery Cierre] Procesando cierre para "${businessName}" (${businessId}). Horario cierre: ${todaySchedule.close}`);
 
-      // Consultar pedidos de tipo delivery de esta tienda
-      const ordersSnap = await admin.firestore().collection('orders')
-        .where('businessId', '==', businessId)
-        .where('delivery.type', '==', 'delivery')
-        .get();
-
       const todayOrders = [];
-      ordersSnap.docs.forEach(doc => {
-        const o = { id: doc.id, ...doc.data() };
-        if (o.status === 'cancelled' || o.status === 'borrador') return;
-        if (!o.delivery?.assignedDelivery) return;
+      for (const o of todayCandidateOrders.values()) {
+        if (o.businessId !== businessId) continue;
+        if (o.delivery?.type !== 'delivery') continue;
+        if (o.status === 'cancelled' || o.status === 'borrador') continue;
+        if (!o.delivery?.assignedDelivery) continue;
 
         // Comprobar si corresponde a la fecha de hoy
         let orderDate;
@@ -1806,18 +1875,22 @@ exports.sendDailyDeliveryClosureReports = onSchedule({
             if (m) {
               if (m[1] === todayDateStr) {
                 todayOrders.push(o);
-                return;
               }
+              continue;
             }
             orderDate = new Date(sDate);
-          } else if (sDate.seconds) {
-            orderDate = new Date(sDate.seconds * 1000);
+          } else if (sDate.seconds || sDate._seconds) {
+            orderDate = new Date((sDate.seconds || sDate._seconds) * 1000);
+          } else if (typeof sDate.toDate === 'function') {
+            orderDate = sDate.toDate();
           } else if (sDate instanceof Date) {
             orderDate = sDate;
           }
         } else if (o.createdAt) {
-          if (o.createdAt.seconds) {
-            orderDate = new Date(o.createdAt.seconds * 1000);
+          if (o.createdAt.seconds || o.createdAt._seconds) {
+            orderDate = new Date((o.createdAt.seconds || o.createdAt._seconds) * 1000);
+          } else if (typeof o.createdAt.toDate === 'function') {
+            orderDate = o.createdAt.toDate();
           } else if (o.createdAt instanceof Date) {
             orderDate = o.createdAt;
           } else if (typeof o.createdAt === 'string') {
@@ -1826,17 +1899,11 @@ exports.sendDailyDeliveryClosureReports = onSchedule({
         }
 
         if (orderDate && !isNaN(orderDate.getTime())) {
-          const ecDate = new Intl.DateTimeFormat('en-CA', {
-            timeZone: 'America/Guayaquil',
-            year: 'numeric',
-            month: '2-digit',
-            day: '2-digit'
-          }).format(orderDate);
-          if (ecDate === todayDateStr) {
+          if (ecDateFormatter.format(orderDate) === todayDateStr) {
             todayOrders.push(o);
           }
         }
-      });
+      }
 
       // Agrupar pedidos por repartidor asignado
       const ordersByDriver = {};
@@ -1848,35 +1915,26 @@ exports.sendDailyDeliveryClosureReports = onSchedule({
         ordersByDriver[driverId].push(o);
       });
 
+      // Determinar si se debe notificar a la tienda por Telegram
+      const shouldNotifyStore =
+        business.notificationSettings?.telegramEnabled !== false &&
+        business.notificationSettings?.telegramDailyClosure !== false;
+      const storeChatIds = new Set();
+      if (shouldNotifyStore) {
+        if (Array.isArray(business.telegramChatIds)) {
+          business.telegramChatIds.forEach(id => { if (id) storeChatIds.add(String(id)); });
+        }
+        if (business.telegramChatId) {
+          storeChatIds.add(String(business.telegramChatId));
+        }
+      }
+
       let sentCount = 0;
-
-      // Helper para formatear valores numéricos
-      const formatMoney = (val) => {
-        const absVal = Math.abs(val || 0);
-        if (Number.isInteger(absVal) || absVal % 1 === 0) {
-          return absVal.toString();
-        }
-        return absVal.toFixed(2);
-      };
-
-      const getEffectiveOrderTotal = (o) => {
-        if (!o) return 0;
-        const itemsSubtotal = Array.isArray(o.items)
-          ? o.items.reduce((sum, item) => sum + ((item.price ?? item.product?.price ?? 0) * (item.quantity || 1)), 0)
-          : 0;
-        const subtotal = (typeof o.subtotal === 'number' && o.subtotal > 0) ? o.subtotal : itemsSubtotal;
-        const deliveryFee = o.delivery?.deliveryCost ?? 0;
-        const creditUsed = Number(o.creditUsed ?? o.payment?.creditsAmount ?? 0);
-        const grossTotal = subtotal + deliveryFee;
-        if (creditUsed > 0 && Math.abs((o.total ?? 0) - grossTotal) < 0.02) {
-          return Math.max(0, (o.total ?? 0) - creditUsed);
-        }
-        return o.total ?? 0;
-      };
+      let storeSentCount = 0;
 
       for (const [driverId, driverOrders] of Object.entries(ordersByDriver)) {
         try {
-          const driverDoc = await admin.firestore().collection('deliveries').doc(driverId).get();
+          const driverDoc = await db.collection('deliveries').doc(driverId).get();
           const driverData = driverDoc.exists ? driverDoc.data() : {};
           const driverName = driverData.nombres || driverData.name || `Repartidor (${driverId.substring(0, 6)})`;
           const telegramChatId = driverData.telegramChatId;
@@ -1940,10 +1998,12 @@ exports.sendDailyDeliveryClosureReports = onSchedule({
             });
           }
 
+          const trimmedMessage = message.trim();
+
           // 1. Enviar al repartidor por Telegram si tiene cuenta vinculada
           if (telegramChatId) {
             try {
-              await telegramServices.sendDeliveryTelegramMessage(telegramChatId, message.trim());
+              await telegramServices.sendDeliveryTelegramMessage(telegramChatId, trimmedMessage);
               console.log(`✅ [Delivery Cierre] Mensaje de cierre enviado a repartidor ${driverName} (chatId: ${telegramChatId})`);
               sentCount++;
             } catch (driverSendErr) {
@@ -1953,9 +2013,22 @@ exports.sendDailyDeliveryClosureReports = onSchedule({
             console.warn(`⚠️ [Delivery Cierre] Repartidor ${driverName} (${driverId}) no tiene telegramChatId vinculado.`);
           }
 
-          // 2. Enviar también al bot de Administrador por cada delivery
+          // 2. Enviar a los chats vinculados de la tienda si tiene habilitado el cierre diario por Telegram
+          if (shouldNotifyStore && storeChatIds.size > 0) {
+            for (const chatId of Array.from(storeChatIds)) {
+              try {
+                await telegramServices.sendStoreTelegramMessage(chatId, trimmedMessage);
+                console.log(`✅ [Delivery Cierre] Cierre de ${driverName} enviado a tienda "${businessName}" (chatId: ${chatId})`);
+                storeSentCount++;
+              } catch (storeSendErr) {
+                console.error(`❌ [Delivery Cierre] Error enviando cierre de ${driverName} a tienda "${businessName}" (chatId: ${chatId}):`, storeSendErr);
+              }
+            }
+          }
+
+          // 3. Enviar también al bot de Administrador por cada delivery
           try {
-            await telegramServices.sendAdminTelegramMessage(message.trim());
+            await telegramServices.sendAdminTelegramMessage(trimmedMessage);
             console.log(`✅ [Delivery Cierre] Copia de cierre de repartidor ${driverName} enviada al Admin Bot.`);
           } catch (adminSendErr) {
             console.error(`❌ [Delivery Cierre] Error enviando reporte de ${driverName} al bot de Administrador:`, adminSendErr);
@@ -1965,16 +2038,15 @@ exports.sendDailyDeliveryClosureReports = onSchedule({
         }
       }
 
-      // Guardar registro para evitar reprocesar hoy
-      await closureDocRef.set({
-        businessId: businessId,
-        businessName: businessName,
-        date: todayDateStr,
+      // Actualizar registro a completado
+      await closureDocRef.update({
+        status: 'completed',
         ordersCount: todayOrders.length,
         driversNotified: sentCount,
+        storeNotified: storeSentCount,
         processedAt: admin.firestore.FieldValue.serverTimestamp()
       });
-      console.log(`✅ [Delivery Cierre] Tienda "${businessName}" procesada exitosamente. Repartidores notificados: ${sentCount}`);
+      console.log(`✅ [Delivery Cierre] Tienda "${businessName}" procesada exitosamente. Repartidores notificados: ${sentCount}, chats tienda notificados: ${storeSentCount}`);
     }
   } catch (error) {
     console.error('❌ [Delivery Cierre] Error general en sendDailyDeliveryClosureReports:', error);

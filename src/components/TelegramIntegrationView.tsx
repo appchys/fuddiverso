@@ -17,6 +17,7 @@ interface TelegramNotificationPrefs {
   telegramOrderClient: boolean
   telegramOrderManual: boolean
   telegramDailyCheckIn: boolean
+  telegramDailyClosure: boolean
 }
 
 function ToggleSwitch({
@@ -61,6 +62,7 @@ export default function TelegramIntegrationView({
     telegramOrderClient: ns?.telegramOrderClient !== false,
     telegramOrderManual: ns?.telegramOrderManual === true,
     telegramDailyCheckIn: ns?.telegramDailyCheckIn !== false,
+    telegramDailyClosure: ns?.telegramDailyClosure !== false,
   })
 
   const [prefs, setPrefs] = useState<TelegramNotificationPrefs>(() =>
@@ -516,6 +518,22 @@ export default function TelegramIntegrationView({
               disabled={!prefs.telegramEnabled}
               onChange={() => handleToggle('telegramDailyCheckIn')}
               label="Recordatorio de apertura diaria por Telegram"
+            />
+          </div>
+
+          {/* Cierre de caja diario */}
+          <div className="py-3.5 flex items-center justify-between gap-4">
+            <div className="min-w-0">
+              <h4 className="text-sm font-bold text-[#1F1A17]">Cierre de caja diario</h4>
+              <p className="text-xs font-medium text-[#6E655D] mt-0.5 leading-relaxed">
+                Recibe un resumen diario del cierre de caja por repartidor después de tu hora de cierre.
+              </p>
+            </div>
+            <ToggleSwitch
+              checked={prefs.telegramDailyClosure}
+              disabled={!prefs.telegramEnabled}
+              onChange={() => handleToggle('telegramDailyClosure')}
+              label="Cierre de caja diario por Telegram"
             />
           </div>
         </div>

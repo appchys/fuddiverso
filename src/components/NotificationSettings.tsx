@@ -64,6 +64,7 @@ export default function NotificationSettings({
         telegramOrderClient: ns?.telegramOrderClient ?? true,
         telegramOrderManual: ns?.telegramOrderManual ?? false,
         telegramDailyCheckIn: ns?.telegramDailyCheckIn ?? true,
+        telegramDailyClosure: ns?.telegramDailyClosure ?? true,
         autoPrintOnConfirm: ns?.autoPrintOnConfirm ?? true,
         groupItemsByProduct: ns?.groupItemsByProduct ?? true,
         ...ns,

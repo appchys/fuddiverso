@@ -172,7 +172,7 @@ interface ManualOrderSidebarProps {
   editOrder?: any
   onOrderUpdated?: (updatedOrder?: any) => void
   // Navegación - para que funcione como el DashboardSidebar
-  setActiveTab?: (tab: 'orders' | 'profile' | 'admins' | 'reports' | 'inventory' | 'qrcodes' | 'stats' | 'wallet' | 'checklist' | 'expenses') => void
+  setActiveTab?: (tab: 'orders' | 'profile' | 'admins' | 'reports' | 'qrcodes' | 'stats' | 'wallet' | 'checklist' | 'expenses') => void
   setProfileSubTab?: (tab: 'general' | 'products' | 'fidelizacion' | 'notifications' | 'admins') => void
   initialCustomerPhone?: string | null
   initialCustomerName?: string | null

@@ -68,6 +68,7 @@ export default function PrintSettings({
             telegramOrderClient: ns?.telegramOrderClient ?? true,
             telegramOrderManual: ns?.telegramOrderManual ?? false,
             telegramDailyCheckIn: ns?.telegramDailyCheckIn ?? true,
+            telegramDailyClosure: ns?.telegramDailyClosure ?? true,
             autoPrintOnConfirm: autoPrintMode === 'on_confirm',
             autoPrintMode,
             groupItemsByProduct: ns?.groupItemsByProduct ?? true,

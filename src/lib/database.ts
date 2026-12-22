@@ -5666,6 +5666,7 @@ export async function addOrUpdateIngredientInLibrary(
         usageCount: firestoreIncrement(1)
       })
     }
+    invalidateIngredientStockSummaryCache(businessId)
   } catch (error) {
     console.error('Error adding/updating ingredient in library:', error)
     throw error
@@ -5686,6 +5687,7 @@ export async function updateIngredientLibraryItem(
       ...data,
       lastUsed: serverTimestamp()
     })
+    invalidateIngredientStockSummaryCache(businessId)
   } catch (error) {
     console.error('Error updating ingredient library item:', error)
     throw error
@@ -5748,6 +5750,7 @@ export async function updateIngredientStockInLibrary(
         createdAt: serverTimestamp()
       })
     }
+    invalidateIngredientStockSummaryCache(businessId)
   } catch (err) {
     console.warn('Error actualizando stock directo en biblioteca de ingredientes:', err)
   }
@@ -5833,6 +5836,7 @@ export async function saveIngredientStockConfig(
     }
 
     await Promise.all([updateDocPromise, movementPromise].filter(Boolean))
+    invalidateIngredientStockSummaryCache(businessId)
 
     // Sincronizar en segundo plano la disponibilidad de stock de los productos del negocio
     void syncProductsStockAvailability(businessId).catch(err => {
@@ -5851,6 +5855,7 @@ export async function deleteIngredientFromLibrary(businessId: string, ingredient
   try {
     const docRef = doc(db, 'businesses', businessId, 'ingredientLibrary', ingredientId)
     await deleteDoc(docRef)
+    invalidateIngredientStockSummaryCache(businessId)
   } catch (error) {
     console.error('Error deleting ingredient from library:', error)
     throw error
@@ -8600,6 +8605,8 @@ export async function recordStockMovement(
       })
     }
 
+    invalidateIngredientStockSummaryCache(movement.businessId)
+
     // Sincronizar en segundo plano la disponibilidad de stock de los productos del negocio
     // solo cuando el llamador no vaya a ejecutar un sync agrupado al final (ej. registerOrderConsumption).
     if (!skipProductStockSync) {
@@ -8622,27 +8629,32 @@ export async function getStockMovements(
   businessId: string,
   ingredientId?: string,
   startDate?: Date,
-  endDate?: Date
+  endDate?: Date,
+  maxResults?: number
 ): Promise<IngredientStockMovement[]> {
   try {
     const movementsRef = collection(db, 'ingredientStockMovements')
 
-    let constraints: any[] = [where('businessId', '==', businessId)]
+    const constraints: any[] = [where('businessId', '==', businessId)]
 
     if (ingredientId) {
       constraints.push(where('ingredientId', '==', ingredientId))
     }
 
     // Filtrar por rango de fechas si se proporciona
-    if (startDate && endDate) {
-      const startStr = startDate.toISOString().split('T')[0]
-      const endStr = endDate.toISOString().split('T')[0]
-      constraints.push(where('date', '>=', startStr))
-      constraints.push(where('date', '<=', endStr))
+    if (startDate) {
+      constraints.push(where('date', '>=', startDate.toISOString().split('T')[0]))
+    }
+    if (endDate) {
+      constraints.push(where('date', '<=', endDate.toISOString().split('T')[0]))
     }
 
     constraints.push(orderBy('date', 'desc'))
     constraints.push(orderBy('createdAt', 'desc'))
+
+    if (maxResults && maxResults > 0) {
+      constraints.push(limit(maxResults))
+    }
 
     const q = query(movementsRef, ...constraints)
     const snapshot = await getDocs(q)
@@ -8707,20 +8719,49 @@ export async function calculateCurrentStock(
  * Optimizado: Lee directamente el valor fijo currentStock de cada ingrediente en la biblioteca.
  * Solo si faltan datos en ingredientes antiguos ejecuta el cálculo por movimientos como fallback.
  */
+const STOCK_SUMMARY_CACHE_TTL_MS = 60_000
+const stockSummaryCache = new Map<string, { data: IngredientStockSummary[]; ts: number }>()
 const stockSummaryInFlight = new Map<string, Promise<IngredientStockSummary[]>>()
+
+export function getCachedIngredientStockSummary(
+  businessId: string
+): IngredientStockSummary[] | null {
+  return stockSummaryCache.get(businessId)?.data ?? null
+}
+
+export function invalidateIngredientStockSummaryCache(businessId: string): void {
+  if (!businessId) return
+  stockSummaryCache.delete(businessId)
+}
 
 /**
  * Resumen de stock por ingrediente. Las llamadas simultáneas para el mismo negocio
- * comparten una única petición (dashboard monta varios consumidores a la vez).
+ * comparten una única petición (dashboard monta varios consumidores a la vez) y se
+ * reutiliza una caché en memoria para que abrir Inventario sea instantáneo.
  */
 export function getIngredientStockSummary(
-  businessId: string
+  businessId: string,
+  options?: { forceRefresh?: boolean }
 ): Promise<IngredientStockSummary[]> {
-  const inFlight = stockSummaryInFlight.get(businessId)
-  if (inFlight) return inFlight
-  const pending = fetchIngredientStockSummary(businessId).finally(() => {
-    stockSummaryInFlight.delete(businessId)
-  })
+  if (!options?.forceRefresh) {
+    const cached = stockSummaryCache.get(businessId)
+    if (cached && Date.now() - cached.ts < STOCK_SUMMARY_CACHE_TTL_MS) {
+      return Promise.resolve(cached.data)
+    }
+    const inFlight = stockSummaryInFlight.get(businessId)
+    if (inFlight) return inFlight
+  }
+
+  const pending = fetchIngredientStockSummary(businessId)
+    .then((data) => {
+      stockSummaryCache.set(businessId, { data, ts: Date.now() })
+      return data
+    })
+    .finally(() => {
+      if (stockSummaryInFlight.get(businessId) === pending) {
+        stockSummaryInFlight.delete(businessId)
+      }
+    })
   stockSummaryInFlight.set(businessId, pending)
   return pending
 }
@@ -8733,6 +8774,9 @@ async function fetchIngredientStockSummary(
     const library = await getIngredientLibrary(businessId)
 
     const ingredientMap = new Map<string, IngredientStockSummary>()
+    const libByNormName = new Map<string, IngredientLibraryItem>()
+    const directStockNames = new Set<string>()
+    const uninitializedLimitedNames = new Set<string>()
     const normalize = (name: string) => name.trim().toLowerCase()
     const generateId = (name: string) => `ing_${normalize(name).replace(/\s+/g, '_')}`
 
@@ -8742,9 +8786,13 @@ async function fetchIngredientStockSummary(
     library.forEach(item => {
       const normName = normalize(item.name)
       const directStock = item.currentStock !== undefined ? item.currentStock : item.availableStock
+      libByNormName.set(normName, item)
 
-      if (directStock === undefined && item.isStockLimited) {
+      if (directStock !== undefined) {
+        directStockNames.add(normName)
+      } else if (item.isStockLimited) {
         hasUninitializedStock = true
+        uninitializedLimitedNames.add(normName)
       }
 
       ingredientMap.set(normName, {
@@ -8773,8 +8821,8 @@ async function fetchIngredientStockSummary(
     const snapshot = await getDocs(q)
     const currentDate = new Date().toISOString().split('T')[0]
 
-    snapshot.docs.forEach(doc => {
-      const m = doc.data() as IngredientStockMovement
+    snapshot.docs.forEach(movementDoc => {
+      const m = movementDoc.data() as IngredientStockMovement
       const normName = normalize(m.ingredientName)
       const ingId = m.ingredientId || generateId(m.ingredientName)
 
@@ -8791,11 +8839,9 @@ async function fetchIngredientStockSummary(
       }
 
       const summary = ingredientMap.get(normName)!
-      const libItem = library.find(l => normalize(l.name) === normName)
-      const hasDirectStock = libItem && (libItem.currentStock !== undefined || libItem.availableStock !== undefined)
 
       // Solo sumamos movimientos para ingredientes que no tenían stock directo guardado
-      if (!hasDirectStock) {
+      if (!directStockNames.has(normName)) {
         if (m.date <= currentDate) {
           if (m.type === 'entry' || m.type === 'adjustment') {
             summary.currentStock += m.quantity
@@ -8803,6 +8849,19 @@ async function fetchIngredientStockSummary(
             summary.currentStock -= m.quantity
           }
         }
+      }
+    })
+
+    // Persistir en segundo plano el stock calculado para los ingredientes limitados que aún no lo tenían,
+    // evitando volver a escanear toda la colección de movimientos en futuras aperturas.
+    uninitializedLimitedNames.forEach(normName => {
+      const libItem = libByNormName.get(normName)
+      const summary = ingredientMap.get(normName)
+      if (libItem?.id && summary) {
+        updateDoc(doc(db, 'businesses', businessId, 'ingredientLibrary', libItem.id), {
+          currentStock: summary.currentStock,
+          availableStock: summary.currentStock
+        }).catch(() => {})
       }
     })
 

@@ -2797,7 +2797,7 @@ export default function BusinessDashboard() {
         <DashboardSidebar
           sidebarOpen={sidebarOpen}
           setSidebarOpen={setSidebarOpen}
-          activeTab={activeTab}
+          activeTab={activeTab === 'inventory' ? 'orders' : activeTab}
           setActiveTab={setActiveTab}
           profileSubTab={profileSubTab}
           setProfileSubTab={setProfileSubTab}

@@ -6,9 +6,9 @@ import {
   recordStockMovement,
   getStockMovements,
   getIngredientStockSummary,
+  getCachedIngredientStockSummary,
   IngredientStockMovement,
   IngredientStockSummary,
-  getIngredientLibrary,
   updateIngredientLibraryItem,
   saveIngredientStockConfig,
   addFavoriteIngredient,
@@ -21,13 +21,17 @@ interface IngredientStockManagementProps {
 }
 
 export default function IngredientStockManagement({ business }: IngredientStockManagementProps) {
-  const [stockSummary, setStockSummary] = useState<IngredientStockSummary[]>([])
-  const [selectedIngredient, setSelectedIngredient] = useState<string | null>(null)
-  const [movements, setMovements] = useState<IngredientStockMovement[]>([])
+  const [stockSummary, setStockSummary] = useState<IngredientStockSummary[]>(() =>
+    business?.id ? (getCachedIngredientStockSummary(business.id) || []) : []
+  )
+  const [selectedIngredient, setSelectedIngredient] = useState<string | null>(() => {
+    if (!business?.id) return null
+    const cached = getCachedIngredientStockSummary(business.id)
+    return cached && cached.length > 0 ? cached[0].ingredientId : null
+  })
   const [loading, setLoading] = useState(false)
   const [showMovementModal, setShowMovementModal] = useState(false)
-  const [dateRange, setDateRange] = useState<'today' | 'week' | 'month' | 'all'>('week')
-  const [favorites, setFavorites] = useState<string[]>([])
+  const [favorites, setFavorites] = useState<string[]>(() => business?.favoriteIngredients || [])
   const [showEditIngredientModal, setShowEditIngredientModal] = useState(false)
   const [showAllIngredients, setShowAllIngredients] = useState(false)
   const [showHistoryModal, setShowHistoryModal] = useState(false)
@@ -59,11 +63,28 @@ export default function IngredientStockManagement({ business }: IngredientStockM
     unitCost: ''
   })
 
+  const businessFavoritesKey = (business?.favoriteIngredients || []).join('|')
   useEffect(() => {
-    if (business?.id) {
-      loadStockSummary()
+    if (!business?.id) return
+    if (Array.isArray(business.favoriteIngredients)) {
+      setFavorites(business.favoriteIngredients)
+    } else {
       loadFavoriteIngredients()
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [business?.id, businessFavoritesKey])
+
+  useEffect(() => {
+    if (!business?.id) return
+    const cached = getCachedIngredientStockSummary(business.id)
+    if (cached && cached.length > 0) {
+      setStockSummary(cached)
+      setSelectedIngredient(prev => prev ?? cached[0].ingredientId)
+      loadStockSummary(true)
+    } else {
+      loadStockSummary(false)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [business?.id])
 
   const loadFavoriteIngredients = async () => {
@@ -77,44 +98,20 @@ export default function IngredientStockManagement({ business }: IngredientStockM
     }
   }
 
-  useEffect(() => {
-    if (selectedIngredient && business?.id) {
-      loadIngredientDetails()
-    }
-  }, [selectedIngredient, dateRange, business?.id])
-
-  const loadStockSummary = async () => {
+  const loadStockSummary = async (silent = false) => {
     if (!business?.id) return
-    setLoading(true)
+    const shouldShowSpinner = !silent && stockSummary.length === 0
+    if (shouldShowSpinner) setLoading(true)
     try {
-      const summary = await getIngredientStockSummary(business.id)
+      const summary = await getIngredientStockSummary(business.id, { forceRefresh: true })
       setStockSummary(summary)
-      if (summary.length > 0 && !selectedIngredient) {
-        setSelectedIngredient(summary[0].ingredientId)
+      if (summary.length > 0) {
+        setSelectedIngredient(prev => prev ?? summary[0].ingredientId)
       }
     } catch (error) {
       console.error('Error loading summary:', error)
     } finally {
-      setLoading(false)
-    }
-  }
-
-  const loadIngredientDetails = async () => {
-    if (!business?.id || !selectedIngredient) return
-    try {
-      const start = new Date()
-      if (dateRange === 'week') start.setDate(start.getDate() - 7)
-      else if (dateRange === 'month') start.setDate(start.getDate() - 30)
-      else if (dateRange === 'today') start.setHours(0, 0, 0, 0)
-
-      const history = await getStockMovements(
-        business.id,
-        selectedIngredient,
-        dateRange === 'all' ? undefined : start
-      )
-      setMovements(history)
-    } catch (error) {
-      console.error('Error loading details:', error)
+      if (shouldShowSpinner) setLoading(false)
     }
   }
 
@@ -147,23 +144,6 @@ export default function IngredientStockManagement({ business }: IngredientStockM
       return item
     }))
 
-    // Agregar movimiento al listado visible inmediatamente si está seleccionado
-    if (selectedIngredient === ingId) {
-      const optimisticMovement: IngredientStockMovement = {
-        id: `temp_${Date.now()}`,
-        ingredientId: ingId,
-        ingredientName: ingName,
-        type: movType,
-        quantity: qty,
-        date: movDate,
-        notes: movNotes,
-        businessId: business.id,
-        unitCost: movUnitCost,
-        createdAt: new Date()
-      }
-      setMovements(prev => [optimisticMovement, ...prev])
-    }
-
     // Cerrar modal y limpiar campos de inmediato
     setShowMovementModal(false)
     setNewMovement({
@@ -185,14 +165,10 @@ export default function IngredientStockManagement({ business }: IngredientStockM
       notes: movNotes,
       businessId: business.id,
       unitCost: movUnitCost
-    }).then(() => {
-      // Sincronización silenciosa en segundo plano
-      if (selectedIngredient) loadIngredientDetails()
     }).catch(error => {
       console.error('Error al registrar el movimiento en segundo plano:', error)
       alert('Error al registrar el movimiento en el servidor')
-      loadStockSummary()
-      if (selectedIngredient) loadIngredientDetails()
+      loadStockSummary(true)
     })
   }
 
@@ -252,7 +228,7 @@ export default function IngredientStockManagement({ business }: IngredientStockM
     setLoadingHistory(true)
     try {
       if (business?.id) {
-        const history = await getStockMovements(business.id, ing.ingredientId)
+        const history = await getStockMovements(business.id, ing.ingredientId, undefined, undefined, 100)
         setHistoryMovements(history)
       }
     } catch (error) {
@@ -339,13 +315,10 @@ export default function IngredientStockManagement({ business }: IngredientStockM
         targetStock: isStockLimited ? targetStock : undefined,
         currentStock: stockConfigIngredient.currentStock
       }
-    ).then(() => {
-      if (selectedIngredient) loadIngredientDetails()
-    }).catch(error => {
+    ).catch(error => {
       console.error('Error guardando configuración de stock en segundo plano:', error)
       alert('Error al guardar la configuración de stock en el servidor')
-      loadStockSummary()
-      if (selectedIngredient) loadIngredientDetails()
+      loadStockSummary(true)
     })
   }
 
@@ -589,6 +562,20 @@ export default function IngredientStockManagement({ business }: IngredientStockM
                           </div>
                         </div>
                       </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {loading && stockSummary.length === 0 && (
+                <div className="divide-y divide-gray-100" aria-label="Cargando ingredientes">
+                  {[0, 1, 2, 3, 4].map(idx => (
+                    <div key={idx} className="p-4 flex items-center justify-between gap-4 animate-pulse">
+                      <div className="flex-1 space-y-2">
+                        <div className="h-3.5 w-3/4 bg-gray-200 rounded-full"></div>
+                        <div className="h-2.5 w-1/3 bg-gray-100 rounded-full"></div>
+                      </div>
+                      <div className="h-5 w-14 bg-gray-200 rounded-md"></div>
                     </div>
                   ))}
                 </div>

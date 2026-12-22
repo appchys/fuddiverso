@@ -6,8 +6,8 @@ import { Business, BusinessAdministrator } from '@/types'
 interface DashboardSidebarProps {
     sidebarOpen: boolean
     setSidebarOpen: (open: boolean) => void
-    activeTab: 'orders' | 'profile' | 'admins' | 'reports' | 'inventory' | 'qrcodes' | 'stats' | 'wallet' | 'checklist' | 'expenses'
-    setActiveTab: (tab: 'orders' | 'profile' | 'admins' | 'reports' | 'inventory' | 'qrcodes' | 'stats' | 'wallet' | 'checklist' | 'expenses') => void
+    activeTab: 'orders' | 'profile' | 'admins' | 'reports' | 'qrcodes' | 'stats' | 'wallet' | 'checklist' | 'expenses'
+    setActiveTab: (tab: 'orders' | 'profile' | 'admins' | 'reports' | 'qrcodes' | 'stats' | 'wallet' | 'checklist' | 'expenses') => void
     profileSubTab: 'general' | 'products' | 'fidelizacion' | 'notifications' | 'admins' | 'configuracion' | 'sucursales'
     setProfileSubTab: (tab: 'general' | 'products' | 'fidelizacion' | 'notifications' | 'admins' | 'configuracion' | 'sucursales') => void
     reportsSubTab: 'general' | 'costs'
@@ -84,7 +84,6 @@ export default function DashboardSidebar({
     const canViewWallet = !isAtencionCliente && (isOwner || permissions?.viewFinances || userRole === 'admin')
     const canViewFinances = canViewExpenses || canViewWallet
 
-    const canViewInventory = !isAtencionCliente && (isOwner || permissions?.manageInventory || userRole === 'admin' || userRole === 'manager')
     const canViewStats = !isAtencionCliente && (isOwner || permissions?.viewReports || userRole === 'admin' || userRole === 'manager')
 
     const canManageAdmins = canManageAdminsProp || isOwner || !!permissions?.manageAdmins
@@ -405,28 +404,6 @@ export default function DashboardSidebar({
                                     activeTab === 'wallet' ? 'text-white' : 'text-gray-400 group-hover:text-rose-500'
                                 }`}></i>
                                 <span className="tracking-tight text-left">Saldo</span>
-                            </button>
-                        )}
-
-                        {/* Inventario */}
-                        {canViewInventory && (
-                            <button
-                                onClick={() => {
-                                    setActiveTab('inventory')
-                                    setSidebarOpen(false)
-                                }}
-                                className={`
-                                    group relative w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-bold transition-all duration-200
-                                    ${activeTab === 'inventory'
-                                        ? 'bg-gradient-to-r from-rose-500 to-red-600 text-white shadow-lg shadow-rose-500/25'
-                                        : 'text-gray-700 hover:bg-rose-50/60 hover:text-rose-600'
-                                    }
-                                `}
-                            >
-                                <i className={`bi bi-boxes text-lg transition-transform group-hover:scale-110 ${
-                                    activeTab === 'inventory' ? 'text-white' : 'text-gray-400 group-hover:text-rose-500'
-                                }`}></i>
-                                <span className="tracking-tight text-left">Inventario</span>
                             </button>
                         )}
 

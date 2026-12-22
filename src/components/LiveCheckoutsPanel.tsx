@@ -227,9 +227,6 @@ export function LiveCheckoutsPanel({
     const [baileysStatus, setBaileysStatus] = useState<BaileysStatus>('disconnected');
     const [nowMillis, setNowMillis] = useState<number>(() => Date.now());
     const touchStartRef = useRef<{ x: number; y: number } | null>(null);
-    const closedByPopStateRef = useRef(false);
-    const onBackRef = useRef(onBack);
-    onBackRef.current = onBack;
     const scrollPersistKey = `${businessId || 'default'}:${fullScreen ? 'full' : 'panel'}`;
     const listScrollRef = useRef<HTMLDivElement | null>(null);
     const hasRestoredScrollRef = useRef(false);
@@ -241,26 +238,6 @@ export function LiveCheckoutsPanel({
             persistedLiveCheckoutsScrollByKey.set(scrollPersistKey, el.scrollTop);
         }
     };
-
-    // Interceptar gesto/botón de retroceso del navegador cuando está en pantalla completa
-    useEffect(() => {
-        if (!fullScreen || typeof window === 'undefined') return;
-        closedByPopStateRef.current = false;
-        if (!window.history.state?.liveCheckoutsFullScreen) {
-            window.history.pushState({ liveCheckoutsFullScreen: true }, '');
-        }
-
-        const handlePopState = () => {
-            if (window.history.state?.liveCheckoutsFullScreen) return;
-            closedByPopStateRef.current = true;
-            onBackRef.current?.();
-        };
-
-        window.addEventListener('popstate', handlePopState);
-        return () => {
-            window.removeEventListener('popstate', handlePopState);
-        };
-    }, [fullScreen]);
 
     // Reloj reactivo cada 30s para detectar el cambio de día a medianoche
     useEffect(() => {

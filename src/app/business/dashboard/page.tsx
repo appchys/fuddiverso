@@ -87,7 +87,6 @@ const OrderHistory = dynamic(() => import('@/components/OrderHistory'), {
 })
 const StatisticsView = dynamic(() => import('@/components/StatisticsView'), { ssr: false })
 const WalletView = dynamic(() => import('@/components/WalletView'), { ssr: false })
-const IngredientStockManagement = dynamic(() => import('@/components/IngredientStockManagement'), { ssr: false })
 const CostReports = dynamic(() => import('@/components/CostReports'), { ssr: false })
 const BusinessProfileDashboard = dynamic(() => import('@/components/BusinessProfileDashboard'), { ssr: false })
 const BusinessProfileEditor = dynamic(() => import('@/components/BusinessProfileEditor'), { ssr: false })
@@ -285,7 +284,7 @@ export default function TodayOrdersPage() {
     } = pushNotifications || {} as any
 
     // Sidebar State
-    const [activeTab, setActiveTab] = useState<'orders' | 'profile' | 'admins' | 'reports' | 'inventory' | 'qrcodes' | 'stats' | 'wallet' | 'checklist' | 'expenses'>('orders')
+    const [activeTab, setActiveTab] = useState<'orders' | 'profile' | 'admins' | 'reports' | 'qrcodes' | 'stats' | 'wallet' | 'checklist' | 'expenses'>('orders')
     const [profileSubTab, setProfileSubTab] = useState<'general' | 'products' | 'fidelizacion' | 'notifications' | 'admins' | 'configuracion' | 'sucursales'>('general')
     const [reportsSubTab, setReportsSubTab] = useState<'general' | 'costs'>('general')
     const [isTiendaMenuOpen, setIsTiendaMenuOpen] = useState(false)
@@ -779,7 +778,7 @@ export default function TodayOrdersPage() {
     // Redirigir a orders si atencion_cliente intenta acceder a rutas restringidas
     useEffect(() => {
         if (userRole === 'atencion_cliente') {
-            const restrictedTabs = ['stats', 'wallet', 'expenses', 'inventory', 'reports', 'admins']
+            const restrictedTabs = ['stats', 'wallet', 'expenses', 'reports', 'admins']
             const restrictedProfileSubTabs = ['general', 'configuracion', 'sucursales', 'admins', 'fidelizacion']
             if (restrictedTabs.includes(activeTab)) {
                 setActiveTab('orders')
@@ -3050,25 +3049,6 @@ export default function TodayOrdersPage() {
         setManualOrderSidebarOpen(true)
     }
 
-    // ... (rendering) ...
-
-    if (authLoading && !businessId) {
-        return (
-            <div className="min-h-screen bg-gray-100 p-4 flex items-center justify-center">
-                <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-red-600"></div>
-            </div>
-        )
-    }
-
-    const canDeleteOrders = userRole === 'owner' ||
-        userRole === 'atencion_cliente' ||
-        userRole === 'admin' ||
-        userRole === 'manager' ||
-        currentUserPermissions?.deleteOrders !== false ||
-        currentUserPermissions?.manageOrders !== false ||
-        business?.id === MUNCHYS_BUSINESS_ID
-    const canChangeDelivery = true
-
     const showChatEmbeddedInDesktop = Boolean(
         activeWhatsAppChatView &&
         (
@@ -3088,6 +3068,105 @@ export default function TodayOrdersPage() {
         ordersSubTab === 'today' &&
         !liveCheckoutsFullScreenOpen
     )
+
+    const isMessagesFullScreenOverlay = Boolean(liveCheckoutsFullScreenOpen && businessId)
+    const isHistoryFullScreenOverlay = Boolean(whatsappModalOpen && !showWhatsAppHistoryEmbeddedInDesktop)
+    const isChatFullScreenOverlay = Boolean(activeWhatsAppChatView && !showChatEmbeddedInDesktop)
+    const mobileMessagesOverlayDepth =
+        (isMessagesFullScreenOverlay ? 1 : 0) +
+        (isHistoryFullScreenOverlay ? 1 : 0) +
+        (isChatFullScreenOverlay ? 1 : 0)
+
+    const pushedOverlayDepthRef = useRef(0)
+    const ignorePopStateCountRef = useRef(0)
+    const overlayStateRef = useRef({
+        isChat: isChatFullScreenOverlay,
+        isHistory: isHistoryFullScreenOverlay,
+        isMessages: isMessagesFullScreenOverlay,
+    })
+    overlayStateRef.current = {
+        isChat: isChatFullScreenOverlay,
+        isHistory: isHistoryFullScreenOverlay,
+        isMessages: isMessagesFullScreenOverlay,
+    }
+
+    useEffect(() => {
+        if (typeof window === 'undefined') return
+        if (mobileMessagesOverlayDepth > pushedOverlayDepthRef.current) {
+            for (let d = pushedOverlayDepthRef.current + 1; d <= mobileMessagesOverlayDepth; d += 1) {
+                window.history.pushState(
+                    { ...(window.history.state || {}), __fuddiMessagesOverlayDepth: d },
+                    '',
+                    window.location.href
+                )
+            }
+            pushedOverlayDepthRef.current = mobileMessagesOverlayDepth
+        } else if (mobileMessagesOverlayDepth < pushedOverlayDepthRef.current) {
+            const delta = mobileMessagesOverlayDepth - pushedOverlayDepthRef.current
+            pushedOverlayDepthRef.current = mobileMessagesOverlayDepth
+            ignorePopStateCountRef.current += 1
+            window.history.go(delta)
+        }
+    }, [mobileMessagesOverlayDepth])
+
+    useEffect(() => {
+        if (typeof window === 'undefined') return
+        const handlePopState = () => {
+            if (ignorePopStateCountRef.current > 0) {
+                ignorePopStateCountRef.current -= 1
+                return
+            }
+            if (pushedOverlayDepthRef.current <= 0) return
+            const stateDepth = typeof window.history.state?.__fuddiMessagesOverlayDepth === 'number'
+                ? window.history.state.__fuddiMessagesOverlayDepth
+                : 0
+            if (stateDepth >= pushedOverlayDepthRef.current) return
+            const stepsToClose = Math.max(1, pushedOverlayDepthRef.current - stateDepth)
+            pushedOverlayDepthRef.current = Math.max(0, stateDepth)
+
+            let remaining = stepsToClose
+            let { isChat, isHistory, isMessages } = overlayStateRef.current
+            while (remaining > 0) {
+                if (isChat) {
+                    isChat = false
+                    setActiveWhatsAppChatView(null)
+                } else if (isHistory) {
+                    isHistory = false
+                    setWhatsappModalOpen(false)
+                } else if (isMessages) {
+                    isMessages = false
+                    setLiveCheckoutsFullScreenOpen(false)
+                } else {
+                    break
+                }
+                remaining -= 1
+            }
+        }
+
+        window.addEventListener('popstate', handlePopState)
+        return () => {
+            window.removeEventListener('popstate', handlePopState)
+        }
+    }, [])
+
+    // ... (rendering) ...
+
+    if (authLoading && !businessId) {
+        return (
+            <div className="min-h-screen bg-gray-100 p-4 flex items-center justify-center">
+                <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-red-600"></div>
+            </div>
+        )
+    }
+
+    const canDeleteOrders = userRole === 'owner' ||
+        userRole === 'atencion_cliente' ||
+        userRole === 'admin' ||
+        userRole === 'manager' ||
+        currentUserPermissions?.deleteOrders !== false ||
+        currentUserPermissions?.manageOrders !== false ||
+        business?.id === MUNCHYS_BUSINESS_ID
+    const canChangeDelivery = true
 
     const renderActiveWhatsAppChat = (embedded: boolean) => {
         if (!activeWhatsAppChatView) return null
@@ -3320,7 +3399,6 @@ export default function TodayOrdersPage() {
                                             business={business}
                                             orders={todayOrders}
                                             products={products}
-                                            onNavigateToInventory={() => setActiveTab('inventory')}
                                         />
                                     )}
 
@@ -3531,10 +3609,6 @@ export default function TodayOrdersPage() {
                             <ExpensesView business={business} user={user} />
                         </div>
 
-                    ) : activeTab === 'inventory' ? (
-                        <div className="p-4 sm:p-6">
-                            <IngredientStockManagement business={business} />
-                        </div>
                     ) : activeTab === 'reports' ? (
                         <div className="p-4 sm:p-6">
                             <CostReports key={reportsSubTab} business={business} initialReportType={reportsSubTab as any} />
