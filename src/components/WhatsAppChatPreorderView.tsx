@@ -17,7 +17,7 @@ import { Motorbike } from 'lucide-react'
 import type { WhatsAppPreorderDraft, WhatsAppPreorderDraftItem } from '@/components/LiveCheckoutsPanel'
 import { usePersistedPreorderState, buildBasePreorderState } from '@/hooks/usePersistedPreorderState'
 import { formatWhatsAppMessageText } from '@/lib/whatsapp-format'
-import { evaluateChatAiPause } from '@/lib/ai-pause-utils'
+import { evaluateChatAiPause, isFuddiOfficialChat } from '@/lib/ai-pause-utils'
 import { normalizeBankName, resolveMatchingBankAccount } from '@/lib/bank-utils'
 import { buildCanonicalOrderTimingDates } from '@/lib/order-timing'
 import { WhatsAppOrderNoticeCard } from '@/components/WhatsAppOrderNoticeCard'
@@ -1457,6 +1457,17 @@ export function WhatsAppChatPreorderView({
   const [localLabels, setLocalLabels] = useState<string[]>(
     Array.isArray(conversation.labels) ? conversation.labels : []
   )
+  const isFuddiChat = useMemo(
+    () =>
+      isFuddiOfficialChat({
+        phone: conversation.phone,
+        rawPhone: conversation.rawPhone,
+        docId: conversation.docId,
+        id: conversation.id,
+        channel: conversation.channel,
+      }),
+    [conversation.phone, conversation.rawPhone, conversation.docId, conversation.id, conversation.channel]
+  )
   const aiPauseState = evaluateChatAiPause({
     labels: localLabels,
     ignoredLabels: aiIgnoredLabels,
@@ -1465,7 +1476,7 @@ export function WhatsAppChatPreorderView({
     nowMillis: aiPauseClockMs,
   })
   const aiPausedInChat = aiPauseState.isPaused
-  const isAiActiveInChat = aiStoreAutoReplyActive && !aiPausedInChat
+  const isAiActiveInChat = !isFuddiChat && aiStoreAutoReplyActive && !aiPausedInChat
   const lockComposerForAi = isAiActiveInChat && !isAiGeneratedDraft
   const [showAttachMenu, setShowAttachMenu] = useState<boolean>(false)
   const [attachMenuView, setAttachMenuView] = useState<'main' | 'products'>('main')
@@ -2699,7 +2710,7 @@ export function WhatsAppChatPreorderView({
   }
 
   const handleToggleConversationAiPause = async () => {
-    if (!businessId || !conversation.docId || togglingAiPause) return
+    if (isFuddiChat || !businessId || !conversation.docId || togglingAiPause) return
     setTogglingAiPause(true)
     const nextPaused = !aiPausedInChat
     const nowMs = Date.now()
@@ -4422,7 +4433,7 @@ export function WhatsAppChatPreorderView({
 
           {!isEditingClientName && (
             <div className="shrink-0 flex items-center gap-1.5">
-              {aiStoreAutoReplyActive && (
+              {aiStoreAutoReplyActive && !isFuddiChat && (
                 <button
                   type="button"
                   style={{ minHeight: 0, minWidth: 0 }}
@@ -4577,7 +4588,7 @@ export function WhatsAppChatPreorderView({
                           Chat en WhatsApp
                         </a>
                       )}
-                      {businessId && conversation.docId && (
+                      {businessId && conversation.docId && !isFuddiChat && (
                         <button
                           type="button"
                           style={{ minHeight: 0 }}
@@ -7898,7 +7909,7 @@ export function WhatsAppChatPreorderView({
               >
                 <i className="bi bi-send-fill text-xs"></i>
               </button>
-            ) : (
+            ) : !isFuddiChat ? (
               <button
                 type="button"
                 style={{ minHeight: 0, minWidth: 0 }}
@@ -7920,7 +7931,7 @@ export function WhatsAppChatPreorderView({
               >
                 <i className={`bi ${allStepsComplete ? 'bi-check-lg text-sm' : 'bi-cart-plus-fill text-xs'}`}></i>
               </button>
-            )}
+            ) : null}
           </div>
         </div>
       </div>

@@ -7,7 +7,7 @@ import { auth, db } from '@/lib/firebase'
 import { formatWhatsAppMessageText } from '@/lib/whatsapp-format'
 import { ChatAvatar } from '@/components/ChatAvatar'
 import type { CheckoutSession } from '@/components/LiveCheckoutsPanel'
-import { evaluateChatAiPause } from '@/lib/ai-pause-utils'
+import { evaluateChatAiPause, isFuddiOfficialChat } from '@/lib/ai-pause-utils'
 
 const persistedWhatsAppListStateByKey = new Map<
   string,
@@ -435,6 +435,17 @@ export default function WhatsAppPendingModal({
   ) => {
     e.stopPropagation()
     const docKey = conv.docId || conv.id
+    if (
+      isFuddiOfficialChat({
+        phone: conv.phone,
+        rawPhone: conv.rawPhone,
+        docId: conv.docId,
+        id: conv.id,
+        channel: conv.channel,
+      })
+    ) {
+      return
+    }
     if (!businessId || !conv.docId || togglingAiDocId || pausedByLabel) return
     const nextPaused = !currentlyPaused
     const nowMs = Date.now()
@@ -1225,7 +1236,14 @@ export default function WhatsAppPendingModal({
 
                         <div className="shrink-0 flex items-center gap-1.5">
                           {activeSection === 'active' ? (
-                            aiChannelActive && (
+                            aiChannelActive &&
+                            !isFuddiOfficialChat({
+                              phone: conv.phone,
+                              rawPhone: conv.rawPhone,
+                              docId: conv.docId,
+                              id: conv.id,
+                              channel: conv.channel,
+                            }) && (
                               <button
                                 type="button"
                                 style={{ minHeight: 0, minWidth: 0 }}

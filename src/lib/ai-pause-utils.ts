@@ -1,3 +1,32 @@
+export const FUDDI_OFFICIAL_CHAT_PHONE_KEY = '995661584'
+
+function normalizePhoneKey9(raw?: string | null): string {
+  const digits = String(raw || '').replace(/\D/g, '')
+  if (!digits) return ''
+  return digits.length >= 9 ? digits.slice(-9) : digits
+}
+
+/**
+ * Identifica el chat oficial de Fuddi (0995661584), donde el agente de IA
+ * nunca debe poder activarse ni mostrar el botón de activar/pausar.
+ */
+export function isFuddiOfficialChat(params: {
+  phone?: string | null
+  rawPhone?: string | null
+  docId?: string | null
+  id?: string | null
+  channel?: string | null
+}): boolean {
+  if (params.channel === 'instagram') return false
+  const candidates = [
+    normalizePhoneKey9(params.rawPhone),
+    normalizePhoneKey9(params.phone),
+    normalizePhoneKey9(params.docId),
+    normalizePhoneKey9(params.id),
+  ]
+  return candidates.includes(FUDDI_OFFICIAL_CHAT_PHONE_KEY)
+}
+
 export interface ChatAiPauseEvaluation {
   /** True si el agente de IA está pausado en este chat por cualquier motivo */
   isPaused: boolean

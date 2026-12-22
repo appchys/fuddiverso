@@ -1,12 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { FieldValue } from 'firebase-admin/firestore'
 import { ensureAdminAuth, ensureAdminDb } from '@/lib/firebase-admin'
+import { DEFAULT_ADMIN_EMAILS } from '@/lib/admin-auth'
 
 /** Documento de Firestore del buzón de WhatsApp del Administrador (/admin/messages) */
 const ADMIN_INBOX_DOC_ID = 'fuddi_admin'
-
-/** Correos de administradores autorizados por defecto (pueden sobrescribirse con FUDDI_ADMIN_INBOX_EMAILS) */
-const DEFAULT_ADMIN_EMAILS = ['fuddi.ec@gmail.com', 'appchys.ec@gmail.com']
 
 /**
  * Verifica que el usuario autenticado con Google pertenezca a FUDDI_ADMIN_INBOX_EMAILS

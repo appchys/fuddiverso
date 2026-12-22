@@ -1,7 +1,11 @@
 import { NextRequest } from 'next/server'
 import { ensureAdminAuth } from '@/lib/firebase-admin'
 
-const DEFAULT_ADMIN_EMAILS = ['fuddi.ec@gmail.com', 'appchys.ec@gmail.com']
+export const DEFAULT_ADMIN_EMAILS = [
+  'fuddi.ec@gmail.com',
+  'appchys.ec@gmail.com',
+  'munchys.ec@gmail.com',
+]
 
 export interface AdminAuthResult {
   ok: true

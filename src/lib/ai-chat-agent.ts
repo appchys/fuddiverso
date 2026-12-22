@@ -2,7 +2,7 @@ import { FieldValue, Timestamp } from 'firebase-admin/firestore'
 import { ensureAdminDb } from '@/lib/firebase-admin'
 import { buildCanonicalOrderTimingDates } from '@/lib/order-timing'
 import { evaluateZoneDeliveryStatus, getEcuadorDate, isStoreOpen, type ZoneDeliveryCoverageStatus } from '@/lib/store-utils'
-import { evaluateChatAiPause } from '@/lib/ai-pause-utils'
+import { evaluateChatAiPause, isFuddiOfficialChat } from '@/lib/ai-pause-utils'
 import { checkVariantStockAvailability, evaluateProductStock, getAvailableStockUnits } from '@/lib/stock-utils'
 import { normalizeBankName, resolveMatchingBankAccount } from '@/lib/bank-utils'
 import { validateCheckoutOrderReceipt } from '@/lib/ai-receipt-validator'
@@ -2031,7 +2031,7 @@ const PROVIDER_DEFAULT_META: Record<
 > = {
   gemini: {
     label: 'Google Gemini',
-    defaultModel: () => (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim(),
+    defaultModel: () => (process.env.GEMINI_MODEL || 'gemini-4-hydrogen').trim(),
     dailyLimit: Number(process.env.GEMINI_DAILY_LIMIT || 1500),
   },
   groq: {
@@ -2067,6 +2067,13 @@ function getUsageDateKey(now: Date = new Date()): string {
   return formatter.format(now)
 }
 
+function sanitizeUsageModelKey(model: string): string {
+  return String(model || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '_')
+}
+
 async function recordAiProviderUsage(params: {
   provider: Exclude<AiProviderId, 'auto'>
   model?: string
@@ -2077,6 +2084,7 @@ async function recordAiProviderUsage(params: {
   const dateKey = getUsageDateKey()
   const docRef = db.collection('appSettings').doc(`aiAgentUsage_${dateKey}`)
   const nowMs = Date.now()
+  const modelKey = params.model ? sanitizeUsageModelKey(params.model) : ''
   try {
     await docRef.set(
       {
@@ -2093,6 +2101,22 @@ async function recordAiProviderUsage(params: {
                 }),
           },
         },
+        ...(modelKey
+          ? {
+              models: {
+                [modelKey]: {
+                  provider: params.provider,
+                  model: params.model,
+                  ...(params.rateLimited
+                    ? { rateLimitedCount: FieldValue.increment(1) }
+                    : {
+                        requests: FieldValue.increment(1),
+                        lastUsedAtMillis: nowMs,
+                      }),
+                },
+              },
+            }
+          : {}),
       },
       { merge: true }
     )
@@ -2106,6 +2130,7 @@ export async function getAiDailyUsageSummary(): Promise<AiDailyUsageSummary> {
   const available = getAvailableAiProviders()
   const db = ensureAdminDb()
   let rawProviders: Record<string, any> = {}
+  let rawModels: Record<string, any> = {}
 
   if (db) {
     try {
@@ -2114,6 +2139,9 @@ export async function getAiDailyUsageSummary(): Promise<AiDailyUsageSummary> {
         const data = snap.data() || {}
         if (data.providers && typeof data.providers === 'object') {
           rawProviders = data.providers
+        }
+        if (data.models && typeof data.models === 'object') {
+          rawModels = data.models
         }
       }
     } catch (err) {
@@ -2130,29 +2158,90 @@ export async function getAiDailyUsageSummary(): Promise<AiDailyUsageSummary> {
   ]
 
   let totalRequestsToday = 0
-  const providers: AiProviderUsageItem[] = order.map((provider) => {
-    const meta = PROVIDER_DEFAULT_META[provider]
-    const stats = rawProviders[provider] || {}
-    const usedToday = Math.max(0, Number(stats.requests || 0))
-    const rateLimitedToday = Math.max(0, Number(stats.rateLimitedCount || 0))
-    const dailyLimit = Math.max(1, meta.dailyLimit)
+  const providers: AiProviderUsageItem[] = []
+
+  const buildItem = (params: {
+    provider: Exclude<AiProviderId, 'auto'>
+    label: string
+    model: string
+    stats: Record<string, any>
+    dailyLimit: number
+  }): AiProviderUsageItem => {
+    const usedToday = Math.max(0, Number(params.stats?.requests || 0))
+    const rateLimitedToday = Math.max(0, Number(params.stats?.rateLimitedCount || 0))
+    const dailyLimit = Math.max(1, params.dailyLimit)
     const remainingToday = Math.max(0, dailyLimit - usedToday)
     const remainingPercent = Math.max(0, Math.min(100, Math.round((remainingToday / dailyLimit) * 100)))
-    totalRequestsToday += usedToday
-
     return {
-      provider,
-      label: meta.label,
-      model: String(stats.lastModel || meta.defaultModel()),
-      configured: available[provider],
+      provider: params.provider,
+      label: params.label,
+      model: params.model,
+      configured: available[params.provider],
       usedToday,
       dailyLimit,
       remainingToday,
       remainingPercent,
       rateLimitedToday,
-      lastUsedAtMillis: typeof stats.lastUsedAtMillis === 'number' ? stats.lastUsedAtMillis : undefined,
+      lastUsedAtMillis:
+        typeof params.stats?.lastUsedAtMillis === 'number' ? params.stats.lastUsedAtMillis : undefined,
     }
-  })
+  }
+
+  for (const provider of order) {
+    const meta = PROVIDER_DEFAULT_META[provider]
+    const providerStats = rawProviders[provider] || {}
+
+    if (provider === 'gemini') {
+      const primaryModel = meta.defaultModel()
+      const fallbackModel = 'gemini-3.5-flash-lite'
+      const hasPerModelGeminiStats = Object.values(rawModels).some(
+        (m: any) => m && m.provider === 'gemini'
+      )
+      const legacyLastModel = String(providerStats.lastModel || '').trim().toLowerCase()
+
+      const primaryKey = sanitizeUsageModelKey(primaryModel)
+      const primaryStats =
+        rawModels[primaryKey] ||
+        (!hasPerModelGeminiStats && legacyLastModel === primaryModel.toLowerCase() ? providerStats : {})
+
+      const primaryItem = buildItem({
+        provider: 'gemini',
+        label: 'Google Gemini',
+        model: primaryModel,
+        stats: primaryStats,
+        dailyLimit: meta.dailyLimit,
+      })
+      providers.push(primaryItem)
+
+      if (primaryModel.toLowerCase() !== fallbackModel) {
+        const fallbackKey = sanitizeUsageModelKey(fallbackModel)
+        const fallbackStats =
+          rawModels[fallbackKey] ||
+          (!hasPerModelGeminiStats && legacyLastModel === fallbackModel ? providerStats : {})
+        const fallbackItem = buildItem({
+          provider: 'gemini',
+          label: 'Gemini Respaldo',
+          model: fallbackModel,
+          stats: fallbackStats,
+          dailyLimit: Number(process.env.GEMINI_FALLBACK_DAILY_LIMIT || 1500),
+        })
+        providers.push(fallbackItem)
+      }
+
+      totalRequestsToday += Math.max(0, Number(providerStats.requests || 0))
+      continue
+    }
+
+    const item = buildItem({
+      provider,
+      label: meta.label,
+      model: String(providerStats.lastModel || meta.defaultModel()),
+      stats: providerStats,
+      dailyLimit: meta.dailyLimit,
+    })
+    totalRequestsToday += item.usedToday
+    providers.push(item)
+  }
 
   return {
     dateKey,
@@ -3913,25 +4002,63 @@ async function buildChatMetadataContext(params: {
     )
   }
 
-  // Último pedido confirmado en este hilo de chat
+  // Último pedido confirmado en este hilo de chat (validado contra estado real y antigüedad)
   if (conv?.confirmedOrderId) {
-    const summaryParts: string[] = [`ID #${String(conv.confirmedOrderId).slice(-6).toUpperCase()}`]
-    if (conv.confirmedOrderSummary) {
-      summaryParts.push(String(conv.confirmedOrderSummary).trim().slice(0, 180))
+    const confirmedOrderIdStr = String(conv.confirmedOrderId).trim()
+    const orderSnap = db && confirmedOrderIdStr
+      ? await db.collection('orders').doc(confirmedOrderIdStr).get().catch(() => null)
+      : null
+    const orderExists = Boolean(orderSnap?.exists)
+    const orderData = orderSnap?.exists ? (orderSnap.data() || {}) : null
+    const orderStatus = String(orderData?.status || '').trim().toLowerCase()
+    const isTerminal = !orderExists || orderStatus === 'delivered' || orderStatus === 'cancelled'
+    const confirmedAtMs =
+      typeof orderData?.createdAt?.toMillis === 'function'
+        ? orderData.createdAt.toMillis()
+        : typeof orderData?.createdAt?.seconds === 'number'
+          ? orderData.createdAt.seconds * 1000
+          : Number(conv?.confirmedAtMillis || 0)
+    const ageMs = confirmedAtMs > 0 ? Date.now() - confirmedAtMs : Infinity
+    const isWithin24h = ageMs <= 24 * 60 * 60 * 1000
+    const dateLabel =
+      confirmedAtMs > 0
+        ? new Intl.DateTimeFormat('es-EC', {
+            timeZone: 'America/Guayaquil',
+            day: '2-digit',
+            month: '2-digit',
+            year: 'numeric',
+          }).format(new Date(confirmedAtMs))
+        : ''
+
+    if (!isTerminal || isWithin24h) {
+      const summaryParts: string[] = [`ID #${confirmedOrderIdStr.slice(-6).toUpperCase()}`]
+      if (conv.confirmedOrderSummary) {
+        summaryParts.push(String(conv.confirmedOrderSummary).trim().slice(0, 180))
+      }
+      if (typeof conv.confirmedOrderTotal === 'number') {
+        summaryParts.push(`Total: $${conv.confirmedOrderTotal.toFixed(2)}`)
+      }
+      if (conv.confirmedOrderSource) {
+        const src =
+          conv.confirmedOrderSource === 'ai_agent'
+            ? 'tomado por Iris'
+            : conv.confirmedOrderSource === 'checkout'
+              ? 'desde catálogo web'
+              : String(conv.confirmedOrderSource)
+        summaryParts.push(`(${src})`)
+      }
+      if (!isTerminal) {
+        const activeMeta = [orderStatus, dateLabel ? `el ${dateLabel}` : ''].filter(Boolean).join(' ')
+        lines.push(
+          `Pedido activo vinculado en este chat${activeMeta ? ` (${activeMeta})` : ''}: ${summaryParts.join(' | ')}`
+        )
+      } else {
+        const finalStateLabel = orderStatus === 'cancelled' ? 'cancelado' : 'entregado'
+        lines.push(
+          `Último pedido de este chat (YA FINALIZADO - estado: ${finalStateLabel}${dateLabel ? ` el ${dateLabel}` : ''} — NO es un pedido activo ni debe duplicarse): ${summaryParts.join(' | ')}`
+        )
+      }
     }
-    if (typeof conv.confirmedOrderTotal === 'number') {
-      summaryParts.push(`Total: $${conv.confirmedOrderTotal.toFixed(2)}`)
-    }
-    if (conv.confirmedOrderSource) {
-      const src =
-        conv.confirmedOrderSource === 'ai_agent'
-          ? 'tomado por Iris'
-          : conv.confirmedOrderSource === 'checkout'
-            ? 'desde catálogo web'
-            : String(conv.confirmedOrderSource)
-      summaryParts.push(`(${src})`)
-    }
-    lines.push(`Último pedido vinculado en este chat: ${summaryParts.join(' | ')}`)
   }
 
   // Comprobantes de transferencia pre-validados y adjuntos en el chat
@@ -4187,7 +4314,7 @@ function buildSystemPrompt(params: {
       trimmedNote,
       ...(isActualReceiptAudit
         ? [
-            'INSTRUCCIÓN OBLIGATORIA PARA ESTE COMPROBANTE: Si el comprobante es válido (o no tiene novedades graves), agradece el pago (ej. "¡Gracias por tu pago!") y continúa normalmente con el proceso de la orden. PROHIBIDO decirle al cliente que el equipo lo revisará, validará o confirmará la acreditación antes de proceder con el pedido (la validación bancaria se hace internamente y solo se informa al cliente si existe alguna novedad). Solo menciona observaciones si el resultado reporta explícitamente una novedad concreta o un saldo pendiente por pago parcial.',
+            'INSTRUCCIÓN OBLIGATORIA PARA ESTE COMPROBANTE: Si el comprobante es válido (o no tiene novedades graves), agradece el pago (ej. "¡Gracias por tu pago!") y continúa normalmente con el proceso de la orden. PROHIBIDO decirle al cliente que el equipo lo revisará, validará o confirmará la acreditación antes de proceder con el pedido (la validación bancaria se hace internamente y solo se informa al cliente si existe alguna novedad). Solo menciona observaciones si el resultado reporta explícitamente una novedad concreta o un saldo pendiente por pago parcial. Si el cliente envió únicamente un comprobante de transferencia y NO tiene ninguna orden activa ni preorden en curso en la sesión actual, NO asumas que pertenece a un pedido anterior ya entregado ni crees una orden nueva ni emitas <PREORDER_JSON>; agradece el comprobante y pregúntale amablemente si ya envió su pedido por el catálogo o qué desea pedir.',
           ]
         : [
             'IMPORTANTE: La imagen recién enviada NO es un comprobante de pago ni de transferencia. NUNCA confirmes recepción de pago ni de comprobante por esta imagen.',
@@ -4215,7 +4342,7 @@ function buildSystemPrompt(params: {
       '- SEPARACIÓN ESTRICTA ENTRE DIRECCIÓN Y NOTAS: "customLocationInput" y "customLocationReference" son EXCLUSIVAMENTE para la dirección física, enlace/coordenadas de Google Maps y referencias visuales del domicilio (ej. "casa blanca con portón negro"). NUNCA pongas dedicatorias, notitas de regalo, mensajes de cumpleaños ni instrucciones del pedido en "customLocationInput" ni en "customLocationReference".',
       '- REFERENCIA SIEMPRE COMPLETA PARA EL REPARTIDOR: En "customLocationReference" escribe siempre el lugar principal MÁS el punto exacto para que el repartidor entienda sin ambigüedad a dónde ir (ej. "Hospital, entrada principal" o "Shopping, local 12", NUNCA pongas solo "Entrada principal" sin mencionar el hospital/lugar). Además, si el cliente elige una ubicación YA GUARDADA ("selectedLocationId") pero en el chat aporta datos extra o una referencia más clara/completa para esa misma dirección, mantén "selectedLocationId" Y escribe la referencia completa actualizada en "customLocationReference" para enriquecerla automáticamente.',
       '- Coloca en "notas" cualquier dedicatoria o tarjeta (ej. "Notita: Feliz cumple..."), instrucciones especiales de cocina (ej. "sin cebolla", "extra salsa") o indicaciones adicionales del pedido (ej. "avisar cuando esté afuera"). Si no hay notas, déjalo vacío "".',
-      '- Si el cliente SOLO preguntó por un producto, horario, precio o por el estado de una orden que YA tiene activa/confirmada, O si ya tiene un pedido confirmado (incluyendo pedidos realizados en la app/web/checkout) y su mensaje es solo un aviso ("acabo de hacer un pedido por el aplicativo"), un comprobante de pago, un saludo, su nombre o un agradecimiento ("Ok gracias", "Listo", "Perfecto") sin pedir explícitamente cambiar productos/cantidades/dirección/hora/pago, PROHIBIDO agregar <PREORDER_JSON> ni usar "updateOrderId".',
+      '- Si el cliente SOLO preguntó por un producto, horario, precio o por el estado de una orden que YA tiene activa/confirmada, O si ya tiene un pedido confirmado (incluyendo pedidos realizados en la app/web/checkout) y su mensaje es solo un aviso ("acabo de hacer un pedido por el aplicativo"), un comprobante de pago, un saludo, su nombre o un agradecimiento ("Ok gracias", "Listo", "Perfecto") sin pedir explícitamente cambiar productos/cantidades/dirección/hora/pago, PROHIBIDO agregar <PREORDER_JSON> ni usar "updateOrderId". PROHIBIDO crear un pedido nuevo ni emitir <PREORDER_JSON> únicamente porque el cliente envió una foto de comprobante de transferencia si en la sesión actual NO ha solicitado productos todavía (jamás copies productos de pedidos anteriores ya entregados para "armar" un pedido a partir de un comprobante).',
       '- Si la tienda está CERRADA y el cliente hizo un pedido NUEVO sin pedir o confirmar explícitamente que lo quiere agendar para la próxima apertura, NO asumas "timingType":"scheduled" ni fecha futura todavía; espera a que el cliente solicite o confirme expresamente agendarlo.',
       '- FECHA Y HORA AGENDADAS: Cuando "timingType":"scheduled", usa SIEMPRE la "Fecha ISO de hoy" o "Mañana" del contexto en "scheduledDate" (YYYY-MM-DD) y hora en formato 24h en "scheduledTime" (HH:mm) dentro del horario de atención de la tienda; nunca pongas horas pasadas ni días sin atención.',
       '- SOLO cuando el cliente esté armando o modificando un pedido nuevo/pendiente, incluye el estado ACTUAL COMPLETO de ese pedido reflejando ÚNICAMENTE la decisión final más reciente.',
@@ -5364,8 +5491,10 @@ async function callGemini(
     new Set(
       [
         configured,
-        'gemini-3.6-flash',
+        'gemini-4-hydrogen',
         'gemini-3.5-flash-lite',
+        'gemini-3.8-flash',
+        'gemini-3.6-flash',
         'gemini-3-flash-preview',
         'gemini-3.1-flash-lite',
         'gemini-3.1-flash-lite-preview',
@@ -6109,7 +6238,39 @@ export async function generateAiChatReply(params: {
           parsedOut.preorderState = undefined
         }
       }
-      const cleanedReply = parsedOut.cleanReply
+      let blockedReceiptOnlyGhostOrder = false
+      if (
+        parsedOut.preorderState &&
+        !parsedOut.preorderState.targetOrderId &&
+        !hasPendingPreorder
+      ) {
+        const incomingSessionMsgs = sessionRecentEntries.filter((m) => !m?.fromMe)
+        const isGenericMediaPlaceholder = (raw: string): boolean => {
+          const t = raw.trim()
+          if (!t) return true
+          return (
+            /^📷\s*(imagen|foto)\s*enviad[ao]$/i.test(t) ||
+            /^\[?\s*imagen\s*\]?$/i.test(t) ||
+            /^💟\s*sticker$/i.test(t)
+          )
+        }
+        const hasSubstantiveCustomerText = incomingSessionMsgs.some((m) => {
+          const txt = String(m?.text || '').trim()
+          if (isGenericMediaPlaceholder(txt)) return false
+          return !isPassiveAckOrClosingMessage(txt)
+        })
+        const sessionHasImageOrReceipt =
+          Boolean(params.receiptValidationNote && params.receiptValidationNote.trim()) ||
+          incomingSessionMsgs.some((m) => m?.mediaType === 'image')
+        if (incomingSessionMsgs.length > 0 && !hasSubstantiveCustomerText && sessionHasImageOrReceipt) {
+          console.log(
+            `[AI Agent] Descartando <PREORDER_JSON> sin solicitud de productos en la sesión actual (solo comprobante/imagen) conv=${params.conversationId || 'unknown'}`
+          )
+          parsedOut.preorderState = undefined
+          blockedReceiptOnlyGhostOrder = true
+        }
+      }
+      let cleanedReply = parsedOut.cleanReply
         .replace(/<\/?(?:REASONING|PREORDER_JSON|CLIENT_NOTE|LOCATION_LABEL|SEND_PICKUP_PHOTO)\s*\/?>/gi, '')
         .replace(/^["']|["']$/g, '')
         // Convertir negritas Markdown (**texto**) a formato nativo de WhatsApp (*texto*)
@@ -6118,6 +6279,10 @@ export async function generateAiChatReply(params: {
         .trim()
         .slice(0, MAX_REPLY_CHARS)
       if (!cleanedReply) continue
+      if (blockedReceiptOnlyGhostOrder && !hasActiveOrderInCustomerContext && replyClaimsOrderPlaced(cleanedReply)) {
+        cleanedReply =
+          '¡Gracias por enviar tu comprobante! 😊 Todavía no me aparece un pedido activo para hoy; si lo estás terminando en el catálogo envíamelo por aquí o cuéntame qué deseas pedir para registrarlo.'
+      }
       if (params.isPostPauseFollowUp && /^\[?\s*NO_REPLY\s*\]?\.?$/i.test(cleanedReply)) {
         console.log(
           `[AI Agent] Retoma post-pausa: el modelo decidió no responder ([NO_REPLY]) conv=${params.conversationId || 'unknown'}${parsedOut.preorderState ? ' (con preorderState para sincronización silenciosa)' : ''}`
@@ -6704,6 +6869,18 @@ export async function evaluateAndGenerateAutoAiReply(params: {
   } = params
 
   if (!businessId || (!isPostPauseFollowUp && !incomingText.trim())) return null
+  // Nunca activar ni responder con el agente de IA en el chat oficial de Fuddi (0995661584)
+  if (
+    isFuddiOfficialChat({
+      phone: customerPhone,
+      rawPhone: existingDocData?.rawPhone,
+      docId: conversationId,
+      channel,
+    })
+  ) {
+    console.log(`[AI Agent] Omitido (${channel}) phone=${customerPhone || '-'} motivo=fuddi_official_chat`)
+    return null
+  }
   // Baileys representa los stickers sin texto como "💟 Sticker". No deben
   // disparar una respuesta automática ni consumir una generación de IA.
   if (!isPostPauseFollowUp && /^\s*💟\s*sticker\s*$/i.test(incomingText)) {

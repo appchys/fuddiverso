@@ -1542,6 +1542,7 @@ function WhatsAppConversationCard({
         );
     }, [conversation.aiPaused, conversation.aiPausedUntilMillis]);
 
+    const isFuddiChat = isFuddiAgentConversation(conversation);
     const aiPauseState = evaluateChatAiPause({
         labels: localLabels,
         ignoredLabels: aiIgnoredLabels,
@@ -1553,7 +1554,7 @@ function WhatsAppConversationCard({
 
     const handleToggleCardAiPause = async (e: React.MouseEvent) => {
         e.stopPropagation();
-        if (!businessId || !conversation.docId || togglingAiPause || aiPauseState.pausedByLabel) return;
+        if (isFuddiChat || !businessId || !conversation.docId || togglingAiPause || aiPauseState.pausedByLabel) return;
         const nextPaused = !localAiPaused;
         const nowMs = Date.now();
         const pausedUntil = nextPaused && aiPauseMinutes > 0 ? nowMs + aiPauseMinutes * 60_000 : null;
@@ -1941,7 +1942,7 @@ function WhatsAppConversationCard({
             </>
         ) : null;
 
-    const aiRobotBadgeNode = aiAgentEnabled ? (
+    const aiRobotBadgeNode = aiAgentEnabled && !isFuddiChat ? (
         <button
             type="button"
             style={{ minHeight: 0, minWidth: 0 }}
@@ -2457,7 +2458,7 @@ function WhatsAppConversationCard({
                                     <i className="bi bi-bag-check-fill text-sm"></i>
                                 </span>
                             </button>
-                        ) : onSelect && (
+                        ) : onSelect && !isFuddiChat && (
                             <button
                                 type="button"
                                 style={{ minHeight: 0, minWidth: 0 }}
@@ -2966,7 +2967,7 @@ function WhatsAppConversationCard({
                                     <span>Archivar</span>
                                 </button>
                             )}
-                            {onSelect && (
+                            {onSelect && !isFuddiChat && (
                                 <button
                                     type="button"
                                     style={{ minHeight: 0 }}

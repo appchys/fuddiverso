@@ -323,7 +323,7 @@ export function AdminAiAgentPanel({ embedded = false }: { embedded?: boolean }) 
             {usageSummary.providers
               .filter((item) => item.configured)
               .map((item) => (
-                <CircularQuotaRing key={item.provider} item={item} />
+                <CircularQuotaRing key={`${item.provider}:${item.model}`} item={item} />
               ))}
             {usageSummary.providers.every((item) => !item.configured) && (
               <p className="text-xs font-medium text-gray-500 py-2">
