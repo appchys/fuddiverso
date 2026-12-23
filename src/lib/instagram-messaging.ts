@@ -1,7 +1,11 @@
 import crypto from 'crypto'
 import { cacheExternalProfilePictureToStorage, ensureAdminDb } from '@/lib/firebase-admin'
 import { getEcuadorDate, isStoreOpen } from '@/lib/store-utils'
-import { evaluateAndGenerateAutoAiReply, settleAiOrderBeforeSend } from '@/lib/ai-chat-agent'
+import {
+  evaluateAndGenerateAutoAiReply,
+  settleAiOrderBeforeSend,
+} from '@/lib/ai-chat-agent'
+import { sanitizeOutgoingAiReply } from '@/lib/iris-text-utils'
 import { updateAiAgentLogOutcome } from '@/lib/ai-agent-logs'
 import { processChatImageReceiptForBusiness } from '@/lib/ai-receipt-validator'
 import { processChatAudioTranscriptionForBusiness } from '@/lib/ai-audio-transcriber'
@@ -659,11 +663,24 @@ export async function processIncomingInstagramWebhook(body: any): Promise<{ proc
               String(existing?.fuddiClientId || '').trim() ||
               undefined,
           })
+          const sanitizedOutgoingReply = sanitizeOutgoingAiReply(settled.reply)
+          if (!sanitizedOutgoingReply) {
+            console.warn(
+              `[Instagram] Envío IA bloqueado en ${docId}: centinela NO_REPLY o respuesta vacía tras limpieza`
+            )
+            void updateAiAgentLogOutcome({
+              businessId,
+              logId: aiResult.logId,
+              status: 'discarded',
+              statusDetail: 'Respuesta bloqueada: centinela NO_REPLY o vacía',
+            })
+            return
+          }
           const sendRes = await sendInstagramDirectMessage({
             businessId,
             docId,
             recipientId: customerIgId,
-            text: settled.reply,
+            text: sanitizedOutgoingReply,
             sourceOverride: 'ai_agent',
           })
           if (sendRes.ok) {

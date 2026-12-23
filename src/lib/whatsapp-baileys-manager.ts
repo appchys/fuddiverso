@@ -21,6 +21,7 @@ import {
   isBlockingAiOrderSkip,
   settleAiOrderBeforeSend,
 } from '@/lib/ai-chat-agent'
+import { sanitizeOutgoingAiReply } from '@/lib/iris-text-utils'
 import { updateAiAgentLogOutcome } from '@/lib/ai-agent-logs'
 import { evaluateCompletedOrderInsight, getAiInsightsConfig } from '@/lib/ai-agent-insights'
 import { evaluateChatAiPause } from '@/lib/ai-pause-utils'
@@ -1526,6 +1527,17 @@ class WhatsAppBaileysManager {
         isCaptionlessImage?: boolean
       }>
       attachedImages: AdminAttachedImage[]
+      generation: number
+    }
+  >()
+  private adminLatestGeneration = new Map<string, number>()
+  private adminInFlightBatches = new Map<
+    string,
+    {
+      generation: number
+      items: Array<{ text: string; isCaptionlessImage?: boolean }>
+      attachedImages: AdminAttachedImage[]
+      quotedText?: string
     }
   >()
   private profilePicCheckedAt = new Map<string, number>()
@@ -4382,7 +4394,11 @@ class WhatsAppBaileysManager {
       if (!aiResult?.ok || !aiResult.reply) {
         // Si en auditoría post-pausa Iris decidió no escribir ([NO_REPLY]) pero generó/completó
         // una preorden lista para guardar o corregir en silencio, sincronizar la orden en Firestore.
-        if (isPostPauseFollowUp && aiResult?.error === 'post_pause_no_reply' && aiResult.preorderState) {
+        if (isPostPauseFollowUp && aiResult?.error === 'post_pause_no_reply' && aiResult.preorderState === null) {
+          await docRef
+            .set({ preorderState: null, aiOrderIssue: null }, { merge: true })
+            .catch(() => {})
+        } else if (isPostPauseFollowUp && aiResult?.error === 'post_pause_no_reply' && aiResult.preorderState) {
           const silentOrderRes = await createOrderFromAiPreorderDetailed({
             businessId: session.businessId,
             conversationId: docId,
@@ -4479,11 +4495,25 @@ class WhatsAppBaileysManager {
         customerClientId: aiResult.createdClient?.id || customerClientId,
       })
 
+      const sanitizedOutgoingReply = sanitizeOutgoingAiReply(settled.reply)
+      if (!sanitizedOutgoingReply) {
+        console.warn(
+          `[Baileys] Envío IA bloqueado en ${docId}: centinela NO_REPLY o respuesta vacía tras limpieza`
+        )
+        void updateAiAgentLogOutcome({
+          businessId: session.businessId,
+          logId: aiResult.logId,
+          status: 'discarded',
+          statusDetail: 'Respuesta bloqueada: centinela NO_REPLY o vacía',
+        })
+        return
+      }
+
       const sendRes = await this.sendOutgoingMessage(
         session.businessId,
         docId,
         normPhone,
-        settled.reply,
+        sanitizedOutgoingReply,
         `ai_${Date.now()}`
       )
 
@@ -6226,11 +6256,19 @@ class WhatsAppBaileysManager {
 
     // Agrupar mensajes rápidos consecutivos (ej. foto sin texto seguida de nota de voz o mensajes cortos)
     const bufferKey = normalizeEcuadorPhone(senderPhone || lidFallback) || remoteJid
+    const nextGeneration = (this.adminLatestGeneration.get(bufferKey) || 0) + 1
+    this.adminLatestGeneration.set(bufferKey, nextGeneration)
+
     const existingBatch = this.adminDebounceBuffers.get(bufferKey)
+    let carriedItems: Array<{ text: string; isCaptionlessImage?: boolean }> = []
+    let carriedImages: AdminAttachedImage[] = []
+    let carriedQuotedText: string | undefined
+
     if (existingBatch) {
       clearTimeout(existingBatch.timer)
       existingBatch.sock = sock
       existingBatch.remoteJid = remoteJid
+      existingBatch.generation = nextGeneration
       if (msg.pushName && !existingBatch.senderName) {
         existingBatch.senderName = String(msg.pushName).trim()
       }
@@ -6240,6 +6278,17 @@ class WhatsAppBaileysManager {
       existingBatch.items.push({ text: pieceText, isCaptionlessImage })
       if (attachedImage) {
         existingBatch.attachedImages.push(attachedImage)
+      }
+    } else {
+      const inFlight = this.adminInFlightBatches.get(bufferKey)
+      if (inFlight) {
+        this.adminInFlightBatches.delete(bufferKey)
+        carriedItems = [...inFlight.items]
+        carriedImages = [...inFlight.attachedImages]
+        carriedQuotedText = inFlight.quotedText
+        console.log(
+          `[Baileys Admin Assistant] Fusionando ${carriedItems.length} mensaje(s) en vuelo con nuevo mensaje de ${senderPhone || lidFallback}`
+        )
       }
     }
 
@@ -6251,14 +6300,15 @@ class WhatsAppBaileysManager {
       senderPhone,
       lidFallback,
       senderName: typeof msg.pushName === 'string' ? msg.pushName.trim() : undefined,
-      quotedText: quotedText || undefined,
-      items: [{ text: pieceText, isCaptionlessImage }],
-      attachedImages: attachedImage ? [attachedImage] : [],
+      quotedText: quotedText || carriedQuotedText || undefined,
+      items: [...carriedItems, { text: pieceText, isCaptionlessImage }],
+      attachedImages: [...carriedImages, ...(attachedImage ? [attachedImage] : [])],
+      generation: nextGeneration,
     }
 
     // Si solo ha llegado una imagen sin texto, esperar 10s por si la tienda está grabando una nota de voz o escribiendo instrucciones
     const onlyCaptionlessImages = batch.items.every((it) => it.isCaptionlessImage)
-    const debounceMs = onlyCaptionlessImages ? 10_000 : 2_200
+    const debounceMs = onlyCaptionlessImages ? 10_000 : 8_000
 
     batch.timer = setTimeout(() => {
       void this.flushAdminIncomingBatch(bufferKey)
@@ -6272,7 +6322,7 @@ class WhatsAppBaileysManager {
     if (!batch) return
     this.adminDebounceBuffers.delete(bufferKey)
 
-    const { session, sock, remoteJid, senderPhone, lidFallback, senderName, quotedText, items, attachedImages } =
+    const { session, sock, remoteJid, senderPhone, lidFallback, senderName, quotedText, items, attachedImages, generation } =
       batch
     const combinedText = items
       .map((i) => i.text)
@@ -6281,13 +6331,44 @@ class WhatsAppBaileysManager {
       .trim()
     if (!combinedText) return
 
+    const clearInFlightIfCurrent = () => {
+      const current = this.adminInFlightBatches.get(bufferKey)
+      if (current && current.generation === generation) {
+        this.adminInFlightBatches.delete(bufferKey)
+      }
+    }
+
+    this.adminInFlightBatches.set(bufferKey, {
+      generation,
+      items: [...items],
+      attachedImages: [...attachedImages],
+      quotedText,
+    })
+
+    const pickSavedContactName = (...candidates: Array<unknown>): string | undefined => {
+      for (const candidate of candidates) {
+        const val = typeof candidate === 'string' ? candidate.trim() : ''
+        if (!val) continue
+        const digitsOnly = val.replace(/[\s+\-()]/g, '')
+        if (/^\d{7,}$/.test(digitsOnly)) continue
+        if (/^(?:cliente|desconocido|usuario)$/i.test(val)) continue
+        return val
+      }
+      return undefined
+    }
+
+    let resolvedSenderName = senderName
+
     // Respetar la pausa del agente configurada desde /admin/messages (aiPaused en la conversación)
-    // o si el contacto fue excluido del buzón.
+    // o si el contacto fue excluido del buzón. Además preferir el nombre guardado en Firestore sobre pushName.
     try {
       const db = ensureAdminDb()
       const pausedKey = normalizeEcuadorPhone(senderPhone || lidFallback)
       if (db && pausedKey) {
-        if (session.excludedPhones.has(pausedKey)) return
+        if (session.excludedPhones.has(pausedKey)) {
+          clearInFlightIfCurrent()
+          return
+        }
         const colRef = db
           .collection('businesses')
           .doc(toSafeFirestoreDocId(session.businessId))
@@ -6298,6 +6379,15 @@ class WhatsAppBaileysManager {
         ])
         const colonData = colonSnap.data()
         const underscoreData = underscoreSnap.data()
+        resolvedSenderName =
+          pickSavedContactName(
+            colonData?.fuddiClientName,
+            underscoreData?.fuddiClientName,
+            colonData?.effectiveName,
+            underscoreData?.effectiveName,
+            colonData?.displayName,
+            underscoreData?.displayName
+          ) || senderName
         const colonPaused = evaluateChatAiPause({
           labels: colonData?.labels,
           aiPaused: colonData?.aiPaused === true,
@@ -6312,6 +6402,7 @@ class WhatsAppBaileysManager {
         })
         if (colonPaused.isPaused || underscorePaused.isPaused) {
           console.log(`[Baileys Admin Assistant] Agente pausado para ${pausedKey}, no se responde`)
+          clearInFlightIfCurrent()
           return
         }
       }
@@ -6319,15 +6410,29 @@ class WhatsAppBaileysManager {
       // Ignorar errores transitorios: continuar con el asistente
     }
 
+    if (this.adminLatestGeneration.get(bufferKey) !== generation) {
+      console.log(
+        `[Baileys Admin Assistant] Lote descartado para ${senderPhone || lidFallback}: llegó un mensaje nuevo antes de consultar la IA`
+      )
+      return
+    }
+
     const result = await handleAdminWhatsAppStoreInquiry({
       senderPhone,
       senderIdFallback: lidFallback || undefined,
-      senderName,
+      senderName: resolvedSenderName,
       incomingText: combinedText,
       quotedText: quotedText || undefined,
       attachedImages: attachedImages.length > 0 ? attachedImages : undefined,
       skipCooldown: true,
     })
+
+    if (this.adminLatestGeneration.get(bufferKey) !== generation) {
+      console.log(
+        `[Baileys Admin Assistant] Respuesta descartada para ${senderPhone || lidFallback}: llegó un mensaje nuevo mientras se generaba`
+      )
+      return
+    }
 
     if (!result.handled || !result.reply) {
       if (
@@ -6352,10 +6457,20 @@ class WhatsAppBaileysManager {
           console.warn('[Baileys Admin Assistant] Error enviando aviso de fallo temporal:', fbErr)
         }
       }
+      clearInFlightIfCurrent()
       return
     }
 
-    if (session.socket !== sock) return
+    if (session.socket !== sock) {
+      clearInFlightIfCurrent()
+      return
+    }
+    if (this.adminLatestGeneration.get(bufferKey) !== generation) {
+      console.log(
+        `[Baileys Admin Assistant] Respuesta descartada para ${senderPhone || lidFallback}: llegó un mensaje nuevo mientras se generaba`
+      )
+      return
+    }
 
     try {
       await sock.sendPresenceUpdate('composing', remoteJid).catch(() => {})
@@ -6369,11 +6484,13 @@ class WhatsAppBaileysManager {
       if (!sendRes.ok) {
         await sock.sendMessage(remoteJid, { text: result.reply })
       }
+      clearInFlightIfCurrent()
       await sock.sendPresenceUpdate('paused', remoteJid).catch(() => {})
       console.log(
         `[Baileys Admin Assistant] Respondido a ${senderPhone || lidFallback} (tipo=${result.senderType || 'store'}, tiendas=${(result.matchedBusinesses || []).join(', ') || 'ninguna'}) vía ${result.provider || '-'}/${result.model || '-'}`
       )
     } catch (sendErr) {
+      clearInFlightIfCurrent()
       console.warn('[Baileys Admin Assistant] Error enviando respuesta por WhatsApp:', sendErr)
     }
   }

@@ -1,0 +1,203 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  IRIS_GEMINI_RESPONSE_SCHEMA,
+  buildIrisStructuredOutputInstructions,
+  parseIrisStructuredJsonOutput,
+  // @ts-expect-error Node --experimental-strip-types requiere extensión explícita .ts
+} from '../iris-structured-output.ts'
+import {
+  isNoReplySentinel,
+  isPassiveAckOrClosingMessage,
+  replyClaimsOrderPlaced,
+  sanitizeOutgoingAiReply,
+  stripNoReplyTokens,
+  // @ts-expect-error Node --experimental-strip-types requiere extensión explícita .ts
+} from '../iris-text-utils.ts'
+import {
+  applyPreorderGuards,
+  decideDeterministicConfirmation,
+  isAffirmativeReply,
+  splitTrailingTurn,
+  textAsksForConfirmation,
+  // @ts-expect-error Node --experimental-strip-types requiere extensión explícita .ts
+} from '../iris-order-decision.ts'
+import {
+  MessageBatcher,
+  // @ts-expect-error Node --experimental-strip-types requiere extensión explícita .ts
+} from '../message-batcher.ts'
+
+test('Fase 1: esquema Gemini incluye action, message y preorder', () => {
+  assert.equal(IRIS_GEMINI_RESPONSE_SCHEMA.type, 'OBJECT')
+  assert.deepEqual(IRIS_GEMINI_RESPONSE_SCHEMA.required, ['action', 'message'])
+  assert.deepEqual(IRIS_GEMINI_RESPONSE_SCHEMA.properties.action.enum, ['reply', 'silent', 'handoff'])
+  assert.ok(IRIS_GEMINI_RESPONSE_SCHEMA.properties.preorder)
+  assert.match(buildIrisStructuredOutputInstructions(), /"action"/)
+})
+
+test('Regresión John Barres: action="silent" y limpieza de <NO_REPLY/>', () => {
+  const raw = JSON.stringify({
+    action: 'silent',
+    message: '',
+    preorder: { hasOrderIntent: true, cancelled: true },
+    reasoning: 'El cliente canceló por calamidad y el equipo humano ya cerró la conversación.',
+  })
+  const parsed = parseIrisStructuredJsonOutput(raw)
+  assert.ok(parsed)
+  assert.equal(parsed.action, 'silent')
+  assert.equal(parsed.message, '')
+  assert.equal(parsed.preorder?.cancelled, true)
+
+  assert.equal(isNoReplySentinel('<NO_REPLY/>'), true)
+  assert.equal(isNoReplySentinel('[NO_REPLY].'), true)
+  assert.equal(sanitizeOutgoingAiReply('<NO_REPLY/>'), null)
+  assert.equal(sanitizeOutgoingAiReply('Listo gracias <NO_REPLY/>'), 'Listo gracias')
+  assert.equal(stripNoReplyTokens('Hola <NO_REPLY/> mundo'), 'Hola  mundo')
+})
+
+test('Regresión Elvis: confirmación determinista sin depender de que el modelo marque customerConfirmed', () => {
+  const history = [
+    {
+      fromMe: true,
+      text: 'Perfecto, Elvis. Total $5.25 en efectivo. Entrega: mueblería Jiménez.\n¿Me confirmas para pasar el pedido a cocina? 👨‍🍳🔥',
+    },
+    { fromMe: false, text: 'Si correcto' },
+  ]
+  const { customerTailText, lastAssistantText } = splitTrailingTurn(history)
+  assert.equal(isAffirmativeReply(customerTailText), true)
+  assert.equal(textAsksForConfirmation(lastAssistantText), true)
+
+  const now = Date.now()
+  const existingPreorder = {
+    items: [{ productId: 'RJdtOLmoYvLORpmzJysL', name: 'Wantancitos BBQ', quantity: 1 }],
+    timingType: 'immediate',
+    deliveryType: 'delivery',
+    customLocationReference: 'Daule, mueblería Jiménez',
+    paymentMethod: 'cash',
+    updatedAtMillis: now - 30_000,
+  }
+
+  const decision = decideDeterministicConfirmation({
+    draft: null,
+    existing: existingPreorder,
+    customerTurnText: customerTailText,
+    lastAssistantText,
+    replyText: '¡Listo, Elvis! Tu pedido ya pasó a cocina.',
+    replyClaimsPlaced: replyClaimsOrderPlaced('¡Listo, Elvis! Tu pedido ya pasó a cocina.'),
+    pickupAllowed: true,
+    hasActiveOrder: false,
+    nowMillis: now,
+  })
+
+  assert.equal(decision.confirmed, true)
+  assert.equal(decision.source, 'existing')
+  assert.equal(decision.reason, 'afirmacion_con_borrador_previo_completo')
+})
+
+test('Fase 2: no confirma si el cliente pide cambios o ya hay orden activa', () => {
+  const base = {
+    draft: {
+      items: [{ productId: 'p1', quantity: 1 }],
+      timingType: 'immediate',
+      deliveryType: 'delivery',
+      customLocationReference: 'Casa blanca',
+      paymentMethod: 'cash',
+    },
+    existing: null,
+    lastAssistantText: '¿Me confirmas para pasar el pedido a cocina?',
+    replyText: 'Perfecto, lo actualizo.',
+    replyClaimsPlaced: false,
+    pickupAllowed: true,
+    hasActiveOrder: false,
+    nowMillis: Date.now(),
+  }
+
+  assert.equal(
+    decideDeterministicConfirmation({ ...base, customerTurnText: 'Sí, pero cambia a transferencia' }).confirmed,
+    false
+  )
+  assert.equal(
+    decideDeterministicConfirmation({ ...base, customerTurnText: 'Si correcto', hasActiveOrder: true }).confirmed,
+    false
+  )
+})
+
+test('Fase 3: applyPreorderGuards unifica todas las defensas del borrador', () => {
+  const pickupBlocked = applyPreorderGuards({
+    preorder: {
+      items: [{ productId: 'p1', quantity: 1 }],
+      deliveryType: 'pickup',
+      customerConfirmed: true,
+    },
+    replyText: '¿Me confirmas si deseas retirar en tienda?',
+    replyClaimsPlaced: false,
+    pickupAllowed: false,
+    hasActiveOrder: false,
+    hasPendingPreorder: true,
+    latestCustomerText: 'Quiero retirar',
+    sessionIncoming: [{ text: 'Quiero retirar' }],
+    hasReceiptNote: false,
+    isPassiveAck: isPassiveAckOrClosingMessage,
+  })
+  assert.equal(pickupBlocked.preorder?.deliveryType, '')
+  assert.equal(pickupBlocked.preorder?.customerConfirmed, false)
+  assert.equal(pickupBlocked.notes.length, 2)
+
+  const ghostReceipt = applyPreorderGuards({
+    preorder: { items: [{ productId: 'p1', quantity: 1 }], deliveryType: 'delivery' },
+    replyText: '¡Gracias por el comprobante! Tu pedido ya pasó a cocina.',
+    replyClaimsPlaced: true,
+    pickupAllowed: true,
+    hasActiveOrder: false,
+    hasPendingPreorder: false,
+    latestCustomerText: '📷 Imagen enviada',
+    sessionIncoming: [{ text: '📷 Imagen enviada', mediaType: 'image' }],
+    hasReceiptNote: true,
+    isPassiveAck: isPassiveAckOrClosingMessage,
+  })
+  assert.equal(ghostReceipt.preorder, undefined)
+  assert.equal(ghostReceipt.blockedReceiptOnlyGhostOrder, true)
+})
+
+test('Fase 4: MessageBatcher agrupa ráfagas y fusiona lotes en vuelo (caso Vanesa)', async () => {
+  const flushed: Array<{ items: string[]; generation: number; name: string }> = []
+  let releaseFirstFlush!: () => void
+  let firstFlushStarted = false
+
+  const batcher = new MessageBatcher<string, { name: string }>(
+    async (turn) => {
+      if (!firstFlushStarted) {
+        firstFlushStarted = true
+        await new Promise<void>((resolve) => {
+          releaseFirstFlush = resolve
+        })
+      }
+      if (batcher.isLatest(turn.key, turn.generation)) {
+        flushed.push({ items: turn.items, generation: turn.generation, name: turn.meta.name })
+      }
+      batcher.markDone(turn.key, turn.generation)
+    },
+    (prev, next) => ({ name: prev.name || next.name })
+  )
+
+  batcher.enqueue('0939216834', 'Confirmado', { name: 'Vanesa Velasco' }, 10)
+  batcher.enqueue('0939216834', 'Ya le escribí', { name: '' }, 10)
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(firstFlushStarted, true)
+
+  // Llega el 3er mensaje mientras el primero aún estaba en vuelo
+  batcher.enqueue('0939216834', 'Pero no contesta', { name: '' }, 10)
+  releaseFirstFlush()
+  await new Promise((r) => setTimeout(r, 40))
+
+  assert.equal(flushed.length, 1)
+  assert.deepEqual(flushed[0].items, ['Confirmado', 'Ya le escribí', 'Pero no contesta'])
+  assert.equal(flushed[0].name, 'Vanesa Velasco')
+})
+
+test('Compatibilidad legacy: texto plano o etiquetas XML devuelven null en parser JSON', () => {
+  assert.equal(parseIrisStructuredJsonOutput('<NO_REPLY/>'), null)
+  assert.equal(parseIrisStructuredJsonOutput('[NO_REPLY]'), null)
+  assert.equal(parseIrisStructuredJsonOutput('Hola <PREORDER_JSON>{"hasOrderIntent":true}</PREORDER_JSON>'), null)
+  assert.equal(parseIrisStructuredJsonOutput(''), null)
+})

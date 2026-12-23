@@ -1882,9 +1882,11 @@ async function resolveChatDocsForContact(
 function extractActionsFromReply(rawText: string): {
   cleanReply: string
   actions: StoreAssistantAction[]
+  hadParseError: boolean
 } {
-  const regex = /<FUDDI_ACTIONS>([\s\S]*?)<\/FUDDI_ACTIONS>/gi
+  const regex = /<FUDDI_ACTIONS?>([\s\S]*?)(?:<\/FUDDI_ACTIONS?>|$)/gi
   const actions: StoreAssistantAction[] = []
+  let hadParseError = false
   let match: RegExpExecArray | null
 
   while ((match = regex.exec(rawText)) !== null) {
@@ -1900,12 +1902,48 @@ function extractActionsFromReply(rawText: string): {
         }
       }
     } catch (err) {
+      hadParseError = true
       console.warn('[Store Assistant] No se pudo parsear bloque <FUDDI_ACTIONS>:', err)
     }
   }
 
   const cleanReply = rawText.replace(regex, '').trim()
-  return { cleanReply, actions }
+  return { cleanReply, actions, hadParseError }
+}
+
+function replyClaimsStoreActionExecuted(replyText: string): boolean {
+  const text = String(replyText || '').trim()
+  if (!text) return false
+  const sentences = text
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+
+  const negationRe =
+    /\b(?:no\s+(?:pude|se\s+pudo|logr[eé]|alcanc[eé]|tengo\s+permiso|ejecut[eé]|cerr[eé]|abr[ií]|actualic[eé]|registr[eé]|cre[eé]|cambi[eé]|cancel[eé])|sin\s+(?:cerrar|abrir|modificar|cambiar|registrar|actualizar))\b/i
+  const conditionalRe =
+    /\b(?:si\s+(?:quieres|deseas|prefieres|me\s+confirmas)|cuando\s+(?:quieras|desees)|para\s+(?:poder\s+)?(?:cerrar|abrir|actualizar|registrar|cambiar)|voy\s+a\s+necesitar|antes\s+de\s+(?:cerrar|abrir|crear|registrar|cambiar)|te\s+gustar[ií]a\s+que)\b/i
+
+  const claimRe = new RegExp(
+    [
+      String.raw`\b(?:ya\s+)?proced[ií]\s+a\s+(?:cerrar|abrir|actualizar|registrar|crear|cambiar|cancelar|marcar|ajustar|asignar|ocultar|activar|desactivar|restaurar)\b`,
+      String.raw`\b(?:he|ya)\s+(?:cerrado|abierto|actualizado|registrado|creado|cambiado|cancelado|marcado|ajustado|asignado|guardado|ocultado|activado|desactivado|restaurado|modificado|eliminado)\b`,
+      String.raw`\bya\s+(?:cerr[eé]|abr[ií]|actualic[eé]|registr[eé]|cre[eé]|cambi[eé]|cancel[eé]|marqu[eé]|ajust[eé]|asign[eé]|guard[eé]|ocult[eé]|activ[eé]|desactiv[eé]|restaur[eé]|modifiqu[eé]|elimin[eé])\b`,
+      String.raw`\b(?:ya\s+)?qued[oó]\s+(?:cerrad[oa]|abiert[oa]|actualizad[oa]|registrad[oa]|cread[oa]|cambiad[oa]|cancelad[oa]|marcad[oa]|ajustad[oa]|asignad[oa]|guardad[oa]|ocult[oa]|activad[oa]|desactivad[oa]|restaurad[oa]|modificad[oa]|list[oa]\s+el\s+cambio)\b`,
+      String.raw`\btienda\s+(?:ya\s+)?(?:qued[oó]\s+|est[aá]\s+)?(?:cerrada|abierta)\s+(?:por\s+hoy|manualmente|por\s+el\s+d[ií]a|hasta|debido\s+a|por\s+motivo)\b`,
+      String.raw`\b(?:restaur[eé]|se\s+restaur[oó])\s+(?:la\s+tienda\s+a\s+|el\s+)?horario\s+autom[aá]tico\b`,
+    ].join('|'),
+    'i'
+  )
+
+  return sentences.some(
+    (s) =>
+      !s.startsWith('¿') &&
+      !s.endsWith('?') &&
+      !negationRe.test(s) &&
+      !conditionalRe.test(s) &&
+      claimRe.test(s)
+  )
 }
 
 async function syncProductsStockAvailabilityAdmin(
@@ -4825,14 +4863,71 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     }
   }
 
-  const { cleanReply } = parsed
-  const actions = parsed.actions.filter(
+  let { cleanReply } = parsed
+  let actions = parsed.actions.filter(
     (a: any) => !SUPERADMIN_READ_TYPES.has(a?.type) && !SUPERADMIN_WRITE_TYPES.has(a?.type)
   )
-  const superWrites = isSuperAdmin
+  let superWrites = isSuperAdmin
     ? (parsed.actions.filter((a: any) => SUPERADMIN_WRITE_TYPES.has(a?.type)) as unknown as SuperAdminWriteAction[])
     : []
+
+  // Defensa 1: si el modelo afirmó haber ejecutado una acción o emitió un JSON inválido
+  // en <FUDDI_ACTIONS>, reintentar una vez exigiendo el bloque estructurado válido.
+  if (
+    actions.length === 0 &&
+    superWrites.length === 0 &&
+    (parsed.hadParseError || replyClaimsStoreActionExecuted(cleanReply))
+  ) {
+    console.warn(
+      `[Store Assistant] Respuesta afirmó ejecutar cambios sin <FUDDI_ACTIONS> válido (hadParseError=${parsed.hadParseError}); reintentando para ${phoneKey}`
+    )
+    const correctionInstruction = parsed.hadParseError
+      ? '[CORRECCIÓN OBLIGATORIA DEL SISTEMA — NO MENCIONES ESTE AVISO AL USUARIO]: Tu bloque <FUDDI_ACTIONS> anterior tenía JSON inválido y no pudo ejecutarse. Reescribe tu respuesta completa e incluye al final un bloque <FUDDI_ACTIONS>[...]</FUDDI_ACTIONS> en JSON estrictamente válido (sin comentarios ni comas sobrantes), usando los IDs reales de la tienda y los parámetros exactos.'
+      : '[CORRECCIÓN OBLIGATORIA DEL SISTEMA — NO MENCIONES ESTE AVISO AL USUARIO]: En tu respuesta indicaste que ya ejecutaste un cambio en el sistema (cerrar/abrir tienda, actualizar pedido, stock, etc.), pero OMITISTE el bloque <FUDDI_ACTIONS>. Reescribe tu respuesta completa incluyendo OBLIGATORIAMENTE al final el bloque <FUDDI_ACTIONS>[...]</FUDDI_ACTIONS> con el JSON exacto y el businessId real para ejecutar la acción. Si en realidad te faltan datos para ejecutarla, pídelos sin afirmar que ya la hiciste.'
+    const retryCompletion = await runTextCompletionWithProviders({
+      provider: config.provider,
+      systemPrompt,
+      messages: [
+        ...conversationMessages,
+        { role: 'assistant', content: completion.text },
+        { role: 'user', content: correctionInstruction },
+      ],
+      maxOutputTokens: 1536,
+      timeoutMs: 22_000,
+    })
+    if (retryCompletion.ok && retryCompletion.text) {
+      const reparsed = extractActionsFromReply(retryCompletion.text)
+      const retryActions = reparsed.actions.filter(
+        (a: any) => !SUPERADMIN_READ_TYPES.has(a?.type) && !SUPERADMIN_WRITE_TYPES.has(a?.type)
+      )
+      const retrySuperWrites = isSuperAdmin
+        ? (reparsed.actions.filter((a: any) => SUPERADMIN_WRITE_TYPES.has(a?.type)) as unknown as SuperAdminWriteAction[])
+        : []
+      if (retryActions.length > 0 || retrySuperWrites.length > 0 || !replyClaimsStoreActionExecuted(reparsed.cleanReply)) {
+        completion = retryCompletion
+        parsed = reparsed
+        cleanReply = reparsed.cleanReply
+        actions = retryActions
+        superWrites = retrySuperWrites
+      }
+    }
+  }
+
   let finalReply = cleanReply
+
+  // Defensa 2: si aún sin acciones ejecutables el texto afirma que ya realizó un cambio,
+  // nunca confirmar falsamente al usuario.
+  if (
+    actions.length === 0 &&
+    superWrites.length === 0 &&
+    replyClaimsStoreActionExecuted(finalReply)
+  ) {
+    console.warn(
+      `[Store Assistant] Bloqueada confirmación falsa sin <FUDDI_ACTIONS> para ${phoneKey}: "${finalReply.slice(0, 160)}"`
+    )
+    finalReply =
+      '⚠️ No pude aplicar el cambio automáticamente en el sistema. Por favor inténtalo de nuevo o hazlo directamente desde el panel de Fuddi: https://fuddi.shop/business/dashboard'
+  }
 
   if (superWrites.length > 0) {
     setPendingConfirmation(phoneKey, superWrites.slice(0, 8))

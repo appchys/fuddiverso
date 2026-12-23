@@ -13,8 +13,25 @@ import {
   getBusinessPreparationMinutes,
   getImmediateEstimatedMinutes,
 } from '@/lib/delivery-time-utils'
+import {
+  IRIS_GEMINI_RESPONSE_SCHEMA,
+  buildIrisStructuredOutputInstructions,
+  parseIrisStructuredJsonOutput,
+} from '@/lib/iris-structured-output'
 import type { IngredientStockSummary } from '@/lib/database'
 import type { Product, ProductVariant } from '@/types'
+import {
+  isNoReplySentinel,
+  isPassiveAckOrClosingMessage,
+  replyClaimsOrderPlaced,
+  stripNoReplyTokens,
+} from '@/lib/iris-text-utils'
+import {
+  applyPreorderGuards,
+  decideDeterministicConfirmation,
+  splitTrailingTurn,
+} from '@/lib/iris-order-decision'
+export { isNoReplySentinel, replyClaimsOrderPlaced, stripNoReplyTokens } from '@/lib/iris-text-utils'
 
 export type AiProviderId = 'auto' | 'gemini' | 'groq' | 'mistral' | 'openrouter' | 'moonshot'
 export type AiAgentMode = 'suggest_only' | 'auto_reply'
@@ -682,80 +699,6 @@ function mergeLocationReference(baseText?: string | null, extraRef?: string | nu
   return `${base} - ${extra}`.slice(0, 220)
 }
 
-function isPassiveAckOrClosingMessage(rawText: string): boolean {
-  const trimmed = String(rawText || '').trim()
-  if (!trimmed) return false
-  if (trimmed.length > 60) return false
-
-  // Quitar acentos, emojis y signos de puntuación
-  const normalized = trimmed
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-zA-Z0-9\s]/g, ' ')
-    .toLowerCase()
-    .replace(/\s+/g, ' ')
-    .trim()
-
-  // Solo emojis o signos (ej. "👍", "🙏", "👌")
-  if (!normalized) return true
-  if (normalized.length > 45 || /\d/.test(normalized)) return false
-
-  const PASSIVE_WORDS = new Set([
-    'ok',
-    'oki',
-    'okis',
-    'okay',
-    'okey',
-    'k',
-    'gracias',
-    'gracia',
-    'muchas',
-    'mil',
-    'listo',
-    'lista',
-    'perfecto',
-    'perfecta',
-    'chevere',
-    'genial',
-    'dale',
-    'ya',
-    'bien',
-    'esta',
-    'de',
-    'acuerdo',
-    'entendido',
-    'excelente',
-    'super',
-    'bueno',
-    'buenisimo',
-    'vale',
-    'claro',
-    'si',
-    'sip',
-    'sii',
-    'aja',
-    'amen',
-    'bendiciones',
-    'hasta',
-    'manana',
-    'luego',
-    'chao',
-    'chau',
-    'bye',
-    'adios',
-    'nos',
-    'vemos',
-    'todo',
-    'muy',
-    'amable',
-    'por',
-    'favor',
-  ])
-
-  const tokens = normalized.split(' ').filter(Boolean)
-  if (tokens.length === 0 || tokens.length > 6) return false
-  return tokens.every((t) => PASSIVE_WORDS.has(t))
-}
 
 /**
  * Materializa una preorden completa del agente o actualiza la orden activa editable
@@ -1804,39 +1747,6 @@ export async function createOrderFromAiPreorderDetailed(params: {
   return txResult || skip('unknown')
 }
 
-/**
- * Detecta si el texto visible afirma que el pedido YA pasó a cocina / quedó confirmado o registrado.
- * Ignora oraciones interrogativas (p. ej. "¿Lo pasamos a cocina?").
- */
-export function replyClaimsOrderPlaced(text: string): boolean {
-  const sentences = String(text || '')
-    .split(/(?<=[.!?\n])/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-  const negationRe =
-    /\b(?:no|nunca|a[uú]n\s+no|todav[ií]a\s+no|sin)\s+(?:se\s+)?(?:ha\s+|hemos\s+)?(?:(?:pas[oó]|pasamos|pasando|pasad[oa]|ingres[oó]|ingresad[oa]|enviamos|envi[eé]|envi[oó]|enviad[oa]|mand[eé]|mand[oó]|mandad[oa]|qued[oó]|est[aá]|encuentra)\s+(?:(?:tu|su|el|la)\s+(?:pedido|orden)\s+)?(?:a|en|para)\s+(?:la\s+)?cocina|(?:est[aá]|qued[oó]|fue)\s+(?:confirmad[oa]|registrad[oa]|agendad[oa])|(?:confirm[eé]|confirm[oó]|confirmamos|registr[eé]|registr[oó]|registramos|agend[eé]|agend[oó]|agendamos|dej[eé]|dejamos)\s+(?:tu|su|el|la)\s+(?:pedido|orden)|(?:confirmad[oa]|registrad[oa]|agendad[oa]))\b/i
-  const conditionalOrOfferRe =
-    /\b(?:cuando\s+(?:nos\s+|me\s+)?confirmes|en\s+cuanto\s+(?:nos\s+|me\s+)?confirmes|apenas\s+(?:nos\s+|me\s+)?confirmes|si\s+(?:nos\s+|me\s+)?confirmas|si\s+(?:deseas|quieres|gustas)\s+(?:que\s+(?:lo|la)\s+)?(?:pasemos|enviemos|agendemos|confirmemos|registremos|dejar|agendar|confirmar|registrar)|al\s+confirmar|hasta\s+(?:que\s+)?(?:confirmes|recibir)|puedes?\s+(?:dejar|agendar|confirmar|registrar)|podemos\s+(?:dejar|agendar|confirmar|registrar|pasar|enviar)|para\s+(?:poder\s+)?(?:dejar|agendar|confirmar|registrar|pasar|enviar))\b/i
-  const claimRe = new RegExp(
-    [
-      String.raw`\b(?:(?:ha|hemos)\s+(?:pasado|enviado|mandado|ingresado)|pas[oó]|pasamos|pasando|ingres[oó]|enviamos|envi[eé]|envi[oó]|mand[eé]|mand[oó]|qued[oó]|est[aá]|encuentra)\s+(?:(?:tu|su|el|la)\s+(?:pedido|orden)\s+)?(?:ya\s+)?(?:a|en|para)\s+(?:la\s+)?cocina\b`,
-      String.raw`\b(?:pedido|orden)\s+(?:ya\s+)?(?:est[aá]|qued[oó]|fue)\s+(?:ya\s+)?(?:confirmad[oa]|registrad[oa]|agendad[oa])\b`,
-      String.raw`\b(?:ya\s+)?(?:est[aá]|qued[oó]|fue)\s+(?:confirmad[oa]|registrad[oa]|agendad[oa])\s+(?:tu|su|el|la)\s+(?:pedido|orden)\b`,
-      String.raw`\b(?:pedido|orden)\s+(?:ya\s+)?se\s+(?:confirm[oó]|registr[oó]|agend[oó])(?![a-záéíóúüñ0-9_])`,
-      String.raw`\b(?:ya\s+)?se\s+(?:confirm[oó]|registr[oó]|agend[oó])\s+(?:tu|su|el|la)\s+(?:pedido|orden)\b`,
-      String.raw`\bya\s+(?:confirm[eé]|confirmamos|registr[eé]|registramos|agend[eé]|agendamos|dej[eé]|dejamos)\s+(?:tu|su|el|la)\s+(?:pedido|orden)\b`,
-    ].join('|'),
-    'i'
-  )
-  return sentences.some(
-    (s) =>
-      !s.startsWith('¿') &&
-      !s.endsWith('?') &&
-      !negationRe.test(s) &&
-      !conditionalOrOfferRe.test(s) &&
-      claimRe.test(s)
-  )
-}
 
 /** Mensaje neutro cuando Iris iba a afirmar algo que el sistema no pudo concretar. */
 export const AI_ORDER_HANDOFF_REPLY =
@@ -4825,6 +4735,7 @@ function normalizeScheduledTime24h(raw: unknown): string {
   return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`
 }
 
+
 function parseAndResolvePreorderFromReply(
   rawText: string,
   catalogProducts: CatalogProductSummary[],
@@ -5484,7 +5395,12 @@ async function callGemini(
   apiKey: string,
   systemPrompt: string,
   messages: FormattedChatMessage[],
-  options?: { maxOutputTokens?: number; timeoutMs?: number }
+  options?: {
+    maxOutputTokens?: number
+    timeoutMs?: number
+    responseMimeType?: string
+    responseSchema?: Record<string, any>
+  }
 ): Promise<{ text: string; model: string }> {
   const configured = (process.env.GEMINI_MODEL || '').trim()
   const candidateModels = Array.from(
@@ -5565,6 +5481,8 @@ async function callGemini(
               temperature: 0.45,
               maxOutputTokens,
               ...(thinkingConfig ? { thinkingConfig } : {}),
+              ...(options?.responseMimeType ? { responseMimeType: options.responseMimeType } : {}),
+              ...(options?.responseSchema ? { responseSchema: options.responseSchema } : {}),
             },
           }
 
@@ -5587,7 +5505,7 @@ async function callGemini(
             res.status === 429 ||
             res.status >= 500 ||
             (isGemma && res.status === 400) ||
-            (res.status === 400 && /thinking/i.test(lastError))
+            (res.status === 400 && /thinking|response_?schema|response_?mime_?type|json/i.test(lastError))
           ) {
             continue
           }
@@ -6026,13 +5944,31 @@ export async function generateAiChatReply(params: {
   })
   const errors: string[] = []
 
+  const enabledReadPermissions = Array.isArray(globalConfig?.readPermissions)
+    ? globalConfig.readPermissions.filter((p) => p.enabled !== false)
+    : []
+  const useGeminiStructuredJson = enabledReadPermissions.length === 0
+  const geminiSystemPrompt = useGeminiStructuredJson
+    ? `${systemPrompt}${buildIrisStructuredOutputInstructions()}`
+    : systemPrompt
+
   const invokeProviderCompletion = async (
     provider: Exclude<AiProviderId, 'auto'>,
     apiKey: string,
     targetMessages: FormattedChatMessage[]
   ): Promise<{ text: string; model: string }> => {
     if (provider === 'gemini') {
-      return await callGemini(apiKey, systemPrompt, targetMessages)
+      return await callGemini(
+        apiKey,
+        geminiSystemPrompt,
+        targetMessages,
+        useGeminiStructuredJson
+          ? {
+              responseMimeType: 'application/json',
+              responseSchema: IRIS_GEMINI_RESPONSE_SCHEMA,
+            }
+          : undefined
+      )
     }
     if (provider === 'groq') {
       const groqModel = (process.env.GROQ_MODEL || 'openai/gpt-oss-120b').trim()
@@ -6085,9 +6021,6 @@ export async function generateAiChatReply(params: {
     if (!apiKey) continue
 
     try {
-      const enabledReadPermissions = Array.isArray(globalConfig?.readPermissions)
-        ? globalConfig.readPermissions.filter((p) => p.enabled !== false)
-        : []
       let workingMessages: FormattedChatMessage[] = [...messages]
       let result = await invokeProviderCompletion(provider, apiKey, workingMessages)
 
@@ -6183,92 +6116,224 @@ export async function generateAiChatReply(params: {
         }
       }
 
-      const { textWithoutQueries } = extractIrisQueriesFromReply(result.text)
-      const { textWithoutLocationLabels, locationLabels: extractedLocationLabels } =
-        extractLocationLabelsFromReply(textWithoutQueries)
-      const { textWithoutClientNote, clientNote: extractedClientNote } =
-        extractClientNoteFromReply(textWithoutLocationLabels)
-      const { textWithoutReasoning, reasoning } = extractReasoningFromReply(textWithoutClientNote)
-      const modelRequestedPickupPhoto = /<SEND_PICKUP_PHOTO\s*\/?>/i.test(textWithoutReasoning)
-      const textWithoutMediaTags = textWithoutReasoning
-        .replace(/<\/?SEND_PICKUP_PHOTO\s*\/?>/gi, '')
-        .trim()
-      const parsedOut: {
-        cleanReply: string
-        preorderState?: AiPreorderState | null
-        extractedCustomerName?: string
-      } = shouldExtractPreorder
-        ? parseAndResolvePreorderFromReply(textWithoutMediaTags, catalogProducts, customerLocations)
-        : { cleanReply: textWithoutMediaTags.replace(/<PREORDER_JSON>[\s\S]*?(?:<\/PREORDER_JSON>|$)/gi, '').trim() }
+      const parseModelOutput = (rawModelText: string) => {
+        const structured = parseIrisStructuredJsonOutput(rawModelText)
+        if (structured) {
+          const parsedPreorder =
+            shouldExtractPreorder && structured.preorder
+              ? parseAndResolvePreorderFromReply(
+                  `<PREORDER_JSON>${JSON.stringify(structured.preorder)}</PREORDER_JSON>`,
+                  catalogProducts,
+                  customerLocations
+                )
+              : null
+          return {
+            extractedLocationLabels: structured.locationLabels || [],
+            extractedClientNote: structured.clientNote || undefined,
+            reasoning: structured.reasoning || undefined,
+            modelRequestedPickupPhoto: structured.sendPickupPhoto === true,
+            isSilentAction: structured.action === 'silent',
+            parsedOut: {
+              cleanReply: structured.message,
+              ...(parsedPreorder && parsedPreorder.preorderState !== undefined
+                ? { preorderState: parsedPreorder.preorderState }
+                : {}),
+              ...(parsedPreorder?.extractedCustomerName
+                ? { extractedCustomerName: parsedPreorder.extractedCustomerName }
+                : {}),
+            } as {
+              cleanReply: string
+              preorderState?: AiPreorderState | null
+              extractedCustomerName?: string
+            },
+          }
+        }
 
-      // Defensa de retiro: si el cliente no cumple condiciones de retiro, nunca permitir deliveryType = 'pickup' en preorden
-      if (!pickupEligibility.allowed && parsedOut.preorderState?.deliveryType === 'pickup') {
-        parsedOut.preorderState.deliveryType = ''
-      }
-
-      // Defensa de confirmación antes de cocina: si la propia respuesta de Iris aún está preguntando
-      // al cliente si desea confirmar el pedido o agregar algo más, nunca marcar customerConfirmed = true.
-      if (parsedOut.preorderState?.customerConfirmed === true) {
-        const replyCheckText = String(parsedOut.cleanReply || '')
-        const replyAsksForConfirmation =
-          /\?/.test(replyCheckText) &&
-          /(?:confirm(?:as|amos|ar|o)|pasar(?:lo|la)?\s+a\s+cocina|enviar(?:lo|la)?\s+a\s+cocina|est[aá]\s+todo\s+(?:bien|correcto)|todo\s+correcto|deseas\s+agregar|algo\s+m[aá]s|alg[uú]n\s+cambio)/i.test(
-            replyCheckText
-          )
-        if (replyAsksForConfirmation && !replyClaimsOrderPlaced(replyCheckText)) {
-          console.log(
-            `[AI Agent] Forzando customerConfirmed=false porque la respuesta aún pide confirmación al cliente conv=${params.conversationId || 'unknown'}`
-          )
-          parsedOut.preorderState.customerConfirmed = false
+        const { textWithoutQueries } = extractIrisQueriesFromReply(rawModelText)
+        const { textWithoutLocationLabels, locationLabels } =
+          extractLocationLabelsFromReply(textWithoutQueries)
+        const { textWithoutClientNote, clientNote } =
+          extractClientNoteFromReply(textWithoutLocationLabels)
+        const { textWithoutReasoning, reasoning: extractedReasoning } =
+          extractReasoningFromReply(textWithoutClientNote)
+        const requestedPickupPhoto = /<SEND_PICKUP_PHOTO\s*\/?>/i.test(textWithoutReasoning)
+        const textWithoutMediaTags = textWithoutReasoning
+          .replace(/<\/?SEND_PICKUP_PHOTO\s*\/?>/gi, '')
+          .trim()
+        const parsed: {
+          cleanReply: string
+          preorderState?: AiPreorderState | null
+          extractedCustomerName?: string
+        } = shouldExtractPreorder
+          ? parseAndResolvePreorderFromReply(textWithoutMediaTags, catalogProducts, customerLocations)
+          : {
+              cleanReply: textWithoutMediaTags
+                .replace(/<PREORDER_JSON>[\s\S]*?(?:<\/PREORDER_JSON>|$)/gi, '')
+                .trim(),
+            }
+        return {
+          extractedLocationLabels: locationLabels,
+          extractedClientNote: clientNote,
+          reasoning: extractedReasoning,
+          modelRequestedPickupPhoto: requestedPickupPhoto,
+          isSilentAction: false,
+          parsedOut: parsed,
         }
       }
 
-      // Defensa adicional: si el cliente ya tiene una orden activa y solo envió un agradecimiento
-      // o cierre breve (ej. "Ok gracias", "Listo", "👍"), descartar cualquier <PREORDER_JSON>
-      // espurio emitido por el modelo para evitar crear pedidos duplicados.
-      if (parsedOut.preorderState && hasActiveOrderInCustomerContext) {
-        const historyArrCheck = Array.isArray(params.chatHistory) ? params.chatHistory : []
-        const latestCustomerText =
-          [...historyArrCheck].reverse().find((m) => !m?.fromMe && typeof m?.text === 'string' && m.text.trim())
-            ?.text || ''
-        if (isPassiveAckOrClosingMessage(latestCustomerText)) {
-          console.log(
-            `[AI Agent] Descartando <PREORDER_JSON> en mensaje de cierre/agradecimiento "${latestCustomerText.slice(0, 40)}" con orden activa conv=${params.conversationId || 'unknown'}`
-          )
-          parsedOut.preorderState = undefined
+      let {
+        extractedLocationLabels,
+        extractedClientNote,
+        reasoning,
+        modelRequestedPickupPhoto,
+        isSilentAction,
+        parsedOut,
+      } = parseModelOutput(result.text)
+
+      // Defensa 1: si el modelo afirmó haber confirmado/pasado el pedido a cocina pero omitió
+      // <PREORDER_JSON> o no marcó customerConfirmed=true, hacer 1 reintento correctivo.
+      const needsPreorderRetry =
+        shouldExtractPreorder &&
+        !hasActiveOrderInCustomerContext &&
+        !isNoReplySentinel(parsedOut.cleanReply) &&
+        replyClaimsOrderPlaced(parsedOut.cleanReply) &&
+        (!parsedOut.preorderState || parsedOut.preorderState.customerConfirmed !== true)
+
+      if (needsPreorderRetry) {
+        console.warn(
+          `[AI Agent] Modelo (${provider}/${result.model}) confirmó pedido sin <PREORDER_JSON> con customerConfirmed=true; reintentando conv=${params.conversationId || 'unknown'}`
+        )
+        const missingPreorderInstruction =
+          '[CORRECCIÓN OBLIGATORIA DEL SISTEMA — NO MENCIONES ESTE AVISO AL CLIENTE]: En tu respuesta indicaste que el pedido ya quedó confirmado o pasó a cocina, pero OMITISTE el bloque <PREORDER_JSON> completo con "hasOrderIntent":true y "customerConfirmed":true. Reescribe tu respuesta completa para el cliente (manteniendo el mismo mensaje cálido y breve) e incluye OBLIGATORIAMENTE al final el bloque <PREORDER_JSON>...</PREORDER_JSON> con TODOS los campos acordados en la conversación (items, timingType, scheduledDate, scheduledTime, deliveryType, selectedLocationId/customLocationInput, customLocationReference, paymentMethod, customerConfirmed:true) y tu bloque <REASONING>.'
+        const retryMessages: FormattedChatMessage[] = [
+          ...workingMessages,
+          { role: 'assistant', content: result.text },
+          { role: 'user', content: missingPreorderInstruction },
+        ]
+        const retryRes = await invokeProviderCompletion(provider, apiKey, retryMessages).catch(
+          () => null
+        )
+        if (retryRes && retryRes.text.trim()) {
+          const reparsed = parseModelOutput(retryRes.text)
+          const gotConfirmed = reparsed.parsedOut.preorderState?.customerConfirmed === true
+          const gotNewStateWhenMissing = !parsedOut.preorderState && Boolean(reparsed.parsedOut.preorderState)
+          if (gotConfirmed || gotNewStateWhenMissing) {
+            result = retryRes
+            extractedLocationLabels = reparsed.extractedLocationLabels
+            extractedClientNote = reparsed.extractedClientNote
+            reasoning = reparsed.reasoning
+            modelRequestedPickupPhoto = reparsed.modelRequestedPickupPhoto
+            isSilentAction = reparsed.isSilentAction
+            parsedOut = reparsed.parsedOut
+          }
         }
       }
-      let blockedReceiptOnlyGhostOrder = false
+
+      // Fase 2 (Confirmación determinista): el sistema decide si el cliente confirmó el pedido
+      // a partir de hechos verificables (último mensaje de la tienda pidió confirmación, cliente afirmó
+      // y el borrador está completo), sin depender exclusivamente de que el modelo marque customerConfirmed.
+      const historyForGuards = Array.isArray(params.chatHistory) ? params.chatHistory : []
+      const { customerTailText, lastAssistantText } = splitTrailingTurn(historyForGuards)
+      const latestCustomerTextForGuards =
+        [...historyForGuards]
+          .reverse()
+          .find((m) => !m?.fromMe && typeof m?.text === 'string' && m.text.trim())?.text || ''
+
+      const promoteExistingPreorder = (base: Partial<AiPreorderState>): AiPreorderState => ({
+        ...base,
+        items: Array.isArray(base.items) ? base.items : [],
+        timingType: base.timingType || '',
+        scheduledDate: base.scheduledDate || '',
+        scheduledTime: base.scheduledTime || '',
+        deliveryType: base.deliveryType || '',
+        selectedLocationId: base.selectedLocationId ?? null,
+        customLocationInput: base.customLocationInput || '',
+        paymentMethod: base.paymentMethod || '',
+        cashAmountInput: base.cashAmountInput || '',
+        transferAmountInput: base.transferAmountInput || '',
+        customerConfirmed: true,
+        updatedAtMillis: Date.now(),
+      })
+
       if (
-        parsedOut.preorderState &&
-        !parsedOut.preorderState.targetOrderId &&
-        !hasPendingPreorder
+        shouldExtractPreorder &&
+        !isSilentAction &&
+        !isNoReplySentinel(parsedOut.cleanReply) &&
+        (!parsedOut.preorderState || parsedOut.preorderState.customerConfirmed !== true)
       ) {
-        const incomingSessionMsgs = sessionRecentEntries.filter((m) => !m?.fromMe)
-        const isGenericMediaPlaceholder = (raw: string): boolean => {
-          const t = raw.trim()
-          if (!t) return true
-          return (
-            /^📷\s*(imagen|foto)\s*enviad[ao]$/i.test(t) ||
-            /^\[?\s*imagen\s*\]?$/i.test(t) ||
-            /^💟\s*sticker$/i.test(t)
-          )
-        }
-        const hasSubstantiveCustomerText = incomingSessionMsgs.some((m) => {
-          const txt = String(m?.text || '').trim()
-          if (isGenericMediaPlaceholder(txt)) return false
-          return !isPassiveAckOrClosingMessage(txt)
+        const decision = decideDeterministicConfirmation({
+          draft: parsedOut.preorderState ?? null,
+          existing: (existingPreorder as Partial<AiPreorderState> | null) ?? null,
+          customerTurnText: customerTailText,
+          lastAssistantText,
+          replyText: parsedOut.cleanReply,
+          replyClaimsPlaced: replyClaimsOrderPlaced(parsedOut.cleanReply),
+          pickupAllowed: pickupEligibility.allowed,
+          hasActiveOrder: hasActiveOrderInCustomerContext,
+          nowMillis: Date.now(),
         })
-        const sessionHasImageOrReceipt =
-          Boolean(params.receiptValidationNote && params.receiptValidationNote.trim()) ||
-          incomingSessionMsgs.some((m) => m?.mediaType === 'image')
-        if (incomingSessionMsgs.length > 0 && !hasSubstantiveCustomerText && sessionHasImageOrReceipt) {
+        if (decision.confirmed && decision.preorder) {
           console.log(
-            `[AI Agent] Descartando <PREORDER_JSON> sin solicitud de productos en la sesión actual (solo comprobante/imagen) conv=${params.conversationId || 'unknown'}`
+            `[AI Agent] Confirmación determinista (${decision.source}: ${decision.reason}) conv=${params.conversationId || 'unknown'}`
           )
-          parsedOut.preorderState = undefined
-          blockedReceiptOnlyGhostOrder = true
+          parsedOut.preorderState =
+            decision.source === 'existing'
+              ? promoteExistingPreorder(decision.preorder as Partial<AiPreorderState>)
+              : { ...(decision.preorder as AiPreorderState), customerConfirmed: true, updatedAtMillis: Date.now() }
         }
+      }
+
+      // Respaldo adicional: si el modelo sigue afirmando que pasó el pedido a cocina sin JSON confirmado
+      // (p. ej. no pasó por pregunta de confirmación), promover el borrador previo si está completo y reciente.
+      if (
+        shouldExtractPreorder &&
+        !hasActiveOrderInCustomerContext &&
+        !isSilentAction &&
+        !isNoReplySentinel(parsedOut.cleanReply) &&
+        replyClaimsOrderPlaced(parsedOut.cleanReply) &&
+        (!parsedOut.preorderState || parsedOut.preorderState.customerConfirmed !== true) &&
+        existingPreorder &&
+        typeof existingPreorder === 'object'
+      ) {
+        const twoHoursMs = 2 * 60 * 60 * 1000
+        const updatedAt = Number(existingPreorder.updatedAtMillis || 0)
+        const isRecent = updatedAt > 0 && Date.now() - updatedAt < twoHoursMs
+        const hasItems = Array.isArray(existingPreorder.items) && existingPreorder.items.length > 0
+        const hasValidTiming = Boolean(existingPreorder.timingType)
+        const hasPayment = Boolean(existingPreorder.paymentMethod)
+        const hasValidDelivery =
+          (existingPreorder.deliveryType === 'pickup' && pickupEligibility.allowed) ||
+          (existingPreorder.deliveryType === 'delivery' &&
+            Boolean(
+              existingPreorder.selectedLocationId ||
+                existingPreorder.customLocationInput ||
+                existingPreorder.customLocationReference
+            ))
+        if (isRecent && hasItems && hasValidTiming && hasPayment && hasValidDelivery) {
+          console.warn(
+            `[AI Agent] Recuperando borrador de preorden completo y reciente como confirmado conv=${params.conversationId || 'unknown'}`
+          )
+          parsedOut.preorderState = promoteExistingPreorder(existingPreorder)
+        }
+      }
+
+      // Fase 3 (Paso único de validación): aplica todas las guardias del borrador en un solo lugar.
+      const guardsResult = applyPreorderGuards({
+        preorder: parsedOut.preorderState,
+        replyText: String(parsedOut.cleanReply || ''),
+        replyClaimsPlaced: replyClaimsOrderPlaced(String(parsedOut.cleanReply || '')),
+        pickupAllowed: pickupEligibility.allowed,
+        hasActiveOrder: hasActiveOrderInCustomerContext,
+        hasPendingPreorder,
+        latestCustomerText: latestCustomerTextForGuards,
+        sessionIncoming: sessionRecentEntries.filter((m) => !m?.fromMe),
+        hasReceiptNote: Boolean(params.receiptValidationNote && params.receiptValidationNote.trim()),
+        isPassiveAck: isPassiveAckOrClosingMessage,
+      })
+      parsedOut.preorderState = guardsResult.preorder
+      const blockedReceiptOnlyGhostOrder = guardsResult.blockedReceiptOnlyGhostOrder
+      for (const note of guardsResult.notes) {
+        console.log(`[AI Agent] Guardia de preorden conv=${params.conversationId || 'unknown'}: ${note}`)
       }
       let cleanedReply = parsedOut.cleanReply
         .replace(/<\/?(?:REASONING|PREORDER_JSON|CLIENT_NOTE|LOCATION_LABEL|SEND_PICKUP_PHOTO)\s*\/?>/gi, '')
@@ -6278,21 +6343,23 @@ export async function generateAiChatReply(params: {
         .replace(/^#{1,6}\s+/gm, '')
         .trim()
         .slice(0, MAX_REPLY_CHARS)
+      if (isSilentAction || isNoReplySentinel(cleanedReply)) {
+        console.log(
+          `[AI Agent] ${params.isPostPauseFollowUp ? 'Retoma post-pausa' : 'Respuesta silenciosa'}: el modelo decidió no responder (${isSilentAction ? 'action=silent' : cleanedReply}) conv=${params.conversationId || 'unknown'}${parsedOut.preorderState !== undefined ? ' (con preorderState para sincronización silenciosa)' : ''}`
+        )
+        return {
+          ok: false,
+          error: params.isPostPauseFollowUp ? 'post_pause_no_reply' : 'model_no_reply',
+          ...(parsedOut.preorderState !== undefined ? { preorderState: parsedOut.preorderState } : {}),
+        }
+      }
       if (!cleanedReply) continue
       if (blockedReceiptOnlyGhostOrder && !hasActiveOrderInCustomerContext && replyClaimsOrderPlaced(cleanedReply)) {
         cleanedReply =
           '¡Gracias por enviar tu comprobante! 😊 Todavía no me aparece un pedido activo para hoy; si lo estás terminando en el catálogo envíamelo por aquí o cuéntame qué deseas pedir para registrarlo.'
       }
-      if (params.isPostPauseFollowUp && /^\[?\s*NO_REPLY\s*\]?\.?$/i.test(cleanedReply)) {
-        console.log(
-          `[AI Agent] Retoma post-pausa: el modelo decidió no responder ([NO_REPLY]) conv=${params.conversationId || 'unknown'}${parsedOut.preorderState ? ' (con preorderState para sincronización silenciosa)' : ''}`
-        )
-        return {
-          ok: false,
-          error: 'post_pause_no_reply',
-          ...(parsedOut.preorderState !== undefined ? { preorderState: parsedOut.preorderState } : {}),
-        }
-      }
+      cleanedReply = stripNoReplyTokens(cleanedReply)
+      if (!cleanedReply) continue
 
       // Preparar foto de referencia de la tienda para retiro si aplica
       const mediaToSend: AiOutgoingMedia[] = []
