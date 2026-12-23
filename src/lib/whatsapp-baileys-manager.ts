@@ -14,6 +14,7 @@ import {
   uploadWhatsAppMediaToStorage,
 } from '@/lib/firebase-admin'
 import { getEcuadorDate, isStoreOpen } from '@/lib/store-utils'
+import { formatEcuadorDateKey, parseAnyOrderDate } from '@/lib/order-timing'
 import {
   createOrderFromAiPreorderDetailed,
   evaluateAndGenerateAutoAiReply,
@@ -5872,10 +5873,46 @@ class WhatsAppBaileysManager {
     const timingType = orderData?.timing?.type === 'scheduled' ? 'Programado' : 'Inmediato'
     const timingIcon = timingType === 'Inmediato' ? '⚡' : '⏰'
     const scheduledTime = String(orderData?.timing?.scheduledTime || '').trim()
-    const timingLabel =
-      timingType === 'Programado' && scheduledTime
-        ? `${timingIcon} Programado (${scheduledTime})`
-        : `${timingIcon} Inmediato`
+    let timingLabel = `${timingIcon} Inmediato`
+    if (timingType === 'Programado') {
+      const scheduledDateObj = parseAnyOrderDate(
+        orderData?.timing?.scheduledDate,
+        scheduledTime || null
+      )
+      const timeSuffix = scheduledTime ? ` a las ${scheduledTime}` : ''
+      if (scheduledDateObj) {
+        const now = new Date()
+        const todayKey = formatEcuadorDateKey(now)
+        const tomorrowKey = formatEcuadorDateKey(new Date(now.getTime() + 24 * 60 * 60 * 1000))
+        const scheduledKey = formatEcuadorDateKey(scheduledDateObj)
+        if (scheduledKey === todayKey) {
+          timingLabel = `${timingIcon} Hoy${timeSuffix}`
+        } else if (scheduledKey === tomorrowKey) {
+          timingLabel = `${timingIcon} Mañana${timeSuffix}`
+        } else {
+          const [, monthNum, dayNum] = scheduledKey.split('-').map(Number)
+          const months = [
+            'Enero',
+            'Febrero',
+            'Marzo',
+            'Abril',
+            'Mayo',
+            'Junio',
+            'Julio',
+            'Agosto',
+            'Septiembre',
+            'Octubre',
+            'Noviembre',
+            'Diciembre',
+          ]
+          timingLabel = `${timingIcon} ${dayNum} de ${months[(monthNum || 1) - 1]}${timeSuffix}`
+        }
+      } else {
+        timingLabel = scheduledTime
+          ? `${timingIcon} Programado (${scheduledTime})`
+          : `${timingIcon} Programado`
+      }
+    }
 
     const customerName = String(orderData?.customer?.name || 'No especificado').trim()
     const customerPhone = String(orderData?.customer?.phone || '').trim()
