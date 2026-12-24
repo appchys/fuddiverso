@@ -27,12 +27,66 @@ import {
   // @ts-expect-error Node --experimental-strip-types requiere extensión explícita .ts
 } from '../message-batcher.ts'
 
-test('Fase 1: esquema Gemini incluye action, message y preorder', () => {
+test('Fase 1: esquema Gemini incluye action, message y preorder sin enums vacíos', () => {
   assert.equal(IRIS_GEMINI_RESPONSE_SCHEMA.type, 'OBJECT')
   assert.deepEqual(IRIS_GEMINI_RESPONSE_SCHEMA.required, ['action', 'message'])
   assert.deepEqual(IRIS_GEMINI_RESPONSE_SCHEMA.properties.action.enum, ['reply', 'silent', 'handoff'])
   assert.ok(IRIS_GEMINI_RESPONSE_SCHEMA.properties.preorder)
   assert.match(buildIrisStructuredOutputInstructions(), /"action"/)
+
+  // Regresión crítica: Gemini API rechaza con HTTP 400 cualquier enum que contenga "" (cadena vacía).
+  const checkEnums = (node: any, path: string) => {
+    if (!node || typeof node !== 'object') return
+    if (Array.isArray(node.enum)) {
+      assert.ok(node.enum.length > 0, `enum vacío en ${path}`)
+      for (const val of node.enum) {
+        assert.equal(typeof val, 'string', `valor de enum no string en ${path}`)
+        assert.ok(val.trim().length > 0, `enum contiene cadena vacía en ${path}`)
+      }
+    }
+    if (node.properties && typeof node.properties === 'object') {
+      for (const [k, v] of Object.entries(node.properties)) {
+        checkEnums(v, `${path}.${k}`)
+      }
+    }
+    if (node.items) {
+      checkEnums(node.items, `${path}[]`)
+    }
+  }
+  checkEnums(IRIS_GEMINI_RESPONSE_SCHEMA, 'root')
+
+  const preorderProps = IRIS_GEMINI_RESPONSE_SCHEMA.properties.preorder.properties
+  assert.equal(preorderProps.timingType.nullable, true)
+  assert.equal(preorderProps.deliveryType.nullable, true)
+  assert.equal(preorderProps.paymentMethod.nullable, true)
+  assert.ok(preorderProps.cashAmount)
+  assert.ok(preorderProps.transferAmount)
+})
+
+test('Fase 1: parser JSON tolera campos nullable en preorder y pagos mixtos numéricos', () => {
+  const raw = JSON.stringify({
+    action: 'reply',
+    message: '¡Hola! ¿Dónde te hacemos la entrega?',
+    preorder: {
+      hasOrderIntent: true,
+      items: [{ productId: 'p1', name: 'Wantancitos BBQ', variantName: '30 wantancitos', quantity: 1 }],
+      timingType: null,
+      deliveryType: null,
+      paymentMethod: 'mixed',
+      cashAmount: 5,
+      transferAmount: 7.25,
+    },
+    reasoning: 'Falta dirección',
+    clientNote: null,
+    locationLabels: null,
+    sendPickupPhoto: false,
+  })
+  const parsed = parseIrisStructuredJsonOutput(raw)
+  assert.ok(parsed)
+  assert.equal(parsed.action, 'reply')
+  assert.equal(parsed.preorder?.timingType, null)
+  assert.equal(parsed.preorder?.cashAmount, 5)
+  assert.equal(parsed.preorder?.transferAmount, 7.25)
 })
 
 test('Regresión John Barres: action="silent" y limpieza de <NO_REPLY/>', () => {

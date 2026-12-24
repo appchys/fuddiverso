@@ -16,19 +16,21 @@ export interface IrisStructuredPreorder {
   updateOrderId?: string | null
   isNewSeparateOrder?: boolean
   items?: IrisStructuredPreorderItem[]
-  timingType?: '' | 'immediate' | 'scheduled'
-  scheduledDate?: string
-  scheduledTime?: string
-  deliveryType?: '' | 'delivery' | 'pickup'
+  timingType?: '' | 'immediate' | 'scheduled' | null
+  scheduledDate?: string | null
+  scheduledTime?: string | null
+  deliveryType?: '' | 'delivery' | 'pickup' | null
   selectedLocationId?: string | null
-  customLocationInput?: string
-  customLocationReference?: string
-  paymentMethod?: '' | 'cash' | 'transfer' | 'mixed'
-  selectedBank?: string
-  cashAmountInput?: string
-  transferAmountInput?: string
-  customerName?: string
-  notas?: string
+  customLocationInput?: string | null
+  customLocationReference?: string | null
+  paymentMethod?: '' | 'cash' | 'transfer' | 'mixed' | null
+  selectedBank?: string | null
+  cashAmount?: number | string | null
+  transferAmount?: number | string | null
+  cashAmountInput?: string | null
+  transferAmountInput?: string | null
+  customerName?: string | null
+  notas?: string | null
 }
 
 export interface IrisStructuredLocationLabel {
@@ -88,19 +90,19 @@ export const IRIS_GEMINI_RESPONSE_SCHEMA: Record<string, any> = {
             },
           },
         },
-        timingType: { type: 'STRING', enum: ['', 'immediate', 'scheduled'] },
-        scheduledDate: { type: 'STRING' },
-        scheduledTime: { type: 'STRING' },
-        deliveryType: { type: 'STRING', enum: ['', 'delivery', 'pickup'] },
+        timingType: { type: 'STRING', nullable: true, enum: ['immediate', 'scheduled'] },
+        scheduledDate: { type: 'STRING', nullable: true },
+        scheduledTime: { type: 'STRING', nullable: true },
+        deliveryType: { type: 'STRING', nullable: true, enum: ['delivery', 'pickup'] },
         selectedLocationId: { type: 'STRING', nullable: true },
-        customLocationInput: { type: 'STRING' },
-        customLocationReference: { type: 'STRING' },
-        paymentMethod: { type: 'STRING', enum: ['', 'cash', 'transfer', 'mixed'] },
-        selectedBank: { type: 'STRING' },
-        cashAmountInput: { type: 'STRING' },
-        transferAmountInput: { type: 'STRING' },
-        customerName: { type: 'STRING' },
-        notas: { type: 'STRING' },
+        customLocationInput: { type: 'STRING', nullable: true },
+        customLocationReference: { type: 'STRING', nullable: true },
+        paymentMethod: { type: 'STRING', nullable: true, enum: ['cash', 'transfer', 'mixed'] },
+        selectedBank: { type: 'STRING', nullable: true },
+        cashAmount: { type: 'NUMBER', nullable: true },
+        transferAmount: { type: 'NUMBER', nullable: true },
+        customerName: { type: 'STRING', nullable: true },
+        notas: { type: 'STRING', nullable: true },
       },
     },
     reasoning: {
@@ -142,7 +144,7 @@ export function buildIrisStructuredOutputInstructions(): string {
     '- Responde SIEMPRE con un único objeto JSON válido (sin texto fuera del JSON) con estos campos:',
     '  • "action": "reply" para responder al cliente, "silent" cuando NO debas enviar mensaje (equivale a [NO_REPLY]), o "handoff" para derivar a un humano.',
     '  • "message": texto final para el cliente (vacío "" si action="silent"). NUNCA incluyas etiquetas como <PREORDER_JSON>, <REASONING>, <NO_REPLY/> ni [NO_REPLY] dentro de "message".',
-    '  • "preorder": objeto con los datos del pedido (hasOrderIntent, cancelled, customerConfirmed, items, timingType, scheduledDate, scheduledTime, deliveryType, selectedLocationId, customLocationInput, customLocationReference, paymentMethod, selectedBank, cashAmountInput, transferAmountInput, customerName, notas, updateOrderId, isNewSeparateOrder) o null si no hay pedido.',
+    '  • "preorder": objeto con los datos del pedido (hasOrderIntent, cancelled, customerConfirmed, items, timingType ["immediate"|"scheduled"|null], scheduledDate, scheduledTime, deliveryType ["delivery"|"pickup"|null], selectedLocationId, customLocationInput, customLocationReference, paymentMethod ["cash"|"transfer"|"mixed"|null], selectedBank, cashAmount, transferAmount, customerName, notas, updateOrderId, isNewSeparateOrder) o null si no hay pedido. Usa null cuando un campo aún no se conozca.',
     '  • "reasoning": explicación interna breve (1-2 frases) de tu decisión.',
     '  • "clientNote": nota interna breve sobre el cliente o null.',
     '  • "locationLabels": lista opcional [{ "locationId": "...", "label": "..." }] o null.',

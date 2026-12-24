@@ -436,7 +436,14 @@ export function formatAiDiaryForAssistant(
           : l.status.toUpperCase()
     const clientMsg = cleanString(l.incomingText.replace(/\s+/g, ' '), 160)
     const irisReply = cleanString(l.reply.replace(/\s+/g, ' '), 180)
-    const why = l.reasoning ? cleanString(l.reasoning.replace(/\s+/g, ' '), 200) : 'sin motivo registrado'
+    const errorDetail = l.statusDetail
+      ? cleanString(l.statusDetail.replace(/\s+/g, ' '), 240)
+      : Array.isArray(l.failedProviders) && l.failedProviders.length > 0
+        ? cleanString(l.failedProviders.join(' | ').replace(/\s+/g, ' '), 240)
+        : ''
+    const why = l.reasoning
+      ? cleanString(l.reasoning.replace(/\s+/g, ' '), 200)
+      : errorDetail || 'sin motivo registrado'
     const ctxFlags = [
       l.contextSnapshot?.isRegisteredClient ? 'registrado' : 'nuevo',
       Array.isArray(l.contextSnapshot?.chatLabels) && l.contextSnapshot.chatLabels.length > 0

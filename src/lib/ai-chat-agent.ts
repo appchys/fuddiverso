@@ -4888,8 +4888,8 @@ function parseAndResolvePreorderFromReply(
         ? normalizeBankName(rawSelectedBank)
         : ''
 
-    const rawCashAmt = Number(parsed.cashAmount)
-    const rawTransferAmt = Number(parsed.transferAmount)
+    const rawCashAmt = Number(parsed.cashAmount ?? parsed.cashAmountInput)
+    const rawTransferAmt = Number(parsed.transferAmount ?? parsed.transferAmountInput)
     const cashAmountInput =
       paymentMethod === 'mixed' && Number.isFinite(rawCashAmt) && rawCashAmt > 0
         ? rawCashAmt.toFixed(2)
@@ -5454,7 +5454,10 @@ async function callGemini(
   let lastError = 'Gemini sin respuesta'
   let sawRateLimit = false
 
-  const tryModels = async (modelsList: string[]): Promise<{ text: string; model: string } | null> => {
+  const tryModels = async (
+    modelsList: string[],
+    allowStructuredSchema: boolean = Boolean(options?.responseSchema || options?.responseMimeType)
+  ): Promise<{ text: string; model: string } | null> => {
     for (const model of modelsList) {
       const isGemma = model.toLowerCase().startsWith('gemma')
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
@@ -5462,44 +5465,80 @@ async function callGemini(
       )}:generateContent?key=${encodeURIComponent(apiKey)}`
 
       const thinkingConfig = buildGeminiThinkingConfig(model)
-      const payload: Record<string, any> = isGemma
-        ? {
-            contents: contents.map((c, idx) =>
-              idx === 0
-                ? { ...c, parts: [{ text: `${systemPrompt}\n\n---\n\n` }, ...c.parts] }
-                : c
-            ),
-            generationConfig: {
-              temperature: 0.45,
-              maxOutputTokens,
-            },
-          }
-        : {
-            system_instruction: { parts: [{ text: systemPrompt }] },
-            contents,
-            generationConfig: {
-              temperature: 0.45,
-              maxOutputTokens,
-              ...(thinkingConfig ? { thinkingConfig } : {}),
-              ...(options?.responseMimeType ? { responseMimeType: options.responseMimeType } : {}),
-              ...(options?.responseSchema ? { responseSchema: options.responseSchema } : {}),
-            },
-          }
+      const buildPayload = (useSchema: boolean): Record<string, any> =>
+        isGemma
+          ? {
+              contents: contents.map((c, idx) =>
+                idx === 0
+                  ? { ...c, parts: [{ text: `${systemPrompt}\n\n---\n\n` }, ...c.parts] }
+                  : c
+              ),
+              generationConfig: {
+                temperature: 0.45,
+                maxOutputTokens,
+              },
+            }
+          : {
+              system_instruction: { parts: [{ text: systemPrompt }] },
+              contents,
+              generationConfig: {
+                temperature: 0.45,
+                maxOutputTokens,
+                ...(thinkingConfig ? { thinkingConfig } : {}),
+                ...(useSchema && options?.responseMimeType
+                  ? { responseMimeType: options.responseMimeType }
+                  : {}),
+                ...(useSchema && options?.responseSchema
+                  ? { responseSchema: options.responseSchema }
+                  : {}),
+              },
+            }
 
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), timeoutMs)
+      const executeRequest = async (useSchema: boolean) => {
+        const controller = new AbortController()
+        const timer = setTimeout(() => controller.abort(), timeoutMs)
+        try {
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(buildPayload(useSchema)),
+            signal: controller.signal,
+          })
+          const data = await res.json().catch(() => ({}))
+          return { res, data }
+        } finally {
+          clearTimeout(timer)
+        }
+      }
+
       try {
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-          signal: controller.signal,
-        })
+        let { res, data } = await executeRequest(allowStructuredSchema)
 
-        const data = await res.json().catch(() => ({}))
+        // Si Gemini rechaza responseSchema/responseMimeType con HTTP 400, reintentar el MISMO
+        // modelo sin schema estructurado (modo XML/texto) antes de descartarlo.
+        if (
+          !res.ok &&
+          !isGemma &&
+          allowStructuredSchema &&
+          res.status === 400 &&
+          /response_?schema|response_?mime_?type|json/i.test(String(data?.error?.message || ''))
+        ) {
+          const schemaErr = String(data?.error?.message || `Gemini HTTP 400 (${model})`).slice(0, 260)
+          console.warn(
+            `[AI Agent] Modelo Gemini ${model} rechazó responseSchema (${schemaErr}); reintentando sin schema estructurado`
+          )
+          const fallbackResp = await executeRequest(false)
+          res = fallbackResp.res
+          data = fallbackResp.data
+        }
+
         if (!res.ok) {
           lastError = data?.error?.message || `Gemini HTTP ${res.status} (${model})`
           if (res.status === 429) sawRateLimit = true
+          console.warn(
+            `[AI Agent] Falló modelo Gemini ${model} (HTTP ${res.status}), probando siguiente:`,
+            String(lastError).slice(0, 260)
+          )
           if (
             res.status === 404 ||
             res.status === 429 ||
@@ -5518,6 +5557,7 @@ async function callGemini(
           : ''
         if (!text) {
           lastError = `Gemini devolvió una respuesta vacía (${model})`
+          console.warn(`[AI Agent] ${lastError}, probando siguiente`)
           continue
         }
         return { text, model }
@@ -5529,8 +5569,6 @@ async function callGemini(
         lastError = errMsg
         console.warn(`[AI Agent] Falló modelo Gemini ${model}, probando siguiente:`, errMsg)
         continue
-      } finally {
-        clearTimeout(timer)
       }
     }
     return null
@@ -5666,16 +5704,31 @@ export async function runTextCompletionWithProviders(params: {
         } catch (groqErr: any) {
           const groqMsg = String(groqErr?.message || groqErr)
           const isSizeOrTpmError =
-            /413|request too large|tokens per minute/i.test(groqMsg)
-          if (isSizeOrTpmError && groqModel !== 'llama-3.3-70b-versatile') {
-            result = await callOpenAiCompatible({
-              providerName: 'Groq',
-              endpoint: 'https://api.groq.com/openai/v1/chat/completions',
-              apiKey,
-              model: 'llama-3.3-70b-versatile',
-              systemPrompt: params.systemPrompt,
-              messages: formattedMessages,
-            })
+            /413|429|request too large|tokens per minute|rate limit/i.test(groqMsg)
+          const fallbackGroqModels = ['qwen/qwen3.8-27b', 'openai/gpt-oss-20b'].filter(
+            (m) => m !== groqModel
+          )
+          if (isSizeOrTpmError && fallbackGroqModels.length > 0) {
+            let lastFallbackErr: any = groqErr
+            let fbResult: { text: string; model: string } | null = null
+            for (const fbModel of fallbackGroqModels) {
+              try {
+                fbResult = await callOpenAiCompatible({
+                  providerName: 'Groq',
+                  endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+                  apiKey,
+                  model: fbModel,
+                  systemPrompt: params.systemPrompt,
+                  messages: formattedMessages,
+                  ...(fbModel.includes('gpt-oss') ? { extraBody: { reasoning_effort: 'low' } } : {}),
+                })
+                break
+              } catch (fbErr) {
+                lastFallbackErr = fbErr
+              }
+            }
+            if (!fbResult) throw lastFallbackErr
+            result = fbResult
           } else {
             throw groqErr
           }
@@ -5972,15 +6025,34 @@ export async function generateAiChatReply(params: {
     }
     if (provider === 'groq') {
       const groqModel = (process.env.GROQ_MODEL || 'openai/gpt-oss-120b').trim()
-      return await callOpenAiCompatible({
-        providerName: 'Groq',
-        endpoint: 'https://api.groq.com/openai/v1/chat/completions',
-        apiKey,
-        model: groqModel,
-        systemPrompt,
-        messages: targetMessages,
-        ...(groqModel.includes('gpt-oss') ? { extraBody: { reasoning_effort: 'low' } } : {}),
-      })
+      const groqCandidates = Array.from(
+        new Set([groqModel, 'qwen/qwen3.8-27b', 'openai/gpt-oss-20b'])
+      )
+      let lastGroqErr: any = null
+      for (const candidateModel of groqCandidates) {
+        try {
+          return await callOpenAiCompatible({
+            providerName: 'Groq',
+            endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+            apiKey,
+            model: candidateModel,
+            systemPrompt,
+            messages: targetMessages,
+            ...(candidateModel.includes('gpt-oss') ? { extraBody: { reasoning_effort: 'low' } } : {}),
+          })
+        } catch (groqErr: any) {
+          lastGroqErr = groqErr
+          const msg = String(groqErr?.message || groqErr)
+          if (!/413|429|request too large|tokens per minute|rate limit/i.test(msg)) {
+            throw groqErr
+          }
+          console.warn(
+            `[AI Agent] Falló modelo Groq ${candidateModel} por límite TPM/tamaño, probando siguiente:`,
+            msg.slice(0, 180)
+          )
+        }
+      }
+      throw lastGroqErr
     }
     if (provider === 'mistral') {
       return await callOpenAiCompatible({
@@ -6060,10 +6132,16 @@ export async function generateAiChatReply(params: {
       // antes de entregar la respuesta al cliente.
       const latestLoc = resolvedSessionLocations.latestResolvedLocation
       const hasFreeDeliveryPromo = Boolean(bizData?.freeDeliveryCampaign?.enabled)
+      const isUsingJsonMode = provider === 'gemini' && useGeminiStructuredJson
       if (latestLoc?.deliveryInfo && !hasFreeDeliveryPromo) {
-        const draftVisible = result.text.split('<PREORDER_JSON>')[0].split('<REASONING>')[0]
+        const draftStructured = parseIrisStructuredJsonOutput(result.text)
+        const draftVisible = draftStructured
+          ? draftStructured.message
+          : result.text.split('<PREORDER_JSON>')[0].split('<REASONING>')[0]
         const mentionedFee = extractMentionedDeliveryFeeFromReply(draftVisible)
-        const isPickupDraft = /<PREORDER_JSON>[\s\S]*?"deliveryType"\s*:\s*"pickup"/i.test(result.text)
+        const isPickupDraft = draftStructured
+          ? draftStructured.preorder?.deliveryType === 'pickup'
+          : /<PREORDER_JSON>[\s\S]*?"deliveryType"\s*:\s*"pickup"/i.test(result.text)
 
         if (!isPickupDraft && mentionedFee !== null) {
           const officialInfo = latestLoc.deliveryInfo
@@ -6074,6 +6152,9 @@ export async function generateAiChatReply(params: {
           const inventedFeeWhileOutOfCoverage = Boolean(officialInfo.outOfCoverage)
 
           if (hasFeeMismatch || inventedFeeWhileOutOfCoverage) {
+            const formatHint = isUsingJsonMode
+              ? 'Devuelve el objeto JSON completo (con "action", "message", "preorder" y "reasoning")'
+              : 'Reescribe tu respuesta completa (incluyendo <PREORDER_JSON> y <REASONING> si aplican)'
             const correctionInstruction = hasFeeMismatch
               ? `[CORRECCIÓN OBLIGATORIA DEL SISTEMA — NO MENCIONES ESTE AVISO AL CLIENTE]: En tu borrador indicaste un envío de $${mentionedFee.toFixed(
                   2
@@ -6083,14 +6164,14 @@ export async function generateAiChatReply(params: {
                   officialInfo.zoneName || 'Cobertura'
                 }" y la tarifa de envío EXACTA es *$${officialInfo.fee!.toFixed(
                   2
-                )}*. Reescribe tu respuesta completa (incluyendo <PREORDER_JSON> y <REASONING> si aplican) usando EXACTAMENTE $${officialInfo.fee!.toFixed(
+                )}*. ${formatHint} usando EXACTAMENTE $${officialInfo.fee!.toFixed(
                   2
                 )} como valor de envío y recalculando el total final correctamente.`
               : `[CORRECCIÓN OBLIGATORIA DEL SISTEMA — NO MENCIONES ESTE AVISO AL CLIENTE]: En tu borrador indicaste un envío de $${mentionedFee.toFixed(
                   2
                 )}, pero las coordenadas del cliente (${latestLoc.latlong}) están en "${
                   officialInfo.zoneName || 'Fuera de cobertura'
-                }" (fuera de cobertura / sector desactivado para envío automático). Reescribe tu respuesta completa SIN dar una tarifa de $${mentionedFee.toFixed(
+                }" (fuera de cobertura / sector desactivado para envío automático). ${formatHint} SIN dar una tarifa de $${mentionedFee.toFixed(
                   2
                 )} ni total final, indicando amablemente que en un momentito confirmarás la cobertura y el valor de envío para su ubicación.`
 
@@ -6203,8 +6284,9 @@ export async function generateAiChatReply(params: {
         console.warn(
           `[AI Agent] Modelo (${provider}/${result.model}) confirmó pedido sin <PREORDER_JSON> con customerConfirmed=true; reintentando conv=${params.conversationId || 'unknown'}`
         )
-        const missingPreorderInstruction =
-          '[CORRECCIÓN OBLIGATORIA DEL SISTEMA — NO MENCIONES ESTE AVISO AL CLIENTE]: En tu respuesta indicaste que el pedido ya quedó confirmado o pasó a cocina, pero OMITISTE el bloque <PREORDER_JSON> completo con "hasOrderIntent":true y "customerConfirmed":true. Reescribe tu respuesta completa para el cliente (manteniendo el mismo mensaje cálido y breve) e incluye OBLIGATORIAMENTE al final el bloque <PREORDER_JSON>...</PREORDER_JSON> con TODOS los campos acordados en la conversación (items, timingType, scheduledDate, scheduledTime, deliveryType, selectedLocationId/customLocationInput, customLocationReference, paymentMethod, customerConfirmed:true) y tu bloque <REASONING>.'
+        const missingPreorderInstruction = isUsingJsonMode
+          ? '[CORRECCIÓN OBLIGATORIA DEL SISTEMA — NO MENCIONES ESTE AVISO AL CLIENTE]: En tu respuesta indicaste que el pedido ya quedó confirmado o pasó a cocina, pero OMITISTE el objeto "preorder" completo con "hasOrderIntent":true y "customerConfirmed":true. Devuelve el objeto JSON completo manteniendo el mismo "message" cálido y breve, e incluye OBLIGATORIAMENTE el campo "preorder" con TODOS los campos acordados en la conversación (items, timingType, scheduledDate, scheduledTime, deliveryType, selectedLocationId/customLocationInput, customLocationReference, paymentMethod, customerConfirmed:true) y tu campo "reasoning".'
+          : '[CORRECCIÓN OBLIGATORIA DEL SISTEMA — NO MENCIONES ESTE AVISO AL CLIENTE]: En tu respuesta indicaste que el pedido ya quedó confirmado o pasó a cocina, pero OMITISTE el bloque <PREORDER_JSON> completo con "hasOrderIntent":true y "customerConfirmed":true. Reescribe tu respuesta completa para el cliente (manteniendo el mismo mensaje cálido y breve) e incluye OBLIGATORIAMENTE al final el bloque <PREORDER_JSON>...</PREORDER_JSON> con TODOS los campos acordados en la conversación (items, timingType, scheduledDate, scheduledTime, deliveryType, selectedLocationId/customLocationInput, customLocationReference, paymentMethod, customerConfirmed:true) y tu bloque <REASONING>.'
         const retryMessages: FormattedChatMessage[] = [
           ...workingMessages,
           { role: 'assistant', content: result.text },
