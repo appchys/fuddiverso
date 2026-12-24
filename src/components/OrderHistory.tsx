@@ -591,6 +591,9 @@ interface OrderHistoryProps {
   loadingMore?: boolean
   autoPrintOnConfirm?: boolean
   canDeleteOrders?: boolean
+  selectedDate?: string
+  onDateChange?: (dateStr: string) => void
+  dateFilterLoading?: boolean
 }
 
 export default function OrderHistory({
@@ -626,14 +629,31 @@ export default function OrderHistory({
   hasMore = false,
   loadingMore = false,
   autoPrintOnConfirm = true,
-  canDeleteOrders = false
+  canDeleteOrders = false,
+  selectedDate = '',
+  onDateChange,
+  dateFilterLoading = false
 }: OrderHistoryProps) {
   const [expandedDates, setExpandedDates] = useState<Set<string>>(new Set())
   const observerTarget = useRef<HTMLDivElement>(null)
   const lastLoadTimeRef = useRef<number>(0)
+  const isDateFilterActive = Boolean(selectedDate && onDateChange)
+
+  const formattedSelectedDate = useMemo(() => {
+    if (!selectedDate) return ''
+    const parts = selectedDate.split('-').map(Number)
+    if (parts.length !== 3 || parts.some(isNaN)) return selectedDate
+    const localDate = new Date(parts[0], parts[1] - 1, parts[2])
+    return localDate.toLocaleDateString('es-EC', {
+      weekday: 'long',
+      year: 'numeric',
+      month: 'long',
+      day: 'numeric'
+    })
+  }, [selectedDate])
 
   useEffect(() => {
-    if (!hasMore || loadingMore || !onLoadMore) return
+    if (isDateFilterActive || !hasMore || loadingMore || !onLoadMore) return
 
     const observer = new IntersectionObserver(
       entries => {
@@ -664,7 +684,7 @@ export default function OrderHistory({
         observer.unobserve(currentTarget)
       }
     }
-  }, [hasMore, loadingMore, onLoadMore])
+  }, [isDateFilterActive, hasMore, loadingMore, onLoadMore])
 
   // Categorizar órdenes
   const categorizedOrders = useMemo(() => {
@@ -753,9 +773,162 @@ export default function OrderHistory({
     }))
   }, [upcomingOrders, getOrderDateTime])
 
+  const sortedFilteredOrders = useMemo(() => {
+    if (!isDateFilterActive) return []
+    return [...orders].sort((a, b) => getOrderDateTime(b).getTime() - getOrderDateTime(a).getTime())
+  }, [isDateFilterActive, orders, getOrderDateTime])
+
+  const filteredStoreTotal = useMemo(() => {
+    return sortedFilteredOrders.reduce(
+      (sum, order) =>
+        sum +
+        (order.items?.reduce(
+          (acc, item: any) =>
+            acc +
+            (item.storeReceives ||
+              (item.price && item.commission
+                ? item.price - item.commission
+                : item.product?.basePrice || item.product?.price || item.price || 0)) *
+              item.quantity,
+          0
+        ) ||
+          order.total ||
+          0),
+      0
+    )
+  }, [sortedFilteredOrders])
+
+  const filteredPublicTotal = useMemo(() => {
+    return sortedFilteredOrders.reduce((sum, order) => sum + (order.total || 0), 0)
+  }, [sortedFilteredOrders])
+
   return (
     <div>
-      <div className="space-y-8">
+      <div className="space-y-6">
+        {/* Buscador rápido por fecha */}
+        {onDateChange && (
+          <div className="bg-white rounded-2xl border border-[#E8E1D3] p-4 shadow-[0_4px_20px_rgba(38,30,22,0.04)]">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-[#F2ECE0] text-[#1F1A17] flex items-center justify-center shrink-0">
+                  <i className="bi bi-calendar3 text-base"></i>
+                </div>
+                <div>
+                  <label htmlFor="history-date-picker" className="block text-sm font-bold text-[#1F1A17] leading-tight">
+                    Buscar pedidos por fecha
+                  </label>
+                  <p className="text-xs text-[#6E655D]">
+                    Selecciona cualquier día del calendario para consultar al instante
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <input
+                  id="history-date-picker"
+                  type="date"
+                  value={selectedDate}
+                  onChange={(e) => onDateChange(e.target.value)}
+                  className="flex-1 sm:flex-none rounded-xl border border-[#E8E1D3] bg-[#F9F5E9] px-3.5 py-2 text-sm font-semibold text-[#1F1A17] outline-none focus:ring-2 focus:ring-[#C11640]/25 focus:border-[#C11640] transition-all cursor-pointer"
+                />
+                {selectedDate && (
+                  <button
+                    type="button"
+                    onClick={() => onDateChange('')}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-[#E8E1D3] bg-white px-3.5 py-2 text-xs font-bold text-[#6E655D] hover:bg-[#F2ECE0] hover:text-[#1F1A17] transition-colors shrink-0"
+                    title="Limpiar filtro y volver al historial completo"
+                  >
+                    <i className="bi bi-x-lg text-[11px]"></i>
+                    <span>Limpiar</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Vista filtrada por fecha específica */}
+        {isDateFilterActive ? (
+          dateFilterLoading ? (
+            <div className="bg-white rounded-2xl border border-[#E8E1D3] p-10 flex flex-col items-center justify-center gap-3 text-center">
+              <div className="animate-spin rounded-full h-7 w-7 border-2 border-[#E8E1D3] border-t-[#C11640]"></div>
+              <p className="text-sm font-semibold text-[#1F1A17] capitalize">
+                Buscando pedidos del {formattedSelectedDate}...
+              </p>
+            </div>
+          ) : sortedFilteredOrders.length > 0 ? (
+            <div className="bg-white rounded-2xl shadow-sm border border-[#E8E1D3] overflow-hidden">
+              <div className="px-4 py-3.5 bg-[#F9F5E9] border-b border-[#E8E1D3] flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2 min-w-0">
+                  <i className="bi bi-calendar-check text-[#465945] text-base shrink-0"></i>
+                  <h3 className="text-base sm:text-lg font-extrabold text-[#1F1A17] capitalize truncate">
+                    {formattedSelectedDate}
+                  </h3>
+                  <span className="bg-[#465945] text-white px-2.5 py-0.5 rounded-full text-xs font-bold shrink-0">
+                    {sortedFilteredOrders.length}
+                  </span>
+                </div>
+                <div className="flex flex-col items-end leading-none shrink-0">
+                  <span className="text-sm font-black text-emerald-600 tabular-nums">
+                    ${filteredStoreTotal.toFixed(2)}
+                  </span>
+                  {filteredPublicTotal > filteredStoreTotal && (
+                    <span className="text-[9px] text-[#6E655D] font-bold uppercase tracking-widest mt-0.5 tabular-nums">
+                      Público: ${filteredPublicTotal.toFixed(2)}
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div className="p-4 space-y-3">
+                {sortedFilteredOrders.map((order) =>
+                  OrderRow ? (
+                    <OrderRow key={order.id} order={order} isToday={false} />
+                  ) : (
+                    <OrderCard
+                      key={order.id}
+                      order={order}
+                      availableDeliveries={availableDeliveries}
+                      onStatusChange={(id, status, reason) => onOrderStatusChange?.(id, status)}
+                      onDeliveryAssign={(id, deliveryId) => onDeliveryAssign?.(id, deliveryId)}
+                      onPaymentEdit={() => onPaymentEdit?.(order)}
+                      onWhatsAppDelivery={() => onWhatsAppDelivery?.(order)}
+                      onPrint={(silent) => onPrint?.(order, silent)}
+                      onDeliveryStatusClick={() => onDeliveryStatusClick?.(order)}
+                      onEdit={() => onOrderEdit?.(order)}
+                      onDelete={() => onOrderDelete?.(order.id)}
+                      onCustomerClick={() => onCustomerClick?.(order)}
+                      businessPhone={businessPhone}
+                      autoPrintOnConfirm={autoPrintOnConfirm}
+                      canDeleteOrders={canDeleteOrders}
+                      getStatusText={getStatusText}
+                    />
+                  )
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="bg-white rounded-2xl p-8 text-center border border-[#E8E1D3]">
+              <div className="text-5xl mb-3 text-[#6E655D]/40">
+                <i className="bi bi-calendar-x"></i>
+              </div>
+              <h3 className="text-base font-bold text-[#1F1A17] mb-1 capitalize">
+                Sin pedidos el {formattedSelectedDate}
+              </h3>
+              <p className="text-[#6E655D] text-sm mb-4">
+                No se registraron pedidos para la fecha seleccionada.
+              </p>
+              <button
+                type="button"
+                onClick={() => onDateChange?.('')}
+                className="inline-flex items-center gap-1.5 rounded-full bg-[#C11640] hover:bg-[#A31135] text-white px-5 py-2 text-xs font-bold transition-colors"
+              >
+                <i className="bi bi-arrow-left"></i>
+                <span>Volver al historial completo</span>
+              </button>
+            </div>
+          )
+        ) : (
+        <>
         {/* Pedidos Próximos */}
         {upcomingOrders.length > 0 && (
           <div>
@@ -929,6 +1102,8 @@ export default function OrderHistory({
             <h3 className="text-lg font-medium text-gray-900 mb-2">No hay pedidos en el historial</h3>
             <p className="text-gray-500 text-sm">Los pedidos completados aparecerán aquí</p>
           </div>
+        )}
+        </>
         )}
       </div>
     </div>

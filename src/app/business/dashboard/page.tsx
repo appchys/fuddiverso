@@ -21,6 +21,7 @@ import {
     getCachedUserBusinessAccess,
     getTodayVisitsDocRef,
     getOrdersByBusinessPaginated,
+    getOrdersByBusinessAndDate,
     uploadImage,
     addBusinessAdministrator,
     updateBusinessAdministrator,
@@ -412,6 +413,10 @@ export default function TodayOrdersPage() {
     const [historyLoaded, setHistoryLoaded] = useState(false)
     const [lastHistoryDoc, setLastHistoryDoc] = useState<any>(null)
     const [hasMoreHistory, setHasMoreHistory] = useState(true)
+    const [selectedHistoryDate, setSelectedHistoryDate] = useState('')
+    const [dateFilteredOrders, setDateFilteredOrders] = useState<Order[]>([])
+    const [dateFilterLoading, setDateFilterLoading] = useState(false)
+    const historyDateRequestIdRef = useRef(0)
 
     const mergedHistoryOrders = useMemo(() => {
         const seen = new Set<string>()
@@ -472,6 +477,7 @@ export default function TodayOrdersPage() {
         setOrders(prev => prev.map(replaceOrder))
         setHistoricalOrders(prev => prev.map(replaceOrder))
         setAllUpcomingOrders(prev => prev.map(replaceOrder))
+        setDateFilteredOrders(prev => prev.map(replaceOrder))
         setSelectedOrderForPayment(prev => prev?.id === updatedOrder.id ? updatedOrder : prev)
         setSelectedOrderForStatusModal(prev => prev?.id === updatedOrder.id ? updatedOrder : prev)
         setSelectedOrderForEdit(prev => prev?.id === updatedOrder.id ? updatedOrder : prev)
@@ -488,6 +494,7 @@ export default function TodayOrdersPage() {
         setOrders(prev => prev.map(patchMatchingOrder))
         setHistoricalOrders(prev => prev.map(patchMatchingOrder))
         setAllUpcomingOrders(prev => prev.map(patchMatchingOrder))
+        setDateFilteredOrders(prev => prev.map(patchMatchingOrder))
         setSelectedOrderForPayment(prev => prev?.id === orderId ? patch(prev) : prev)
         setSelectedOrderForStatusModal(prev => prev?.id === orderId ? patch(prev) : prev)
         setSelectedOrderForEdit(prev => prev?.id === orderId ? patch(prev) : prev)
@@ -504,6 +511,7 @@ export default function TodayOrdersPage() {
         setOrders(prev => prev.filter(removeOrder))
         setHistoricalOrders(prev => prev.filter(removeOrder))
         setAllUpcomingOrders(prev => prev.filter(removeOrder))
+        setDateFilteredOrders(prev => prev.filter(removeOrder))
         setSelectedOrderForPayment(prev => prev?.id === orderId ? null : prev)
         setSelectedOrderForStatusModal(prev => prev?.id === orderId ? null : prev)
         setSelectedOrderForEdit(prev => prev?.id === orderId ? null : prev)
@@ -1674,13 +1682,46 @@ export default function TodayOrdersPage() {
         }
     }
 
+    // Buscar pedidos de una fecha específica en el historial (consulta directa a Firestore)
+    const handleHistoryDateChange = useCallback(async (dateStr: string) => {
+        const requestId = ++historyDateRequestIdRef.current
+        setSelectedHistoryDate(dateStr)
+
+        if (!dateStr || !businessId) {
+            setDateFilteredOrders([])
+            setDateFilterLoading(false)
+            return
+        }
+
+        setDateFilterLoading(true)
+        try {
+            const data = await getOrdersByBusinessAndDate(businessId, dateStr)
+            if (historyDateRequestIdRef.current === requestId) {
+                setDateFilteredOrders(data)
+            }
+        } catch (error) {
+            console.error("Error loading orders by date", error)
+            if (historyDateRequestIdRef.current === requestId) {
+                setDateFilteredOrders([])
+            }
+        } finally {
+            if (historyDateRequestIdRef.current === requestId) {
+                setDateFilterLoading(false)
+            }
+        }
+    }, [businessId])
+
     // Reset history when business changes
     useEffect(() => {
+        historyDateRequestIdRef.current += 1
         setHistoricalOrders([])
         setAllUpcomingOrders([])
         setLastHistoryDoc(null)
         setHasMoreHistory(true)
         setHistoryLoaded(false)
+        setSelectedHistoryDate('')
+        setDateFilteredOrders([])
+        setDateFilterLoading(false)
     }, [businessId])
 
     useEffect(() => {
@@ -2591,7 +2632,8 @@ export default function TodayOrdersPage() {
         // Buscar la orden en el estado local del dashboard
         const targetOrder = orders.find(o => o.id === orderId) ||
             historicalOrders.find(o => o.id === orderId) ||
-            allUpcomingOrders.find(o => o.id === orderId)
+            allUpcomingOrders.find(o => o.id === orderId) ||
+            dateFilteredOrders.find(o => o.id === orderId)
 
         const isCreatedByAdmin = targetOrder?.createdByAdmin === true
 
@@ -2610,7 +2652,7 @@ export default function TodayOrdersPage() {
             console.error("Error deleting order", error)
             alert("No se pudo eliminar el pedido")
         }
-    }, [orders, historicalOrders, allUpcomingOrders, business?.id, removeOrderEverywhere])
+    }, [orders, historicalOrders, allUpcomingOrders, dateFilteredOrders, business?.id, removeOrderEverywhere])
 
     const handleRefreshDashboardData = useCallback(async () => {
         if (isCurrentlySyncing || !businessId) return
@@ -3687,10 +3729,13 @@ export default function TodayOrdersPage() {
                             {ordersSubTab === 'history' ? (
                                 <div className="p-4 sm:p-6">
                                     <OrderHistory
-                                        orders={mergedHistoryOrders}
+                                        orders={selectedHistoryDate ? dateFilteredOrders : mergedHistoryOrders}
                                         onLoadMore={loadHistory}
                                         hasMore={hasMoreHistory}
                                         loadingMore={historyLoading}
+                                        selectedDate={selectedHistoryDate}
+                                        onDateChange={handleHistoryDateChange}
+                                        dateFilterLoading={dateFilterLoading}
                                         onOrderEdit={(o) => {
                                             setSelectedOrderForEdit(o)
                                             setManualSidebarMode('edit')
@@ -3732,7 +3777,7 @@ export default function TodayOrdersPage() {
                                         autoPrintOnConfirm={shouldAutoPrintOnConfirm}
                                         canDeleteOrders={canDeleteOrders}
                                     />
-                                    {historyLoading && (
+                                    {!selectedHistoryDate && historyLoading && (
                                         <div className="flex justify-center py-8">
                                             <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-red-600"></div>
                                         </div>

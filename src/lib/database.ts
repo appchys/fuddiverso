@@ -2296,6 +2296,117 @@ export async function getOrdersByBusinessPaginated(
   }
 }
 
+/**
+ * Obtiene todos los pedidos de un negocio correspondientes a una fecha específica (YYYY-MM-DD).
+ * Consulta directamente en Firestore por rango de `createdAt` y de `timing.scheduledDate`
+ * (tanto Timestamp como string legacy) para responder de inmediato incluso con fechas antiguas.
+ */
+export async function getOrdersByBusinessAndDate(
+  businessId: string,
+  dateStr: string
+): Promise<Order[]> {
+  try {
+    const parts = dateStr.split('-').map(Number)
+    if (parts.length !== 3 || parts.some(isNaN)) {
+      return []
+    }
+    const [year, month, day] = parts
+    const startOfDay = new Date(year, month - 1, day, 0, 0, 0, 0)
+    const endOfDay = new Date(year, month - 1, day + 1, 0, 0, 0, 0)
+    const startTs = Timestamp.fromDate(startOfDay)
+    const endTs = Timestamp.fromDate(endOfDay)
+
+    const ordersRef = collection(db, 'orders')
+    const businessFilter = businessId !== 'all' ? [where('businessId', '==', businessId)] : []
+
+    const qCreated = query(
+      ordersRef,
+      ...businessFilter,
+      where('createdAt', '>=', startTs),
+      where('createdAt', '<', endTs),
+      orderBy('createdAt', 'desc')
+    )
+
+    const qScheduledTs = query(
+      ordersRef,
+      ...businessFilter,
+      where('timing.type', '==', 'scheduled'),
+      where('timing.scheduledDate', '>=', startTs),
+      where('timing.scheduledDate', '<', endTs)
+    )
+
+    const qScheduledStr = query(
+      ordersRef,
+      ...businessFilter,
+      where('timing.type', '==', 'scheduled'),
+      where('timing.scheduledDate', '>=', dateStr),
+      where('timing.scheduledDate', '<=', `${dateStr}\uf8ff`)
+    )
+
+    const results = await Promise.allSettled([
+      getDocs(qCreated),
+      getDocs(qScheduledTs),
+      getDocs(qScheduledStr)
+    ])
+
+    const ordersMap = new Map<string, Order>()
+
+    results.forEach((res, idx) => {
+      if (res.status === 'fulfilled') {
+        res.value.docs.forEach(docSnap => {
+          if (!ordersMap.has(docSnap.id)) {
+            const raw = docSnap.data()
+            ordersMap.set(docSnap.id, {
+              id: docSnap.id,
+              ...raw,
+              createdAt: parseCreatedAt(raw.createdAt)
+            } as Order)
+          }
+        })
+      } else {
+        // qScheduledTs o qScheduledStr pueden fallar si no existe índice en algún entorno; no bloquear qCreated
+        console.warn(`[getOrdersByBusinessAndDate] Sub-query ${idx} failed:`, res.reason)
+      }
+    })
+
+    const parseLocalRefDate = (order: Order): Date => {
+      if (order.timing?.type === 'scheduled' && order.timing.scheduledDate) {
+        const sd: any = order.timing.scheduledDate
+        if (typeof sd === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(sd)) {
+          const [sy, sm, sday] = sd.split('-').map(Number)
+          const d = new Date(sy, sm - 1, sday, 0, 0, 0, 0)
+          if (order.timing.scheduledTime) {
+            const [h, m] = order.timing.scheduledTime.split(':').map(Number)
+            if (!isNaN(h) && !isNaN(m)) d.setHours(h, m, 0, 0)
+          }
+          return d
+        }
+        const parsed = getOrderReferenceDate(order)
+        if (order.timing.scheduledTime) {
+          const [h, m] = order.timing.scheduledTime.split(':').map(Number)
+          if (!isNaN(h) && !isNaN(m)) {
+            const d = new Date(parsed)
+            d.setHours(h, m, 0, 0)
+            return d
+          }
+        }
+        return parsed
+      }
+      return parseCreatedAt(order.createdAt)
+    }
+
+    const filtered = Array.from(ordersMap.values()).filter(order => {
+      const refDate = parseLocalRefDate(order)
+      return refDate >= startOfDay && refDate < endOfDay
+    })
+
+    return filtered.sort((a, b) => parseLocalRefDate(b).getTime() - parseLocalRefDate(a).getTime())
+  } catch (error) {
+    console.error('Error getting orders by business and date:', error)
+    throw error
+  }
+}
+
 
 // Obtiene solo los pedidos recientes (de hoy en adelante) para un negocio específico.
 // Esto se usa para el dashboard en la pestaña de "Hoy" para evitar cargar
