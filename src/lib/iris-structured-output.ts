@@ -153,6 +153,92 @@ export function buildIrisStructuredOutputInstructions(): string {
 }
 
 /**
+ * Extrae el valor decodificado de un campo string JSON (ej. "message") aunque el objeto JSON
+ * haya quedado truncado por límite de tokens antes del cierre `}`.
+ */
+function extractJsonStringField(jsonText: string, fieldName: string): string | null {
+  const keyRe = new RegExp(`"${fieldName}"\\s*:\\s*"`, 'i')
+  const match = keyRe.exec(jsonText)
+  if (!match) return null
+
+  let i = match.index + match[0].length
+  let rawValue = ''
+  let escaped = false
+  let closed = false
+
+  while (i < jsonText.length) {
+    const ch = jsonText[i]
+    if (escaped) {
+      rawValue += ch
+      escaped = false
+      i++
+      continue
+    }
+    if (ch === '\\') {
+      rawValue += ch
+      escaped = true
+      i++
+      continue
+    }
+    if (ch === '"') {
+      closed = true
+      break
+    }
+    rawValue += ch
+    i++
+  }
+
+  if (!rawValue && !closed) return null
+  // Si terminó justo en una barra invertida suelta por truncamiento, quitarla antes de parsear
+  const safeRaw = escaped ? rawValue.slice(0, -1) : rawValue
+  try {
+    return JSON.parse(`"${safeRaw}"`)
+  } catch {
+    return safeRaw
+      .replace(/\\n/g, '\n')
+      .replace(/\\r/g, '\r')
+      .replace(/\\t/g, '\t')
+      .replace(/\\"/g, '"')
+      .replace(/\\\\/g, '\\')
+  }
+}
+
+/**
+ * Intenta recuperar `action` y `message` cuando el modelo emitió JSON estructurado pero
+ * la respuesta se cortó antes del cierre `}` (p. ej. MAX_TOKENS).
+ */
+function recoverTruncatedIrisStructuredJson(unwrapped: string): IrisStructuredOutput | null {
+  if (!unwrapped.startsWith('{')) return null
+  if (!/"(?:action|message|preorder|reasoning)"\s*:/i.test(unwrapped)) return null
+
+  const extractedAction = (extractJsonStringField(unwrapped, 'action') || '').trim().toLowerCase()
+  const extractedMessage = extractJsonStringField(unwrapped, 'message')
+  const extractedReasoning = extractJsonStringField(unwrapped, 'reasoning')
+
+  const validAction: IrisOutputAction | null =
+    extractedAction === 'reply' || extractedAction === 'silent' || extractedAction === 'handoff'
+      ? extractedAction
+      : extractedMessage !== null
+        ? 'reply'
+        : null
+
+  if (!validAction) return null
+  if (validAction !== 'silent' && (!extractedMessage || !extractedMessage.trim())) {
+    return null
+  }
+
+  return {
+    action: validAction,
+    message: (extractedMessage || '').trim(),
+    ...(extractedReasoning && extractedReasoning.trim()
+      ? { reasoning: extractedReasoning.trim() }
+      : {}),
+    clientNote: null,
+    sendPickupPhoto: /"sendPickupPhoto"\s*:\s*true/i.test(unwrapped),
+  }
+}
+
+/**
  * Intenta parsear una salida estructurada JSON de Iris.
  * Devuelve `null` si el texto no es un objeto JSON estructurado (para permitir respaldo con etiquetas XML legacy).
  */
@@ -165,7 +251,7 @@ export function parseIrisStructuredJsonOutput(rawText: string): IrisStructuredOu
     .replace(/\s*```$/i, '')
     .trim()
 
-  if (!unwrapped.startsWith('{') || !unwrapped.endsWith('}')) {
+  if (!unwrapped.startsWith('{')) {
     return null
   }
 
@@ -173,7 +259,7 @@ export function parseIrisStructuredJsonOutput(rawText: string): IrisStructuredOu
   try {
     parsed = JSON.parse(unwrapped)
   } catch {
-    return null
+    return recoverTruncatedIrisStructuredJson(unwrapped)
   }
 
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {

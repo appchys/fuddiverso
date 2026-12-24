@@ -249,6 +249,36 @@ test('Fase 4: MessageBatcher agrupa ráfagas y fusiona lotes en vuelo (caso Vane
   assert.equal(flushed[0].name, 'Vanesa Velasco')
 })
 
+test('Regresión Loida: JSON truncado por MAX_TOKENS recupera el mensaje humano y nunca filtra JSON', () => {
+  const truncatedJson = `{
+  "action": "reply",
+  "message": "Aquí tienes nuestras cuentas para transferir los *$19.25*:\\n\\n*Cuentas de Ahorros*\\nTitular: Pedro Sánchez León\\n• *Banco Pichincha:* 2203257517\\n\\nCuando realices la transferencia nos envías el comprobante 😊",
+  "clientNote": null,
+  "locationLabels": null,
+  "preorder": {
+    "cancelled": false,
+    "items": [
+      {
+        "name": "Wantancitos BBQ",
+        "quantity": 1
+      }
+    ],`
+
+  const parsed = parseIrisStructuredJsonOutput(truncatedJson)
+  assert.ok(parsed)
+  assert.equal(parsed.action, 'reply')
+  assert.match(parsed.message, /^Aquí tienes nuestras cuentas para transferir/)
+  assert.doesNotMatch(parsed.message, /"action"|"preorder"/)
+
+  const sanitized = sanitizeOutgoingAiReply(truncatedJson)
+  assert.ok(sanitized)
+  assert.match(sanitized, /^Aquí tienes nuestras cuentas para transferir/)
+  assert.doesNotMatch(sanitized, /"action"|"preorder"/)
+
+  // Si un JSON truncado ni siquiera trae "message", debe bloquearse (null) en lugar de enviarse crudo
+  assert.equal(sanitizeOutgoingAiReply('{\n  "action": "reply",\n  "preorder": {'), null)
+})
+
 test('Compatibilidad legacy: texto plano o etiquetas XML devuelven null en parser JSON', () => {
   assert.equal(parseIrisStructuredJsonOutput('<NO_REPLY/>'), null)
   assert.equal(parseIrisStructuredJsonOutput('[NO_REPLY]'), null)

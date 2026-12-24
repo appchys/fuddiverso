@@ -129,12 +129,95 @@ export function stripNoReplyTokens(rawText: string): string {
 }
 
 /**
+ * Detecta si un texto saliente parece un objeto JSON interno de Iris filtrado por error
+ * (completo o truncado) y, de ser así, intenta rescatar su campo `"message"`.
+ */
+function unwrapLeakedIrisJsonEnvelope(text: string): { isLeakedJson: boolean; recoveredMessage: string | null } {
+  const unwrapped = text
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim()
+
+  if (!unwrapped.startsWith('{')) {
+    return { isLeakedJson: false, recoveredMessage: null }
+  }
+  if (!/"(?:action|message|preorder|reasoning|clientNote|locationLabels)"\s*:/i.test(unwrapped)) {
+    return { isLeakedJson: false, recoveredMessage: null }
+  }
+
+  try {
+    const parsed = JSON.parse(unwrapped)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      if (String(parsed.action || '').trim().toLowerCase() === 'silent') {
+        return { isLeakedJson: true, recoveredMessage: null }
+      }
+      const msg = typeof parsed.message === 'string' ? parsed.message.trim() : ''
+      return { isLeakedJson: true, recoveredMessage: msg || null }
+    }
+  } catch {
+    // JSON truncado: extraer manualmente el string de "message"
+    const keyMatch = /"message"\s*:\s*"/i.exec(unwrapped)
+    if (keyMatch) {
+      let i = keyMatch.index + keyMatch[0].length
+      let rawVal = ''
+      let escaped = false
+      while (i < unwrapped.length) {
+        const ch = unwrapped[i]
+        if (escaped) {
+          rawVal += ch
+          escaped = false
+          i++
+          continue
+        }
+        if (ch === '\\') {
+          rawVal += ch
+          escaped = true
+          i++
+          continue
+        }
+        if (ch === '"') break
+        rawVal += ch
+        i++
+      }
+      const safeRaw = escaped ? rawVal.slice(0, -1) : rawVal
+      if (safeRaw.trim()) {
+        try {
+          const decoded = JSON.parse(`"${safeRaw}"`).trim()
+          if (decoded) return { isLeakedJson: true, recoveredMessage: decoded }
+        } catch {
+          const fallback = safeRaw
+            .replace(/\\n/g, '\n')
+            .replace(/\\"/g, '"')
+            .replace(/\\\\/g, '\\')
+            .trim()
+          if (fallback) return { isLeakedJson: true, recoveredMessage: fallback }
+        }
+      }
+    }
+  }
+
+  return { isLeakedJson: true, recoveredMessage: null }
+}
+
+/**
  * Limpia el texto final que se enviará al cliente. Devuelve `null` si no debe enviarse nada
- * (centinela NO_REPLY o texto vacío tras la limpieza). Usado por WhatsApp e Instagram.
+ * (centinela NO_REPLY, JSON interno filtrado sin mensaje rescatable o texto vacío tras la limpieza).
+ * Usado por WhatsApp e Instagram.
  */
 export function sanitizeOutgoingAiReply(rawReply?: string | null): string | null {
   const text = String(rawReply || '')
   if (isNoReplySentinel(text)) return null
-  const cleaned = stripNoReplyTokens(text)
+  let cleaned = stripNoReplyTokens(text)
+  if (!cleaned) return null
+
+  const leakCheck = unwrapLeakedIrisJsonEnvelope(cleaned)
+  if (leakCheck.isLeakedJson) {
+    if (!leakCheck.recoveredMessage || isNoReplySentinel(leakCheck.recoveredMessage)) {
+      return null
+    }
+    cleaned = stripNoReplyTokens(leakCheck.recoveredMessage)
+  }
+
   return cleaned ? cleaned : null
 }

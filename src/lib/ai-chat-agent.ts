@@ -5551,6 +5551,12 @@ async function callGemini(
           throw new Error(lastError)
         }
 
+        const finishReason = data?.candidates?.[0]?.finishReason
+        if (finishReason === 'MAX_TOKENS') {
+          console.warn(
+            `[AI Agent] Modelo Gemini ${model} alcanzó MAX_TOKENS (${maxOutputTokens}); la salida podría venir truncada`
+          )
+        }
         const parts = data?.candidates?.[0]?.content?.parts
         const text = Array.isArray(parts)
           ? parts.map((p: any) => String(p?.text || '')).join('').trim()
@@ -6017,10 +6023,11 @@ export async function generateAiChatReply(params: {
         targetMessages,
         useGeminiStructuredJson
           ? {
+              maxOutputTokens: 2560,
               responseMimeType: 'application/json',
               responseSchema: IRIS_GEMINI_RESPONSE_SCHEMA,
             }
-          : undefined
+          : { maxOutputTokens: 2048 }
       )
     }
     if (provider === 'groq') {
