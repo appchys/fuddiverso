@@ -2841,17 +2841,6 @@ export function CheckoutContent({
                     const isRestricted = !!business?.pickupSettings?.restrictToPrevious;
                     const isDisabledByRestriction = isRestricted && hasPreviousPickup === false;
                     const isDisabled = !business?.pickupSettings?.enabled || isDisabledByRestriction;
-                    
-                    let statusLabel = 'Atención local';
-                    if (!business?.pickupSettings?.enabled) {
-                      statusLabel = 'No disponible';
-                    } else if (isRestricted) {
-                      if (hasPreviousPickup === null) {
-                        statusLabel = 'Identifícate para verificar';
-                      } else if (hasPreviousPickup === false) {
-                        statusLabel = 'Solo clientes frecuentes';
-                      }
-                    }
 
                     return (
                       <button
@@ -2875,9 +2864,11 @@ export function CheckoutContent({
                           <i className="bi bi-shop"></i>
                         </div>
                         <span className="font-bold">Retiro en Tienda</span>
-                        <span className={`text-[11px] text-center mt-1 leading-tight ${deliveryData.type === 'pickup' ? 'text-white/80' : 'text-gray-500'}`}>
-                          {statusLabel}
-                        </span>
+                        {isDisabled && (
+                          <span className="text-[11px] text-center mt-1 leading-tight text-gray-500">
+                            No disponible
+                          </span>
+                        )}
                         {deliveryData.type === 'pickup' && !isDisabled && (
                           <div className="absolute top-2 right-2 text-white text-xs">
                             <i className="bi bi-check-circle-fill"></i>
