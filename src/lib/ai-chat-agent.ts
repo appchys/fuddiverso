@@ -13,6 +13,7 @@ import {
   getBusinessPreparationMinutes,
   getImmediateEstimatedMinutes,
 } from '@/lib/delivery-time-utils'
+import { buildBusinessClaimContextForAdminAgent } from '@/lib/pre-profiles-server'
 import {
   IRIS_GEMINI_RESPONSE_SCHEMA,
   buildIrisStructuredOutputInstructions,
@@ -5994,7 +5995,15 @@ export async function generateAiChatReply(params: {
     bizData,
     alreadySentPickupPhoto,
   })
-  const effectiveStoreContextText = [storeContextText, ...pickupContextLines]
+  const businessClaimContext =
+    params.businessId === 'fuddi_admin'
+      ? await buildBusinessClaimContextForAdminAgent({
+          chatHistory: params.chatHistory,
+          customerPhone: params.customerPhone,
+          testMessage: params.testMessage,
+        })
+      : ''
+  const effectiveStoreContextText = [storeContextText, ...pickupContextLines, businessClaimContext]
     .filter(Boolean)
     .join('\n')
 

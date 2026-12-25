@@ -1,6 +1,11 @@
 import type { Metadata } from 'next'
 import { getBusinessByUsername, getProduct, getProductBySlug } from '@/lib/database'
 import { buildBusinessMetadata, buildProductMetadata } from '@/lib/seo-metadata'
+import {
+  getPreProfileBySlugServer,
+  getSuggestedFuddiProductsServer,
+} from '@/lib/pre-profiles-server'
+import PreProfilePublicView from '@/components/PreProfilePublicView'
 import StorePageClient from './StorePageClient'
 
 type Props = {
@@ -26,21 +31,59 @@ export async function generateMetadata({ params, searchParams }: Props): Promise
       }
     }
 
-    if (!business) {
+    if (business) {
+      return buildBusinessMetadata(business)
+    }
+
+    const preProfile = await getPreProfileBySlugServer(username)
+    if (preProfile) {
+      const description =
+        preProfile.description ||
+        [preProfile.category, preProfile.sector, preProfile.address]
+          .filter(Boolean)
+          .join(' · ') ||
+        `Información, ubicación y contacto de ${preProfile.name} en Fuddi.`
+
       return {
-        title: 'Restaurante no encontrado',
-        description: 'El restaurante que buscas no está disponible.',
-        robots: { index: false, follow: true },
+        title: `${preProfile.name} | Fuddi`,
+        description,
+        openGraph: {
+          title: `${preProfile.name} | Fuddi`,
+          description,
+          url: `https://fuddi.shop/${preProfile.slug}`,
+          siteName: 'Fuddi',
+          images: preProfile.image ? [{ url: preProfile.image, alt: preProfile.name }] : undefined,
+        },
       }
     }
 
-    return buildBusinessMetadata(business)
+    return {
+      title: 'Restaurante no encontrado',
+      description: 'El restaurante que buscas no está disponible.',
+      robots: { index: false, follow: true },
+    }
   } catch (error) {
     console.error('Error generating metadata for store page:', error)
     return {}
   }
 }
 
-export default function BusinessPage() {
+export default async function BusinessPage({ params }: Props) {
+  const { username } = await params
+  const business = await getBusinessByUsername(username)
+
+  if (!business) {
+    const preProfile = await getPreProfileBySlugServer(username)
+    if (preProfile) {
+      const suggestedProducts = await getSuggestedFuddiProductsServer(8)
+      return (
+        <PreProfilePublicView
+          profile={preProfile}
+          suggestedProducts={suggestedProducts}
+        />
+      )
+    }
+  }
+
   return <StorePageClient />
 }

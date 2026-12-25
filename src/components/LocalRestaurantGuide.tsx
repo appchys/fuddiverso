@@ -8,6 +8,7 @@ import { normalizePhoneForMatch } from '@/lib/restaurant-scanner-match'
 
 interface DirectoryPreProfile {
   id: string
+  slug?: string
   name: string
   category: string
   sector: string
@@ -366,8 +367,9 @@ export default function LocalRestaurantGuide({ businesses }: LocalRestaurantGuid
                 ? `https://www.openstreetmap.org/?mlat=${profile.location.lat}&mlon=${profile.location.lng}#map=17/${profile.location.lat}/${profile.location.lng}`
                 : ''
               const claimWaUrl = `https://wa.me/593984612236?text=${encodeURIComponent(
-                `Hola Fuddi! Soy dueño de "${profile.name}" y quiero activar mi menú y pedidos en Fuddi.`
+                `¡Hola Fuddi! Soy dueño de "${profile.name}"${profile.slug ? ` (fuddi.shop/${profile.slug})` : ''} y quiero reclamar mi local para activar mi menú y pedidos en Fuddi.`
               )}`
+              const preProfileHref = profile.slug ? `/${profile.slug}` : ''
 
               return (
                 <div
@@ -425,7 +427,13 @@ export default function LocalRestaurantGuide({ businesses }: LocalRestaurantGuid
                       </div>
 
                       <h3 className="text-base font-black tracking-tight leading-tight text-[#1F1A17] truncate">
-                        {profile.name}
+                        {preProfileHref ? (
+                          <Link href={preProfileHref} className="hover:text-[#C11640] transition-colors">
+                            {profile.name}
+                          </Link>
+                        ) : (
+                          profile.name
+                        )}
                       </h3>
 
                       {profile.description && (
@@ -467,6 +475,15 @@ export default function LocalRestaurantGuide({ businesses }: LocalRestaurantGuid
                     </a>
 
                     <div className="flex items-center gap-1.5">
+                      {preProfileHref && (
+                        <Link
+                          href={preProfileHref}
+                          className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-[#465945] hover:bg-[#374736] text-[11px] font-bold text-white transition-colors"
+                        >
+                          <span>Ver ficha</span>
+                          <i className="bi bi-arrow-right text-[10px]"></i>
+                        </Link>
+                      )}
                       {profile.instagram && (
                         <a
                           href={profile.instagram}

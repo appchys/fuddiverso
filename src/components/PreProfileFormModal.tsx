@@ -1,9 +1,11 @@
 'use client'
 
 import { useState, useEffect, useRef } from 'react'
+import { slugifyPreProfileName, type PreProfileOtherLink } from '@/lib/pre-profiles'
 
 export interface PreProfileFormData {
   id?: string
+  slug?: string
   internationalPhone?: string
   shortAddress?: string
   businessStatus?: string
@@ -18,6 +20,8 @@ export interface PreProfileFormData {
   website?: string
   instagram?: string
   facebook?: string
+  tiktok?: string
+  otherLinks?: PreProfileOtherLink[]
   description?: string
   openingHours?: string[]
   priceLevel?: string
@@ -91,6 +95,7 @@ export default function PreProfileFormModal({
   onSave,
 }: PreProfileFormModalProps) {
   const [name, setName] = useState('')
+  const [slug, setSlug] = useState('')
   const [category, setCategory] = useState('Restaurante')
   const [sector, setSector] = useState('')
   const [address, setAddress] = useState('')
@@ -100,6 +105,11 @@ export default function PreProfileFormModal({
   const [website, setWebsite] = useState('')
   const [instagram, setInstagram] = useState('')
   const [facebook, setFacebook] = useState('')
+  const [tiktok, setTiktok] = useState('')
+  const [otherLinks, setOtherLinks] = useState<PreProfileOtherLink[]>([])
+  const [googleMapsUri, setGoogleMapsUri] = useState('')
+  const [latText, setLatText] = useState('')
+  const [lngText, setLngText] = useState('')
   const [description, setDescription] = useState('')
   const [openingHoursText, setOpeningHoursText] = useState('')
   const [priceLevel, setPriceLevel] = useState('')
@@ -107,6 +117,7 @@ export default function PreProfileFormModal({
   const [image, setImage] = useState('')
   const [published, setPublished] = useState(true)
   const [error, setError] = useState('')
+  const [copiedLink, setCopiedLink] = useState(false)
 
   const dirtyRef = useRef<Set<string>>(new Set())
   const wasOpenRef = useRef(false)
@@ -124,6 +135,7 @@ export default function PreProfileFormModal({
       wasOpenRef.current = true
       dirtyRef.current.clear()
       setName(initialData.name || '')
+      setSlug(initialData.slug || slugifyPreProfileName(initialData.name || ''))
       setCategory(initialData.category || 'Restaurante')
       setSector(initialData.sector || '')
       setAddress(initialData.address || '')
@@ -133,6 +145,19 @@ export default function PreProfileFormModal({
       setWebsite(initialData.website || '')
       setInstagram(initialData.instagram || '')
       setFacebook(initialData.facebook || '')
+      setTiktok(initialData.tiktok || '')
+      setOtherLinks(Array.isArray(initialData.otherLinks) ? initialData.otherLinks : [])
+      setGoogleMapsUri(initialData.googleMapsUri || '')
+      setLatText(
+        initialData.location && Number.isFinite(initialData.location.lat)
+          ? String(initialData.location.lat)
+          : ''
+      )
+      setLngText(
+        initialData.location && Number.isFinite(initialData.location.lng)
+          ? String(initialData.location.lng)
+          : ''
+      )
       setDescription(initialData.description || '')
       setOpeningHoursText((initialData.openingHours || []).join('\n'))
       setPriceLevel(initialData.priceLevel || '')
@@ -140,6 +165,7 @@ export default function PreProfileFormModal({
       setImage(initialData.image || '')
       setPublished(initialData.published !== false)
       setError('')
+      setCopiedLink(false)
       return
     }
 
@@ -185,8 +211,21 @@ export default function PreProfileFormModal({
       .map((line) => line.trim())
       .filter(Boolean)
 
+    const parsedLat = Number(latText.trim())
+    const parsedLng = Number(lngText.trim())
+    const resolvedLocation =
+      latText.trim() !== '' &&
+      lngText.trim() !== '' &&
+      Number.isFinite(parsedLat) &&
+      Number.isFinite(parsedLng)
+        ? { lat: parsedLat, lng: parsedLng }
+        : initialData.location || null
+
+    const cleanSlug = slugifyPreProfileName(slug.trim() || name.trim())
+
     return {
       ...initialData,
+      slug: cleanSlug,
       name: name.trim(),
       category: category.trim() || 'Restaurante',
       sector: sector.trim(),
@@ -197,6 +236,12 @@ export default function PreProfileFormModal({
       website: website.trim(),
       instagram: instagram.trim(),
       facebook: facebook.trim(),
+      tiktok: tiktok.trim(),
+      otherLinks: otherLinks
+        .map((l) => ({ label: l.label.trim(), url: l.url.trim() }))
+        .filter((l) => Boolean(l.url)),
+      googleMapsUri: googleMapsUri.trim(),
+      location: resolvedLocation,
       description: description.trim(),
       openingHours,
       priceLevel: priceLevel.trim(),
@@ -318,7 +363,11 @@ export default function PreProfileFormModal({
                 value={name}
                 onChange={(e) => {
                   markDirty('name')
-                  setName(e.target.value)
+                  const nextName = e.target.value
+                  setName(nextName)
+                  if (!dirtyRef.current.has('slug') && !initialData.id) {
+                    setSlug(slugifyPreProfileName(nextName))
+                  }
                 }}
                 placeholder="Ej. Parrillada Don Justo"
                 className="w-full px-3.5 py-2.5 rounded-xl bg-[#F9F5E9] border border-[#E8E1D3] text-sm text-[#1F1A17] focus:outline-none focus:ring-2 focus:ring-[#C11640]/25 focus:border-[#C11640]"
@@ -344,6 +393,54 @@ export default function PreProfileFormModal({
                   </option>
                 ))}
               </select>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold text-[#1F1A17] mb-1">
+              Link directo en Fuddi (para Google Maps)
+            </label>
+            <div className="flex items-center gap-2">
+              <div className="flex-1 flex items-center rounded-xl bg-[#F9F5E9] border border-[#E8E1D3] focus-within:ring-2 focus-within:ring-[#C11640]/25 focus-within:border-[#C11640] overflow-hidden">
+                <span className="pl-3.5 pr-1 text-xs font-bold text-[#6E655D] select-none">
+                  fuddi.shop/
+                </span>
+                <input
+                  type="text"
+                  value={slug}
+                  onChange={(e) => {
+                    markDirty('slug')
+                    setSlug(slugifyPreProfileName(e.target.value))
+                  }}
+                  placeholder="chifaestrelladaule"
+                  className="flex-1 pr-3.5 py-2.5 bg-transparent text-sm font-semibold text-[#1F1A17] focus:outline-none"
+                />
+              </div>
+              {slug && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(`https://fuddi.shop/${slug}`).catch(() => {})
+                      setCopiedLink(true)
+                      setTimeout(() => setCopiedLink(false), 1800)
+                    }}
+                    className="px-3 py-2.5 rounded-xl bg-[#F2ECE0] hover:bg-[#E8E1D3] text-xs font-bold text-[#1F1A17] shrink-0"
+                    title="Copiar link directo"
+                  >
+                    <i className={`bi ${copiedLink ? 'bi-check2 text-[#465945]' : 'bi-clipboard'}`}></i>
+                  </button>
+                  <a
+                    href={`/${slug}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-3 py-2.5 rounded-xl bg-[#465945]/10 hover:bg-[#465945]/20 text-xs font-bold text-[#465945] shrink-0"
+                    title="Ver pre-perfil público"
+                  >
+                    <i className="bi bi-box-arrow-up-right"></i>
+                  </a>
+                </>
+              )}
             </div>
           </div>
 
@@ -515,6 +612,129 @@ export default function PreProfileFormModal({
                 className="w-full px-3.5 py-2.5 rounded-xl bg-[#F9F5E9] border border-[#E8E1D3] text-sm text-[#1F1A17] focus:outline-none focus:ring-2 focus:ring-[#C11640]/25 focus:border-[#C11640]"
               />
             </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div>
+              <label className="block text-xs font-bold text-[#1F1A17] mb-1">
+                TikTok
+              </label>
+              <input
+                type="text"
+                value={tiktok}
+                onChange={(e) => {
+                  markDirty('tiktok')
+                  setTiktok(e.target.value)
+                }}
+                placeholder="https://tiktok.com/@..."
+                className="w-full px-3.5 py-2.5 rounded-xl bg-[#F9F5E9] border border-[#E8E1D3] text-sm text-[#1F1A17] focus:outline-none focus:ring-2 focus:ring-[#C11640]/25 focus:border-[#C11640]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-[#1F1A17] mb-1">
+                Enlace de Google Maps
+              </label>
+              <input
+                type="url"
+                value={googleMapsUri}
+                onChange={(e) => {
+                  markDirty('googleMapsUri')
+                  setGoogleMapsUri(e.target.value)
+                }}
+                placeholder="https://www.google.com/maps/place/..."
+                className="w-full px-3.5 py-2.5 rounded-xl bg-[#F9F5E9] border border-[#E8E1D3] text-sm text-[#1F1A17] focus:outline-none focus:ring-2 focus:ring-[#C11640]/25 focus:border-[#C11640]"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3.5">
+            <div>
+              <label className="block text-xs font-bold text-[#1F1A17] mb-1">
+                Latitud (Static Map)
+              </label>
+              <input
+                type="text"
+                value={latText}
+                onChange={(e) => {
+                  markDirty('location')
+                  setLatText(e.target.value)
+                }}
+                placeholder="-1.8595537"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-[#F9F5E9] border border-[#E8E1D3] text-sm text-[#1F1A17] focus:outline-none focus:ring-2 focus:ring-[#C11640]/25 focus:border-[#C11640]"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-[#1F1A17] mb-1">
+                Longitud (Static Map)
+              </label>
+              <input
+                type="text"
+                value={lngText}
+                onChange={(e) => {
+                  markDirty('location')
+                  setLngText(e.target.value)
+                }}
+                placeholder="-79.9758471"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-[#F9F5E9] border border-[#E8E1D3] text-sm text-[#1F1A17] focus:outline-none focus:ring-2 focus:ring-[#C11640]/25 focus:border-[#C11640]"
+              />
+            </div>
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between mb-1.5">
+              <label className="block text-xs font-bold text-[#1F1A17]">
+                Otras redes o enlaces (opcional)
+              </label>
+              <button
+                type="button"
+                onClick={() => setOtherLinks((prev) => [...prev, { label: '', url: '' }])}
+                className="text-[11px] font-bold text-[#465945] hover:underline"
+              >
+                + Agregar enlace
+              </button>
+            </div>
+            {otherLinks.length > 0 && (
+              <div className="space-y-2">
+                {otherLinks.map((item, idx) => (
+                  <div key={idx} className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={item.label}
+                      onChange={(e) => {
+                        const val = e.target.value
+                        setOtherLinks((prev) =>
+                          prev.map((row, i) => (i === idx ? { ...row, label: val } : row))
+                        )
+                      }}
+                      placeholder="Etiqueta (ej. Menú PDF)"
+                      className="w-36 px-3 py-2 rounded-xl bg-[#F9F5E9] border border-[#E8E1D3] text-xs text-[#1F1A17] focus:outline-none focus:border-[#C11640]"
+                    />
+                    <input
+                      type="url"
+                      value={item.url}
+                      onChange={(e) => {
+                        const val = e.target.value
+                        setOtherLinks((prev) =>
+                          prev.map((row, i) => (i === idx ? { ...row, url: val } : row))
+                        )
+                      }}
+                      placeholder="https://..."
+                      className="flex-1 px-3 py-2 rounded-xl bg-[#F9F5E9] border border-[#E8E1D3] text-xs text-[#1F1A17] focus:outline-none focus:border-[#C11640]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOtherLinks((prev) => prev.filter((_, i) => i !== idx))
+                      }
+                      className="w-8 h-8 rounded-lg hover:bg-red-50 text-red-600 flex items-center justify-center shrink-0"
+                    >
+                      <i className="bi bi-trash3 text-xs"></i>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           <div>

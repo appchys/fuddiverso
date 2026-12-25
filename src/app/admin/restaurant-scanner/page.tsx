@@ -44,6 +44,7 @@ interface ScannedRestaurant {
 
 interface SavedPreProfile {
   id: string
+  slug?: string
   internationalPhone?: string
   shortAddress?: string
   businessStatus?: string
@@ -58,6 +59,8 @@ interface SavedPreProfile {
   website?: string
   instagram?: string
   facebook?: string
+  tiktok?: string
+  otherLinks?: Array<{ label: string; url: string }>
   description?: string
   openingHours?: string[]
   priceLevel?: string
@@ -1375,6 +1378,7 @@ export default function AdminRestaurantScannerPage() {
     setEnrichmentSources([])
     setModalInitialData({
       id: profile.id,
+      slug: profile.slug || '',
       internationalPhone: profile.internationalPhone || '',
       shortAddress: profile.shortAddress || '',
       businessStatus: profile.businessStatus || '',
@@ -1389,6 +1393,8 @@ export default function AdminRestaurantScannerPage() {
       website: profile.website || '',
       instagram: profile.instagram || '',
       facebook: profile.facebook || '',
+      tiktok: profile.tiktok || '',
+      otherLinks: profile.otherLinks || [],
       description: profile.description || '',
       openingHours: profile.openingHours || [],
       priceLevel: profile.priceLevel || '',
@@ -2027,16 +2033,28 @@ export default function AdminRestaurantScannerPage() {
                             className="mt-3 pt-2.5 border-t border-[#E8E1D3] flex flex-wrap items-center justify-between gap-2"
                             onClick={(e) => e.stopPropagation()}
                           >
-                            <div className="flex items-center gap-2 text-xs font-bold text-[#1F1A17]">
-                              {profile.phone && (
+                            <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-[#1F1A17]">
+                              {profile.slug && (
                                 <a
-                                  href={buildWhatsAppUrl(profile.phone, profile.name)}
+                                  href={`/${profile.slug}`}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#C11640]/10 text-[#C11640] hover:bg-[#C11640]/20"
+                                  title="Abrir página pública del pre-perfil"
+                                >
+                                  <i className="bi bi-link-45deg"></i>
+                                  <span>fuddi.shop/{profile.slug}</span>
+                                </a>
+                              )}
+                              {(profile.whatsapp || profile.phone) && (
+                                <a
+                                  href={buildWhatsAppUrl(profile.whatsapp || profile.phone, profile.name)}
                                   target="_blank"
                                   rel="noopener noreferrer"
                                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#465945]/10 text-[#465945] hover:bg-[#465945]/20"
                                 >
                                   <i className="bi bi-whatsapp"></i>
-                                  <span>{profile.phone}</span>
+                                  <span>{profile.whatsapp || profile.phone}</span>
                                 </a>
                               )}
                             </div>

@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server'
 import { ensureAdminDb } from '@/lib/firebase-admin'
+import { sanitizeOtherLinks, slugifyPreProfileName } from '@/lib/pre-profiles'
 
 export async function GET() {
   const adminDb = ensureAdminDb()
@@ -16,9 +17,12 @@ export async function GET() {
     const profiles = snap.docs
       .map((docSnap) => {
         const data = docSnap.data() || {}
+        const name = String(data.name || '').trim()
+        const slug = String(data.slug || '').trim() || slugifyPreProfileName(name) || docSnap.id
         return {
           id: docSnap.id,
-          name: String(data.name || '').trim(),
+          slug,
+          name,
           category: String(data.category || 'Restaurante').trim(),
           sector: String(data.sector || '').trim(),
           address: String(data.address || '').trim(),
@@ -27,6 +31,8 @@ export async function GET() {
           website: String(data.website || '').trim(),
           instagram: String(data.instagram || '').trim(),
           facebook: String(data.facebook || '').trim(),
+          tiktok: String(data.tiktok || '').trim(),
+          otherLinks: sanitizeOtherLinks(data.otherLinks),
           description: String(data.description || '').trim(),
           openingHours: Array.isArray(data.openingHours)
             ? data.openingHours.filter((v: unknown): v is string => typeof v === 'string' && v.trim().length > 0)

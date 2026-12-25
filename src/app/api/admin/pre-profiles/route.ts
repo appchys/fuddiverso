@@ -2,12 +2,18 @@ import { NextRequest, NextResponse } from 'next/server'
 import { FieldValue } from 'firebase-admin/firestore'
 import { ensureAdminDb, uploadRestaurantPreProfileImage } from '@/lib/firebase-admin'
 import { verifyAdminRequest } from '@/lib/admin-auth'
+import {
+  sanitizeOtherLinks,
+  slugifyPreProfileName,
+  type PreProfileOtherLink,
+} from '@/lib/pre-profiles'
 
 const COLLECTION = 'restaurantPreProfiles'
 const GOOGLE_PHOTO_NAME_REGEX = /^places\/[A-Za-z0-9_-]+\/photos\/[A-Za-z0-9_-]+$/
 
 export interface RestaurantPreProfile {
   id: string
+  slug: string
   internationalPhone?: string
   shortAddress?: string
   businessStatus?: string
@@ -22,6 +28,8 @@ export interface RestaurantPreProfile {
   website?: string
   instagram?: string
   facebook?: string
+  tiktok?: string
+  otherLinks?: PreProfileOtherLink[]
   description?: string
   openingHours?: string[]
   priceLevel?: string
@@ -168,8 +176,11 @@ async function cacheScannedPhoto(image: string, profileId: string): Promise<stri
 }
 
 function docToPreProfile(id: string, data: Record<string, any>): RestaurantPreProfile {
+  const name = String(data.name || '')
+  const rawSlug = String(data.slug || '').trim()
   return {
     id,
+    slug: rawSlug || slugifyPreProfileName(name) || id,
     internationalPhone: String(data.internationalPhone || ''),
     shortAddress: String(data.shortAddress || ''),
     businessStatus: String(data.businessStatus || ''),
@@ -180,7 +191,7 @@ function docToPreProfile(id: string, data: Record<string, any>): RestaurantPrePr
             uri: String(data.photoAttribution.uri || ''),
           }
         : null,
-    name: String(data.name || ''),
+    name,
     category: String(data.category || 'Restaurante'),
     sector: String(data.sector || ''),
     address: String(data.address || ''),
@@ -190,6 +201,8 @@ function docToPreProfile(id: string, data: Record<string, any>): RestaurantPrePr
     website: String(data.website || ''),
     instagram: String(data.instagram || ''),
     facebook: String(data.facebook || ''),
+    tiktok: String(data.tiktok || ''),
+    otherLinks: sanitizeOtherLinks(data.otherLinks),
     description: String(data.description || ''),
     openingHours: sanitizeStringArray(data.openingHours, 14, 140),
     priceLevel: String(data.priceLevel || ''),
@@ -387,7 +400,11 @@ export async function POST(req: NextRequest) {
       if (isScannedPhotoReference(sourceImage) && !cachedImage) {
         imageCacheFailed = true
       }
+      const slug = slugifyPreProfileName(
+        typeof item?.slug === 'string' && item.slug.trim() ? item.slug : name
+      ) || docId
       const payload = {
+        slug,
         internationalPhone: sanitizeString(item?.internationalPhone, 40),
         shortAddress: sanitizeString(item?.shortAddress, 240),
         businessStatus: sanitizeString(item?.businessStatus, 60),
@@ -408,6 +425,8 @@ export async function POST(req: NextRequest) {
         website: sanitizeString(item?.website, 300),
         instagram: sanitizeString(item?.instagram, 200),
         facebook: sanitizeString(item?.facebook, 200),
+        tiktok: sanitizeString(item?.tiktok, 200),
+        otherLinks: sanitizeOtherLinks(item?.otherLinks),
         description: sanitizeString(item?.description, 500),
         openingHours: sanitizeStringArray(item?.openingHours, 14, 140),
         priceLevel: sanitizeString(item?.priceLevel, 10),
@@ -474,6 +493,9 @@ export async function PATCH(req: NextRequest) {
   }
 
   if (typeof body.published === 'boolean') updateData.published = body.published
+  if (typeof body.slug === 'string' && body.slug.trim()) {
+    updateData.slug = slugifyPreProfileName(body.slug)
+  }
   if (typeof body.name === 'string' && body.name.trim()) updateData.name = sanitizeString(body.name, 140)
   if (typeof body.category === 'string') updateData.category = sanitizeString(body.category, 60) || 'Restaurante'
   if (typeof body.sector === 'string') updateData.sector = sanitizeString(body.sector, 80)
@@ -493,6 +515,8 @@ export async function PATCH(req: NextRequest) {
   if (typeof body.website === 'string') updateData.website = sanitizeString(body.website, 300)
   if (typeof body.instagram === 'string') updateData.instagram = sanitizeString(body.instagram, 200)
   if (typeof body.facebook === 'string') updateData.facebook = sanitizeString(body.facebook, 200)
+  if (typeof body.tiktok === 'string') updateData.tiktok = sanitizeString(body.tiktok, 200)
+  if (Array.isArray(body.otherLinks)) updateData.otherLinks = sanitizeOtherLinks(body.otherLinks)
   if (typeof body.description === 'string') updateData.description = sanitizeString(body.description, 500)
   if (Array.isArray(body.openingHours)) updateData.openingHours = sanitizeStringArray(body.openingHours, 14, 140)
   if (typeof body.priceLevel === 'string') updateData.priceLevel = sanitizeString(body.priceLevel, 10)
