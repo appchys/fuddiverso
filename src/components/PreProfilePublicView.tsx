@@ -5,7 +5,8 @@ import Link from 'next/link'
 import {
   buildBusinessMenuWhatsAppUrl,
   buildClaimBusinessWhatsAppUrl,
-  isMobilePhoneForWhatsApp,
+  getProfileMobileNumbers,
+  phonesMatch,
   type PublicPreProfile,
   type SuggestedFuddiProduct,
 } from '@/lib/pre-profiles'
@@ -37,16 +38,19 @@ export default function PreProfilePublicView({
   const [staticMapFailed, setStaticMapFailed] = useState(false)
   const [showHours, setShowHours] = useState(false)
 
-  // Determinar contacto principal: priorizar WhatsApp / celular para llevar directo a WhatsApp
-  const primaryMobile =
-    (profile.whatsapp && isMobilePhoneForWhatsApp(profile.whatsapp) ? profile.whatsapp : '') ||
-    (profile.phone && isMobilePhoneForWhatsApp(profile.phone) ? profile.phone : '')
+  // Determinar todos los celulares de WhatsApp (sin duplicados)
+  const mobileNumbers = getProfileMobileNumbers(profile)
+  const primaryMobile = mobileNumbers[0] || ''
+  const extraMobiles = mobileNumbers.slice(1)
 
   const menuWhatsAppUrl = primaryMobile
     ? buildBusinessMenuWhatsAppUrl(primaryMobile, profile.name)
     : ''
 
   const fallbackPhone = profile.phone || profile.internationalPhone || ''
+  const isFallbackAlreadyMobile = Boolean(
+    fallbackPhone && mobileNumbers.some((m) => phonesMatch(m, fallbackPhone))
+  )
   const telHref = fallbackPhone ? `tel:${fallbackPhone.replace(/[^\d+]/g, '')}` : ''
 
   const claimWhatsAppUrl = buildClaimBusinessWhatsAppUrl(profile.name, profile.slug)
@@ -231,36 +235,60 @@ export default function PreProfilePublicView({
             )}
 
             {/* Contacto principal (WhatsApp si es celular, o llamada si es fijo) */}
-            <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
-              {menuWhatsAppUrl ? (
-                <a
-                  href={menuWhatsAppUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="flex-1 inline-flex items-center justify-center gap-2.5 py-3.5 px-6 rounded-full bg-[#C11640] hover:bg-[#A31135] text-white text-sm font-bold shadow-[0_8px_20px_rgba(193,22,64,0.22)] transition-all active:scale-[0.98]"
-                >
-                  <i className="bi bi-whatsapp text-lg"></i>
-                  <span>Pedir menú por WhatsApp</span>
-                </a>
-              ) : telHref ? (
-                <a
-                  href={telHref}
-                  className="flex-1 inline-flex items-center justify-center gap-2.5 py-3.5 px-6 rounded-full bg-[#C11640] hover:bg-[#A31135] text-white text-sm font-bold shadow-[0_8px_20px_rgba(193,22,64,0.22)] transition-all active:scale-[0.98]"
-                >
-                  <i className="bi bi-telephone-fill"></i>
-                  <span>Llamar ({fallbackPhone})</span>
-                </a>
-              ) : null}
+            <div className="space-y-2.5 pt-1">
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                {menuWhatsAppUrl ? (
+                  <a
+                    href={menuWhatsAppUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex-1 inline-flex items-center justify-center gap-2.5 py-3.5 px-6 rounded-full bg-[#C11640] hover:bg-[#A31135] text-white text-sm font-bold shadow-[0_8px_20px_rgba(193,22,64,0.22)] transition-all active:scale-[0.98]"
+                  >
+                    <i className="bi bi-whatsapp text-lg"></i>
+                    <span>
+                      {extraMobiles.length > 0
+                        ? `Pedir menú · ${primaryMobile}`
+                        : 'Pedir menú por WhatsApp'}
+                    </span>
+                  </a>
+                ) : telHref ? (
+                  <a
+                    href={telHref}
+                    className="flex-1 inline-flex items-center justify-center gap-2.5 py-3.5 px-6 rounded-full bg-[#C11640] hover:bg-[#A31135] text-white text-sm font-bold shadow-[0_8px_20px_rgba(193,22,64,0.22)] transition-all active:scale-[0.98]"
+                  >
+                    <i className="bi bi-telephone-fill"></i>
+                    <span>Llamar ({fallbackPhone})</span>
+                  </a>
+                ) : null}
 
-              {/* Botón secundario de llamada si también hay teléfono fijo/celular */}
-              {menuWhatsAppUrl && telHref && (
-                <a
-                  href={telHref}
-                  className="inline-flex items-center justify-center gap-2 py-3.5 px-5 rounded-full bg-[#F9F5E9] hover:bg-[#F2ECE0] border border-[#E8E1D3] text-[#1F1A17] text-sm font-bold transition-colors"
-                >
-                  <i className="bi bi-telephone"></i>
-                  <span>{fallbackPhone}</span>
-                </a>
+                {/* Botón secundario de llamada (si es un teléfono fijo o distinto del celular principal) */}
+                {menuWhatsAppUrl && telHref && (!isFallbackAlreadyMobile || extraMobiles.length === 0) && (
+                  <a
+                    href={telHref}
+                    className="inline-flex items-center justify-center gap-2 py-3.5 px-5 rounded-full bg-[#F9F5E9] hover:bg-[#F2ECE0] border border-[#E8E1D3] text-[#1F1A17] text-sm font-bold transition-colors"
+                  >
+                    <i className="bi bi-telephone"></i>
+                    <span>{fallbackPhone}</span>
+                  </a>
+                )}
+              </div>
+
+              {/* Celulares adicionales de WhatsApp */}
+              {extraMobiles.length > 0 && (
+                <div className="flex flex-wrap gap-2">
+                  {extraMobiles.map((num) => (
+                    <a
+                      key={num}
+                      href={buildBusinessMenuWhatsAppUrl(num, profile.name)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-full bg-[#465945]/10 hover:bg-[#465945]/20 border border-[#465945]/25 text-[#374736] text-xs font-bold transition-colors"
+                    >
+                      <i className="bi bi-whatsapp text-sm text-[#465945]"></i>
+                      <span>WhatsApp · {num}</span>
+                    </a>
+                  ))}
+                </div>
               )}
             </div>
 

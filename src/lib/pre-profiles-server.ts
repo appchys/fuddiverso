@@ -2,6 +2,7 @@ import { ensureAdminDb } from '@/lib/firebase-admin'
 import {
   phonesMatch,
   sanitizeOtherLinks,
+  sanitizeWhatsAppList,
   slugifyPreProfileName,
   type PublicPreProfile,
   type SuggestedFuddiProduct,
@@ -21,6 +22,7 @@ function mapDocToPublicPreProfile(id: string, data: Record<string, any>): Public
     phone: String(data.phone || '').trim(),
     internationalPhone: String(data.internationalPhone || '').trim(),
     whatsapp: String(data.whatsapp || '').trim(),
+    whatsapps: sanitizeWhatsAppList(data.whatsapps, data.whatsapp, data.phone),
     email: String(data.email || '').trim(),
     website: String(data.website || '').trim(),
     instagram: String(data.instagram || '').trim(),
@@ -280,12 +282,15 @@ export async function buildBusinessClaimContextForAdminAgent(params: {
 
     if (!matchedProfile && senderPhone && looksLikeClaim) {
       matchedProfile =
-        profiles.find(
-          (p) =>
-            phonesMatch(senderPhone, p.whatsapp || '') ||
-            phonesMatch(senderPhone, p.phone || '') ||
-            phonesMatch(senderPhone, p.internationalPhone || '')
-        ) || null
+        profiles.find((p) => {
+          const allSaved = [
+            ...(Array.isArray(p.whatsapps) ? p.whatsapps : []),
+            p.whatsapp || '',
+            p.phone || '',
+            p.internationalPhone || '',
+          ].filter(Boolean)
+          return allSaved.some((saved) => phonesMatch(senderPhone, saved))
+        }) || null
     }
 
     if (!matchedProfile) {
@@ -299,6 +304,7 @@ export async function buildBusinessClaimContextForAdminAgent(params: {
     }
 
     const savedPhones = [
+      ...(Array.isArray(matchedProfile.whatsapps) ? matchedProfile.whatsapps : []),
       matchedProfile.whatsapp || '',
       matchedProfile.phone || '',
       matchedProfile.internationalPhone || '',

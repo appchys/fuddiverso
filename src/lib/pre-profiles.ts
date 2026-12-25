@@ -14,6 +14,7 @@ export interface PublicPreProfile {
   phone: string
   internationalPhone?: string
   whatsapp?: string
+  whatsapps?: string[]
   email?: string
   website?: string
   instagram?: string
@@ -143,4 +144,56 @@ export function sanitizeOtherLinks(raw: unknown): PreProfileOtherLink[] {
     }))
     .filter((item) => Boolean(item.url))
     .slice(0, 10)
+}
+
+/**
+ * Sanitiza y deduplica una lista de números de celular/WhatsApp manteniendo su orden.
+ */
+export function sanitizeWhatsAppList(
+  rawList: unknown,
+  fallbackWhatsapp?: string,
+  fallbackPhone?: string
+): string[] {
+  const candidates: string[] = []
+  if (Array.isArray(rawList)) {
+    for (const item of rawList) {
+      if (typeof item === 'string' && item.trim()) {
+        candidates.push(item.trim().slice(0, 40))
+      }
+    }
+  }
+  if (typeof fallbackWhatsapp === 'string' && fallbackWhatsapp.trim()) {
+    candidates.push(fallbackWhatsapp.trim().slice(0, 40))
+  }
+  if (
+    typeof fallbackPhone === 'string' &&
+    fallbackPhone.trim() &&
+    isMobilePhoneForWhatsApp(fallbackPhone)
+  ) {
+    candidates.push(fallbackPhone.trim().slice(0, 40))
+  }
+
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const num of candidates) {
+    const key = normalizePhoneDigits(num)
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    result.push(num)
+    if (result.length >= 10) break
+  }
+  return result
+}
+
+/**
+ * Devuelve todos los números celulares únicos del pre-perfil para contacto por WhatsApp.
+ */
+export function getProfileMobileNumbers(profile: {
+  whatsapps?: string[]
+  whatsapp?: string
+  phone?: string
+}): string[] {
+  return sanitizeWhatsAppList(profile.whatsapps, profile.whatsapp, profile.phone).filter((n) =>
+    isMobilePhoneForWhatsApp(n)
+  )
 }

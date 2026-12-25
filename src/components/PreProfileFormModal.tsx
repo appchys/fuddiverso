@@ -1,7 +1,11 @@
 'use client'
 
 import { useState, useEffect, useRef } from 'react'
-import { slugifyPreProfileName, type PreProfileOtherLink } from '@/lib/pre-profiles'
+import {
+  sanitizeWhatsAppList,
+  slugifyPreProfileName,
+  type PreProfileOtherLink,
+} from '@/lib/pre-profiles'
 
 export interface PreProfileFormData {
   id?: string
@@ -16,6 +20,7 @@ export interface PreProfileFormData {
   address: string
   phone: string
   whatsapp?: string
+  whatsapps?: string[]
   email: string
   website?: string
   instagram?: string
@@ -101,6 +106,7 @@ export default function PreProfileFormModal({
   const [address, setAddress] = useState('')
   const [phone, setPhone] = useState('')
   const [whatsapp, setWhatsapp] = useState('')
+  const [extraWhatsapps, setExtraWhatsapps] = useState<string[]>([])
   const [email, setEmail] = useState('')
   const [website, setWebsite] = useState('')
   const [instagram, setInstagram] = useState('')
@@ -139,8 +145,10 @@ export default function PreProfileFormModal({
       setCategory(initialData.category || 'Restaurante')
       setSector(initialData.sector || '')
       setAddress(initialData.address || '')
+      const allMobiles = sanitizeWhatsAppList(initialData.whatsapps, initialData.whatsapp)
       setPhone(initialData.phone || '')
-      setWhatsapp(initialData.whatsapp || '')
+      setWhatsapp(allMobiles[0] || initialData.whatsapp || '')
+      setExtraWhatsapps(allMobiles.slice(1))
       setEmail(initialData.email || '')
       setWebsite(initialData.website || '')
       setInstagram(initialData.instagram || '')
@@ -223,6 +231,8 @@ export default function PreProfileFormModal({
 
     const cleanSlug = slugifyPreProfileName(slug.trim() || name.trim())
 
+    const allWhatsapps = sanitizeWhatsAppList([whatsapp.trim(), ...extraWhatsapps])
+
     return {
       ...initialData,
       slug: cleanSlug,
@@ -231,7 +241,8 @@ export default function PreProfileFormModal({
       sector: sector.trim(),
       address: address.trim(),
       phone: phone.trim(),
-      whatsapp: whatsapp.trim(),
+      whatsapp: allWhatsapps[0] || whatsapp.trim(),
+      whatsapps: allWhatsapps,
       email: email.trim(),
       website: website.trim(),
       instagram: instagram.trim(),
@@ -562,6 +573,51 @@ export default function PreProfileFormModal({
                 className="w-full px-3.5 py-2.5 rounded-xl bg-[#F9F5E9] border border-[#E8E1D3] text-sm text-[#1F1A17] focus:outline-none focus:ring-2 focus:ring-[#C11640]/25 focus:border-[#C11640]"
               />
             </div>
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between mb-1.5">
+              <label className="block text-xs font-bold text-[#1F1A17]">
+                Celulares / WhatsApp adicionales (opcional)
+              </label>
+              <button
+                type="button"
+                onClick={() => setExtraWhatsapps((prev) => [...prev, ''])}
+                className="text-[11px] font-bold text-[#465945] hover:underline"
+              >
+                + Agregar celular
+              </button>
+            </div>
+            {extraWhatsapps.length > 0 && (
+              <div className="space-y-2">
+                {extraWhatsapps.map((num, idx) => (
+                  <div key={idx} className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={num}
+                      onChange={(e) => {
+                        const val = e.target.value
+                        setExtraWhatsapps((prev) =>
+                          prev.map((row, i) => (i === idx ? val : row))
+                        )
+                      }}
+                      placeholder="09XXXXXXXX"
+                      className="flex-1 px-3.5 py-2 rounded-xl bg-[#F9F5E9] border border-[#E8E1D3] text-sm text-[#1F1A17] focus:outline-none focus:ring-2 focus:ring-[#C11640]/25 focus:border-[#C11640]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExtraWhatsapps((prev) => prev.filter((_, i) => i !== idx))
+                      }
+                      className="w-8 h-8 rounded-lg hover:bg-red-50 text-red-600 flex items-center justify-center shrink-0"
+                      title="Eliminar celular"
+                    >
+                      <i className="bi bi-trash3 text-xs"></i>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">

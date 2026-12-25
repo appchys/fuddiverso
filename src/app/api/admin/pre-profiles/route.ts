@@ -4,6 +4,7 @@ import { ensureAdminDb, uploadRestaurantPreProfileImage } from '@/lib/firebase-a
 import { verifyAdminRequest } from '@/lib/admin-auth'
 import {
   sanitizeOtherLinks,
+  sanitizeWhatsAppList,
   slugifyPreProfileName,
   type PreProfileOtherLink,
 } from '@/lib/pre-profiles'
@@ -24,6 +25,7 @@ export interface RestaurantPreProfile {
   address: string
   phone: string
   whatsapp?: string
+  whatsapps?: string[]
   email: string
   website?: string
   instagram?: string
@@ -197,6 +199,7 @@ function docToPreProfile(id: string, data: Record<string, any>): RestaurantPrePr
     address: String(data.address || ''),
     phone: String(data.phone || ''),
     whatsapp: String(data.whatsapp || ''),
+    whatsapps: sanitizeWhatsAppList(data.whatsapps, data.whatsapp, data.phone),
     email: String(data.email || ''),
     website: String(data.website || ''),
     instagram: String(data.instagram || ''),
@@ -420,7 +423,10 @@ export async function POST(req: NextRequest) {
         sector: sanitizeString(item?.sector, 80),
         address: sanitizeString(item?.address, 240),
         phone: sanitizeString(item?.phone, 40),
-        whatsapp: sanitizeString(item?.whatsapp, 40),
+        whatsapp:
+          sanitizeWhatsAppList(item?.whatsapps, item?.whatsapp)[0] ||
+          sanitizeString(item?.whatsapp, 40),
+        whatsapps: sanitizeWhatsAppList(item?.whatsapps, item?.whatsapp),
         email: sanitizeString(item?.email, 120),
         website: sanitizeString(item?.website, 300),
         instagram: sanitizeString(item?.instagram, 200),
@@ -511,6 +517,13 @@ export async function PATCH(req: NextRequest) {
     }
   }
   if (typeof body.whatsapp === 'string') updateData.whatsapp = sanitizeString(body.whatsapp, 40)
+  if (Array.isArray(body.whatsapps)) {
+    const cleanList = sanitizeWhatsAppList(body.whatsapps)
+    updateData.whatsapps = cleanList
+    if (!updateData.whatsapp && cleanList.length > 0) {
+      updateData.whatsapp = cleanList[0]
+    }
+  }
   if (typeof body.email === 'string') updateData.email = sanitizeString(body.email, 120)
   if (typeof body.website === 'string') updateData.website = sanitizeString(body.website, 300)
   if (typeof body.instagram === 'string') updateData.instagram = sanitizeString(body.instagram, 200)

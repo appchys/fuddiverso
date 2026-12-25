@@ -55,6 +55,7 @@ interface SavedPreProfile {
   address: string
   phone: string
   whatsapp?: string
+  whatsapps?: string[]
   email: string
   website?: string
   instagram?: string
@@ -1389,6 +1390,7 @@ export default function AdminRestaurantScannerPage() {
       address: profile.address,
       phone: profile.phone,
       whatsapp: profile.whatsapp || '',
+      whatsapps: profile.whatsapps || (profile.whatsapp ? [profile.whatsapp] : []),
       email: profile.email,
       website: profile.website || '',
       instagram: profile.instagram || '',
@@ -2046,17 +2048,23 @@ export default function AdminRestaurantScannerPage() {
                                   <span>fuddi.shop/{profile.slug}</span>
                                 </a>
                               )}
-                              {(profile.whatsapp || profile.phone) && (
+                              {(profile.whatsapps && profile.whatsapps.length > 0
+                                ? profile.whatsapps
+                                : profile.whatsapp || profile.phone
+                                  ? [profile.whatsapp || profile.phone]
+                                  : []
+                              ).map((num) => (
                                 <a
-                                  href={buildWhatsAppUrl(profile.whatsapp || profile.phone, profile.name)}
+                                  key={num}
+                                  href={buildWhatsAppUrl(num, profile.name)}
                                   target="_blank"
                                   rel="noopener noreferrer"
                                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#465945]/10 text-[#465945] hover:bg-[#465945]/20"
                                 >
                                   <i className="bi bi-whatsapp"></i>
-                                  <span>{profile.whatsapp || profile.phone}</span>
+                                  <span>{num}</span>
                                 </a>
-                              )}
+                              ))}
                             </div>
 
                             <div className="flex items-center gap-1.5">

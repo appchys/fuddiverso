@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server'
 import { ensureAdminDb } from '@/lib/firebase-admin'
-import { sanitizeOtherLinks, slugifyPreProfileName } from '@/lib/pre-profiles'
+import { sanitizeOtherLinks, sanitizeWhatsAppList, slugifyPreProfileName } from '@/lib/pre-profiles'
 
 export async function GET() {
   const adminDb = ensureAdminDb()
@@ -28,6 +28,7 @@ export async function GET() {
           address: String(data.address || '').trim(),
           phone: String(data.phone || '').trim(),
           whatsapp: String(data.whatsapp || '').trim(),
+          whatsapps: sanitizeWhatsAppList(data.whatsapps, data.whatsapp, data.phone),
           website: String(data.website || '').trim(),
           instagram: String(data.instagram || '').trim(),
           facebook: String(data.facebook || '').trim(),
