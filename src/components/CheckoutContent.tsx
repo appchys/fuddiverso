@@ -1940,6 +1940,14 @@ export function CheckoutContent({
 
       // Normalizar metadatos de precios de todos los ítems del carrito
       const normalizedItems = (cartItems || []).map((item: any) => ensureCartItemMetadata(item))
+      const orderBusinessIds = Array.from(
+        new Set(
+          [
+            businessId,
+            ...normalizedItems.map((item: any) => item?.originalBusinessId).filter(Boolean)
+          ].filter(Boolean)
+        )
+      )
 
       // Obtener referido pendiente
       const pendingReferral = typeof window !== 'undefined' ? localStorage.getItem('pendingReferral') : null;
@@ -1947,6 +1955,7 @@ export function CheckoutContent({
       // Luego crear el objeto orderData - USAR ESTRUCTURA IDÉNTICA A ÓRDENES MANUALES
       const orderData = {
         businessId: businessId,
+        businessIds: orderBusinessIds,
         referralCode: pendingReferral || undefined,
         items: normalizedItems.map((item: any) => {
           const prodId = getProductId(item)

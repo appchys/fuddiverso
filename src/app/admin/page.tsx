@@ -29,7 +29,7 @@ export default function AdminBusinessesPage() {
     searchParams?.get('tab') === 'map' || searchParams?.get('view') === 'map' ? 'map' : 'list'
   )
   const [searchTerm, setSearchTerm] = useState('')
-  const [statusFilter, setStatusFilter] = useState<'all' | 'visible' | 'hidden' | 'open' | 'closed'>('all')
+  const [statusFilter, setStatusFilter] = useState<'all' | 'visible' | 'hidden' | 'open' | 'closed' | 'featured'>('all')
   const [deliveryFilter, setDeliveryFilter] = useState<'all' | 'fuddi' | 'self'>('all')
   const [groupFilter, setGroupFilter] = useState<string>('all')
   const [expandedGroups, setExpandedGroups] = useState<{ visible: boolean; hidden: boolean }>({
@@ -180,6 +180,35 @@ export default function AdminBusinessesPage() {
       name,
       username: prev.username === '' || prev.username === generatedSlug.slice(0, -1) ? generatedSlug : prev.username
     }))
+  }
+
+  // Toggle rápido de Destacada (interno) con actualización optimista
+  const handleToggleFeatured = async (business: Business) => {
+    if (updatingBusinessId === business.id) return
+
+    const nextFeatured = !business.isFeatured
+    setUpdatingBusinessId(business.id)
+    setOpenPopover(null)
+
+    setBusinesses(prev => prev.map(b => (b.id === business.id ? { ...b, isFeatured: nextFeatured } : b)))
+
+    try {
+      await updateBusiness(business.id, {
+        isFeatured: nextFeatured
+      })
+      showToast(
+        nextFeatured
+          ? `⭐ "${business.name}" marcada como destacada`
+          : `"${business.name}" quitada de destacadas`,
+        'success'
+      )
+    } catch (error) {
+      console.error('Error al actualizar tienda destacada:', error)
+      setBusinesses(prev => prev.map(b => (b.id === business.id ? { ...b, isFeatured: business.isFeatured } : b)))
+      showToast(`No se pudo actualizar destacada para ${business.name}`, 'error')
+    } finally {
+      setUpdatingBusinessId(null)
+    }
   }
 
   // Toggle rápido de Mostrar / Ocultar tienda con actualización optimista
@@ -630,6 +659,7 @@ export default function AdminBusinessesPage() {
     const hiddenCount = total - visibleCount
     const openCount = businesses.filter(b => !b.isHidden && b.isOpen).length
     const closedCount = businesses.filter(b => !b.isHidden && !b.isOpen).length
+    const featuredCount = businesses.filter(b => !!b.isFeatured).length
     const fuddiDeliveryCount = businesses.filter(b => !b.isHidden && (b.deliveryServiceType ?? 'fuddi') === 'fuddi').length
     const checkInRequiredCount = businesses.filter(b => !!b.requireDailyCheckIn).length
     const withLocationCount = businesses.filter(b => !!extractBusinessCoords(b)).length
@@ -640,6 +670,7 @@ export default function AdminBusinessesPage() {
       hiddenCount,
       openCount,
       closedCount,
+      featuredCount,
       fuddiDeliveryCount,
       checkInRequiredCount,
       withLocationCount,
@@ -663,7 +694,8 @@ export default function AdminBusinessesPage() {
         (statusFilter === 'visible' && !business.isHidden) ||
         (statusFilter === 'hidden' && !!business.isHidden) ||
         (statusFilter === 'open' && !business.isHidden && business.isOpen) ||
-        (statusFilter === 'closed' && !business.isHidden && !business.isOpen)
+        (statusFilter === 'closed' && !business.isHidden && !business.isOpen) ||
+        (statusFilter === 'featured' && !!business.isFeatured)
 
       const currentServiceType = business.deliveryServiceType ?? 'fuddi'
       const matchesDelivery =
@@ -758,6 +790,11 @@ export default function AdminBusinessesPage() {
             <span className="inline-flex items-center gap-1">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
               <strong className="font-bold text-emerald-700">{loading ? '-' : stats.openCount}</strong> abiertas
+            </span>
+            <span className="text-[#E8E1D3]">•</span>
+            <span className="inline-flex items-center gap-1">
+              <i className="bi bi-star-fill text-[10px] text-[#D57713]"></i>
+              <strong className="font-bold text-[#1F1A17]">{loading ? '-' : stats.featuredCount}</strong> destacadas
             </span>
             <span className="text-[#E8E1D3] hidden sm:inline">•</span>
             <span className="hidden sm:inline">
@@ -921,6 +958,19 @@ export default function AdminBusinessesPage() {
             <span className={`w-1.5 h-1.5 rounded-full ${statusFilter === 'closed' ? 'bg-gray-300' : 'bg-gray-400'}`}></span>
             <span>Cerradas ({stats.closedCount})</span>
           </button>
+
+          <button
+            type="button"
+            onClick={() => setStatusFilter('featured')}
+            className={`h-7 px-2.5 rounded-full text-[11px] font-bold whitespace-nowrap border inline-flex items-center gap-1 transition-all tabular-nums ${
+              statusFilter === 'featured'
+                ? 'bg-[#D57713] border-[#D57713] text-white'
+                : 'bg-white border-[#E8E1D3] text-[#6E655D] hover:bg-[#F2ECE0] hover:text-[#1F1A17]'
+            }`}
+          >
+            <i className={`bi bi-star-fill text-[10px] ${statusFilter === 'featured' ? 'text-white' : 'text-[#D57713]'}`}></i>
+            <span>Destacadas ({stats.featuredCount})</span>
+          </button>
         </div>
 
         {/* Selectores de Delivery y Zona */}
@@ -961,6 +1011,7 @@ export default function AdminBusinessesPage() {
               <thead>
                 <tr className="border-b border-[#E8E1D3]/80 bg-[#F9F5E9]/60">
                   <th className="px-3 py-2 text-[10px] font-extrabold uppercase tracking-wider text-[#6E655D]">Negocio</th>
+                  <th className="px-2 py-2 text-[10px] font-extrabold uppercase tracking-wider text-[#6E655D] text-center">Dest.</th>
                   <th className="px-2 py-2 text-[10px] font-extrabold uppercase tracking-wider text-[#6E655D]">Estado</th>
                   <th className="px-2 py-2 text-[10px] font-extrabold uppercase tracking-wider text-[#6E655D]">Delivery</th>
                   <th className="px-2 py-2 text-[10px] font-extrabold uppercase tracking-wider text-[#6E655D]">Empaque</th>
@@ -982,6 +1033,7 @@ export default function AdminBusinessesPage() {
                         </div>
                       </div>
                     </td>
+                    <td className="px-2 py-2 text-center"><div className="w-7 h-7 bg-[#F2ECE0] rounded-lg mx-auto"></div></td>
                     <td className="px-2 py-2"><div className="w-20 h-5 bg-[#F2ECE0] rounded-md"></div></td>
                     <td className="px-2 py-2"><div className="w-28 h-5 bg-[#F2ECE0] rounded-md"></div></td>
                     <td className="px-2 py-2"><div className="w-16 h-5 bg-[#F2ECE0] rounded-md"></div></td>
@@ -1095,6 +1147,7 @@ export default function AdminBusinessesPage() {
                       <thead>
                         <tr className="border-b border-[#E8E1D3]/70 bg-white">
                           <th className="px-3 py-2 text-[10px] font-extrabold uppercase tracking-wider text-[#6E655D]">Negocio</th>
+                          <th className="px-2 py-2 text-[10px] font-extrabold uppercase tracking-wider text-[#6E655D] text-center" title="Destacada internamente en el inicio">Dest.</th>
                           <th className="px-2 py-2 text-[10px] font-extrabold uppercase tracking-wider text-[#6E655D]">Estado</th>
                           <th className="px-2 py-2 text-[10px] font-extrabold uppercase tracking-wider text-[#6E655D]">Delivery</th>
                           <th className="px-2 py-2 text-[10px] font-extrabold uppercase tracking-wider text-[#6E655D]">Empaque</th>
@@ -1180,6 +1233,24 @@ export default function AdminBusinessesPage() {
                                     </div>
                                   </div>
                                 </div>
+                              </td>
+
+                              {/* Destacada (Interno) */}
+                              <td className="px-2 py-2 whitespace-nowrap text-center">
+                                <button
+                                  type="button"
+                                  disabled={isUpdating}
+                                  onClick={() => handleToggleFeatured(business)}
+                                  className={`w-7 h-7 rounded-lg inline-flex items-center justify-center border transition-all active:scale-90 ${
+                                    business.isFeatured
+                                      ? 'bg-amber-50 border-[#D57713]/40 text-[#D57713] shadow-2xs hover:bg-amber-100'
+                                      : 'bg-white border-[#E8E1D3] text-[#6E655D]/40 hover:text-[#D57713] hover:border-[#D57713]/40 hover:bg-[#F9F5E9]'
+                                  }`}
+                                  title={business.isFeatured ? 'Tienda destacada (clic para quitar)' : 'Marcar como destacada'}
+                                  aria-label={business.isFeatured ? 'Quitar de destacadas' : 'Marcar como destacada'}
+                                >
+                                  <i className={`bi ${business.isFeatured ? 'bi-star-fill' : 'bi-star'} text-xs`}></i>
+                                </button>
                               </td>
 
                               {/* Estado + Visibilidad compactos */}
@@ -1493,6 +1564,20 @@ export default function AdminBusinessesPage() {
               </div>
 
               <div className="border-t border-gray-100 py-1">
+                <button
+                  type="button"
+                  disabled={isUpdating}
+                  onClick={() => handleToggleFeatured(targetBusiness)}
+                  className={`w-full px-3 py-2 text-xs font-bold flex items-center gap-2.5 transition-colors text-left ${
+                    targetBusiness.isFeatured
+                      ? 'text-[#D57713] hover:bg-amber-50/70'
+                      : 'text-gray-700 hover:bg-gray-50 hover:text-gray-900'
+                  }`}
+                >
+                  <i className={`bi ${targetBusiness.isFeatured ? 'bi-star-fill text-[#D57713]' : 'bi-star text-gray-400'} text-sm`}></i>
+                  <span>{targetBusiness.isFeatured ? 'Quitar de destacadas' : 'Marcar como destacada'}</span>
+                </button>
+
                 <button
                   type="button"
                   disabled={isUpdating}

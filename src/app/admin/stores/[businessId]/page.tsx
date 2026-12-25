@@ -23,6 +23,7 @@ import { useCurrentLocation } from '@/components/GoogleMap'
 import { PaymentMethodsConfig } from '@/components/PaymentMethodsConfig'
 
 const ProductList = dynamic(() => import('@/components/ProductList'), { ssr: false })
+const SharedProductsManager = dynamic(() => import('@/components/admin/SharedProductsManager'), { ssr: false })
 const NotificationSettings = dynamic(() => import('@/components/NotificationSettings'), { ssr: false })
 const GoogleMap = dynamic(() => import('@/components/GoogleMap').then(m => m.GoogleMap), {
   ssr: false,
@@ -45,7 +46,7 @@ const DAYS_ES: Record<string, string> = {
 }
 const DAY_ORDER = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
 
-type Tab = 'info' | 'schedule' | 'products' | 'delivery' | 'payments' | 'notifications' | 'danger' | 'admins'
+type Tab = 'info' | 'schedule' | 'products' | 'shared' | 'delivery' | 'payments' | 'notifications' | 'danger' | 'admins'
 
 export default function AdminStorePage({ params }: { params: Promise<{ businessId: string }> }) {
   const { businessId } = use(params)
@@ -82,6 +83,28 @@ export default function AdminStorePage({ params }: { params: Promise<{ businessI
   // Estado e información de pickup
   const [uploadingPickupPhoto, setUploadingPickupPhoto] = useState(false)
   const { location: currentLocation, loading: locatingPickup, getCurrentLocation: getPickupLocation } = useCurrentLocation()
+
+  // Estados de texto para inputs numéricos (permite borrar a vacío sin forzar 0)
+  const [deliveryTimeInput, setDeliveryTimeInput] = useState<string>(() => {
+    const cached = getCachedBusinessById(businessId)
+    const val = cached?.defaultDeliveryTime ?? cached?.deliveryTime
+    return val !== undefined && val !== null ? String(val) : ''
+  })
+  const [commissionRateInput, setCommissionRateInput] = useState<string>(() => {
+    const cached = getCachedBusinessById(businessId)
+    if (cached?.defaultCommissionType === 'subscription') return '0'
+    return cached?.commissionRate !== undefined && cached?.commissionRate !== null ? String(cached.commissionRate) : '10'
+  })
+  const [packagingFeeInput, setPackagingFeeInput] = useState<string>(() => {
+    const cached = getCachedBusinessById(businessId)
+    return cached?.packagingFee !== undefined && cached?.packagingFee !== null ? String(cached.packagingFee) : '0.50'
+  })
+
+  // Modal de cambio de ubicación (evita mover el mapa accidentalmente al hacer scroll)
+  const [isLocationModalOpen, setIsLocationModalOpen] = useState(false)
+  const [draftCoords, setDraftCoords] = useState<{ lat: number; lng: number }>({ lat: -0.1807, lng: -78.4678 })
+  const [draftLatLngInput, setDraftLatLngInput] = useState('')
+  const [staticMapError, setStaticMapError] = useState(false)
 
   // Estados para administradores
   const [showAddAdminModal, setShowAddAdminModal] = useState(false)
@@ -305,7 +328,20 @@ export default function AdminStorePage({ params }: { params: Promise<{ businessI
         }
         const withOpen = { ...data, isOpen: isStoreOpen(data) }
         setBusiness(withOpen)
-        setEdited(prev => prev ?? withOpen)
+        setEdited(prev => {
+          if (prev) return prev
+          const initialDelivery = withOpen.defaultDeliveryTime ?? withOpen.deliveryTime
+          setDeliveryTimeInput(initialDelivery !== undefined && initialDelivery !== null ? String(initialDelivery) : '')
+          setCommissionRateInput(
+            withOpen.defaultCommissionType === 'subscription'
+              ? '0'
+              : (withOpen.commissionRate !== undefined && withOpen.commissionRate !== null ? String(withOpen.commissionRate) : '10')
+          )
+          setPackagingFeeInput(
+            withOpen.packagingFee !== undefined && withOpen.packagingFee !== null ? String(withOpen.packagingFee) : '0.50'
+          )
+          return withOpen
+        })
         setCategories(prev => prev.length > 0 ? prev : (data.categories || []))
         setLoading(false)
       },
@@ -459,17 +495,31 @@ export default function AdminStorePage({ params }: { params: Promise<{ businessI
     if (!edited) return
     setSaving(true)
     try {
+      const parsedDeliveryTime = deliveryTimeInput.trim() === '' ? undefined : Math.max(1, Math.round(Number(deliveryTimeInput)))
+      const validDeliveryTime = parsedDeliveryTime !== undefined && Number.isFinite(parsedDeliveryTime) ? parsedDeliveryTime : edited.deliveryTime
+
+      const parsedCommission = edited.defaultCommissionType === 'subscription'
+        ? 0
+        : (commissionRateInput.trim() === '' ? 0 : Math.min(100, Math.max(0, Number(commissionRateInput))))
+      const validCommission = Number.isFinite(parsedCommission) ? parsedCommission : (edited.commissionRate ?? 10)
+
+      const parsedPackaging = packagingFeeInput.trim() === '' ? 0 : Math.max(0, Number(packagingFeeInput))
+      const validPackaging = Number.isFinite(parsedPackaging) ? parsedPackaging : 0
+
       const dataToSave: Business = {
         ...edited,
+        ...(validDeliveryTime !== undefined ? { deliveryTime: validDeliveryTime, defaultDeliveryTime: validDeliveryTime } : {}),
+        commissionRate: validCommission,
         hasPackagingFee: !!edited.hasPackagingFee,
-        packagingFee: edited.hasPackagingFee
-          ? (typeof edited.packagingFee === 'number' && !Number.isNaN(edited.packagingFee) ? edited.packagingFee : parseFloat(String(edited.packagingFee || 0.50)))
-          : (edited.packagingFee || 0),
+        packagingFee: edited.hasPackagingFee ? validPackaging : (edited.packagingFee || 0),
         updatedAt: new Date()
       }
       await updateBusiness(businessId, dataToSave)
       setBusiness(dataToSave)
       setEdited(dataToSave)
+      if (validDeliveryTime !== undefined) setDeliveryTimeInput(String(validDeliveryTime))
+      setCommissionRateInput(String(validCommission))
+      if (edited.hasPackagingFee) setPackagingFeeInput(String(validPackaging))
       setSaved(true)
       setTimeout(() => setSaved(false), 2500)
     } catch (e) {
@@ -535,15 +585,57 @@ export default function AdminStorePage({ params }: { params: Promise<{ businessI
     })
   }
 
-  const handlePickupLocationChange = (lat: number, lng: number) => {
-    handlePickupField('latlong', `${lat}, ${lng}`)
+  const parseStoreLatLng = (latlongStr?: string | null, mapLoc?: { lat?: number; lng?: number } | null): { lat: number; lng: number } | null => {
+    if (latlongStr && latlongStr.includes(',')) {
+      const parts = latlongStr.split(',').map(c => parseFloat(c.trim()))
+      if (parts.length >= 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1])) {
+        return { lat: parts[0], lng: parts[1] }
+      }
+    }
+    if (mapLoc && Number.isFinite(mapLoc.lat) && Number.isFinite(mapLoc.lng) && (mapLoc.lat !== 0 || mapLoc.lng !== 0)) {
+      return { lat: Number(mapLoc.lat), lng: Number(mapLoc.lng) }
+    }
+    return null
+  }
+
+  const handleOpenLocationModal = () => {
+    const existing = parseStoreLatLng(edited?.pickupSettings?.latlong, edited?.mapLocation)
+    const initial = existing || { lat: -0.1807, lng: -78.4678 }
+    setDraftCoords(initial)
+    setDraftLatLngInput(`${initial.lat.toFixed(6)}, ${initial.lng.toFixed(6)}`)
+    setIsLocationModalOpen(true)
+  }
+
+  const handleApplyLocationChange = () => {
+    const formatted = `${draftCoords.lat.toFixed(6)}, ${draftCoords.lng.toFixed(6)}`
+    setStaticMapError(false)
+    setEdited(prev => {
+      if (!prev) return null
+      const current = prev.pickupSettings || {
+        enabled: false,
+        restrictToPrevious: false,
+        references: '',
+        latlong: '',
+        storePhotoUrl: ''
+      }
+      return {
+        ...prev,
+        mapLocation: { lat: draftCoords.lat, lng: draftCoords.lng },
+        pickupSettings: {
+          ...current,
+          latlong: formatted
+        }
+      }
+    })
+    setIsLocationModalOpen(false)
   }
 
   useEffect(() => {
-    if (currentLocation) {
-      handlePickupLocationChange(currentLocation.lat, currentLocation.lng)
+    if (currentLocation && isLocationModalOpen) {
+      setDraftCoords({ lat: currentLocation.lat, lng: currentLocation.lng })
+      setDraftLatLngInput(`${currentLocation.lat.toFixed(6)}, ${currentLocation.lng.toFixed(6)}`)
     }
-  }, [currentLocation])
+  }, [currentLocation, isLocationModalOpen])
 
   const handlePickupPhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
@@ -666,6 +758,11 @@ export default function AdminStorePage({ params }: { params: Promise<{ businessI
     { id: 'info', label: 'Información', icon: 'bi-info-circle' },
     { id: 'schedule', label: 'Horarios', icon: 'bi-clock' },
     { id: 'products', label: 'Productos', icon: 'bi-box-seam' },
+    {
+      id: 'shared',
+      label: `Compartidos${business.sharedPartnerBusinessIds?.length ? ` (${business.sharedPartnerBusinessIds.length})` : ''}`,
+      icon: 'bi-arrow-left-right',
+    },
     { id: 'delivery', label: 'Delivery', icon: 'bi-scooter' },
     { id: 'payments', label: 'Métodos de pago', icon: 'bi-wallet2' },
     { id: 'notifications', label: 'Notificaciones', icon: 'bi-bell' },
@@ -674,54 +771,54 @@ export default function AdminStorePage({ params }: { params: Promise<{ businessI
   ]
 
   return (
-    <div className="space-y-4 md:space-y-6 max-w-6xl mx-auto pb-24 sm:pb-10 animate-fadeIn">
-      {/* Header Principal con estética /admin */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
-        <div className="flex items-center gap-3 min-w-0">
+    <div className="space-y-3 max-w-7xl mx-auto pb-20 sm:pb-6 animate-fadeIn">
+      {/* Header Compacto */}
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+        <div className="flex items-center gap-2.5 min-w-0">
           <button
             onClick={() => router.push('/admin')}
-            className="w-10 h-10 flex items-center justify-center bg-white border border-gray-200/80 rounded-2xl text-gray-700 hover:text-gray-900 hover:border-gray-300 transition-all shadow-xs active:scale-95 shrink-0"
+            className="w-8 h-8 flex items-center justify-center bg-white border border-[#E8E1D3] rounded-xl text-[#6E655D] hover:text-[#1F1A17] hover:bg-[#F9F5E9] transition-all active:scale-95 shrink-0"
             title="Volver a lista de tiendas"
           >
-            <i className="bi bi-arrow-left text-base" />
+            <i className="bi bi-arrow-left text-sm" />
           </button>
 
-          <div className="w-12 h-12 rounded-2xl overflow-hidden bg-gray-100 flex-shrink-0 border border-gray-200/80 shadow-xs relative">
+          <div className="w-9 h-9 rounded-xl overflow-hidden bg-[#F9F5E9] flex-shrink-0 border border-[#E8E1D3] relative">
             {business.image ? (
               <img src={business.image} alt={business.name} className="w-full h-full object-cover" />
             ) : (
               <div className="w-full h-full flex items-center justify-center">
-                <i className="bi bi-shop text-gray-400 text-xl" />
+                <i className="bi bi-shop text-[#6E655D] text-base" />
               </div>
             )}
           </div>
 
           <div className="min-w-0 flex-1">
-            <h1 className="text-xl sm:text-2xl font-black text-gray-900 tracking-tight leading-tight truncate">
-              {business.name}
-            </h1>
-            <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
-              <span className={`inline-flex items-center gap-1 text-[10px] font-black px-2.5 py-0.5 rounded-full border ${
+            <div className="flex flex-wrap items-center gap-1.5">
+              <h1 className="text-lg font-black text-[#1F1A17] tracking-tight leading-tight truncate">
+                {business.name}
+              </h1>
+              <span className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border ${
                 business.isOpen
-                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200/60'
-                  : 'bg-gray-100 text-gray-500 border-gray-200'
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200/70'
+                  : 'bg-[#F2ECE0] text-[#6E655D] border-[#E8E1D3]'
               }`}>
                 <span className={`w-1.5 h-1.5 rounded-full ${business.isOpen ? 'bg-emerald-500' : 'bg-gray-400'}`} />
                 {business.isOpen ? 'Abierto' : 'Cerrado'}
               </span>
 
               {business.isHidden ? (
-                <span className="inline-flex items-center gap-1 text-[10px] font-black px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200/60">
+                <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200/70">
                   <i className="bi bi-eye-slash text-[9px]" /> Oculta
                 </span>
               ) : (
-                <span className="inline-flex items-center gap-1 text-[10px] font-black px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200/60">
+                <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#465945]/10 text-[#465945] border border-[#465945]/20">
                   <i className="bi bi-eye text-[9px]" /> Visible
                 </span>
               )}
 
               {business.username && (
-                <span className="text-[11px] font-medium text-gray-400 truncate max-w-[150px]">
+                <span className="text-[11px] font-medium text-[#6E655D] truncate max-w-[140px]">
                   @{business.username}
                 </span>
               )}
@@ -730,181 +827,169 @@ export default function AdminStorePage({ params }: { params: Promise<{ businessI
         </div>
 
         {/* Acciones del Header */}
-        <div className="flex items-center gap-2 self-end sm:self-center shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
           <a
             href={`/business/${business.username || business.id}/dashboard`}
             target="_blank"
-            className="flex items-center gap-1.5 px-3 py-2 bg-white border border-gray-200/80 hover:border-gray-300 rounded-2xl text-xs font-bold text-gray-700 transition-all shadow-xs active:scale-95"
+            className="h-8 flex items-center gap-1.5 px-2.5 bg-white border border-[#E8E1D3] hover:bg-[#F9F5E9] rounded-xl text-xs font-bold text-[#1F1A17] transition-all active:scale-95"
             title="Abrir Dashboard de la tienda"
           >
-            <i className="bi bi-box-arrow-up-right text-gray-400" />
+            <i className="bi bi-box-arrow-up-right text-[#6E655D] text-[11px]" />
             <span className="hidden sm:inline">Dashboard</span>
           </a>
 
           <a
             href={`/${business.username || business.id}`}
             target="_blank"
-            className="flex items-center gap-1.5 px-3 py-2 bg-white border border-gray-200/80 hover:border-gray-300 rounded-2xl text-xs font-bold text-gray-700 transition-all shadow-xs active:scale-95"
+            className="h-8 flex items-center gap-1.5 px-2.5 bg-white border border-[#E8E1D3] hover:bg-[#F9F5E9] rounded-xl text-xs font-bold text-[#1F1A17] transition-all active:scale-95"
             title="Ver tienda pública"
           >
-            <i className="bi bi-shop text-gray-400" />
+            <i className="bi bi-shop text-[#6E655D] text-[11px]" />
             <span className="hidden sm:inline">Ver Tienda</span>
           </a>
 
           <button
             onClick={handleSave}
             disabled={saving}
-            className="hidden sm:flex items-center gap-1.5 px-4 py-2 bg-gradient-to-r from-blue-600 to-blue-500 hover:from-blue-500 hover:to-blue-400 disabled:opacity-60 text-white rounded-2xl text-xs font-bold shadow-md shadow-blue-600/20 active:scale-95 transition-all"
+            className="h-8 flex items-center gap-1.5 px-4 bg-[#C11640] hover:bg-[#A31135] disabled:opacity-60 text-white rounded-full text-xs font-bold shadow-[0_4px_12px_rgba(193,22,64,0.2)] active:scale-95 transition-all"
           >
             {saving ? (
               <>
-                <div className="animate-spin rounded-full h-3.5 w-3.5 border-2 border-white border-t-transparent" />
+                <div className="animate-spin rounded-full h-3 w-3 border-2 border-white border-t-transparent" />
                 <span>Guardando...</span>
               </>
             ) : saved ? (
               <>
-                <i className="bi bi-check2 text-base text-emerald-300" />
+                <i className="bi bi-check2 text-sm text-emerald-200" />
                 <span>¡Guardado!</span>
               </>
             ) : (
               <>
-                <i className="bi bi-floppy" />
-                <span>Guardar cambios</span>
+                <i className="bi bi-check-lg text-xs" />
+                <span>Guardar</span>
               </>
             )}
           </button>
         </div>
       </div>
 
-      {/* Tabs Píldoras con Scroll Horizontal Táctil */}
-      <div className="flex gap-1.5 bg-gray-100/90 p-1.5 rounded-2xl border border-gray-200/80 overflow-x-auto scrollbar-none -mx-1 px-1 sm:mx-0">
+      {/* Tabs Compactos */}
+      <div className="flex gap-1 bg-[#F2ECE0]/80 p-1 rounded-xl border border-[#E8E1D3] overflow-x-auto scrollbar-none">
         {tabs.map(t => (
           <button
             key={t.id}
             onClick={() => setTab(t.id)}
-            className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all active:scale-95 shrink-0 ${
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-all active:scale-95 shrink-0 ${
               tab === t.id
-                ? 'bg-white text-blue-600 shadow-sm font-black'
-                : 'text-gray-500 hover:text-gray-800 hover:bg-white/50'
+                ? 'bg-white text-[#C11640] shadow-2xs font-extrabold'
+                : 'text-[#6E655D] hover:text-[#1F1A17] hover:bg-white/60'
             }`}
           >
-            <i className={`bi ${t.icon} text-sm ${tab === t.id ? 'text-blue-600' : 'text-gray-400'}`} />
+            <i className={`bi ${t.icon} text-xs ${tab === t.id ? 'text-[#C11640]' : 'text-[#6E655D]/80'}`} />
             <span>{t.label}</span>
           </button>
         ))}
       </div>
 
-      {/* ── TAB: INFO ── */}
+      {/* ── TAB: INFO (Layout compacto de 2 columnas en desktop) ── */}
       {tab === 'info' && (
-        <div className="space-y-4 sm:space-y-6">
-          {/* Cover & Logo */}
-          <div className="bg-white rounded-3xl border border-gray-200/80 shadow-xs overflow-hidden">
-            <div className="relative h-28 sm:h-44 bg-gray-100 group">
-              {business.coverImage ? (
-                <img src={business.coverImage} className="w-full h-full object-cover" alt="Portada" />
-              ) : (
-                <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-gray-100 to-gray-200">
-                  <i className="bi bi-image text-gray-300 text-3xl sm:text-4xl" />
-                </div>
-              )}
-              <label className="absolute bottom-2.5 right-2.5 sm:inset-0 sm:group-hover:bg-black/40 flex items-center justify-center bg-black/60 sm:bg-transparent text-white rounded-xl sm:rounded-none px-2.5 py-1.5 sm:px-0 sm:py-0 text-xs font-bold cursor-pointer transition-all sm:opacity-0 sm:group-hover:opacity-100">
-                {uploadingCover ? (
-                  <div className="animate-spin rounded-full h-5 w-5 sm:h-8 sm:w-8 border-2 border-white border-t-transparent" />
-                ) : (
-                  <span className="flex items-center gap-1.5">
-                    <i className="bi bi-camera text-sm" />
-                    <span className="text-[11px] sm:text-xs">Cambiar portada</span>
-                  </span>
-                )}
-                <input type="file" accept="image/*" className="hidden" onChange={handleCoverUpload} />
-              </label>
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-start">
+          {/* COLUMNA IZQUIERDA (7 cols): Datos Generales + Comisión + Empaque */}
+          <div className="lg:col-span-7 bg-white rounded-2xl border border-[#E8E1D3] shadow-[0_2px_12px_rgba(38,30,22,0.03)] p-4 space-y-4">
+            <div className="flex items-center justify-between pb-2.5 border-b border-[#E8E1D3]/70">
+              <h3 className="font-black text-[#1F1A17] text-sm tracking-tight">Información General</h3>
+              <span className="text-[11px] font-medium text-[#6E655D]">Datos públicos y configuración comercial</span>
             </div>
 
-            <div className="px-4 sm:px-6 pb-4 sm:pb-6 -mt-8 sm:-mt-10 relative flex items-end justify-between">
-              <label className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl bg-white border-4 border-white shadow-md overflow-hidden block cursor-pointer group/logo relative shrink-0">
-                {business.image ? (
-                  <img src={business.image} className="w-full h-full object-cover" alt="Logo" />
-                ) : (
-                  <div className="w-full h-full flex items-center justify-center bg-gray-100">
-                    <i className="bi bi-shop text-gray-400 text-xl sm:text-2xl" />
-                  </div>
-                )}
-                <div className="absolute inset-0 flex items-center justify-center bg-black/40 opacity-0 group-hover/logo:opacity-100 transition-opacity">
-                  {uploadingProfile ? (
-                    <div className="animate-spin rounded-full h-4 w-4 border-2 border-white border-t-transparent" />
-                  ) : (
-                    <i className="bi bi-camera text-white text-sm" />
-                  )}
-                </div>
-                <input type="file" accept="image/*" className="hidden" onChange={handleProfileUpload} />
-              </label>
-              <span className="text-[10px] sm:text-xs text-gray-400 font-medium">Toca para cambiar foto</span>
-            </div>
-          </div>
-
-          {/* Form Fields */}
-          <div className="bg-white rounded-3xl border border-gray-200/80 shadow-xs p-4 sm:p-6 space-y-4">
-            <h3 className="font-black text-gray-900 text-sm sm:text-base uppercase tracking-wider">Información General</h3>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {([
-                { label: 'Nombre', field: 'name' as keyof Business, type: 'text' },
-                { label: 'Username (URL)', field: 'username' as keyof Business, type: 'text' },
-                { label: 'Email', field: 'email' as keyof Business, type: 'email' },
-                { label: 'Teléfono / WhatsApp', field: 'phone' as keyof Business, type: 'text' },
-                { label: 'Categoría', field: 'category' as keyof Business, type: 'text' },
-                { label: 'Tiempo de entrega (min)', field: 'deliveryTime' as keyof Business, type: 'number' },
-              ]).map(({ label, field, type }) => (
-                <div key={field as string}>
-                  <label className="block text-[11px] sm:text-xs font-bold text-gray-500 uppercase tracking-wider mb-1.5">{label}</label>
+                { label: 'Nombre', field: 'name' as keyof Business, type: 'text', placeholder: 'Nombre del negocio' },
+                { label: 'Username (URL)', field: 'username' as keyof Business, type: 'text', placeholder: 'mi-tienda' },
+                { label: 'Email', field: 'email' as keyof Business, type: 'email', placeholder: 'correo@tienda.com' },
+                { label: 'Teléfono / WhatsApp', field: 'phone' as keyof Business, type: 'text', placeholder: '0999999999' },
+                { label: 'Categoría', field: 'category' as keyof Business, type: 'text', placeholder: 'Restaurante, Cafetería...', fullWidth: true },
+              ]).map(({ label, field, type, placeholder, fullWidth }) => (
+                <div key={field as string} className={fullWidth ? 'sm:col-span-2' : ''}>
+                  <label className="block text-[10px] font-bold text-[#6E655D] uppercase tracking-wider mb-1">{label}</label>
                   <input
                     type={type}
                     value={(edited[field] as any) ?? ''}
-                    onChange={e => handleField(field, type === 'number' ? Number(e.target.value) : e.target.value)}
-                    className="w-full px-3.5 py-2.5 sm:py-2 bg-gray-50/70 border border-gray-200 rounded-2xl text-xs sm:text-sm font-medium text-gray-900 focus:outline-none focus:bg-white focus:border-blue-500 focus:ring-2 focus:ring-blue-500/10 transition-all"
+                    placeholder={placeholder}
+                    onChange={e => handleField(field, e.target.value)}
+                    className="w-full h-9 px-3 bg-white border border-[#E8E1D3] rounded-lg text-xs font-medium text-[#1F1A17] placeholder-[#6E655D]/50 focus:outline-none focus:border-[#C11640] focus:ring-2 focus:ring-[#C11640]/15 transition-all"
                   />
                 </div>
               ))}
             </div>
+
             <div>
-              <label className="block text-[11px] sm:text-xs font-bold text-gray-500 uppercase tracking-wider mb-1.5">Descripción</label>
+              <label className="block text-[10px] font-bold text-[#6E655D] uppercase tracking-wider mb-1">Descripción</label>
               <textarea
                 value={(edited.description as any) ?? ''}
                 onChange={e => handleField('description', e.target.value)}
-                rows={3}
-                className="w-full px-3.5 py-2.5 sm:py-2 bg-gray-50/70 border border-gray-200 rounded-2xl text-xs sm:text-sm font-medium text-gray-900 focus:outline-none focus:bg-white focus:border-blue-500 focus:ring-2 focus:ring-blue-500/10 transition-all resize-none"
+                rows={2}
+                placeholder="Describe brevemente qué ofrece la tienda..."
+                className="w-full px-3 py-2 bg-white border border-[#E8E1D3] rounded-lg text-xs font-medium text-[#1F1A17] placeholder-[#6E655D]/50 focus:outline-none focus:border-[#C11640] focus:ring-2 focus:ring-[#C11640]/15 transition-all resize-none"
               />
             </div>
 
-            {/* Commission */}
-            <div className="space-y-3 pt-4 border-t border-gray-100">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
+            {/* Comisión y Recargo por Empaque en una sola fila compacta */}
+            <div className="pt-3.5 border-t border-[#E8E1D3]/70 space-y-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-[11px] sm:text-xs font-bold text-gray-500 uppercase tracking-wider mb-1.5">Comisión Fuddi (%)</label>
-                  <input
-                    type="number"
-                    min={0} max={100} step={0.5}
-                    value={edited.defaultCommissionType === 'subscription' ? 0 : (edited.commissionRate ?? 10)}
-                    disabled={edited.defaultCommissionType === 'subscription' || isApplyingCommission}
-                    onChange={e => handleField('commissionRate', Number(e.target.value))}
-                    className={`w-full px-3.5 py-2.5 sm:py-2 border border-gray-200 rounded-2xl text-xs sm:text-sm font-medium focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent ${edited.defaultCommissionType === 'subscription' || isApplyingCommission ? 'bg-gray-100 text-gray-400 cursor-not-allowed' : 'bg-gray-50/70'}`}
-                  />
+                  <label className="block text-[10px] font-bold text-[#6E655D] uppercase tracking-wider mb-1">Comisión (%)</label>
+                  <div className="relative">
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={edited.defaultCommissionType === 'subscription' ? '0' : commissionRateInput}
+                      placeholder="10"
+                      disabled={edited.defaultCommissionType === 'subscription' || isApplyingCommission}
+                      onChange={e => {
+                        const raw = e.target.value.replace(',', '.')
+                        if (/^\d*\.?\d*$/.test(raw)) {
+                          setCommissionRateInput(raw)
+                          if (raw === '' || raw === '.') {
+                            handleField('commissionRate', undefined)
+                          } else {
+                            const num = parseFloat(raw)
+                            if (Number.isFinite(num)) {
+                              handleField('commissionRate', Math.min(100, Math.max(0, num)))
+                            }
+                          }
+                        }
+                      }}
+                      className={`w-full h-9 px-3 pr-7 border border-[#E8E1D3] rounded-lg text-xs font-bold tabular-nums focus:outline-none focus:border-[#C11640] focus:ring-2 focus:ring-[#C11640]/15 transition-all ${
+                        edited.defaultCommissionType === 'subscription' || isApplyingCommission
+                          ? 'bg-[#F2ECE0]/60 text-[#6E655D] cursor-not-allowed'
+                          : 'bg-white text-[#1F1A17]'
+                      }`}
+                    />
+                    <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-bold text-[#6E655D] pointer-events-none">
+                      %
+                    </span>
+                  </div>
                 </div>
+
                 <div>
-                  <label className="block text-[11px] sm:text-xs font-bold text-gray-500 uppercase tracking-wider mb-1.5">Tipo de Comisión</label>
+                  <label className="block text-[10px] font-bold text-[#6E655D] uppercase tracking-wider mb-1">Tipo de Comisión</label>
                   <select
                     value={edited.defaultCommissionType ?? 'fuddi_assumed_by_customer'}
                     disabled={isApplyingCommission}
                     onChange={async e => {
                       const val = e.target.value as CommissionType
-                      const rate = val === 'subscription' ? 0 : (edited.commissionRate ?? 10)
+                      const currentRate = commissionRateInput.trim() === '' ? 10 : Number(commissionRateInput)
+                      const rate = val === 'subscription' ? 0 : (Number.isFinite(currentRate) ? currentRate : 10)
                       if (val === 'subscription') {
+                        setCommissionRateInput('0')
                         setEdited(prev => prev ? { ...prev, defaultCommissionType: val, commissionRate: 0 } : null)
                       } else {
+                        setCommissionRateInput(String(rate))
                         handleField('defaultCommissionType', val)
                       }
                       await handleApplyCommissionToAllProducts(val, rate)
                     }}
-                    className={`w-full px-3.5 py-2.5 sm:py-2 border border-gray-200 rounded-2xl text-xs sm:text-sm font-bold text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent bg-white ${isApplyingCommission ? 'opacity-70 cursor-not-allowed' : ''}`}
+                    className={`w-full h-9 px-2.5 border border-[#E8E1D3] rounded-lg text-xs font-bold text-[#1F1A17] focus:outline-none focus:border-[#C11640] focus:ring-2 focus:ring-[#C11640]/15 bg-white ${isApplyingCommission ? 'opacity-70 cursor-not-allowed' : ''}`}
                   >
                     <option value="fuddi_assumed_by_customer">Asumida por cliente</option>
                     <option value="fuddi_assumed_by_store">Asumida por tienda</option>
@@ -913,378 +998,339 @@ export default function AdminStorePage({ params }: { params: Promise<{ businessI
                     <option value="subscription">Suscripción</option>
                   </select>
                 </div>
-              </div>
 
-              {/* Estado de sincronización automática de comisión en productos */}
-              <div className="space-y-2">
-                {isApplyingCommission && (
-                  <div className="flex items-center gap-2.5 text-xs font-semibold text-blue-700 bg-blue-50 px-3.5 py-2.5 rounded-xl border border-blue-200/70 animate-pulse">
-                    <div className="animate-spin rounded-full h-3.5 w-3.5 border-2 border-blue-600 border-t-transparent flex-shrink-0" />
-                    <span>Aplicando tipo de comisión automáticamente a todos los productos de la tienda...</span>
-                  </div>
-                )}
-
-                {commissionFeedback && !isApplyingCommission && (
-                  <div className={`flex items-center gap-2 text-xs font-semibold px-3.5 py-2.5 rounded-xl border ${
-                    commissionFeedback.type === 'success'
-                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                      : 'bg-rose-50 text-rose-800 border-rose-200'
-                  }`}>
-                    <i className={`bi ${commissionFeedback.type === 'success' ? 'bi-check-circle-fill text-emerald-600 text-sm' : 'bi-exclamation-triangle-fill text-rose-600 text-sm'} flex-shrink-0`} />
-                    <span>{commissionFeedback.message}</span>
-                  </div>
-                )}
-
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-gray-500 font-medium">
-                  <span className="flex items-center gap-1.5">
-                    <i className="bi bi-info-circle text-gray-400" />
-                    Al seleccionar el tipo de comisión se aplica automáticamente a todos los productos de esta tienda.
-                  </span>
-                  <button
-                    type="button"
-                    disabled={isApplyingCommission}
-                    onClick={() => handleApplyCommissionToAllProducts()}
-                    className="inline-flex items-center gap-1 text-blue-600 hover:text-blue-700 font-bold transition-colors disabled:opacity-50 text-xs cursor-pointer"
-                    title="Aplica la comisión y porcentaje actual a todos los productos"
-                  >
-                    <i className="bi bi-arrow-repeat" />
-                    Reaplicar a productos
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {/* Recargo por Empaque / Para Llevar */}
-            <div className="pt-4 border-t border-gray-100 space-y-4">
-              <div className="flex items-center justify-between">
+                {/* Recargo por Empaque compacto con toggle en cabecera */}
                 <div>
-                  <h4 className="font-bold text-gray-900 text-xs uppercase tracking-wider flex items-center gap-1.5">
-                    <i className="bi bi-box-seam text-amber-600 text-sm"></i>
-                    Recargo por Empaque / Para Llevar
-                  </h4>
-                  <p className="text-xs text-gray-500 mt-0.5">
-                    Suma este valor al precio público de cada producto para cubrir empaque en pedidos de la app.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const nextVal = !edited.hasPackagingFee;
-                    handleField('hasPackagingFee', nextVal);
-                    if (nextVal && (!edited.packagingFee || edited.packagingFee <= 0)) {
-                      handleField('packagingFee', 0.50);
-                    }
-                  }}
-                  className={`relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                    edited.hasPackagingFee ? 'bg-amber-500' : 'bg-gray-200'
-                  }`}
-                  role="switch"
-                  aria-checked={!!edited.hasPackagingFee}
-                >
-                  <span
-                    className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-                      edited.hasPackagingFee ? 'translate-x-5' : 'translate-x-0'
-                    }`}
-                  />
-                </button>
-              </div>
-
-              {edited.hasPackagingFee && (
-                <div className="bg-amber-50/60 p-4 rounded-xl border border-amber-200/60 grid grid-cols-1 md:grid-cols-2 gap-4 animate-fadeIn">
-                  <div>
-                    <label className="block text-xs font-bold text-amber-900 mb-1">
-                      Monto del Recargo por Producto ($)
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-[10px] font-bold text-[#6E655D] uppercase tracking-wider">
+                      Empaque ($)
                     </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nextVal = !edited.hasPackagingFee
+                        handleField('hasPackagingFee', nextVal)
+                        if (nextVal && (!edited.packagingFee || edited.packagingFee <= 0)) {
+                          handleField('packagingFee', 0.50)
+                          setPackagingFeeInput('0.50')
+                        }
+                      }}
+                      className={`relative inline-flex h-4 w-7 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 focus:outline-none ${
+                        edited.hasPackagingFee ? 'bg-[#465945]' : 'bg-[#E8E1D3]'
+                      }`}
+                      role="switch"
+                      aria-checked={!!edited.hasPackagingFee}
+                      title="Activar o desactivar recargo por empaque"
+                    >
+                      <span
+                        className={`pointer-events-none inline-block h-3 w-3 transform rounded-full bg-white shadow transition duration-200 ${
+                          edited.hasPackagingFee ? 'translate-x-3' : 'translate-x-0'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                  <div className="relative">
+                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-[#6E655D] pointer-events-none">
+                      $
+                    </span>
                     <input
-                      type="number"
-                      min={0}
-                      step={0.05}
-                      value={edited.packagingFee ?? 0.50}
-                      onChange={e => handleField('packagingFee', Math.max(0, Number(e.target.value)))}
-                      className="w-full px-3 py-2 border border-amber-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500 bg-white font-bold text-amber-900"
-                      placeholder="0.50"
+                      type="text"
+                      inputMode="decimal"
+                      disabled={!edited.hasPackagingFee}
+                      value={edited.hasPackagingFee ? packagingFeeInput : ''}
+                      onChange={e => {
+                        const raw = e.target.value.replace(',', '.')
+                        if (/^\d*\.?\d*$/.test(raw)) {
+                          setPackagingFeeInput(raw)
+                          if (raw === '' || raw === '.') {
+                            handleField('packagingFee', undefined)
+                          } else {
+                            const num = parseFloat(raw)
+                            if (Number.isFinite(num)) {
+                              handleField('packagingFee', Math.max(0, num))
+                            }
+                          }
+                        }
+                      }}
+                      className={`w-full h-9 pl-7 pr-3 border border-[#E8E1D3] rounded-lg text-xs font-bold tabular-nums focus:outline-none focus:border-[#C11640] focus:ring-2 focus:ring-[#C11640]/15 ${
+                        edited.hasPackagingFee
+                          ? 'bg-white text-[#1F1A17]'
+                          : 'bg-[#F2ECE0]/50 text-[#6E655D]/60 cursor-not-allowed'
+                      }`}
+                      placeholder={edited.hasPackagingFee ? '0.50' : 'Desactivado'}
                     />
                   </div>
-                  <div className="flex items-center text-xs text-amber-800 leading-relaxed font-medium">
-                    <i className="bi bi-info-circle-fill text-amber-600 text-base mr-2 flex-shrink-0"></i>
-                    <span>
-                      Ejemplo: Si un producto cuesta $3.00, con recargo de $0.50 el cliente verá el producto a $3.50 en la app.
-                    </span>
-                  </div>
+                </div>
+              </div>
+
+              {isApplyingCommission && (
+                <div className="flex items-center gap-2 text-[11px] font-semibold text-[#465945] bg-[#F9F5E9] px-3 py-2 rounded-lg border border-[#E8E1D3] animate-pulse">
+                  <div className="animate-spin rounded-full h-3 w-3 border-2 border-[#465945] border-t-transparent flex-shrink-0" />
+                  <span>Aplicando comisión a todos los productos...</span>
                 </div>
               )}
+
+              {commissionFeedback && !isApplyingCommission && (
+                <div className={`flex items-center gap-2 text-[11px] font-semibold px-3 py-2 rounded-lg border ${
+                  commissionFeedback.type === 'success'
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                    : 'bg-rose-50 text-rose-800 border-rose-200'
+                }`}>
+                  <i className={`bi ${commissionFeedback.type === 'success' ? 'bi-check-circle-fill text-emerald-600' : 'bi-exclamation-triangle-fill text-rose-600'} flex-shrink-0`} />
+                  <span>{commissionFeedback.message}</span>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#6E655D]">
+                <span>Al cambiar el tipo de comisión se aplica automáticamente a los productos.</span>
+                <button
+                  type="button"
+                  disabled={isApplyingCommission}
+                  onClick={() => {
+                    const currentRate = commissionRateInput.trim() === '' ? 0 : Number(commissionRateInput)
+                    handleApplyCommissionToAllProducts(
+                      edited.defaultCommissionType || 'fuddi_assumed_by_customer',
+                      Number.isFinite(currentRate) ? currentRate : 0
+                    )
+                  }}
+                  className="inline-flex items-center gap-1 text-[#C11640] hover:text-[#A31135] font-bold transition-colors disabled:opacity-50 cursor-pointer"
+                >
+                  <i className="bi bi-arrow-repeat" />
+                  Reaplicar a productos
+                </button>
+              </div>
             </div>
           </div>
 
-          {/* Información de Retiro en Tienda (Pickup) */}
-          <div className="bg-white rounded-3xl border border-gray-200/80 shadow-xs p-4 sm:p-6 space-y-5">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-gray-100 pb-4">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-2xl bg-red-50 border border-red-100 flex items-center justify-center text-red-600 shadow-xs shrink-0">
-                  <i className="bi bi-shop-window text-xl" />
-                </div>
-                <div>
-                  <h3 className="font-black text-gray-900 text-sm uppercase tracking-wider">Información de Retiro en Tienda (Pickup)</h3>
-                  <p className="text-xs text-gray-500">Configura la disponibilidad, referencias, foto de fachada y ubicación GPS para retiro en local.</p>
-                </div>
+          {/* COLUMNA DERECHA (5 cols): Imágenes + Ubicación + Retiro en Tienda */}
+          <div className="lg:col-span-5 space-y-3.5">
+            {/* Imágenes del Negocio (Logo, Portada y Fachada en una sola fila compacta) */}
+            <div className="bg-white rounded-2xl border border-[#E8E1D3] shadow-[0_2px_12px_rgba(38,30,22,0.03)] p-3.5 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h3 className="font-black text-[#1F1A17] text-xs uppercase tracking-wider">Imágenes</h3>
+                <span className="text-[10px] font-medium text-[#6E655D]">Toca para cambiar</span>
               </div>
-              {edited.pickupSettings?.enabled && (
-                <span className={`inline-flex items-center gap-1.5 text-xs font-black px-3 py-1 rounded-full shrink-0 ${
-                  edited.pickupSettings.restrictToPrevious ? 'bg-amber-50 text-amber-800 border border-amber-200' : 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-                }`}>
-                  <span className={`w-2 h-2 rounded-full ${edited.pickupSettings.restrictToPrevious ? 'bg-amber-500' : 'bg-emerald-500'}`} />
-                  {edited.pickupSettings.restrictToPrevious ? 'Solo Clientes Históricos' : 'Retiro Activo (Todos)'}
-                </span>
-              )}
-            </div>
-
-            {/* Estatus del Servicio de Retiro */}
-            <div className="space-y-2">
-              <label className="block text-[11px] sm:text-xs font-bold text-gray-700 uppercase tracking-wider">
-                Estatus del Servicio de Retiro
-              </label>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 sm:gap-3">
-                {/* Opción: Desactivado */}
-                <button
-                  type="button"
-                  onClick={() => {
-                    handlePickupField('enabled', false)
-                    handlePickupField('restrictToPrevious', false)
-                  }}
-                  className={`p-3.5 rounded-2xl border-2 text-left transition-all active:scale-95 flex flex-col justify-between ${
-                    !edited.pickupSettings?.enabled
-                      ? 'border-red-500 bg-red-50/60 text-red-900 shadow-xs'
-                      : 'border-gray-200/80 bg-white text-gray-600 hover:border-gray-300'
-                  }`}
-                >
-                  <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <span className="font-black text-xs uppercase tracking-wider">Desactivado</span>
-                      {!edited.pickupSettings?.enabled && <i className="bi bi-check-circle-fill text-red-600 text-sm" />}
-                    </div>
-                    <p className="text-xs text-gray-500 leading-snug">Los clientes no podrán seleccionar retiro en tienda.</p>
-                  </div>
-                </button>
-
-                {/* Opción: Activado (Todos) */}
-                <button
-                  type="button"
-                  onClick={() => {
-                    handlePickupField('enabled', true)
-                    handlePickupField('restrictToPrevious', false)
-                  }}
-                  className={`p-3.5 rounded-2xl border-2 text-left transition-all active:scale-95 flex flex-col justify-between ${
-                    edited.pickupSettings?.enabled && !edited.pickupSettings?.restrictToPrevious
-                      ? 'border-emerald-600 bg-emerald-50/60 text-emerald-900 shadow-xs'
-                      : 'border-gray-200/80 bg-white text-gray-600 hover:border-gray-300'
-                  }`}
-                >
-                  <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <span className="font-black text-xs uppercase tracking-wider">Activado (Todos)</span>
-                      {edited.pickupSettings?.enabled && !edited.pickupSettings?.restrictToPrevious && (
-                        <i className="bi bi-check-circle-fill text-emerald-600 text-sm" />
+              <div className="grid grid-cols-3 gap-2.5">
+                {/* Logo */}
+                <label className="group cursor-pointer block">
+                  <div className="relative h-16 rounded-xl overflow-hidden bg-[#F9F5E9] border border-[#E8E1D3] flex items-center justify-center">
+                    {business.image ? (
+                      <img src={business.image} className="w-full h-full object-cover" alt="Logo" />
+                    ) : (
+                      <i className="bi bi-shop text-[#6E655D]/60 text-lg" />
+                    )}
+                    <div className="absolute inset-0 bg-black/45 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                      {uploadingProfile ? (
+                        <div className="animate-spin rounded-full h-4 w-4 border-2 border-white border-t-transparent" />
+                      ) : (
+                        <i className="bi bi-camera text-white text-sm" />
                       )}
                     </div>
-                    <p className="text-xs text-gray-500 leading-snug">Cualquier cliente puede elegir la opción de retiro en local.</p>
                   </div>
-                </button>
+                  <span className="block text-[10px] font-bold text-[#6E655D] text-center mt-1">Logo</span>
+                  <input type="file" accept="image/*" className="hidden" onChange={handleProfileUpload} />
+                </label>
 
-                {/* Opción: Solo Históricos */}
-                <button
-                  type="button"
-                  onClick={() => {
-                    handlePickupField('enabled', true)
-                    handlePickupField('restrictToPrevious', true)
-                  }}
-                  className={`p-3.5 rounded-2xl border-2 text-left transition-all active:scale-95 flex flex-col justify-between ${
-                    edited.pickupSettings?.enabled && edited.pickupSettings?.restrictToPrevious
-                      ? 'border-amber-600 bg-amber-50/60 text-amber-900 shadow-xs'
-                      : 'border-gray-200/80 bg-white text-gray-600 hover:border-gray-300'
-                  }`}
-                >
-                  <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <span className="font-black text-xs uppercase tracking-wider">Solo Históricos</span>
-                      {edited.pickupSettings?.enabled && edited.pickupSettings?.restrictToPrevious && (
-                        <i className="bi bi-check-circle-fill text-amber-600 text-sm" />
+                {/* Portada */}
+                <label className="group cursor-pointer block">
+                  <div className="relative h-16 rounded-xl overflow-hidden bg-[#F9F5E9] border border-[#E8E1D3] flex items-center justify-center">
+                    {business.coverImage ? (
+                      <img src={business.coverImage} className="w-full h-full object-cover" alt="Portada" />
+                    ) : (
+                      <i className="bi bi-image text-[#6E655D]/60 text-lg" />
+                    )}
+                    <div className="absolute inset-0 bg-black/45 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                      {uploadingCover ? (
+                        <div className="animate-spin rounded-full h-4 w-4 border-2 border-white border-t-transparent" />
+                      ) : (
+                        <i className="bi bi-camera text-white text-sm" />
                       )}
                     </div>
-                    <p className="text-xs text-gray-500 leading-snug">Solo clientes que hayan comprado antes en la tienda.</p>
                   </div>
-                </button>
+                  <span className="block text-[10px] font-bold text-[#6E655D] text-center mt-1">Portada</span>
+                  <input type="file" accept="image/*" className="hidden" onChange={handleCoverUpload} />
+                </label>
+
+                {/* Fachada */}
+                <div className="relative group">
+                  <div
+                    onClick={() => document.getElementById('admin-pickup-photo-input')?.click()}
+                    className="relative h-16 rounded-xl overflow-hidden bg-[#F9F5E9] border border-dashed border-[#E8E1D3] hover:border-[#C11640]/50 flex items-center justify-center cursor-pointer"
+                  >
+                    {edited.pickupSettings?.storePhotoUrl ? (
+                      <img src={edited.pickupSettings.storePhotoUrl} className="w-full h-full object-cover" alt="Fachada" />
+                    ) : (
+                      <i className="bi bi-building text-[#6E655D]/60 text-lg" />
+                    )}
+                    <div className="absolute inset-0 bg-black/45 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                      {uploadingPickupPhoto ? (
+                        <div className="animate-spin rounded-full h-4 w-4 border-2 border-white border-t-transparent" />
+                      ) : (
+                        <i className="bi bi-camera text-white text-sm" />
+                      )}
+                    </div>
+                  </div>
+                  {edited.pickupSettings?.storePhotoUrl && (
+                    <button
+                      type="button"
+                      onClick={() => handlePickupField('storePhotoUrl', '')}
+                      className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-rose-600 text-white flex items-center justify-center text-[10px] shadow-xs hover:bg-rose-700"
+                      title="Eliminar foto de fachada"
+                    >
+                      <i className="bi bi-x" />
+                    </button>
+                  )}
+                  <span className="block text-[10px] font-bold text-[#6E655D] text-center mt-1">Fachada</span>
+                  <input
+                    id="admin-pickup-photo-input"
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={e => handlePickupPhotoUpload(e)}
+                  />
+                </div>
               </div>
             </div>
 
-            {/* Detalles de Pickup */}
-            <div className="space-y-4 pt-2">
-              {/* Referencias / Instrucciones */}
+            {/* Ubicación GPS (Solo Static Map + Botón Cambiar) */}
+            <div className="bg-white rounded-2xl border border-[#E8E1D3] shadow-[0_2px_12px_rgba(38,30,22,0.03)] p-3.5 space-y-2.5">
+              {(() => {
+                const storeCoords = parseStoreLatLng(edited.pickupSettings?.latlong, edited.mapLocation)
+
+                return (
+                  <>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <h3 className="font-black text-[#1F1A17] text-xs uppercase tracking-wider flex items-center gap-1.5">
+                          <i className="bi bi-geo-alt-fill text-[#C11640]" />
+                          Ubicación
+                        </h3>
+                        <p className="text-[11px] font-mono text-[#6E655D] truncate">
+                          {storeCoords
+                            ? `${storeCoords.lat.toFixed(6)}, ${storeCoords.lng.toFixed(6)}`
+                            : 'Sin coordenadas'}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {storeCoords && (
+                          <a
+                            href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${storeCoords.lat},${storeCoords.lng}`)}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="h-7 px-2.5 bg-[#F2ECE0] hover:bg-[#E8E1D3] text-[#1F1A17] rounded-full text-[11px] font-bold inline-flex items-center gap-1 transition-all"
+                          >
+                            <i className="bi bi-box-arrow-up-right text-[10px]" />
+                            Maps
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          onClick={handleOpenLocationModal}
+                          className="h-7 px-3 bg-[#465945] hover:bg-[#374736] text-white rounded-full text-[11px] font-bold inline-flex items-center gap-1 transition-all active:scale-95"
+                        >
+                          <i className="bi bi-geo-alt text-[11px]" />
+                          {storeCoords ? 'Cambiar' : 'Fijar'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {storeCoords && !staticMapError ? (
+                      <div className="relative rounded-xl overflow-hidden border border-[#E8E1D3] bg-[#F9F5E9] h-36 select-none">
+                        <img
+                          src={`/api/maps/static?lat=${storeCoords.lat}&lng=${storeCoords.lng}&zoom=16`}
+                          alt={`Ubicación de ${edited.name}`}
+                          className="w-full h-full object-cover pointer-events-none"
+                          onError={() => setStaticMapError(true)}
+                        />
+                      </div>
+                    ) : (
+                      <div className="rounded-xl border border-dashed border-[#E8E1D3] bg-[#F9F5E9]/60 h-28 flex flex-col items-center justify-center gap-1.5 text-center px-3">
+                        <i className="bi bi-geo-alt text-lg text-[#6E655D]/60" />
+                        <p className="text-[11px] font-medium text-[#6E655D]">
+                          {storeCoords ? 'Error al cargar mapa estático.' : 'Sin ubicación fijada en el mapa.'}
+                        </p>
+                      </div>
+                    )}
+                  </>
+                )
+              })()}
+            </div>
+
+            {/* Retiro en Tienda (Pickup) compacto */}
+            <div className="bg-white rounded-2xl border border-[#E8E1D3] shadow-[0_2px_12px_rgba(38,30,22,0.03)] p-3.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-black text-[#1F1A17] text-xs uppercase tracking-wider flex items-center gap-1.5">
+                  <i className="bi bi-shop-window text-[#465945]" />
+                  Retiro en Local
+                </h3>
+                <div className="inline-flex bg-[#F2ECE0] p-0.5 rounded-lg border border-[#E8E1D3]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handlePickupField('enabled', false)
+                      handlePickupField('restrictToPrevious', false)
+                    }}
+                    className={`h-6 px-2 rounded-md text-[10px] font-bold transition-all ${
+                      !edited.pickupSettings?.enabled
+                        ? 'bg-white text-[#C11640] shadow-2xs'
+                        : 'text-[#6E655D] hover:text-[#1F1A17]'
+                    }`}
+                  >
+                    No
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handlePickupField('enabled', true)
+                      handlePickupField('restrictToPrevious', false)
+                    }}
+                    className={`h-6 px-2 rounded-md text-[10px] font-bold transition-all ${
+                      edited.pickupSettings?.enabled && !edited.pickupSettings?.restrictToPrevious
+                        ? 'bg-[#465945] text-white shadow-2xs'
+                        : 'text-[#6E655D] hover:text-[#1F1A17]'
+                    }`}
+                  >
+                    Todos
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handlePickupField('enabled', true)
+                      handlePickupField('restrictToPrevious', true)
+                    }}
+                    className={`h-6 px-2 rounded-md text-[10px] font-bold transition-all ${
+                      edited.pickupSettings?.enabled && edited.pickupSettings?.restrictToPrevious
+                        ? 'bg-[#D57713] text-white shadow-2xs'
+                        : 'text-[#6E655D] hover:text-[#1F1A17]'
+                    }`}
+                  >
+                    Históricos
+                  </button>
+                </div>
+              </div>
+
               <div>
-                <label className="block text-[11px] sm:text-xs font-bold text-gray-700 uppercase tracking-wider mb-1.5">
-                  Instrucciones de Retiro / Referencias del Local
+                <label className="block text-[10px] font-bold text-[#6E655D] uppercase tracking-wider mb-1">
+                  Referencias / Instrucciones de retiro
                 </label>
                 <textarea
                   value={edited.pickupSettings?.references || ''}
                   onChange={e => handlePickupField('references', e.target.value)}
-                  rows={3}
-                  className="w-full px-3.5 py-2.5 bg-gray-50/70 border border-gray-200 rounded-2xl text-xs sm:text-sm font-medium text-gray-900 focus:outline-none focus:bg-white focus:border-blue-500 focus:ring-2 focus:ring-blue-500/10 transition-all resize-none"
-                  placeholder="Ej: Retirar en la ventanilla lateral frente al parque central..."
+                  rows={2}
+                  className="w-full px-3 py-2 bg-white border border-[#E8E1D3] rounded-lg text-xs font-medium text-[#1F1A17] placeholder-[#6E655D]/50 focus:outline-none focus:border-[#C11640] focus:ring-2 focus:ring-[#C11640]/15 transition-all resize-none"
+                  placeholder="Ej: Ventanilla lateral frente al parque central..."
                 />
-              </div>
-
-              {/* Foto Fachada del Local */}
-              <div>
-                <label className="block text-[11px] sm:text-xs font-bold text-gray-700 uppercase tracking-wider mb-1.5">
-                  Foto del Local / Fachada (Opcional)
-                </label>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-center">
-                  <div
-                    onClick={() => document.getElementById('admin-pickup-photo-input')?.click()}
-                    className="relative h-40 rounded-2xl border-2 border-dashed border-gray-200/80 hover:border-blue-400 bg-gray-50/70 flex items-center justify-center cursor-pointer overflow-hidden group transition-all"
-                  >
-                    {edited.pickupSettings?.storePhotoUrl ? (
-                      <>
-                        <img
-                          src={edited.pickupSettings.storePhotoUrl}
-                          alt="Fachada para Retiro"
-                          className="w-full h-full object-cover"
-                        />
-                        <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-2">
-                          <span className="text-white text-xs font-bold flex items-center gap-1.5 bg-black/60 px-3 py-1.5 rounded-xl">
-                            <i className="bi bi-camera" /> Cambiar foto
-                          </span>
-                        </div>
-                      </>
-                    ) : uploadingPickupPhoto ? (
-                      <div className="flex flex-col items-center gap-2">
-                        <div className="animate-spin rounded-full h-7 w-7 border-2 border-blue-600 border-t-transparent" />
-                        <span className="text-xs text-gray-500 font-semibold">Subiendo foto...</span>
-                      </div>
-                    ) : (
-                      <div className="flex flex-col items-center gap-1.5 text-gray-400 group-hover:text-blue-600 transition-colors">
-                        <i className="bi bi-camera text-2xl" />
-                        <span className="text-xs font-bold">Toca para subir foto del local</span>
-                        <span className="text-[10px] text-gray-400">Ayuda a los clientes a ubicar la fachada</span>
-                      </div>
-                    )}
-                    <input
-                      id="admin-pickup-photo-input"
-                      type="file"
-                      accept="image/*"
-                      className="hidden"
-                      onChange={e => handlePickupPhotoUpload(e)}
-                    />
-                  </div>
-
-                  <div className="space-y-2">
-                    {edited.pickupSettings?.storePhotoUrl && (
-                      <div className="flex flex-col gap-2">
-                        <span className="text-xs font-bold text-emerald-700 flex items-center gap-1">
-                          <i className="bi bi-check-circle-fill text-emerald-600" /> Foto de fachada configurada
-                        </span>
-                        <div className="flex items-center gap-2">
-                          <a
-                            href={edited.pickupSettings.storePhotoUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="px-3 py-1.5 bg-gray-100 hover:bg-gray-200 rounded-xl text-xs font-bold text-gray-700 flex items-center gap-1 transition-all"
-                          >
-                            <i className="bi bi-box-arrow-up-right" /> Ver completa
-                          </a>
-                          <button
-                            type="button"
-                            onClick={() => handlePickupField('storePhotoUrl', '')}
-                            className="px-3 py-1.5 bg-red-50 hover:bg-red-100 rounded-xl text-xs font-bold text-red-600 flex items-center gap-1 transition-all"
-                          >
-                            <i className="bi bi-trash" /> Eliminar foto
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                    <p className="text-xs text-gray-500 leading-relaxed font-medium">
-                      Una foto clara del establecimiento facilita que los clientes identifiquen la tienda física al momento de retirar su compra.
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              {/* Ubicación GPS & Mapa */}
-              <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="text-[11px] sm:text-xs font-bold text-gray-700 uppercase tracking-wider flex items-center gap-1.5">
-                    <i className="bi bi-geo-alt-fill text-red-500" />
-                    Ubicación Exacta de Retiro (Latitud, Longitud)
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => getPickupLocation()}
-                    disabled={locatingPickup}
-                    className="flex items-center gap-1 text-xs font-bold text-blue-600 hover:text-blue-800 transition-colors disabled:opacity-50"
-                  >
-                    <i className={`bi ${locatingPickup ? 'animate-spin bi-arrow-repeat' : 'bi-crosshair'}`} />
-                    {locatingPickup ? 'Obteniendo GPS...' : 'Usar mi GPS actual'}
-                  </button>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 mb-3">
-                  <div className="sm:col-span-2">
-                    <input
-                      type="text"
-                      value={edited.pickupSettings?.latlong || ''}
-                      onChange={e => handlePickupField('latlong', e.target.value)}
-                      placeholder="Ej: -0.180653, -78.467834"
-                      className="w-full px-3.5 py-2.5 bg-gray-50/70 border border-gray-200 rounded-2xl text-xs sm:text-sm font-mono text-gray-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20"
-                    />
-                  </div>
-                  {edited.pickupSettings?.latlong ? (
-                    <a
-                      href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(edited.pickupSettings.latlong)}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex items-center justify-center gap-1.5 px-3 py-2 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200/60 rounded-2xl text-xs font-bold transition-all active:scale-95"
-                    >
-                      <i className="bi bi-map-fill" /> Abrir en Maps
-                    </a>
-                  ) : (
-                    <div className="flex items-center justify-center px-3 py-2 bg-gray-100 text-gray-400 rounded-2xl text-xs font-medium">
-                      Sin coordenadas
-                    </div>
-                  )}
-                </div>
-
-                {/* Mapa interactivo */}
-                <div className="rounded-2xl overflow-hidden border border-gray-200/80 shadow-inner h-52 sm:h-64 relative bg-gray-50">
-                  {(() => {
-                    const rawLatlong = edited.pickupSettings?.latlong || ''
-                    const coords = rawLatlong.split(',').map((c: string) => parseFloat(c.trim()))
-                    const lat = !isNaN(coords[0]) ? coords[0] : -0.1807
-                    const lng = !isNaN(coords[1]) ? coords[1] : -78.4678
-
-                    return (
-                      <GoogleMap
-                        latitude={lat}
-                        longitude={lng}
-                        height="100%"
-                        draggable={true}
-                        fixedCenterMarker={true}
-                        onLocationChange={handlePickupLocationChange}
-                      />
-                    )
-                  })()}
-                </div>
-                <p className="text-[11px] text-gray-400 font-medium mt-1.5 text-center">
-                  Arrastra el mapa para ajustar la ubicación exacta del pin.
-                </p>
               </div>
             </div>
           </div>
 
-          {/* Save */}
-          <div className="flex justify-end pt-2">
+          {/* Botón Guardar inferior solo para móvil */}
+          <div className="sm:hidden pt-1">
             <button
               onClick={handleSave}
               disabled={saving}
-              className="w-full sm:w-auto flex items-center justify-center gap-2 px-6 py-3 bg-gradient-to-r from-blue-600 to-blue-500 hover:from-blue-500 hover:to-blue-400 disabled:opacity-60 text-white rounded-2xl text-sm font-bold shadow-md shadow-blue-600/20 active:scale-95 transition-all"
+              className="w-full flex items-center justify-center gap-2 px-6 py-3 bg-[#C11640] hover:bg-[#A31135] disabled:opacity-60 text-white rounded-full text-sm font-bold shadow-[0_6px_16px_rgba(193,22,64,0.22)] active:scale-95 transition-all"
             >
               {saving ? (
                 <>
@@ -1293,25 +1339,140 @@ export default function AdminStorePage({ params }: { params: Promise<{ businessI
                 </>
               ) : saved ? (
                 <>
-                  <i className="bi bi-check2 text-base text-emerald-300" />
+                  <i className="bi bi-check2 text-base text-emerald-200" />
                   ¡Guardado!
                 </>
               ) : (
                 <>
-                  <i className="bi bi-floppy" />
+                  <i className="bi bi-check-lg" />
                   Guardar cambios
                 </>
               )}
             </button>
           </div>
+
+          {/* Modal Interactivo para Cambiar Ubicación */}
+          {isLocationModalOpen && (
+            <div className="fixed inset-0 z-[90] flex items-end sm:items-center justify-center p-0 sm:p-4">
+              <div
+                className="fixed inset-0 bg-black/60 backdrop-blur-xs animate-in fade-in duration-150"
+                onClick={() => setIsLocationModalOpen(false)}
+              />
+              <div className="relative z-10 bg-white w-full sm:max-w-xl rounded-t-3xl sm:rounded-2xl border border-[#E8E1D3] shadow-2xl p-5 space-y-4 animate-in slide-in-from-bottom-4 duration-200">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-base font-black text-[#1F1A17] tracking-tight">Cambiar ubicación del local</h4>
+                    <p className="text-xs font-medium text-[#6E655D]">Arrastra el mapa hasta centrar el pin o usa tu GPS.</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setIsLocationModalOpen(false)}
+                    className="w-8 h-8 rounded-full bg-[#F2ECE0] hover:bg-[#E8E1D3] text-[#1F1A17] flex items-center justify-center transition-colors"
+                    aria-label="Cerrar"
+                  >
+                    <i className="bi bi-x-lg text-xs" />
+                  </button>
+                </div>
+
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="text"
+                    value={draftLatLngInput}
+                    onChange={e => {
+                      const val = e.target.value
+                      setDraftLatLngInput(val)
+                      const parsed = parseStoreLatLng(val, null)
+                      if (parsed) {
+                        setDraftCoords(parsed)
+                      }
+                    }}
+                    placeholder="-0.180653, -78.467834"
+                    className="flex-1 px-3.5 py-2 bg-white border border-[#E8E1D3] rounded-xl text-xs font-mono text-[#1F1A17] focus:outline-none focus:border-[#C11640] focus:ring-2 focus:ring-[#C11640]/15"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => getPickupLocation()}
+                    disabled={locatingPickup}
+                    className="px-3.5 py-2 bg-[#F2ECE0] hover:bg-[#E8E1D3] text-[#1F1A17] rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-all disabled:opacity-50 shrink-0"
+                  >
+                    <i className={`bi ${locatingPickup ? 'animate-spin bi-arrow-repeat' : 'bi-crosshair'}`} />
+                    {locatingPickup ? 'Obteniendo...' : 'Usar mi GPS'}
+                  </button>
+                </div>
+
+                <div className="rounded-2xl overflow-hidden border border-[#E8E1D3] h-72 sm:h-80 relative bg-[#F9F5E9]">
+                  <GoogleMap
+                    latitude={draftCoords.lat}
+                    longitude={draftCoords.lng}
+                    height="100%"
+                    draggable={true}
+                    fixedCenterMarker={true}
+                    onLocationChange={(lat, lng) => {
+                      setDraftCoords({ lat, lng })
+                      setDraftLatLngInput(`${lat.toFixed(6)}, ${lng.toFixed(6)}`)
+                    }}
+                  />
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setIsLocationModalOpen(false)}
+                    className="h-10 px-4 bg-[#F2ECE0] hover:bg-[#E8E1D3] text-[#1F1A17] rounded-full text-xs font-bold transition-all"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleApplyLocationChange}
+                    className="h-10 px-5 bg-[#C11640] hover:bg-[#A31135] text-white rounded-full text-xs font-bold shadow-[0_6px_16px_rgba(193,22,64,0.22)] transition-all active:scale-95"
+                  >
+                    Aplicar ubicación
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
       {/* ── TAB: SCHEDULE ── */}
       {tab === 'schedule' && (
-        <div className="space-y-4">
-          <div className="bg-white rounded-3xl border border-gray-200/80 shadow-xs p-4 sm:p-6 space-y-4">
-            <h3 className="font-black text-gray-900 text-sm sm:text-base uppercase tracking-wider">Horarios de Atención</h3>
+        <div className="space-y-3.5">
+          {/* Tiempo de preparación */}
+          <div className="bg-white rounded-2xl border border-[#E8E1D3] shadow-[0_2px_12px_rgba(38,30,22,0.03)] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h3 className="font-black text-[#1F1A17] text-sm tracking-tight">Tiempo de preparación</h3>
+              <p className="text-xs font-medium text-[#6E655D]">
+                Tiempo base para alistar un pedido. En delivery se suman 15 min de traslado
+                {deliveryTimeInput.trim() !== '' && Number.isFinite(Number(deliveryTimeInput)) && Number(deliveryTimeInput) > 0
+                  ? ` (≈ ${Math.round(Number(deliveryTimeInput)) + 15} min en total).`
+                  : '.'}
+              </p>
+            </div>
+            <div className="relative w-full sm:w-36 shrink-0">
+              <input
+                type="text"
+                inputMode="numeric"
+                value={deliveryTimeInput}
+                placeholder="Ej: 20"
+                onChange={e => {
+                  const raw = e.target.value
+                  if (/^\d*$/.test(raw)) {
+                    setDeliveryTimeInput(raw)
+                    handleField('deliveryTime', raw === '' ? undefined : parseInt(raw, 10))
+                  }
+                }}
+                className="w-full h-9 px-3 pr-10 bg-white border border-[#E8E1D3] rounded-lg text-xs font-bold text-[#1F1A17] placeholder-[#6E655D]/50 tabular-nums focus:outline-none focus:border-[#C11640] focus:ring-2 focus:ring-[#C11640]/15 transition-all"
+              />
+              <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] font-semibold text-[#6E655D] pointer-events-none">
+                min
+              </span>
+            </div>
+          </div>
+
+          <div className="bg-white rounded-2xl border border-[#E8E1D3] shadow-[0_2px_12px_rgba(38,30,22,0.03)] p-4 sm:p-5 space-y-3.5">
+            <h3 className="font-black text-[#1F1A17] text-sm tracking-tight">Horarios de Atención</h3>
             <div className="space-y-2.5">
               {DAY_ORDER.map(day => {
                 const daySchedule = edited.schedule?.[day] || { open: '09:00', close: '18:00', isOpen: true }
@@ -1403,6 +1564,17 @@ export default function AdminStorePage({ params }: { params: Promise<{ businessI
             onDirectUpdate={handleDirectUpdate}
           />
         </div>
+      )}
+
+      {/* ── TAB: SHARED PRODUCTS ── */}
+      {tab === 'shared' && (
+        <SharedProductsManager
+          targetBusiness={business}
+          onTargetBusinessUpdated={(updates) => {
+            setBusiness(prev => prev ? { ...prev, ...updates } : null)
+            setEdited(prev => prev ? { ...prev, ...updates } : null)
+          }}
+        />
       )}
 
       {/* ── TAB: DELIVERY ── */}

@@ -12,6 +12,7 @@ import {
   matchRestaurantWithFuddi,
   ProspectStatus,
 } from '@/lib/restaurant-scanner-match'
+import { slugifyPreProfileName } from '@/lib/pre-profiles'
 
 interface PhotoAttribution {
   displayName: string
@@ -42,9 +43,13 @@ interface ScannedRestaurant {
   email: string
 }
 
+type GoogleMapsLinkStatus = 'not_suggested' | 'copied' | 'pending' | 'approved'
+
 interface SavedPreProfile {
   id: string
   slug?: string
+  googleMapsLinkStatus?: GoogleMapsLinkStatus
+  googleMapsLinkUpdatedAt?: string
   internationalPhone?: string
   shortAddress?: string
   businessStatus?: string
@@ -87,6 +92,33 @@ type EnrichedRestaurant = ScannedRestaurant & {
 type PinTone = 'center' | 'fuddi' | 'lead_phone' | 'lead_no_phone'
 type ListFilter = 'all' | 'without_fuddi' | 'in_fuddi' | 'phone' | 'email'
 type ScannerTab = 'google' | 'osm' | 'saved'
+
+const MAPS_LINK_STATUS_OPTIONS: Array<{
+  value: GoogleMapsLinkStatus
+  label: string
+  className: string
+}> = [
+  {
+    value: 'not_suggested',
+    label: 'Maps: Sin sugerir',
+    className: 'bg-[#F2ECE0] text-[#6E655D] border-[#E8E1D3]',
+  },
+  {
+    value: 'copied',
+    label: 'Maps: Copiado',
+    className: 'bg-[#C11640]/10 text-[#A31135] border-[#C11640]/25',
+  },
+  {
+    value: 'pending',
+    label: 'Maps: Pendiente',
+    className: 'bg-[#D57713]/15 text-[#9A5208] border-[#D57713]/30',
+  },
+  {
+    value: 'approved',
+    label: 'Maps: Aprobada',
+    className: 'bg-[#465945]/15 text-[#374736] border-[#465945]/30',
+  },
+]
 
 const DEFAULT_CENTER = { lat: -1.862474, lng: -79.978964 }
 
@@ -201,7 +233,11 @@ export default function AdminRestaurantScannerPage() {
   const placeMarkersRef = useRef<Array<{ id: string; marker: any }>>([])
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({})
 
-  const [activeTab, setActiveTab] = useState<ScannerTab>('google')
+  const [activeTab, setActiveTab] = useState<ScannerTab>('saved')
+  const [savedSubFilter, setSavedSubFilter] = useState<'all' | 'created' | 'found'>('all')
+  const [mapsLinkFilter, setMapsLinkFilter] = useState<'all' | GoogleMapsLinkStatus>('all')
+  const [copiedSlugId, setCopiedSlugId] = useState<string | null>(null)
+  const [checkingMapsLinkId, setCheckingMapsLinkId] = useState<string | null>(null)
   const [mapReady, setMapReady] = useState(false)
   const [mapError, setMapError] = useState('')
 
@@ -459,9 +495,42 @@ export default function AdminRestaurantScannerPage() {
     })
   }, [enrichedRestaurants, listSearch, activeFilter])
 
+  const savedCounts = useMemo(() => {
+    const createdProfiles = savedProfiles.filter((p) => Boolean(p.slug?.trim()))
+    const created = createdProfiles.length
+    const found = savedProfiles.length - created
+    const byMapsStatus: Record<GoogleMapsLinkStatus, number> = {
+      not_suggested: 0,
+      copied: 0,
+      pending: 0,
+      approved: 0,
+    }
+    for (const p of createdProfiles) {
+      const st: GoogleMapsLinkStatus = p.googleMapsLinkStatus || 'not_suggested'
+      byMapsStatus[st] = (byMapsStatus[st] || 0) + 1
+    }
+    return {
+      all: savedProfiles.length,
+      created,
+      found,
+      byMapsStatus,
+    }
+  }, [savedProfiles])
+
   const filteredSavedProfiles = useMemo(() => {
     const q = listSearch.trim().toLowerCase()
     return savedProfiles
+      .filter((p) => {
+        const isCreated = Boolean(p.slug?.trim())
+        if (savedSubFilter === 'created') return isCreated
+        if (savedSubFilter === 'found') return !isCreated
+        return true
+      })
+      .filter((p) => {
+        if (mapsLinkFilter === 'all') return true
+        if (!p.slug?.trim()) return false
+        return (p.googleMapsLinkStatus || 'not_suggested') === mapsLinkFilter
+      })
       .map((p) => ({
         ...p,
         fuddiMatch: matchRestaurantWithFuddi(
@@ -484,7 +553,7 @@ export default function AdminRestaurantScannerPage() {
           p.phone.toLowerCase().includes(q)
         )
       })
-  }, [savedProfiles, fuddiStores, listSearch])
+  }, [savedProfiles, savedSubFilter, mapsLinkFilter, fuddiStores, listSearch])
 
   // Renderizar pines en el mapa según pestaña activa
   useEffect(() => {
@@ -1485,6 +1554,173 @@ export default function AdminRestaurantScannerPage() {
     }
   }
 
+  const handlePromoteToCreated = async (profile: SavedPreProfile) => {
+    const generatedSlug = slugifyPreProfileName(profile.name) || profile.id.toLowerCase().replace(/[^a-z0-9]/g, '')
+    if (!generatedSlug) return
+
+    setSavingPlaceId(profile.id)
+    setProfileImageFeedback(null)
+
+    try {
+      const user = auth.currentUser
+      if (!user) return
+      const idToken = await user.getIdToken()
+
+      const patchRes = await fetch('/api/admin/pre-profiles', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          id: profile.id,
+          slug: generatedSlug,
+          published: true,
+        }),
+      })
+      const patchData = await patchRes.json().catch(() => null)
+      if (!patchRes.ok || !patchData?.ok) {
+        throw new Error(patchData?.error || 'No se pudo crear el link del pre-perfil.')
+      }
+
+      let updatedImage = profile.image
+      let updatedAttribution = profile.photoAttribution || null
+
+      // Si no tiene foto en Storage y tiene googlePlaceId, intentar guardarla automáticamente
+      if (profile.googlePlaceId && (!profile.image || profile.image.startsWith('/api/'))) {
+        try {
+          const imgRes = await fetch('/api/admin/pre-profiles', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify({ action: 'refresh-image', id: profile.id }),
+          })
+          const imgData = await imgRes.json().catch(() => null)
+          if (imgRes.ok && imgData?.ok && imgData?.profile?.image) {
+            updatedImage = imgData.profile.image
+            updatedAttribution = imgData.profile.photoAttribution || updatedAttribution
+          }
+        } catch {
+          // Continuar aunque falle el refresh de imagen
+        }
+      }
+
+      setSavedProfiles((prev) =>
+        prev.map((p) =>
+          p.id === profile.id
+            ? {
+                ...p,
+                slug: generatedSlug,
+                published: true,
+                image: updatedImage,
+                photoAttribution: updatedAttribution,
+              }
+            : p
+        )
+      )
+      setProfileImageFeedback({
+        profileId: profile.id,
+        message: `Pre-perfil creado: fuddi.shop/${generatedSlug}`,
+        isError: false,
+      })
+    } catch (err: any) {
+      setProfileImageFeedback({
+        profileId: profile.id,
+        message: err?.message || 'No se pudo crear el pre-perfil.',
+        isError: true,
+      })
+    } finally {
+      setSavingPlaceId(null)
+    }
+  }
+
+  const handleUpdateMapsLinkStatus = async (
+    profile: SavedPreProfile,
+    nextStatus: GoogleMapsLinkStatus
+  ) => {
+    const prevStatus: GoogleMapsLinkStatus = profile.googleMapsLinkStatus || 'not_suggested'
+    if (prevStatus === nextStatus) return
+
+    setSavedProfiles((prev) =>
+      prev.map((p) =>
+        p.id === profile.id ? { ...p, googleMapsLinkStatus: nextStatus } : p
+      )
+    )
+    try {
+      const user = auth.currentUser
+      if (!user) return
+      const idToken = await user.getIdToken()
+      const res = await fetch('/api/admin/pre-profiles', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ id: profile.id, googleMapsLinkStatus: nextStatus }),
+      })
+      if (!res.ok) throw new Error('Error guardando estado')
+    } catch {
+      setSavedProfiles((prev) =>
+        prev.map((p) =>
+          p.id === profile.id ? { ...p, googleMapsLinkStatus: prevStatus } : p
+        )
+      )
+    }
+  }
+
+  const handleCheckMapsLinkStatus = async (profile: SavedPreProfile) => {
+    if (!profile.googlePlaceId) return
+    setCheckingMapsLinkId(profile.id)
+    setProfileImageFeedback(null)
+
+    try {
+      const user = auth.currentUser
+      if (!user) return
+      const idToken = await user.getIdToken()
+      const res = await fetch('/api/admin/pre-profiles', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ action: 'check-maps-link', id: profile.id }),
+      })
+      const data = await res.json().catch(() => null)
+      if (!res.ok || !data?.ok) {
+        throw new Error(data?.error || 'No se pudo consultar Google Maps.')
+      }
+
+      if (data.approved && data.profile) {
+        setSavedProfiles((prev) =>
+          prev.map((p) => (p.id === profile.id ? { ...p, ...data.profile } : p))
+        )
+        setProfileImageFeedback({
+          profileId: profile.id,
+          message: `¡Aprobada! Google Maps ya muestra ${data.websiteUri}`,
+          isError: false,
+        })
+      } else {
+        setProfileImageFeedback({
+          profileId: profile.id,
+          message: data.websiteUri
+            ? `Aún no aparece tu enlace en Sitio web (actual: ${data.websiteUri}).`
+            : 'Google Maps todavía no muestra tu enlace en Sitio web.',
+          isError: false,
+        })
+      }
+    } catch (err: any) {
+      setProfileImageFeedback({
+        profileId: profile.id,
+        message: err?.message || 'Error al verificar en Google Maps.',
+        isError: true,
+      })
+    } finally {
+      setCheckingMapsLinkId(null)
+    }
+  }
+
   const handleTogglePublished = async (profile: SavedPreProfile) => {
     const nextPublished = !profile.published
     setSavedProfiles((prev) =>
@@ -1683,6 +1919,12 @@ export default function AdminRestaurantScannerPage() {
       <div className="flex flex-wrap items-center gap-2 mb-5">
         {[
           {
+            id: 'saved' as ScannerTab,
+            label: `Pre-perfiles guardados (${savedProfiles.length})`,
+            icon: 'bi-bookmark-check-fill',
+            desc: 'Guía Local en /',
+          },
+          {
             id: 'google' as ScannerTab,
             label: 'Google Maps (En vivo)',
             icon: 'bi-google',
@@ -1693,12 +1935,6 @@ export default function AdminRestaurantScannerPage() {
             label: 'OpenStreetMap (Guardable)',
             icon: 'bi-globe-americas',
             desc: 'Importar como pre-perfiles',
-          },
-          {
-            id: 'saved' as ScannerTab,
-            label: `Pre-perfiles guardados (${savedProfiles.length})`,
-            icon: 'bi-bookmark-check-fill',
-            desc: 'Guía Local en /',
           },
         ].map((tab) => {
           const active = activeTab === tab.id
@@ -1951,6 +2187,66 @@ export default function AdminRestaurantScannerPage() {
                     className="w-full pl-9 pr-3 py-2 rounded-xl bg-[#F9F5E9] border border-[#E8E1D3] text-xs text-[#1F1A17] placeholder:text-[#6E655D] focus:outline-none focus:ring-2 focus:ring-[#C11640]/25 focus:border-[#C11640]"
                   />
                 </div>
+
+                {/* Clasificación: Creados / Encontrados */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[
+                    { id: 'all' as const, label: `Todos (${savedCounts.all})` },
+                    { id: 'created' as const, label: `Creados (${savedCounts.created})` },
+                    { id: 'found' as const, label: `Encontrados (${savedCounts.found})` },
+                  ].map((chip) => {
+                    const active = savedSubFilter === chip.id
+                    return (
+                      <button
+                        key={chip.id}
+                        type="button"
+                        onClick={() => {
+                          setSavedSubFilter(chip.id)
+                          if (chip.id === 'found') setMapsLinkFilter('all')
+                        }}
+                        className={`px-3 py-1.5 rounded-full text-xs font-semibold border transition-colors whitespace-nowrap ${
+                          active
+                            ? 'bg-[#465945] border-[#465945] text-white'
+                            : 'bg-white border-[#E8E1D3] text-[#1F1A17] hover:bg-[#F2ECE0]'
+                        }`}
+                      >
+                        {chip.label}
+                      </button>
+                    )
+                  })}
+                </div>
+
+                {/* Seguimiento de enlace en Google Maps (para pre-perfiles creados) */}
+                {savedCounts.created > 0 && savedSubFilter !== 'found' && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[#E8E1D3]/70">
+                    <span className="text-[11px] font-bold text-[#6E655D] mr-1">
+                      Google Maps:
+                    </span>
+                    {[
+                      { id: 'all' as const, label: 'Todos' },
+                      { id: 'not_suggested' as const, label: `Sin sugerir (${savedCounts.byMapsStatus.not_suggested})` },
+                      { id: 'copied' as const, label: `Copiado (${savedCounts.byMapsStatus.copied})` },
+                      { id: 'pending' as const, label: `Pendiente (${savedCounts.byMapsStatus.pending})` },
+                      { id: 'approved' as const, label: `Aprobada (${savedCounts.byMapsStatus.approved})` },
+                    ].map((chip) => {
+                      const active = mapsLinkFilter === chip.id
+                      return (
+                        <button
+                          key={chip.id}
+                          type="button"
+                          onClick={() => setMapsLinkFilter(chip.id)}
+                          className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border transition-colors whitespace-nowrap ${
+                            active
+                              ? 'bg-[#C11640] border-[#C11640] text-white'
+                              : 'bg-[#F9F5E9] border-[#E8E1D3] text-[#6E655D] hover:text-[#1F1A17]'
+                          }`}
+                        >
+                          {chip.label}
+                        </button>
+                      )
+                    })}
+                  </div>
+                )}
               </div>
 
               <div className="space-y-3 max-h-[680px] overflow-y-auto pr-1">
@@ -1959,9 +2255,15 @@ export default function AdminRestaurantScannerPage() {
                     <div className="w-14 h-14 mx-auto rounded-2xl bg-[#F2ECE0] text-[#465945] flex items-center justify-center text-2xl mb-3">
                       <i className="bi bi-bookmark-plus"></i>
                     </div>
-                    <h3 className="text-base font-extrabold text-[#1F1A17]">Aún no hay pre-perfiles guardados</h3>
+                    <h3 className="text-base font-extrabold text-[#1F1A17]">
+                      {savedSubFilter === 'created'
+                        ? 'No hay pre-perfiles creados'
+                        : savedSubFilter === 'found'
+                          ? 'No hay pre-perfiles encontrados'
+                          : 'Aún no hay pre-perfiles guardados'}
+                    </h3>
                     <p className="text-xs font-medium text-[#6E655D] mt-1 max-w-sm mx-auto leading-relaxed">
-                      Usa la pestaña <strong className="text-[#1F1A17]">OpenStreetMap (Guardable)</strong> para importar locales de un sector o crea uno manualmente con el botón <strong className="text-[#1F1A17]">Nuevo pre-perfil</strong>.
+                      Usa la pestaña <strong className="text-[#1F1A17]">OpenStreetMap (Guardable)</strong> para importar locales de un sector o crea uno manualmente con el botón <strong className="text-[#1F1A17]">Agregar local</strong>.
                     </p>
                   </div>
                 ) : (
@@ -1980,7 +2282,7 @@ export default function AdminRestaurantScannerPage() {
                     >
                       <div className="flex gap-3.5 items-start">
                         <div className="relative shrink-0">
-                          {profile.image ? (
+                          {profile.image && !profile.image.startsWith('/api/') ? (
                             <img
                               src={profile.image}
                               alt={profile.name}
@@ -2021,15 +2323,38 @@ export default function AdminRestaurantScannerPage() {
                           <div className="flex flex-wrap items-center gap-2 mt-1 text-[11px] font-semibold text-[#6E655D]">
                             <span>{profile.category}</span>
                             {profile.sector && <span>· {profile.sector}</span>}
-                            <span>· {profile.source === 'openstreetmap' ? 'OpenStreetMap' : 'Manual'}</span>
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                profile.slug?.trim()
+                                  ? 'bg-[#C11640]/10 text-[#A31135]'
+                                  : 'bg-[#D57713]/15 text-[#9A5208]'
+                              }`}
+                            >
+                              {profile.slug?.trim() ? 'Creado' : 'Encontrado'}
+                            </span>
                           </div>
 
-                          {profile.address && (
-                            <p className="text-xs text-[#6E655D] mt-1.5 flex items-start gap-1.5">
-                              <i className="bi bi-geo-alt-fill text-[#C11640] mt-0.5 shrink-0"></i>
-                              <span>{profile.address}</span>
-                            </p>
-                          )}
+                          {profile.address && (() => {
+                            const mapsHref =
+                              profile.googleMapsUri ||
+                              (profile.location
+                                ? `https://www.google.com/maps/search/?api=1&query=${profile.location.lat},${profile.location.lng}`
+                                : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${profile.name} ${profile.address}`)}`)
+                            return (
+                              <a
+                                href={mapsHref}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={(e) => e.stopPropagation()}
+                                title="Abrir ficha en Google Maps"
+                                className="text-xs text-[#6E655D] hover:text-[#C11640] hover:underline mt-1.5 inline-flex items-start gap-1.5 transition-colors"
+                              >
+                                <i className="bi bi-geo-alt-fill text-[#C11640] mt-0.5 shrink-0"></i>
+                                <span>{profile.address}</span>
+                                <i className="bi bi-box-arrow-up-right text-[10px] mt-0.5 shrink-0 opacity-70"></i>
+                              </a>
+                            )
+                          })()}
 
                           <div
                             className="mt-3 pt-2.5 border-t border-[#E8E1D3] flex flex-wrap items-center justify-between gap-2"
@@ -2037,17 +2362,89 @@ export default function AdminRestaurantScannerPage() {
                           >
                             <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-[#1F1A17]">
                               {profile.slug && (
-                                <a
-                                  href={`/${profile.slug}`}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#C11640]/10 text-[#C11640] hover:bg-[#C11640]/20"
-                                  title="Abrir página pública del pre-perfil"
-                                >
-                                  <i className="bi bi-link-45deg"></i>
-                                  <span>fuddi.shop/{profile.slug}</span>
-                                </a>
+                                <div className="inline-flex items-center gap-1">
+                                  <a
+                                    href={`/${profile.slug}`}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#C11640]/10 text-[#C11640] hover:bg-[#C11640]/20"
+                                    title="Abrir página pública del pre-perfil"
+                                  >
+                                    <i className="bi bi-link-45deg"></i>
+                                    <span>fuddi.shop/{profile.slug}</span>
+                                  </a>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const fullUrl = `https://fuddi.shop/${profile.slug}`
+                                      navigator.clipboard?.writeText(fullUrl).catch(() => {})
+                                      setCopiedSlugId(profile.id)
+                                      if ((profile.googleMapsLinkStatus || 'not_suggested') === 'not_suggested') {
+                                        void handleUpdateMapsLinkStatus(profile, 'copied')
+                                      }
+                                      setTimeout(() => {
+                                        setCopiedSlugId((curr) => (curr === profile.id ? null : curr))
+                                      }, 1800)
+                                    }}
+                                    className="w-7 h-7 rounded-full bg-[#F9F5E9] hover:bg-[#F2ECE0] border border-[#E8E1D3] text-[#1F1A17] flex items-center justify-center transition-colors"
+                                    title={copiedSlugId === profile.id ? 'Enlace copiado' : 'Copiar enlace'}
+                                    aria-label="Copiar enlace del pre-perfil"
+                                  >
+                                    <i
+                                      className={`bi ${
+                                        copiedSlugId === profile.id
+                                          ? 'bi-check2 text-[#465945]'
+                                          : 'bi-clipboard text-[11px]'
+                                      }`}
+                                    ></i>
+                                  </button>
+                                </div>
                               )}
+                              {profile.slug && (() => {
+                                const currentStatus: GoogleMapsLinkStatus =
+                                  profile.googleMapsLinkStatus || 'not_suggested'
+                                const statusMeta =
+                                  MAPS_LINK_STATUS_OPTIONS.find((o) => o.value === currentStatus) ||
+                                  MAPS_LINK_STATUS_OPTIONS[0]
+                                return (
+                                  <div className="inline-flex items-center gap-1">
+                                    <select
+                                      value={currentStatus}
+                                      onChange={(e) =>
+                                        void handleUpdateMapsLinkStatus(
+                                          profile,
+                                          e.target.value as GoogleMapsLinkStatus
+                                        )
+                                      }
+                                      aria-label="Estado del enlace en Google Maps"
+                                      className={`px-2.5 py-1 rounded-full text-[11px] font-bold border cursor-pointer focus:outline-none ${statusMeta.className}`}
+                                    >
+                                      {MAPS_LINK_STATUS_OPTIONS.map((opt) => (
+                                        <option key={opt.value} value={opt.value}>
+                                          {opt.label}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    {profile.googlePlaceId && currentStatus !== 'approved' && (
+                                      <button
+                                        type="button"
+                                        disabled={checkingMapsLinkId === profile.id}
+                                        onClick={() => void handleCheckMapsLinkStatus(profile)}
+                                        title="Verificar si Google Maps ya aprobó el enlace en Sitio web"
+                                        className="w-7 h-7 rounded-full bg-[#F9F5E9] hover:bg-[#F2ECE0] border border-[#E8E1D3] text-[#465945] flex items-center justify-center transition-colors disabled:opacity-60"
+                                      >
+                                        <i
+                                          className={`bi ${
+                                            checkingMapsLinkId === profile.id
+                                              ? 'bi-arrow-repeat animate-spin text-xs'
+                                              : 'bi-patch-check text-xs'
+                                          }`}
+                                        ></i>
+                                      </button>
+                                    )}
+                                  </div>
+                                )
+                              })()}
                               {(profile.whatsapps && profile.whatsapps.length > 0
                                 ? profile.whatsapps
                                 : profile.whatsapp || profile.phone
@@ -2067,7 +2464,25 @@ export default function AdminRestaurantScannerPage() {
                               ))}
                             </div>
 
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {!profile.slug?.trim() && (
+                                <button
+                                  type="button"
+                                  disabled={savingPlaceId === profile.id}
+                                  onClick={() => void handlePromoteToCreated(profile)}
+                                  title="Crear pre-perfil público con link directo en Fuddi"
+                                  className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full bg-[#C11640] hover:bg-[#A31135] text-white text-[11px] font-bold shadow-[0_4px_12px_rgba(193,22,64,0.2)] disabled:opacity-60 transition-colors"
+                                >
+                                  <i
+                                    className={`bi ${
+                                      savingPlaceId === profile.id
+                                        ? 'bi-arrow-repeat animate-spin'
+                                        : 'bi-plus-lg'
+                                    }`}
+                                  ></i>
+                                  <span>{savingPlaceId === profile.id ? 'Creando...' : 'Crear'}</span>
+                                </button>
+                              )}
                               {profile.googlePlaceId && (
                                 <button
                                   type="button"

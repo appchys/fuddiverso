@@ -8,12 +8,15 @@ import { Product } from '@/types'
 import {
     unredeemQRCodePrize,
     getProductsByBusiness,
+    getBusinessesByIds,
     getIngredientStockSummary,
     IngredientStockSummary
 } from '@/lib/database'
 import { normalizeEcuadorianPhone } from '@/lib/validation'
 import { formatPrice, getProductPublicPrice, getPriceMetadata, ensureCartItemMetadata } from '@/lib/price-utils'
-import { isCartItemEffectivelyAvailable } from '@/lib/stock-utils'
+import { isCartItemEffectivelyAvailable, filterAvailableStoreProducts } from '@/lib/stock-utils'
+import { isStoreOpen } from '@/lib/store-utils'
+import { hasSharedProductsConfig, getResolvedSharedProductsForBusiness } from '@/lib/shared-products'
 import { CheckoutContent } from '@/components/CheckoutContent'
 import { CheckoutErrorBoundary } from '@/components/CheckoutErrorBoundary'
 import OrderSidebar from '@/components/OrderSidebar'
@@ -57,8 +60,9 @@ export default function CartSidebar({
     const [localClientId, setLocalClientId] = useState<string | null>(null)
     const [localClientProfile, setLocalClientProfile] = useState<any | null>(null)
 
-    // Estados y lógica para Añadidos Rápidos y Stock
+    // Estados y lógica para Añadidos Rápidos, Productos Aliados y Stock
     const [allProducts, setAllProducts] = useState<Product[]>([])
+    const [fetchedPartnerProducts, setFetchedPartnerProducts] = useState<Product[]>([])
     const [stockMap, setStockMap] = useState<Map<string, IngredientStockSummary>>(new Map())
     const [stockLoaded, setStockLoaded] = useState(false)
 
@@ -80,6 +84,68 @@ export default function CartSidebar({
             void fetchProducts()
         }
     }, [isOpen, business?.id, products])
+
+    // Si el carrito se abrió desde una vista donde `products` no trae productos compartidos,
+    // cargar los productos de tiendas aliadas en segundo plano cuando el negocio tenga alianzas configuradas.
+    const hasSharedInProps = useMemo(
+        () => allProducts.some(p => p.isShared),
+        [allProducts]
+    )
+
+    useEffect(() => {
+        if (!isOpen || !business?.id || hasSharedInProps || !hasSharedProductsConfig(business)) {
+            if (hasSharedInProps) setFetchedPartnerProducts([])
+            return
+        }
+
+        let cancelled = false
+        const loadPartnerProducts = async () => {
+            try {
+                const resolved = await getResolvedSharedProductsForBusiness(business)
+                if (cancelled || resolved.length === 0) {
+                    if (!cancelled) setFetchedPartnerProducts([])
+                    return
+                }
+                const ownerIds = Array.from(new Set(resolved.map(p => p.businessId).filter(Boolean)))
+                const ownerBizs = ownerIds.length > 0 ? await getBusinessesByIds(ownerIds) : []
+                if (cancelled) return
+
+                const availableShared = filterAvailableStoreProducts(resolved)
+                    .filter(p => {
+                        const ownerBiz = ownerBizs.find(b => b.id === p.businessId)
+                        if (!ownerBiz || ownerBiz.isHidden || ownerBiz.isActive === false) return false
+                        return isStoreOpen(ownerBiz)
+                    })
+                    .map(p => {
+                        const ownerBiz = ownerBizs.find(b => b.id === p.businessId)
+                        return {
+                            ...p,
+                            category: 'Compartidos',
+                            isShared: true,
+                            originalBusinessId: p.businessId,
+                            originalBusinessName: ownerBiz?.name || 'Otra tienda',
+                            originalBusinessImage: ownerBiz?.image || null
+                        }
+                    })
+
+                setFetchedPartnerProducts(availableShared)
+            } catch (e) {
+                console.error('Error loading partner products in CartSidebar:', e)
+            }
+        }
+
+        void loadPartnerProducts()
+        return () => {
+            cancelled = true
+        }
+    }, [isOpen, business, hasSharedInProps])
+
+    const combinedProducts = useMemo(() => {
+        if (fetchedPartnerProducts.length === 0) return allProducts
+        const existingIds = new Set(allProducts.map(p => p.id))
+        const extras = fetchedPartnerProducts.filter(p => !existingIds.has(p.id))
+        return extras.length > 0 ? [...allProducts, ...extras] : allProducts
+    }, [allProducts, fetchedPartnerProducts])
 
     // Cargar mapa de stock cuando el carrito esté abierto
     useEffect(() => {
@@ -131,12 +197,125 @@ export default function CartSidebar({
     }, [allProducts, cart])
 
     const hasUnavailableItems = useMemo(() => {
-        if (allProducts.length === 0 || !cart || cart.length === 0) return false;
-        return cart.some((item: any) => !isCartItemEffectivelyAvailable(item, allProducts, stockMap));
-    }, [cart, allProducts, stockMap]);
+        if (combinedProducts.length === 0 || !cart || cart.length === 0) return false;
+        return cart.some((item: any) => !isCartItemEffectivelyAvailable(item, combinedProducts, stockMap));
+    }, [cart, combinedProducts, stockMap]);
+
+    // Secciones de tiendas aliadas para "Completa tu pedido con [Tienda]" (hasta 3 tarjetas por tienda)
+    const partnerCrossSellSections = useMemo(() => {
+        if (!cart || cart.length === 0) return []
+
+        const sharedPool = combinedProducts.filter(p => p.isShared && p.isAvailable !== false)
+        if (sharedPool.length === 0) return []
+
+        const cartBaseProductIds = new Set(
+            cart.map((item: any) => {
+                const raw = item.productId || item.id || ''
+                return typeof raw === 'string' && raw.includes('-') ? raw.split('-')[0] : raw
+            })
+        )
+
+        const byPartner = new Map<string, {
+            businessId: string
+            businessName: string
+            businessImage: string | null
+            products: Product[]
+        }>()
+
+        for (const prod of sharedPool) {
+            const partnerId = prod.originalBusinessId || prod.businessId
+            if (!partnerId || partnerId === business?.id) continue
+            if (!byPartner.has(partnerId)) {
+                byPartner.set(partnerId, {
+                    businessId: partnerId,
+                    businessName: prod.originalBusinessName || 'Tienda aliada',
+                    businessImage: prod.originalBusinessImage || null,
+                    products: []
+                })
+            }
+            byPartner.get(partnerId)!.products.push(prod)
+        }
+
+        return Array.from(byPartner.values())
+            .map(group => {
+                // Priorizar productos con foto y que todavía no están en el carrito
+                const notInCart = group.products.filter(
+                    p => !cartBaseProductIds.has(p.id)
+                )
+                const source = notInCart.length > 0 ? notInCart : group.products
+                const prioritized = [...source].sort((a, b) => {
+                    const aHasImg = a.image ? 1 : 0
+                    const bHasImg = b.image ? 1 : 0
+                    return bHasImg - aHasImg
+                })
+                return {
+                    ...group,
+                    products: prioritized.slice(0, 3)
+                }
+            })
+            .filter(group => group.products.length > 0)
+    }, [combinedProducts, cart, business?.id])
+
+    // Agrupar ítems del carrito por tienda (tienda principal primero, luego tiendas aliadas)
+    const cartGroups = useMemo(() => {
+        const sortedCart = [...cart].sort((a, b) => {
+            if (a.esPremio && !b.esPremio) return 1
+            if (!a.esPremio && b.esPremio) return -1
+            return 0
+        })
+
+        const mainId = business?.id || '__main__'
+        const groupsMap = new Map<string, {
+            storeId: string
+            storeName: string
+            storeImage: string | null
+            isPartner: boolean
+            items: any[]
+        }>()
+
+        for (const item of sortedCart) {
+            const isPartnerItem = Boolean(
+                item.originalBusinessId && item.originalBusinessId !== mainId
+            )
+            const storeId = isPartnerItem ? item.originalBusinessId : mainId
+            if (!groupsMap.has(storeId)) {
+                groupsMap.set(storeId, {
+                    storeId,
+                    storeName: isPartnerItem
+                        ? (item.originalBusinessName || 'Tienda aliada')
+                        : (business?.name || 'Tienda'),
+                    storeImage: isPartnerItem
+                        ? (item.originalBusinessImage || null)
+                        : (business?.image || null),
+                    isPartner: isPartnerItem,
+                    items: []
+                })
+            }
+            groupsMap.get(storeId)!.items.push(item)
+        }
+
+        return Array.from(groupsMap.values()).sort((a, b) => {
+            if (!a.isPartner && b.isPartner) return -1
+            if (a.isPartner && !b.isPartner) return 1
+            return 0
+        })
+    }, [cart, business?.id, business?.name, business?.image])
+
+    const getCardDisplayPrice = (product: Product) => {
+        if (product.variants && product.variants.length > 0) {
+            const availVariants = product.variants.filter(v => v.isAvailable !== false)
+            const list = availVariants.length > 0 ? availVariants : product.variants
+            const prices = list.map(v => getProductPublicPrice(v, business)).filter(p => p > 0)
+            if (prices.length > 0) return Math.min(...prices)
+        }
+        return getProductPublicPrice(product, business)
+    }
 
     const handleProductClick = (productToAdd: Product) => {
-        if (productToAdd.variants && productToAdd.variants.length > 0) {
+        const hasRequiredOptions = Boolean(
+            productToAdd.optionGroups?.some(g => (g.minSelect || 0) > 0)
+        )
+        if ((productToAdd.variants && productToAdd.variants.length > 0) || hasRequiredOptions) {
             if (onShowProductDetails) {
                 onShowProductDetails(productToAdd)
             } else {
@@ -147,21 +326,31 @@ export default function CartSidebar({
                 onClose()
             }
         } else {
+            const publicPrice = getProductPublicPrice(productToAdd, business)
             const itemToAdd = {
                 id: productToAdd.id,
                 name: productToAdd.name,
                 variantName: null,
                 productName: productToAdd.name,
-                price: getProductPublicPrice(productToAdd, business),
+                price: publicPrice,
                 ...getPriceMetadata(productToAdd, business),
+                publicPrice,
                 isCartItem: true,
                 feeAlreadyApplied: true,
                 image: productToAdd.image || null,
                 description: productToAdd.description || '',
+                isAvailable: productToAdd.isAvailable ?? true,
+                scheduleAvailability: productToAdd.scheduleAvailability || null,
                 businessId: business.id,
                 businessName: business.name,
                 businessImage: business.image || null,
-                category: productToAdd.category || ''
+                category: productToAdd.category || '',
+                ...(productToAdd.isShared && {
+                    isShared: true,
+                    originalBusinessId: productToAdd.originalBusinessId || productToAdd.businessId,
+                    originalBusinessName: productToAdd.originalBusinessName,
+                    originalBusinessImage: productToAdd.originalBusinessImage || null
+                })
             };
             const enriched = ensureCartItemMetadata(itemToAdd)
             addItemToCart(enriched);
@@ -386,7 +575,7 @@ export default function CartSidebar({
                                             setOrderSidebarOpen(true)
                                         }}
                                         onAddItem={addItemToCart}
-                                        products={allProducts}
+                                        products={combinedProducts}
                                         initialStockMap={stockLoaded ? stockMap : undefined}
                                     />
                                 </CheckoutErrorBoundary>
@@ -405,142 +594,162 @@ export default function CartSidebar({
                                     </button>
                                 </div>
                             ) : (
-                                <div className="bg-white rounded-2xl shadow-sm border border-gray-100 overflow-hidden">
-                                    <div className="divide-y divide-gray-50">
-                                        {[...cart]
-                                            .sort((a, b) => {
-                                                if (a.esPremio && !b.esPremio) return 1;
-                                                if (!a.esPremio && b.esPremio) return -1;
-                                                return 0;
-                                            })
-                                            .map((item, index) => {
-                                                const isTarjeta = !!item.qrCodeId;
-                                                const isRegalo = item.esPremio && !isTarjeta;
-
-                                                const rawId = item.productId || item.id || '';
-                                                const baseId = typeof rawId === 'string' && rawId.includes('-') ? rawId.split('-')[0] : rawId;
-                                                const dbProduct = allProducts.find((p: any) => p.id === (item.productId || item.id))
-                                                    ?? allProducts.find((p: any) => typeof item.id === 'string' && item.id.startsWith(p.id + '-'))
-                                                    ?? allProducts.find((p: any) => p.id === baseId);
-
-                                                const hasDbVariants = Boolean(dbProduct?.variants && dbProduct.variants.length > 0);
-                                                const isOptionsOnly = !hasDbVariants && !!item.variantName;
-
-                                                // Se muestra el nombre del producto si son solo opciones, o la variante si existe
-                                                const displayName = isRegalo || isTarjeta
-                                                    ? item.name
-                                                    : isOptionsOnly
-                                                        ? (item.productName || item.name)
-                                                        : (item.variantName ? item.variantName : (item.productName || item.name));
-
-                                                const isAvailable = isCartItemEffectivelyAvailable(item, allProducts, stockMap);
-
-                                                return (
-                                                    <div
-                                                        key={`${item.id}-${item.variantName || index}`}
-                                                        className={`p-4 flex items-center gap-3 transition-all ${!isAvailable ? 'opacity-60 grayscale bg-gray-100/55 text-gray-400' : isTarjeta ? 'bg-blue-50/30' : isRegalo ? 'bg-amber-50/30' : ''}`}
-                                                    >
-                                                        {/* Imagen del producto */}
-                                                        <div className="w-12 h-12 rounded-xl overflow-hidden bg-gray-50 flex-shrink-0 border border-gray-100">
-                                                            <img
-                                                                src={item.image || business?.image}
-                                                                alt={displayName}
-                                                                className="w-full h-full object-cover"
-                                                                style={{ objectPosition: item.imagePosition || 'center' }}
-                                                                onError={(e) => {
-                                                                    const target = e.target as HTMLImageElement
-                                                                    if (target.src !== business?.image) target.src = business?.image || ''
-                                                                }}
-                                                            />
-                                                        </div>
-
-                                                        {/* Información del item */}
-                                                        <div className="flex-1 min-w-0">
-                                                            <div className="flex items-center flex-wrap gap-x-2 gap-y-1">
-                                                                <p className={`font-bold text-sm leading-tight ${!isAvailable ? 'text-gray-400' : isTarjeta ? 'text-blue-900' : isRegalo ? 'text-amber-900' : 'text-gray-900'}`}>
-                                                                    {displayName}
-                                                                </p>
-                                                                {isTarjeta ? (
-                                                                    <span className="text-[9px] bg-blue-100 text-blue-700 px-1.5 py-0.5 rounded font-black uppercase tracking-wider border border-blue-200">
-                                                                        Tarjeta
+                                <div className="space-y-4">
+                                    {/* Ítems del carrito (agrupados por tienda cuando hay productos de tiendas aliadas) */}
+                                    <div className="bg-white rounded-2xl shadow-sm border border-gray-100 overflow-hidden">
+                                        {cartGroups.map((group, groupIdx) => {
+                                            const showStoreHeader = cartGroups.length > 1 || group.isPartner
+                                            return (
+                                                <div
+                                                    key={group.storeId}
+                                                    className={groupIdx > 0 ? 'border-t border-[#E8E1D3]' : ''}
+                                                >
+                                                    {showStoreHeader && (
+                                                        <div className="px-4 py-2.5 bg-[#F9F5E9]/70 border-b border-[#E8E1D3]/60 flex items-center justify-between gap-2">
+                                                            <div className="flex items-center gap-2 min-w-0">
+                                                                {group.storeImage ? (
+                                                                    <img
+                                                                        src={group.storeImage}
+                                                                        alt={group.storeName}
+                                                                        className="w-5 h-5 rounded-full object-cover border border-[#E8E1D3] shrink-0"
+                                                                    />
+                                                                ) : (
+                                                                    <span className="w-5 h-5 rounded-full bg-[#465945]/15 text-[#465945] flex items-center justify-center text-[10px] font-black shrink-0">
+                                                                        <i className="bi bi-shop" />
                                                                     </span>
-                                                                ) : isRegalo ? (
-                                                                    <span className="text-[9px] bg-amber-200 text-amber-800 px-1.5 py-0.5 rounded font-black uppercase tracking-wider">
-                                                                        Regalo
-                                                                    </span>
-                                                                ) : null}
-                                                            </div>
-                                                            {isOptionsOnly && item.variantName && (
-                                                                <p className="text-xs text-gray-500 font-medium mt-0.5 leading-snug">
-                                                                    {item.variantName}
-                                                                </p>
-                                                            )}
-                                                            {item.originalBusinessName && (
-                                                                <div className="flex items-center gap-1.5 text-[10px] font-bold text-amber-600 bg-amber-50 rounded-full px-2 py-1 w-max mt-1 border border-amber-100 shadow-sm leading-none">
-                                                                    {item.originalBusinessImage ? (
-                                                                        <img
-                                                                            src={item.originalBusinessImage}
-                                                                            alt={item.originalBusinessName}
-                                                                            className="w-3.5 h-3.5 rounded-full object-cover border border-amber-200/60 shadow-inner flex-shrink-0"
-                                                                        />
-                                                                    ) : (
-                                                                        <i className="bi bi-share-fill text-[8px] animate-pulse"></i>
-                                                                    )}
-                                                                    <span>DE: {item.originalBusinessName.toUpperCase()}</span>
-                                                                </div>
-                                                            )}
-                                                            {!isAvailable && (
-                                                                <p className="text-[11px] font-semibold text-rose-600 flex items-center gap-1 mt-0.5 animate-pulse">
-                                                                    <i className="bi bi-exclamation-triangle-fill"></i> No disponible (quítalo para continuar)
-                                                                </p>
-                                                            )}
-                                                            <div className="flex items-center justify-between mt-1">
-                                                                <span className="font-medium text-gray-600 text-sm">
-                                                                    {item.price === 0 ? 'Gratis' : formatPrice(item.price * item.quantity)}
+                                                                )}
+                                                                <span className="font-black text-xs text-[#1F1A17] tracking-tight truncate">
+                                                                    {group.storeName}
                                                                 </span>
                                                             </div>
-                                                        </div>
-
-                                                        {/* Controles de cantidad y eliminar */}
-                                                        <div className="flex items-center gap-2">
-                                                            {!item.esPremio ? (
-                                                                <div className="flex items-center bg-gray-100 rounded-lg p-0.5 scale-90">
-                                                                    <button
-                                                                        onClick={() => updateQuantity(item.id, item.quantity - 1, item.variantName)}
-                                                                        className="w-7 h-7 flex items-center justify-center bg-white rounded-md text-gray-600 shadow-sm hover:text-red-500 disabled:opacity-50"
-                                                                        disabled={item.quantity <= 1}
-                                                                    >
-                                                                        −
-                                                                    </button>
-                                                                    <span className="w-7 text-center font-bold text-sm text-gray-900">
-                                                                        {item.quantity}
-                                                                    </span>
-                                                                    <button
-                                                                        onClick={() => updateQuantity(item.id, item.quantity + 1, item.variantName)}
-                                                                        className="w-7 h-7 flex items-center justify-center bg-white rounded-md text-gray-600 shadow-sm hover:text-green-600"
-                                                                    >
-                                                                        +
-                                                                    </button>
-                                                                </div>
-                                                            ) : (
-                                                                <span className={`font-bold text-xs px-2 ${isTarjeta ? 'text-blue-900' : 'text-amber-900'}`}>x1</span>
+                                                            {group.isPartner && (
+                                                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#465945]/10 text-[#465945] text-[10px] font-bold shrink-0">
+                                                                    <i className="bi bi-bag-check-fill text-[9px]" />
+                                                                    Mismo envío
+                                                                </span>
                                                             )}
-
-                                                            <button
-                                                                onClick={() => removeFromCart(item.id, item.variantName)}
-                                                                className="w-8 h-8 flex items-center justify-center text-gray-300 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all"
-                                                            >
-                                                                <i className="bi bi-trash"></i>
-                                                            </button>
                                                         </div>
+                                                    )}
+
+                                                    <div className="divide-y divide-gray-50">
+                                                        {group.items.map((item, index) => {
+                                                            const isTarjeta = !!item.qrCodeId;
+                                                            const isRegalo = item.esPremio && !isTarjeta;
+
+                                                            const rawId = item.productId || item.id || '';
+                                                            const baseId = typeof rawId === 'string' && rawId.includes('-') ? rawId.split('-')[0] : rawId;
+                                                            const dbProduct = combinedProducts.find((p: any) => p.id === (item.productId || item.id))
+                                                                ?? combinedProducts.find((p: any) => typeof item.id === 'string' && item.id.startsWith(p.id + '-'))
+                                                                ?? combinedProducts.find((p: any) => p.id === baseId);
+
+                                                            const hasDbVariants = Boolean(dbProduct?.variants && dbProduct.variants.length > 0);
+                                                            const isOptionsOnly = !hasDbVariants && !!item.variantName;
+
+                                                            // Se muestra el nombre del producto si son solo opciones, o la variante si existe
+                                                            const displayName = isRegalo || isTarjeta
+                                                                ? item.name
+                                                                : isOptionsOnly
+                                                                    ? (item.productName || item.name)
+                                                                    : (item.variantName ? item.variantName : (item.productName || item.name));
+
+                                                            const isAvailable = isCartItemEffectivelyAvailable(item, combinedProducts, stockMap);
+
+                                                            return (
+                                                                <div
+                                                                    key={`${item.id}-${item.variantName || index}`}
+                                                                    className={`p-4 flex items-center gap-3 transition-all ${!isAvailable ? 'opacity-60 grayscale bg-gray-100/55 text-gray-400' : isTarjeta ? 'bg-blue-50/30' : isRegalo ? 'bg-amber-50/30' : ''}`}
+                                                                >
+                                                                    {/* Imagen del producto */}
+                                                                    <div className="w-12 h-12 rounded-xl overflow-hidden bg-gray-50 flex-shrink-0 border border-gray-100">
+                                                                        <img
+                                                                            src={item.image || group.storeImage || business?.image}
+                                                                            alt={displayName}
+                                                                            className="w-full h-full object-cover"
+                                                                            style={{ objectPosition: item.imagePosition || 'center' }}
+                                                                            onError={(e) => {
+                                                                                const target = e.target as HTMLImageElement
+                                                                                const fallback = group.storeImage || business?.image || ''
+                                                                                if (target.src !== fallback) target.src = fallback
+                                                                            }}
+                                                                        />
+                                                                    </div>
+
+                                                                    {/* Información del item */}
+                                                                    <div className="flex-1 min-w-0">
+                                                                        <div className="flex items-center flex-wrap gap-x-2 gap-y-1">
+                                                                            <p className={`font-bold text-sm leading-tight ${!isAvailable ? 'text-gray-400' : isTarjeta ? 'text-blue-900' : isRegalo ? 'text-amber-900' : 'text-gray-900'}`}>
+                                                                                {displayName}
+                                                                            </p>
+                                                                            {isTarjeta ? (
+                                                                                <span className="text-[9px] bg-blue-100 text-blue-700 px-1.5 py-0.5 rounded font-black uppercase tracking-wider border border-blue-200">
+                                                                                    Tarjeta
+                                                                                </span>
+                                                                            ) : isRegalo ? (
+                                                                                <span className="text-[9px] bg-amber-200 text-amber-800 px-1.5 py-0.5 rounded font-black uppercase tracking-wider">
+                                                                                    Regalo
+                                                                                </span>
+                                                                            ) : null}
+                                                                        </div>
+                                                                        {isOptionsOnly && item.variantName && (
+                                                                            <p className="text-xs text-gray-500 font-medium mt-0.5 leading-snug">
+                                                                                {item.variantName}
+                                                                            </p>
+                                                                        )}
+                                                                        {!isAvailable && (
+                                                                            <p className="text-[11px] font-semibold text-rose-600 flex items-center gap-1 mt-0.5 animate-pulse">
+                                                                                <i className="bi bi-exclamation-triangle-fill"></i> No disponible (quítalo para continuar)
+                                                                            </p>
+                                                                        )}
+                                                                        <div className="flex items-center justify-between mt-1">
+                                                                            <span className="font-medium text-gray-600 text-sm">
+                                                                                {item.price === 0 ? 'Gratis' : formatPrice(item.price * item.quantity)}
+                                                                            </span>
+                                                                        </div>
+                                                                    </div>
+
+                                                                    {/* Controles de cantidad y eliminar */}
+                                                                    <div className="flex items-center gap-2">
+                                                                        {!item.esPremio ? (
+                                                                            <div className="flex items-center bg-gray-100 rounded-lg p-0.5 scale-90">
+                                                                                <button
+                                                                                    onClick={() => updateQuantity(item.id, item.quantity - 1, item.variantName)}
+                                                                                    className="w-7 h-7 flex items-center justify-center bg-white rounded-md text-gray-600 shadow-sm hover:text-red-500 disabled:opacity-50"
+                                                                                    disabled={item.quantity <= 1}
+                                                                                >
+                                                                                    −
+                                                                                </button>
+                                                                                <span className="w-7 text-center font-bold text-sm text-gray-900">
+                                                                                    {item.quantity}
+                                                                                </span>
+                                                                                <button
+                                                                                    onClick={() => updateQuantity(item.id, item.quantity + 1, item.variantName)}
+                                                                                    className="w-7 h-7 flex items-center justify-center bg-white rounded-md text-gray-600 shadow-sm hover:text-green-600"
+                                                                                >
+                                                                                    +
+                                                                                </button>
+                                                                            </div>
+                                                                        ) : (
+                                                                            <span className={`font-bold text-xs px-2 ${isTarjeta ? 'text-blue-900' : 'text-amber-900'}`}>x1</span>
+                                                                        )}
+
+                                                                        <button
+                                                                            onClick={() => removeFromCart(item.id, item.variantName)}
+                                                                            className="w-8 h-8 flex items-center justify-center text-gray-300 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all"
+                                                                        >
+                                                                            <i className="bi bi-trash"></i>
+                                                                        </button>
+                                                                    </div>
+                                                                </div>
+                                                            )
+                                                        })}
                                                     </div>
-                                                )
-                                            })}
-                                        </div>
+                                                </div>
+                                            )
+                                        })}
 
                                         {/* Quick Addons Carousel Section */}
                                         {quickAddonsToShow.length > 0 && (
-                                            <div className="mt-8 space-y-4 p-4 border-t border-gray-100">
+                                            <div className="mt-2 space-y-4 p-4 border-t border-gray-100">
                                                 <div className="flex items-center justify-between">
                                                     <h4 className="text-sm font-black text-gray-900 tracking-tight">
                                                         Acompaña tu pedido
@@ -550,7 +759,7 @@ export default function CartSidebar({
                                                     </span>
                                                 </div>
                                                 {/* Horizontal Scroll Carousel container */}
-                                                <div className="flex gap-4 overflow-x-auto pb-4 scrollbar-hide -mx-6 px-6 snap-x snap-mandatory">
+                                                <div className="flex gap-4 overflow-x-auto pb-4 scrollbar-hide -mx-4 px-4 snap-x snap-mandatory">
                                                     {quickAddonsToShow.map((product) => {
                                                         const displayPrice = getProductPublicPrice(product, business);
 
@@ -591,9 +800,9 @@ export default function CartSidebar({
                                                                             e.stopPropagation();
                                                                             handleProductClick(product);
                                                                         }}
-                                                                        className="w-7 h-7 rounded-full bg-gray-900 text-white flex items-center justify-center hover:bg-black hover:scale-110 transition-all shadow-sm active:scale-90"
+                                                                        className="w-7 h-7 rounded-full bg-[#465945] text-white flex items-center justify-center hover:bg-[#3A4A39] hover:scale-110 transition-all shadow-sm active:scale-90"
                                                                     >
-                                                                        <i className="bi bi-plus text-xs"></i>
+                                                                        <i className="bi bi-plus text-sm"></i>
                                                                     </button>
                                                                 </div>
                                                             </div>
@@ -603,6 +812,90 @@ export default function CartSidebar({
                                             </div>
                                         )}
                                     </div>
+
+                                    {/* Sección: Completa tu pedido con [Tienda Aliada] (Llega junto, mismo envío) */}
+                                    {partnerCrossSellSections.map(partner => (
+                                        <div
+                                            key={partner.businessId}
+                                            className="bg-white rounded-2xl border border-[#E8E1D3] shadow-[0_2px_12px_rgba(38,30,22,0.04)] p-4 space-y-3"
+                                        >
+                                            <div className="flex items-start justify-between gap-2">
+                                                <div className="flex items-center gap-2.5 min-w-0">
+                                                    {partner.businessImage ? (
+                                                        <img
+                                                            src={partner.businessImage}
+                                                            alt={partner.businessName}
+                                                            className="w-9 h-9 rounded-xl object-cover border border-[#E8E1D3] shrink-0"
+                                                        />
+                                                    ) : (
+                                                        <div className="w-9 h-9 rounded-xl bg-[#F9F5E9] border border-[#E8E1D3] flex items-center justify-center text-[#465945] shrink-0">
+                                                            <i className="bi bi-shop text-sm" />
+                                                        </div>
+                                                    )}
+                                                    <div className="min-w-0">
+                                                        <h4 className="text-sm font-black text-[#1F1A17] tracking-tight leading-tight truncate">
+                                                            Completa tu pedido con {partner.businessName}
+                                                        </h4>
+                                                        <p className="text-[11px] font-bold text-[#465945] flex items-center gap-1 mt-0.5">
+                                                            <i className="bi bi-bag-check-fill text-[10px]" />
+                                                            Llega junto, mismo envío
+                                                        </p>
+                                                    </div>
+                                                </div>
+                                            </div>
+
+                                            {/* Scroll horizontal — 3 tarjetas */}
+                                            <div className="flex gap-3 overflow-x-auto pb-1 scrollbar-hide -mx-4 px-4 snap-x snap-mandatory">
+                                                {partner.products.map(product => {
+                                                    const displayPrice = getCardDisplayPrice(product)
+                                                    return (
+                                                        <div
+                                                            key={product.id}
+                                                            onClick={() => handleProductClick(product)}
+                                                            className="flex-shrink-0 w-[136px] bg-[#F9F5E9]/40 border border-[#E8E1D3] rounded-2xl p-2.5 hover:border-[#465945]/40 transition-all active:scale-[0.98] cursor-pointer snap-start group flex flex-col justify-between"
+                                                        >
+                                                            <div>
+                                                                <div className="w-full aspect-square bg-white rounded-xl overflow-hidden mb-2 border border-[#E8E1D3]/70">
+                                                                    {product.image ? (
+                                                                        <img
+                                                                            src={product.image}
+                                                                            alt={product.name}
+                                                                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                                                                        />
+                                                                    ) : (
+                                                                        <div className="w-full h-full flex items-center justify-center text-[#6E655D]/40 font-black text-lg">
+                                                                            {product.name.charAt(0)}
+                                                                        </div>
+                                                                    )}
+                                                                </div>
+                                                                <p className="font-black text-xs text-[#1F1A17] line-clamp-2 leading-tight tracking-tight">
+                                                                    {product.name}
+                                                                </p>
+                                                            </div>
+
+                                                            <div className="mt-2.5 flex items-center justify-between gap-1">
+                                                                <span className="font-black text-xs text-[#1F1A17]">
+                                                                    {formatPrice(displayPrice)}
+                                                                </span>
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={(e) => {
+                                                                        e.stopPropagation()
+                                                                        handleProductClick(product)
+                                                                    }}
+                                                                    className="w-7 h-7 rounded-full bg-[#465945] text-white flex items-center justify-center hover:bg-[#3A4A39] hover:scale-105 transition-all shadow-xs active:scale-90 shrink-0"
+                                                                    aria-label={`Agregar ${product.name}`}
+                                                                >
+                                                                    <i className="bi bi-plus-lg text-xs" />
+                                                                </button>
+                                                            </div>
+                                                        </div>
+                                                    )
+                                                })}
+                                            </div>
+                                        </div>
+                                    ))}
+                                </div>
                                 )}
                             </div>
 

@@ -28,6 +28,7 @@ import {
     getNextStatus
 } from '@/components/WhatsAppUtils'
 import { isStoreOpen, calculateManualStatusExpiry } from '@/lib/store-utils'
+import { hasSharedProductsConfig, getResolvedSharedProductsForBusiness } from '@/lib/shared-products'
 import QueueStatusIndicator from '@/components/QueueStatusIndicator'
 import NotificationsBell from '@/components/NotificationsBell'
 import DailyCheckInBanner from '@/components/DailyCheckInBanner'
@@ -581,8 +582,8 @@ export default function AdminPedidosPage() {
                     const biz = (business?.id === selectedBusinessId ? business : null)
                         || businessesRef.current.find(b => b.id === selectedBusinessId)
                         || await getBusiness(selectedBusinessId)
-                    if (biz?.sharedProductIds && biz.sharedProductIds.length > 0) {
-                        const sharedProducts = await getProductsByIds(biz.sharedProductIds)
+                    if (biz && hasSharedProductsConfig(biz)) {
+                        const sharedProducts = await getResolvedSharedProductsForBusiness(biz)
                         // Reusar el array de businesses en memoria antes de consultar Firestore
                         const allBizs = businessesRef.current.length > 0 ? businessesRef.current : await ensureBusinessesLoaded()
                         const availableShared = sharedProducts

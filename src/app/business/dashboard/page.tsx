@@ -38,6 +38,7 @@ import {
     getNextStatus
 } from '@/components/WhatsAppUtils'
 import { isStoreOpen, calculateManualStatusExpiry } from '@/lib/store-utils'
+import { hasSharedProductsConfig, getSharedProductsConfigKey, getResolvedSharedProductsForBusiness } from '@/lib/shared-products'
 import { useConnectionStatus } from '@/hooks/useConnectionStatus'
 import { getOfflineQueue } from '@/lib/offline-queue'
 import NotificationsBell from '@/components/NotificationsBell'
@@ -644,13 +645,12 @@ export default function TodayOrdersPage() {
     }, [businessId])
 
     // Productos compartidos de otras tiendas: en segundo plano, sin bloquear los propios.
-    // Depende solo de la lista de IDs compartidos (no del objeto business completo) para no
+    // Depende solo de la configuración de compartidos (no del objeto business completo) para no
     // relanzar consultas cada vez que el documento del negocio cambia.
-    const sharedProductIdsKey = business?.id === businessId ? (business?.sharedProductIds || []).join(',') : ''
+    const sharedConfigKey = business?.id === businessId ? getSharedProductsConfigKey(business) : ''
     useEffect(() => {
-        if (!businessId || !productsLoaded) return
-        const sharedIds = sharedProductIdsKey ? sharedProductIdsKey.split(',') : []
-        if (sharedIds.length === 0) {
+        if (!businessId || !productsLoaded || !business || business.id !== businessId) return
+        if (!hasSharedProductsConfig(business)) {
             setProducts(prev => prev.some(p => (p as any).isShared) ? prev.filter(p => !(p as any).isShared) : prev)
             return
         }
@@ -658,7 +658,7 @@ export default function TodayOrdersPage() {
 
         const fetchShared = async () => {
             try {
-                const sharedProds = await getProductsByIds(sharedIds)
+                const sharedProds = await getResolvedSharedProductsForBusiness(business)
                 const ownerBizIds = Array.from(new Set(sharedProds.map(p => p.businessId).filter(Boolean)))
                 const ownerBizs = ownerBizIds.length > 0 ? await getBusinessesByIds(ownerBizIds) : []
                 if (cancelled) return
@@ -689,7 +689,7 @@ export default function TodayOrdersPage() {
         fetchShared()
 
         return () => { cancelled = true }
-    }, [businessId, productsLoaded, sharedProductIdsKey])
+    }, [businessId, productsLoaded, sharedConfigKey])
 
     useEffect(() => {
         if (business?.categories) {
@@ -708,7 +708,11 @@ export default function TodayOrdersPage() {
     const isDeliveryTimeExtended = currentDeliveryTime > configuredDeliveryTime
 
     const handleProductsChange = (newProducts: Product[]) => {
-        setProducts(newProducts)
+        setProducts(prev => {
+            const shared = prev.filter(p => (p as any).isShared)
+            const ownOnly = newProducts.filter(p => !(p as any).isShared)
+            return [...ownOnly, ...shared]
+        })
     }
 
     const handleCategoriesChange = (newCategories: string[]) => {
@@ -3718,7 +3722,7 @@ export default function TodayOrdersPage() {
                             <ProductList
                                 business={business}
                                 onBusinessChange={handleBusinessChange}
-                                products={products}
+                                products={products.filter(p => !(p as any).isShared)}
                                 categories={categories}
                                 onProductsChange={handleProductsChange}
                                 onCategoriesChange={handleCategoriesChange}

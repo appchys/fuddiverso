@@ -2066,6 +2066,9 @@ class WhatsAppBaileysManager {
                     [
                       orderData.businessId,
                       ...(Array.isArray(orderData.businessIds) ? orderData.businessIds : []),
+                      ...(Array.isArray(orderData.items)
+                        ? orderData.items.map((it: any) => it?.originalBusinessId).filter(Boolean)
+                        : []),
                     ].filter(Boolean)
                   )
                 )
@@ -5938,8 +5941,53 @@ class WhatsAppBaileysManager {
     }
 
     const items: any[] = Array.isArray(orderData?.items) ? orderData.items : []
+    const currentBizId = String(businessData?.id || '').trim()
+    const primaryBizId = String(orderData?.businessId || '').trim()
+
+    // Detectar si el pedido es compartido (involucra productos de más de una tienda)
+    const involvedBizIds = Array.from(
+      new Set(
+        [
+          primaryBizId,
+          ...(Array.isArray(orderData?.businessIds) ? orderData.businessIds : []),
+          ...items.map((it) => String(it?.originalBusinessId || primaryBizId || '').trim()),
+        ].filter(Boolean)
+      )
+    )
+    const isSharedOrder =
+      involvedBizIds.length > 1 || (Boolean(currentBizId) && Boolean(primaryBizId) && currentBizId !== primaryBizId)
+
+    // Si es pedido compartido, filtrar solo los ítems que corresponden a esta tienda
+    const matchedStoreItems = isSharedOrder && currentBizId
+      ? items.filter((it) => {
+          const itemBizId = String(it?.originalBusinessId || primaryBizId || '').trim()
+          return itemBizId === currentBizId
+        })
+      : items
+    const itemsForMessage = matchedStoreItems.length > 0 ? matchedStoreItems : items
+
+    // Resolver nombres de las otras tiendas involucradas para contexto claro
+    const otherStoreNames = isSharedOrder
+      ? Array.from(
+          new Set(
+            [
+              ...(currentBizId !== primaryBizId && orderData?.businessSnapshot?.name
+                ? [String(orderData.businessSnapshot.name).trim()]
+                : []),
+              ...items
+                .filter((it) => {
+                  const itemBizId = String(it?.originalBusinessId || primaryBizId || '').trim()
+                  return itemBizId && itemBizId !== currentBizId
+                })
+                .map((it) => String(it?.originalBusinessName || '').trim())
+                .filter(Boolean),
+            ].filter(Boolean)
+          )
+        )
+      : []
+
     const groupedItems: Record<string, any[]> = {}
-    for (const item of items) {
+    for (const item of itemsForMessage) {
       const pName = String(item?.name || item?.productName || 'Producto').trim()
       if (!groupedItems[pName]) groupedItems[pName] = []
       groupedItems[pName].push(item)
@@ -5964,24 +6012,24 @@ class WhatsAppBaileysManager {
     }
 
     const subtotal =
-      typeof orderData?.subtotal === 'number'
+      !isSharedOrder && typeof orderData?.subtotal === 'number'
         ? orderData.subtotal
-        : items.reduce(
+        : itemsForMessage.reduce(
             (sum, it) => sum + (Number(it?.price) || 0) * (Number(it?.quantity) || 1),
             0
           )
     const commissionAmount =
-      typeof orderData?.totalCommission === 'number'
+      !isSharedOrder && typeof orderData?.totalCommission === 'number'
         ? orderData.totalCommission
-        : typeof orderData?.commissionTotal === 'number'
+        : !isSharedOrder && typeof orderData?.commissionTotal === 'number'
           ? orderData.commissionTotal
-          : items.reduce(
+          : itemsForMessage.reduce(
               (sum, it) => sum + (Number(it?.commission) || 0) * (Number(it?.quantity) || 1),
               0
             )
     const storeSubtotal =
-      items.length > 0
-        ? items.reduce((sum, it) => {
+      itemsForMessage.length > 0
+        ? itemsForMessage.reduce((sum, it) => {
             const unitStore =
               it?.storeReceives !== undefined
                 ? Number(it.storeReceives)
@@ -6014,6 +6062,10 @@ class WhatsAppBaileysManager {
     const lines: string[] = []
     lines.push(`🛵 *[${businessName}]* ¡Tienes un nuevo pedido!`)
     lines.push(`${timingLabel}`)
+    if (isSharedOrder) {
+      const partnerSuffix = otherStoreNames.length > 0 ? ` con ${otherStoreNames.join(', ')}` : ''
+      lines.push(`🤝 *Pedido compartido${partnerSuffix}* (mismo envío)`)
+    }
     lines.push('')
     lines.push(`👤 *Cliente:* ${customerName}`)
     lines.push(`📱 *WhatsApp:* ${customerPhone || 'No registrado'}`)
@@ -6028,39 +6080,75 @@ class WhatsAppBaileysManager {
 
     if (itemLines.length > 0) {
       lines.push('')
-      lines.push('*Detalles del pedido*')
+      lines.push(isSharedOrder ? '*Tus productos a preparar*' : '*Detalles del pedido*')
       lines.push(...itemLines)
     }
 
     lines.push('')
     lines.push('*Detalles del pago*')
-    lines.push(`Pedido: $${storeSubtotal.toFixed(2)}`)
-    if (commissionAmount > 0) {
-      lines.push(`Comisión: $${commissionAmount.toFixed(2)}`)
-    }
-    lines.push(`Delivery: $${deliveryCost.toFixed(2)}`)
-    if (creditUsed > 0) {
-      lines.push(`🎁 Crédito aplicado: -$${creditUsed.toFixed(2)}`)
-    }
-    if (paymentMethod === 'cash') {
-      lines.push(`💰 *Valor a cobrar: $${total.toFixed(2)}*`)
-      lines.push('💵 Efectivo')
-    } else if (paymentMethod === 'transfer') {
-      lines.push('🏦 Transferencia')
-    } else if (paymentMethod === 'mixed') {
-      const rawCashAmount = Number(orderData?.payment?.cashAmount)
-      const rawTransferAmount = Number(orderData?.payment?.transferAmount)
-      const pendingCash =
-        Number.isFinite(rawCashAmount) && rawCashAmount > 0
-          ? rawCashAmount
-          : Number.isFinite(rawTransferAmount) && rawTransferAmount > 0
-            ? Math.max(0, total - rawTransferAmount)
-            : 0
-      lines.push('')
-      lines.push('*Pago Mixto*')
-      lines.push(`Pendiente de cobro: $${pendingCash.toFixed(2)}`)
+    if (isSharedOrder) {
+      lines.push(`Tu pedido: $${storeSubtotal.toFixed(2)}`)
+      if (commissionAmount > 0) {
+        lines.push(`Comisión (tu parte): $${commissionAmount.toFixed(2)}`)
+      }
+      if (currentBizId === primaryBizId) {
+        lines.push(`Delivery: $${deliveryCost.toFixed(2)}`)
+        if (creditUsed > 0) {
+          lines.push(`🎁 Crédito aplicado: -$${creditUsed.toFixed(2)}`)
+        }
+        if (paymentMethod === 'cash') {
+          lines.push(`💰 *Total a cobrar al cliente (ambas tiendas): $${total.toFixed(2)}*`)
+          lines.push('💵 Efectivo')
+        } else if (paymentMethod === 'transfer') {
+          lines.push('🏦 Transferencia')
+        } else if (paymentMethod === 'mixed') {
+          const rawCashAmount = Number(orderData?.payment?.cashAmount)
+          const rawTransferAmount = Number(orderData?.payment?.transferAmount)
+          const pendingCash =
+            Number.isFinite(rawCashAmount) && rawCashAmount > 0
+              ? rawCashAmount
+              : Number.isFinite(rawTransferAmount) && rawTransferAmount > 0
+                ? Math.max(0, total - rawTransferAmount)
+                : 0
+          lines.push('')
+          lines.push('*Pago Mixto*')
+          lines.push(`Pendiente de cobro: $${pendingCash.toFixed(2)}`)
+        } else {
+          lines.push(`${paymentMethodText}`)
+        }
+      } else {
+        lines.push(`Método de pago del cliente: ${paymentMethodText}`)
+        lines.push('📦 El repartidor retira tu parte junto con el resto del pedido.')
+      }
     } else {
-      lines.push(`${paymentMethodText}`)
+      lines.push(`Pedido: $${storeSubtotal.toFixed(2)}`)
+      if (commissionAmount > 0) {
+        lines.push(`Comisión: $${commissionAmount.toFixed(2)}`)
+      }
+      lines.push(`Delivery: $${deliveryCost.toFixed(2)}`)
+      if (creditUsed > 0) {
+        lines.push(`🎁 Crédito aplicado: -$${creditUsed.toFixed(2)}`)
+      }
+      if (paymentMethod === 'cash') {
+        lines.push(`💰 *Valor a cobrar: $${total.toFixed(2)}*`)
+        lines.push('💵 Efectivo')
+      } else if (paymentMethod === 'transfer') {
+        lines.push('🏦 Transferencia')
+      } else if (paymentMethod === 'mixed') {
+        const rawCashAmount = Number(orderData?.payment?.cashAmount)
+        const rawTransferAmount = Number(orderData?.payment?.transferAmount)
+        const pendingCash =
+          Number.isFinite(rawCashAmount) && rawCashAmount > 0
+            ? rawCashAmount
+            : Number.isFinite(rawTransferAmount) && rawTransferAmount > 0
+              ? Math.max(0, total - rawTransferAmount)
+              : 0
+        lines.push('')
+        lines.push('*Pago Mixto*')
+        lines.push(`Pendiente de cobro: $${pendingCash.toFixed(2)}`)
+      } else {
+        lines.push(`${paymentMethodText}`)
+      }
     }
 
     lines.push('')
@@ -6573,7 +6661,18 @@ class WhatsAppBaileysManager {
         ...(orderSnap.exists ? orderSnap.data() || {} : {}),
       } as Record<string, any>
 
-      if (orderData.whatsappStoreNotifiedAt) {
+      const safeBizKey = toSafeFirestoreDocId(businessId)
+      const notifiedByBusiness =
+        orderData.whatsappStoreNotifiedByBusiness &&
+        typeof orderData.whatsappStoreNotifiedByBusiness === 'object'
+          ? orderData.whatsappStoreNotifiedByBusiness
+          : null
+
+      const alreadyNotifiedThisStore = notifiedByBusiness
+        ? Boolean(notifiedByBusiness[safeBizKey] || notifiedByBusiness[businessId])
+        : Boolean(orderData.whatsappStoreNotifiedAt && String(orderData.businessId || '') === businessId)
+
+      if (alreadyNotifiedThisStore) {
         this.notifiedStoreOrderKeys.add(dedupKey)
         return { ok: true, skippedReason: 'already_notified_in_firestore' }
       }
@@ -6641,10 +6740,15 @@ class WhatsAppBaileysManager {
       if (sentTo.length > 0) {
         const notifiedAt = Date.now()
         if (orderSnap.exists) {
+          const { FieldValue } = await import('firebase-admin/firestore')
           await orderSnap.ref
             .update({
               whatsappStoreNotifiedAt: notifiedAt,
-              whatsappStoreNotifiedPhones: sentTo,
+              whatsappStoreNotifiedPhones: FieldValue.arrayUnion(...sentTo),
+              [`whatsappStoreNotifiedByBusiness.${safeBizKey}`]: {
+                notifiedAt,
+                phones: sentTo,
+              },
             })
             .catch(() => {})
         }

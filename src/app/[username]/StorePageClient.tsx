@@ -7,6 +7,7 @@ import { getProductPublicPrice, formatPrice, getPriceMetadata, getPackagingFee }
 import { Business, Product } from '@/types'
 import { getProductsByBusiness, getProductsByIds, getBusinessesByIds, incrementVisitFirestore, unredeemQRCodePrize, generateReferralLink, trackReferralClick, getUserReferredProductIds, getProductsReferralCounts, getBranchesForBusiness, getIngredientStockSummary, IngredientStockSummary, getCachedBusinessByUsername, getCachedProductsByBusiness, cacheBusiness, cacheProductsByBusiness, getBusinessRatings, BusinessRating, syncProductsStockAvailability, getAllBusinesses } from '@/lib/database'
 import { filterAvailableStoreProducts } from '@/lib/stock-utils'
+import { hasSharedProductsConfig, getResolvedSharedProductsForBusiness } from '@/lib/shared-products'
 
 function prepareInitialStoreProducts(
   targetBiz: Business,
@@ -720,7 +721,7 @@ function RestaurantContent() {
     try {
       scheduleBackgroundStoreTasks(targetBiz)
 
-      const hasShared = Boolean(targetBiz.sharedProductIds && targetBiz.sharedProductIds.length > 0)
+      const hasShared = hasSharedProductsConfig(targetBiz)
 
       // 1. CARGA INSTANTÁNEA (stale-while-revalidate): mostrar caché si existe y siempre revalidar en fresco
       // desde Firestore para reflejar cambios recientes de stock (isStockAvailable) y disponibilidad.
@@ -748,7 +749,7 @@ function RestaurantContent() {
 
       // 2. ENRIQUECIMIENTO EN SEGUNDO PLANO: Solo cuando hay productos compartidos o stock sin inicializar
       Promise.all([
-        hasShared ? getProductsByIds(targetBiz.sharedProductIds!) : Promise.resolve([] as Product[]),
+        hasShared ? getResolvedSharedProductsForBusiness(targetBiz) : Promise.resolve([] as Product[]),
         needsInitialStockSync
           ? getIngredientStockSummary(targetBiz.id).catch(e => {
               console.error('Error sincronizando stock inicial no persistido:', e)
@@ -1359,9 +1360,11 @@ function RestaurantContent() {
     }
 
     localStorage.setItem('carts', JSON.stringify(allCarts))
-    // Dispatch events for other components to update
-    window.dispatchEvent(new Event('storage'))
-    window.dispatchEvent(new Event('cart-updated'))
+    // Diferir los eventos para evitar setState en otros componentes durante un updater de estado de React
+    queueMicrotask(() => {
+      window.dispatchEvent(new Event('storage'))
+      window.dispatchEvent(new Event('cart-updated'))
+    })
   }
 
   const clearCart = () => {

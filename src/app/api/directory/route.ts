@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server'
 import { ensureAdminDb } from '@/lib/firebase-admin'
-import { sanitizeOtherLinks, sanitizeWhatsAppList, slugifyPreProfileName } from '@/lib/pre-profiles'
+import { sanitizeOtherLinks, sanitizeWhatsAppList } from '@/lib/pre-profiles'
 
 export async function GET() {
   const adminDb = ensureAdminDb()
@@ -18,7 +18,7 @@ export async function GET() {
       .map((docSnap) => {
         const data = docSnap.data() || {}
         const name = String(data.name || '').trim()
-        const slug = String(data.slug || '').trim() || slugifyPreProfileName(name) || docSnap.id
+        const slug = String(data.slug || '').trim()
         return {
           id: docSnap.id,
           slug,

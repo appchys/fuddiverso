@@ -174,6 +174,7 @@ function AdminLayoutContent({
 
   const navLinks = [
     { href: '/admin', label: 'Negocios', icon: 'bi-shop' },
+    { href: '/admin/shared-products', label: 'Productos Compartidos', icon: 'bi-share-fill' },
     { href: '/admin/restaurant-scanner', label: 'Escáner de Restaurantes', icon: 'bi-compass-fill' },
     { href: '/admin/dashboard', label: 'Métricas y Dashboard', icon: 'bi-bar-chart-fill' },
     { href: '/admin/messages', label: 'WhatsApp e Iris', icon: 'bi-whatsapp', isWaHub: true },
@@ -188,6 +189,7 @@ function AdminLayoutContent({
 
   // Rutas secundarias para el menú "Más" en celular
   const secondaryLinks = [
+    { href: '/admin/shared-products', label: 'Productos Compartidos', desc: 'Compartir productos entre tiendas', icon: 'bi-share-fill' },
     { href: '/admin/restaurant-scanner', label: 'Escáner de Restaurantes', desc: 'Explorar restaurantes cercanos en el mapa', icon: 'bi-compass-fill' },
     { href: '/admin/messages', label: 'WhatsApp e Iris', desc: 'WA Admin, buzón de mensajes e Iris IA', icon: 'bi-whatsapp' },
     { href: '/admin/credits', label: 'Gestión de Saldo', desc: 'Billetera y comisiones', icon: 'bi-wallet2' },

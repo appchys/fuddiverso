@@ -66,6 +66,7 @@ export interface Business {
     lastNotificationSentDate?: string
   } | null
   isHidden?: boolean // Ocultar la tienda del público
+  isFeatured?: boolean // Marca interna (admin) para priorizar la tienda en el inicio
   category?: string // Categoría del negocio (restaurante, cafetería, etc.)
   businessType?: 'food_store' | 'distributor' // Tipo de negocio
   isOpen?: boolean // Estado actual de apertura
@@ -126,7 +127,9 @@ export interface Business {
   favoriteIngredients?: string[] // IDs de ingredientes favoritos
   defaultCommissionType?: CommissionType // Trato por defecto para nuevos productos
   commissionRate?: number // Porcentaje de comisión por tienda
-  sharedProductIds?: string[] // IDs de productos de otras tiendas compartidos
+  sharedProductIds?: string[] // IDs de productos de otras tiendas compartidos (legado / puntual)
+  sharedPartnerBusinessIds?: string[] // IDs de tiendas aliadas con las que comparte todo el catálogo mutuamente
+  excludedSharedProductIds?: string[] // IDs de productos de tiendas aliadas ocultos manualmente en esta tienda
   hasPackagingFee?: boolean // Si la tienda cobra recargo por empaque / llevar
   packagingFee?: number // Monto del recargo por empaque por producto (ej: 0.50)
   deliveryZoneSettings?: BusinessDeliveryZoneSettings // Configuración personalizada de tarifas por zona

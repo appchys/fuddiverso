@@ -12,9 +12,26 @@ import {
 const COLLECTION = 'restaurantPreProfiles'
 const GOOGLE_PHOTO_NAME_REGEX = /^places\/[A-Za-z0-9_-]+\/photos\/[A-Za-z0-9_-]+$/
 
+export type GoogleMapsLinkStatus = 'not_suggested' | 'copied' | 'pending' | 'approved'
+
+const VALID_MAPS_LINK_STATUSES = new Set<GoogleMapsLinkStatus>([
+  'not_suggested',
+  'copied',
+  'pending',
+  'approved',
+])
+
+function sanitizeMapsLinkStatus(val: unknown): GoogleMapsLinkStatus {
+  return typeof val === 'string' && VALID_MAPS_LINK_STATUSES.has(val as GoogleMapsLinkStatus)
+    ? (val as GoogleMapsLinkStatus)
+    : 'not_suggested'
+}
+
 export interface RestaurantPreProfile {
   id: string
   slug: string
+  googleMapsLinkStatus?: GoogleMapsLinkStatus
+  googleMapsLinkUpdatedAt?: string
   internationalPhone?: string
   shortAddress?: string
   businessStatus?: string
@@ -182,7 +199,11 @@ function docToPreProfile(id: string, data: Record<string, any>): RestaurantPrePr
   const rawSlug = String(data.slug || '').trim()
   return {
     id,
-    slug: rawSlug || slugifyPreProfileName(name) || id,
+    slug: rawSlug,
+    googleMapsLinkStatus: sanitizeMapsLinkStatus(data.googleMapsLinkStatus),
+    googleMapsLinkUpdatedAt: data.googleMapsLinkUpdatedAt?.toDate
+      ? data.googleMapsLinkUpdatedAt.toDate().toISOString()
+      : undefined,
     internationalPhone: String(data.internationalPhone || ''),
     shortAddress: String(data.shortAddress || ''),
     businessStatus: String(data.businessStatus || ''),
@@ -265,6 +286,97 @@ export async function POST(req: NextRequest) {
     body = await req.json()
   } catch {
     return NextResponse.json({ error: 'JSON inválido' }, { status: 400 })
+  }
+
+  if (body?.action === 'check-maps-link') {
+    const id = sanitizeString(body?.id, 120)
+    if (!id || id.includes('/')) {
+      return NextResponse.json({ error: 'ID de pre-perfil inválido' }, { status: 400 })
+    }
+
+    try {
+      const profileRef = adminDb.collection(COLLECTION).doc(id)
+      const profileSnap = await profileRef.get()
+      if (!profileSnap.exists) {
+        return NextResponse.json({ error: 'No se encontró el pre-perfil' }, { status: 404 })
+      }
+
+      const data = profileSnap.data() || {}
+      const googlePlaceId = sanitizeString(data.googlePlaceId, 120).replace(/^places\//, '')
+      const slug = sanitizeString(data.slug, 120).toLowerCase()
+      if (!googlePlaceId) {
+        return NextResponse.json(
+          { error: 'Este pre-perfil no tiene googlePlaceId para verificar en Google Maps.' },
+          { status: 400 }
+        )
+      }
+
+      const apiKey = process.env.GOOGLE_MAPS_API_KEY || process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY
+      if (!apiKey) {
+        return NextResponse.json({ error: 'Falta configurar la clave de Google Maps en el servidor.' }, { status: 500 })
+      }
+
+      const controller = new AbortController()
+      const timeout = setTimeout(() => controller.abort(), 10000)
+      let placeData: any = null
+      try {
+        const placeResponse = await fetch(
+          `https://places.googleapis.com/v1/places/${encodeURIComponent(googlePlaceId)}?languageCode=es&regionCode=EC`,
+          {
+            headers: {
+              'X-Goog-Api-Key': apiKey,
+              'X-Goog-FieldMask': 'websiteUri',
+              'X-Goog-Maps-Solution-ID': 'gmp_git_agentskills_v1',
+            },
+            signal: controller.signal,
+            cache: 'no-store',
+          }
+        )
+        placeData = await placeResponse.json().catch(() => null)
+        if (!placeResponse.ok) {
+          return NextResponse.json(
+            { error: placeData?.error?.message || 'Google Places no pudo consultar la ficha.' },
+            { status: 502 }
+          )
+        }
+      } finally {
+        clearTimeout(timeout)
+      }
+
+      const websiteUri = typeof placeData?.websiteUri === 'string' ? placeData.websiteUri.trim() : ''
+      const normalizedWebsite = websiteUri.toLowerCase()
+      const approved = Boolean(
+        normalizedWebsite &&
+          normalizedWebsite.includes('fuddi.shop') &&
+          (!slug || normalizedWebsite.includes(slug))
+      )
+
+      if (approved) {
+        await profileRef.set(
+          {
+            googleMapsLinkStatus: 'approved',
+            googleMapsLinkUpdatedAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+            updatedBy: authResult.email,
+          },
+          { merge: true }
+        )
+      }
+
+      const updatedSnap = await profileRef.get()
+      return NextResponse.json({
+        ok: true,
+        approved,
+        websiteUri,
+        profile: docToPreProfile(updatedSnap.id, updatedSnap.data() || {}),
+      })
+    } catch (err: any) {
+      console.error('[API /api/admin/pre-profiles] check-maps-link Error:', err)
+      return NextResponse.json(
+        { error: err?.message || 'Error al verificar el enlace en Google Maps' },
+        { status: 500 }
+      )
+    }
   }
 
   if (body?.action === 'refresh-image') {
@@ -403,9 +515,12 @@ export async function POST(req: NextRequest) {
       if (isScannedPhotoReference(sourceImage) && !cachedImage) {
         imageCacheFailed = true
       }
-      const slug = slugifyPreProfileName(
-        typeof item?.slug === 'string' && item.slug.trim() ? item.slug : name
-      ) || docId
+      const slug =
+        typeof item?.slug === 'string' && item.slug.trim()
+          ? slugifyPreProfileName(item.slug)
+          : source === 'manual' && item?.createSlug !== false
+            ? slugifyPreProfileName(name)
+            : ''
       const payload = {
         slug,
         internationalPhone: sanitizeString(item?.internationalPhone, 40),
@@ -499,6 +614,10 @@ export async function PATCH(req: NextRequest) {
   }
 
   if (typeof body.published === 'boolean') updateData.published = body.published
+  if (typeof body.googleMapsLinkStatus === 'string' && VALID_MAPS_LINK_STATUSES.has(body.googleMapsLinkStatus as GoogleMapsLinkStatus)) {
+    updateData.googleMapsLinkStatus = body.googleMapsLinkStatus
+    updateData.googleMapsLinkUpdatedAt = FieldValue.serverTimestamp()
+  }
   if (typeof body.slug === 'string' && body.slug.trim()) {
     updateData.slug = slugifyPreProfileName(body.slug)
   }

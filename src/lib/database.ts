@@ -1773,9 +1773,23 @@ export async function createOrder(
     const cleanOrderData = cleanObject(orderData)
 
     // Asegurarnos que siempre tenga la estructura correcta
+    const resolvedPrimaryBusinessId = cleanOrderData.businessId || cleanOrderData.items?.[0]?.originalBusinessId || ''
+    const resolvedBusinessIds = Array.from(
+      new Set(
+        [
+          resolvedPrimaryBusinessId,
+          ...(Array.isArray(cleanOrderData.businessIds) ? cleanOrderData.businessIds : []),
+          ...(Array.isArray(cleanOrderData.items)
+            ? cleanOrderData.items.map((it: any) => it?.originalBusinessId).filter(Boolean)
+            : [])
+        ].filter(Boolean)
+      )
+    )
+
     const standardizedOrder = {
       ...cleanOrderData,
-      businessId: cleanOrderData.businessId || cleanOrderData.items?.[0]?.originalBusinessId || '',
+      businessId: resolvedPrimaryBusinessId,
+      ...(resolvedBusinessIds.length > 0 ? { businessIds: resolvedBusinessIds } : {}),
       status: cleanOrderData.status || 'pending',
       createdByAdmin: cleanOrderData.createdByAdmin ?? false,
       delivery: {

@@ -5,7 +5,6 @@ import Link from 'next/link'
 import { useSearchParams, useRouter } from 'next/navigation'
 import {
   getAllBusinesses,
-  getProductsByBusiness,
   getProductsByBusinessesBatch,
   generateReferralLink,
   getGlobalProductReviews,
@@ -14,6 +13,7 @@ import {
 import { ensureCartItemMetadata, getProductPublicPrice, formatPrice } from '@/lib/price-utils'
 import { Business, Product } from '@/types'
 import { isStoreOpen, formatBusinessName, getNextOpeningMessage } from '@/lib/store-utils'
+import { getImmediateEstimatedMinutes } from '@/lib/delivery-time-utils'
 import { formatRelativeTime } from '@/lib/date-utils'
 import { useAuth } from '@/contexts/AuthContext'
 import StarRating from '@/components/StarRating'
@@ -21,7 +21,6 @@ import { Star } from 'lucide-react'
 import dynamic from 'next/dynamic'
 
 const ProductDetailSidebar = dynamic(() => import('@/components/ProductDetailSidebar'), { ssr: false })
-const StoryProductDetail = dynamic(() => import('@/components/StoryProductDetail'), { ssr: false })
 const CartSidebar = dynamic(() => import('@/components/CartSidebar'), { ssr: false })
 const ReferralModal = dynamic(() => import('@/components/ReferralModal'), { ssr: false })
 const ClientLoginModal = dynamic(() => import('@/components/ClientLoginModal'), { ssr: false })
@@ -83,18 +82,9 @@ const ProgressiveImage: React.FC<{
 export default function HomePage() {
   return (
     <>
-      <section className="border-b border-gray-100 bg-white">
-        <div className="mx-auto flex max-w-6xl flex-col items-start gap-4 px-4 py-8 sm:flex-row sm:items-center sm:justify-between sm:px-6">
-          <div>
-            <h1 className="text-2xl font-black tracking-tight text-gray-900 sm:text-3xl">
-              Encuentra qué comer y pide en restaurantes locales
-            </h1>
-            <p className="mt-2 max-w-2xl text-sm leading-6 text-gray-600 sm:text-base">
-              Explora menús, descubre platos y encuentra opciones de delivery o retiro en Fuddi.
-            </p>
-          </div>
-        </div>
-      </section>
+      <h1 className="sr-only">
+        Encuentra qué comer y pide en restaurantes locales
+      </h1>
       <Suspense fallback={<HomePageLoading />}>
         <HomePageContent />
       </Suspense>
@@ -166,11 +156,6 @@ function HomePageContent() {
   const [selectedRatingBusiness, setSelectedRatingBusiness] = useState<Business | null>(null)
   const [ratingNotification, setRatingNotification] = useState<{ show: boolean; message: string }>({ show: false, message: '' })
 
-  // Swipe State for Stories
-  const touchStartXRef = useRef<number>(0)
-  const touchStartYRef = useRef<number>(0)
-  const touchStartTimeRef = useRef<number>(0)
-
   const searchTerm = (searchParams?.get('search') || '').trim().toLowerCase()
   const selectedCategory = searchParams?.get('category') || 'all'
 
@@ -180,7 +165,7 @@ function HomePageContent() {
 
     // 1. Restaurar caché de sesión en 0ms
     try {
-      const savedBiz = sessionStorage.getItem('home_businesses_v2')
+      const savedBiz = sessionStorage.getItem('home_businesses_v3')
       if (savedBiz) {
         const parsedBiz = JSON.parse(savedBiz)
         if (Array.isArray(parsedBiz) && parsedBiz.length > 0) {
@@ -207,7 +192,7 @@ function HomePageContent() {
         }
       }
 
-      const savedBest = sessionStorage.getItem('home_bestsellers_products_v2')
+      const savedBest = sessionStorage.getItem('home_bestsellers_products_v3')
       if (savedBest) {
         const parsedBest = JSON.parse(savedBest)
         if (Array.isArray(parsedBest) && parsedBest.length > 0) {
@@ -279,6 +264,12 @@ function HomePageContent() {
         (a, b) => getSafeTime(b.createdAt) - getSafeTime(a.createdAt)
       )
       const sortedBySales = [...eligibleForHighlights].sort((a, b) => {
+        const bizA = bizMap.get(a.businessId)
+        const bizB = bizMap.get(b.businessId)
+        const aFeatured = Boolean(bizA?.isFeatured)
+        const bFeatured = Boolean(bizB?.isFeatured)
+        if (aFeatured !== bFeatured) return aFeatured ? -1 : 1
+
         const salesDiff = (b.salesCount || 0) - (a.salesCount || 0)
         if (salesDiff !== 0) return salesDiff
         return getSafeTime(b.createdAt) - getSafeTime(a.createdAt)
@@ -298,7 +289,7 @@ function HomePageContent() {
         setLoading(false)
 
         try {
-          sessionStorage.setItem('home_businesses_v2', JSON.stringify(visibleBiz))
+          sessionStorage.setItem('home_businesses_v3', JSON.stringify(visibleBiz))
         } catch {}
 
         if (visibleBiz.length === 0) {
@@ -306,11 +297,15 @@ function HomePageContent() {
           return
         }
 
-        // Priorizar tiendas abiertas para que el primer lote pinte la pantalla principal de inmediato
+        // Priorizar tiendas destacadas y abiertas para que el primer lote pinte "Los más vendidos" y el inicio de inmediato
         const prioritizedBiz = [...visibleBiz].sort((a, b) => {
+          const aFeatured = Boolean(a.isFeatured)
+          const bFeatured = Boolean(b.isFeatured)
+          if (aFeatured !== bFeatured) return aFeatured ? -1 : 1
           const aOpen = isStoreOpen(a)
           const bOpen = isStoreOpen(b)
-          return aOpen === bOpen ? 0 : aOpen ? -1 : 1
+          if (aOpen !== bOpen) return aOpen ? -1 : 1
+          return 0
         })
 
         const priorityBiz = prioritizedBiz.slice(0, 8)
@@ -348,7 +343,7 @@ function HomePageContent() {
 
         try {
           sessionStorage.setItem('home_newest_products_v2', JSON.stringify(fullCatalog.sortedByNew.slice(0, 24)))
-          sessionStorage.setItem('home_bestsellers_products_v2', JSON.stringify(fullCatalog.sortedBySales.slice(0, 24)))
+          sessionStorage.setItem('home_bestsellers_products_v3', JSON.stringify(fullCatalog.sortedBySales.slice(0, 48)))
         } catch {}
       } catch (error) {
         console.error('Error loading home data:', error)
@@ -404,13 +399,18 @@ function HomePageContent() {
     })
   }, [businesses, productsByBusiness, selectedCategory, searchTerm])
 
-  const storyBusinesses = React.useMemo(() => {
+  const storeCircles = React.useMemo(() => {
     return filteredBusinesses
       .filter(b => b.businessType !== 'distributor')
       .sort((a, b) => {
         const aOpen = isStoreOpen(a)
         const bOpen = isStoreOpen(b)
         if (aOpen !== bOpen) return aOpen ? -1 : 1
+
+        const aFeatured = Boolean(a.isFeatured)
+        const bFeatured = Boolean(b.isFeatured)
+        if (aFeatured !== bFeatured) return aFeatured ? -1 : 1
+
         const aLastEdit = getSafeTime(productsByBusiness[a.id]?.[0]?.updatedAt)
         const bLastEdit = getSafeTime(productsByBusiness[b.id]?.[0]?.updatedAt)
         return bLastEdit - aLastEdit
@@ -425,15 +425,24 @@ function HomePageContent() {
     const closed = filtered.filter(b => !isStoreOpen(b))
 
     const seed = sessionSeedRef.current
-    const shuffledOpen = [...open].sort((a, b) => getSessionHash(a.id, seed) - getSessionHash(b.id, seed))
+    const featuredOpen = open
+      .filter(b => b.isFeatured)
+      .sort((a, b) => getSessionHash(a.id, seed) - getSessionHash(b.id, seed))
+    const regularOpen = open
+      .filter(b => !b.isFeatured)
+      .sort((a, b) => getSessionHash(a.id, seed) - getSessionHash(b.id, seed))
 
-    const sortedClosed = closed.sort((a, b) => {
+    const sortedClosed = [...closed].sort((a, b) => {
+      const aFeatured = Boolean(a.isFeatured)
+      const bFeatured = Boolean(b.isFeatured)
+      if (aFeatured !== bFeatured) return aFeatured ? -1 : 1
+
       const aLastEdit = getSafeTime(productsByBusiness[a.id]?.[0]?.updatedAt)
       const bLastEdit = getSafeTime(productsByBusiness[b.id]?.[0]?.updatedAt)
       return bLastEdit - aLastEdit
     })
 
-    return [...shuffledOpen, ...sortedClosed]
+    return [...featuredOpen, ...regularOpen, ...sortedClosed]
   }, [filteredBusinesses, productsByBusiness])
 
   const sortedDistributors = React.useMemo(() => {
@@ -445,68 +454,6 @@ function HomePageContent() {
         return bLastEdit - aLastEdit
       })
   }, [filteredBusinesses, productsByBusiness])
-
-  // Story Modal State
-  const [isStoryModalOpen, setIsStoryModalOpen] = useState(false)
-  const [isStoryPaused, setIsStoryPaused] = useState(false)
-  const [isStoryHeld, setIsStoryHeld] = useState(false)
-  const [selectedStoryBusiness, setSelectedStoryBusiness] = useState<Business | null>(null)
-  const [storyProducts, setStoryProducts] = useState<Product[]>([])
-  const [currentStoryIndex, setCurrentStoryIndex] = useState(0)
-  const [loadingStoryProducts, setLoadingStoryProducts] = useState(false)
-  const [storyProgress, setStoryProgress] = useState<Record<string, number>>({})
-
-  useEffect(() => {
-    if (selectedStoryBusiness && isStoryModalOpen) {
-      setStoryProgress(prev => ({
-        ...prev,
-        [selectedStoryBusiness.id]: currentStoryIndex
-      }))
-    }
-  }, [currentStoryIndex, selectedStoryBusiness?.id, isStoryModalOpen])
-
-  useEffect(() => {
-    let interval: NodeJS.Timeout
-    if (isStoryModalOpen && storyProducts.length > 0 && !loadingStoryProducts && !isStoryPaused && !isStoryHeld) {
-      interval = setInterval(() => {
-        if (currentStoryIndex < storyProducts.length - 1) {
-          setCurrentStoryIndex(prev => prev + 1)
-        } else {
-          openNextBusinessStory()
-        }
-      }, 5000)
-    }
-    return () => clearInterval(interval)
-  }, [isStoryModalOpen, currentStoryIndex, storyProducts.length, loadingStoryProducts, isStoryPaused, isStoryHeld])
-
-  useEffect(() => {
-    if (isStoryModalOpen) {
-      document.body.style.overscrollBehaviorY = 'none'
-      document.body.style.overscrollBehaviorX = 'none'
-    } else {
-      document.body.style.overscrollBehaviorY = ''
-      document.body.style.overscrollBehaviorX = ''
-    }
-    return () => {
-      document.body.style.overscrollBehaviorY = ''
-      document.body.style.overscrollBehaviorX = ''
-    }
-  }, [isStoryModalOpen])
-
-  useEffect(() => {
-    if (isStoryModalOpen && storyProducts.length > 0) {
-      const nextIndex = currentStoryIndex + 1
-      if (nextIndex < storyProducts.length && storyProducts[nextIndex].image) {
-        const img = document.createElement('img')
-        img.src = storyProducts[nextIndex].image!
-      }
-      const nextNextIndex = currentStoryIndex + 2
-      if (nextNextIndex < storyProducts.length && storyProducts[nextNextIndex].image) {
-        const img2 = document.createElement('img')
-        img2.src = storyProducts[nextNextIndex].image!
-      }
-    }
-  }, [currentStoryIndex, storyProducts, isStoryModalOpen])
 
   // Cart State
   const [cart, setCart] = useState<any[]>([])
@@ -521,7 +468,7 @@ function HomePageContent() {
   const [referralCounts, setReferralCounts] = useState<Record<string, number>>({})
 
   useEffect(() => {
-    const currentBusinessId = selectedStoryBusiness?.id || selectedProductBusiness?.id
+    const currentBusinessId = selectedProductBusiness?.id
     if (!currentBusinessId) return
 
     const loadCart = () => {
@@ -542,7 +489,7 @@ function HomePageContent() {
       window.removeEventListener('storage', loadCart)
       window.removeEventListener('cart-updated', loadCart)
     }
-  }, [selectedStoryBusiness?.id, selectedProductBusiness?.id, isCartOpen])
+  }, [selectedProductBusiness?.id, isCartOpen])
 
   const updateCartInStorage = (businessId: string, businessCart: any[]) => {
     const savedCarts = localStorage.getItem('carts')
@@ -560,7 +507,7 @@ function HomePageContent() {
   }
 
   const updateQuantity = (productId: string, quantity: number, variantName?: string | null) => {
-    const currentBusinessId = selectedStoryBusiness?.id || selectedProductBusiness?.id
+    const currentBusinessId = selectedProductBusiness?.id
     if (!currentBusinessId) return
 
     if (quantity <= 0) {
@@ -579,7 +526,7 @@ function HomePageContent() {
   }
 
   const removeFromCart = (productId: string, variantName?: string | null) => {
-    const currentBusinessId = selectedStoryBusiness?.id || selectedProductBusiness?.id
+    const currentBusinessId = selectedProductBusiness?.id
     if (!currentBusinessId) return
 
     const newCart = cart.filter(item => !(item.id === productId && item.variantName === variantName))
@@ -588,7 +535,7 @@ function HomePageContent() {
   }
 
   const addItemToCart = (item: any) => {
-    const currentBusinessId = selectedStoryBusiness?.id || selectedProductBusiness?.id
+    const currentBusinessId = selectedProductBusiness?.id
     if (!currentBusinessId) return
 
     const existingItemIndex = cart.findIndex((cartItem) =>
@@ -609,7 +556,7 @@ function HomePageContent() {
   }
 
   const clearCart = () => {
-    const currentBusinessId = selectedStoryBusiness?.id || selectedProductBusiness?.id
+    const currentBusinessId = selectedProductBusiness?.id
     if (!currentBusinessId) return
     setCart([])
     updateCartInStorage(currentBusinessId, [])
@@ -734,62 +681,8 @@ function HomePageContent() {
 
     setSelectedProduct(product)
     setSelectedProductBusiness(effectiveBusiness)
-    if (isStoryModalOpen) {
-      setIsStoryPaused(true)
-    } else {
-      setHasOpenedProductSidebar(true)
-      setIsProductSidebarOpen(true)
-    }
-  }
-
-  const handleOpenStory = async (business: Business) => {
-    setSelectedStoryBusiness(business)
-    setIsStoryModalOpen(true)
-
-    const savedIndex = storyProgress[business.id] || 0
-    setCurrentStoryIndex(savedIndex)
-
-    // Si ya tenemos los productos en memoria, mostrarlos en 0ms sin spinner
-    const preloaded = productsByBusiness[business.id]
-    if (preloaded && preloaded.length > 0) {
-      setStoryProducts(preloaded)
-      setLoadingStoryProducts(false)
-      if (savedIndex >= preloaded.length) {
-        setCurrentStoryIndex(0)
-      }
-      return
-    }
-
-    setLoadingStoryProducts(true)
-    try {
-      const products = await getProductsByBusiness(business.id)
-      const productsWithImage = products.filter(p => p.image && p.isAvailable).slice(0, 10)
-      setStoryProducts(productsWithImage)
-
-      if (savedIndex >= productsWithImage.length && productsWithImage.length > 0) {
-        setCurrentStoryIndex(0)
-      }
-    } catch (error) {
-      console.error("Error loading story products:", error)
-    } finally {
-      setLoadingStoryProducts(false)
-    }
-  }
-
-  const openPrevBusinessStory = () => {
-    const currentIndex = storyBusinesses.findIndex(b => b.id === selectedStoryBusiness?.id)
-    if (currentIndex > 0) {
-      handleOpenStory(storyBusinesses[currentIndex - 1])
-    }
-  }
-
-  const openNextBusinessStory = () => {
-    const currentIndex = storyBusinesses.findIndex(b => b.id === selectedStoryBusiness?.id)
-    if (currentIndex > -1 && currentIndex < storyBusinesses.length - 1) {
-      handleOpenStory(storyBusinesses[currentIndex + 1])
-    } else {
-      setIsStoryModalOpen(false)
-    }
+    setHasOpenedProductSidebar(true)
+    setIsProductSidebarOpen(true)
   }
 
   const filteredNewestProducts = React.useMemo(() => {
@@ -827,8 +720,14 @@ function HomePageContent() {
   }, [newestProducts, businesses, selectedCategory, searchTerm])
 
   const filteredBestSellers = React.useMemo(() => {
-    const seenBestBusinesses = new Set<string>()
-    return bestSellersProducts.filter(product => {
+    const featuredBusinessIds = new Set(
+      businesses
+        .filter(b => !b.isHidden && b.businessType !== 'distributor' && Boolean(b.isFeatured))
+        .map(b => b.id)
+    )
+    const hasFeaturedBusinesses = featuredBusinessIds.size > 0
+
+    const matching = bestSellersProducts.filter(product => {
       if (selectedCategory !== 'all' && product.category !== selectedCategory) return false
       if (searchTerm) {
         const pMatch = product.name?.toLowerCase().includes(searchTerm) || product.description?.toLowerCase().includes(searchTerm)
@@ -840,81 +739,85 @@ function HomePageContent() {
       const isEligible = business ? (business.businessType !== 'distributor' && !!product.image) : !!product.image
       if (!isEligible) return false
 
+      if (hasFeaturedBusinesses && !featuredBusinessIds.has(product.businessId)) {
+        return false
+      }
+
+      return true
+    })
+
+    // Si hay tiendas destacadas, intercalamos sus productos más vendidos por tienda (abiertas primero)
+    if (hasFeaturedBusinesses) {
+      const byBiz = new Map<string, Product[]>()
+      for (const product of matching) {
+        const list = byBiz.get(product.businessId) || []
+        if (list.length < 4) {
+          list.push(product)
+          byBiz.set(product.businessId, list)
+        }
+      }
+
+      const orderedBizIds = Array.from(byBiz.keys()).sort((idA, idB) => {
+        const bizA = businesses.find(b => b.id === idA)
+        const bizB = businesses.find(b => b.id === idB)
+        const aOpen = bizA ? isStoreOpen(bizA) : false
+        const bOpen = bizB ? isStoreOpen(bizB) : false
+        if (aOpen !== bOpen) return aOpen ? -1 : 1
+        return 0
+      })
+
+      const interleaved: Product[] = []
+      const maxRounds = 4
+      for (let round = 0; round < maxRounds; round++) {
+        for (const bizId of orderedBizIds) {
+          const item = byBiz.get(bizId)?.[round]
+          if (item) interleaved.push(item)
+          if (interleaved.length >= 20) return interleaved
+        }
+      }
+      return interleaved
+    }
+
+    // Fallback si aún no hay ninguna tienda marcada como destacada en /admin
+    const seenBestBusinesses = new Set<string>()
+    const fallback = matching.filter(product => {
       if (seenBestBusinesses.has(product.businessId)) return false
       seenBestBusinesses.add(product.businessId)
       return true
     })
+
+    if (businesses.length === 0) return fallback
+
+    const openProducts = fallback.filter(product => {
+      const business = businesses.find(b => b.id === product.businessId)
+      return business ? isStoreOpen(business) : true
+    })
+    const closedProducts = fallback.filter(product => {
+      const business = businesses.find(b => b.id === product.businessId)
+      return business ? !isStoreOpen(business) : false
+    })
+
+    return [...openProducts, ...closedProducts]
   }, [bestSellersProducts, businesses, selectedCategory, searchTerm])
 
   return (
     <div className="min-h-screen bg-gray-50">
-      {/* STORE STORIES (Instagram style) */}
-      <section className="pt-3 pb-1 bg-gray-50">
-        <div className="max-w-6xl mx-auto px-4">
-          <div className="flex gap-4 overflow-x-auto scrollbar-hide pb-2 px-2 items-start">
-            {storyBusinesses.length === 0 && (loading || loadingProducts) ? (
-              <div className="flex gap-4 items-start py-1">
-                {[1, 2, 3, 4, 5, 6].map((i) => (
-                  <div key={i} className="flex flex-col items-center gap-1.5 flex-shrink-0 w-20 animate-pulse">
-                    <div className="w-16 h-16 rounded-full bg-gray-200 border-2 border-white shadow-xs" />
-                    <div className="w-12 h-2.5 bg-gray-200 rounded-full" />
-                  </div>
-                ))}
-              </div>
-            ) : (
-              storyBusinesses.map((b) => {
-                return (
-                  <button
-                    key={b.id}
-                    onClick={() => handleOpenStory(b)}
-                    className="flex flex-col items-center gap-1.5 flex-shrink-0 w-20 group transition-transform active:scale-95 text-left"
-                  >
-                    <div className={`relative p-[2.5px] rounded-full shadow-sm group-hover:shadow-md transition-all ${isStoreOpen(b)
-                      ? 'bg-emerald-400'
-                      : 'bg-gray-200'}`}>
-                      <div className="p-0.5 bg-white rounded-full">
-                        <div className="relative w-16 h-16 rounded-full overflow-hidden border border-gray-100 bg-gray-50 flex items-center justify-center">
-                          {b.image ? (
-                            <ProgressiveImage
-                              src={b.image}
-                              alt={b.name}
-                              fill
-                              sizes="64px"
-                              priority
-                              className="object-cover group-hover:scale-110 transition-transform duration-500"
-                            />
-                          ) : (
-                            <i className="bi bi-shop text-2xl text-gray-400"></i>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                    <span className="text-[10px] font-bold text-gray-600 text-center line-clamp-1 w-full px-1 group-hover:text-[#aa1918] transition-colors">
-                      {formatBusinessName(b.name)}
-                    </span>
-                  </button>
-                )
-              })
-            )}
-          </div>
-        </div>
-      </section>
-
       {/* SKELETON VISUAL DE PRODUCTOS (cuando aún no hay datos y está cargando) */}
-      {loadingProducts && filteredNewestProducts.length === 0 && (
-        <section className="py-6 bg-white border-b border-gray-100">
-          <div className="max-w-6xl mx-auto px-6">
+      {loadingProducts && filteredBestSellers.length === 0 && (
+        <section className="py-5 bg-white border-b border-gray-100">
+          <div className="max-w-6xl mx-auto px-4 sm:px-6">
             <div className="mb-4">
               <div className="flex items-center gap-2">
                 <h2 className="text-xl sm:text-2xl font-black text-gray-900 tracking-tight leading-none">
-                  Lo más nuevo
+                  Los más vendidos
                 </h2>
-                <span className="bg-red-50 text-[#aa1918] border border-red-100 text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full">
-                  Novedades
+                <span className="bg-amber-50 text-amber-700 border border-amber-100 text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full flex items-center gap-1">
+                  <i className="bi bi-fire text-xs text-amber-500"></i>
+                  Popular
                 </span>
               </div>
               <p className="text-xs font-medium text-gray-500 mt-1 leading-relaxed">
-                Platos y productos agregados recientemente por las tiendas.
+                Platos preferidos y más pedidos por nuestra comunidad.
               </p>
             </div>
             <div className="flex gap-4 overflow-x-auto scrollbar-hide pb-4">
@@ -938,10 +841,218 @@ function HomePageContent() {
         </section>
       )}
 
+      {/* LOS MÁS VENDIDOS */}
+      {filteredBestSellers.length > 0 && (
+        <section className="py-5 bg-white border-b border-gray-100">
+          <div className="max-w-6xl mx-auto px-4 sm:px-6">
+            <div className="mb-4">
+              <div className="flex items-center gap-2">
+                <h2 className="text-xl sm:text-2xl font-black text-gray-900 tracking-tight leading-none">
+                  Los más vendidos
+                </h2>
+                <span className="bg-amber-50 text-amber-700 border border-amber-100 text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full flex items-center gap-1">
+                  <i className="bi bi-fire text-xs text-amber-500"></i>
+                  Popular
+                </span>
+              </div>
+              <p className="text-xs font-medium text-gray-500 mt-1 leading-relaxed">
+                Platos preferidos y más pedidos por nuestra comunidad.
+              </p>
+            </div>
+
+            <div className="relative">
+              <div className="flex gap-4 overflow-x-auto scrollbar-hide pb-4 best-sellers-carousel">
+                {filteredBestSellers.map((product, idx) => {
+                  const business = businesses.find(b => b.id === product.businessId)
+                  const businessName = business?.name || product.businessName || product.originalBusinessName || ''
+                  const businessImage = business?.image || product.businessImage || product.originalBusinessImage || ''
+                  const effectiveBusiness = business || (businessName ? ({ id: product.businessId, name: businessName, image: businessImage } as Business) : undefined)
+                  const estimatedDeliveryMinutes = getImmediateEstimatedMinutes(effectiveBusiness, 'delivery')
+
+                  return (
+                    <div
+                      key={product.id}
+                      onClick={() => handleProductClick(product, effectiveBusiness)}
+                      className="flex-shrink-0 w-64 bg-white rounded-2xl shadow-sm hover:shadow-md transition-all overflow-hidden border border-gray-100 cursor-pointer"
+                    >
+                      <div className="relative h-40 bg-gray-100 flex items-center justify-center overflow-hidden">
+                        {product.image ? (
+                          <ProgressiveImage
+                            src={product.image}
+                            alt={product.name}
+                            fill
+                            sizes="256px"
+                            priority={idx < 4}
+                            className="object-cover"
+                            style={{ objectPosition: 'center center' }}
+                          />
+                        ) : (
+                          <div className="w-full h-full bg-gradient-to-br from-gray-100 to-gray-200 flex items-center justify-center">
+                            <i className="bi bi-bag text-4xl text-gray-400"></i>
+                          </div>
+                        )}
+                        {product.price > 0 && (
+                          <div className="absolute top-3 right-3 bg-[#aa1918] text-white px-2 py-1 rounded-full text-xs font-bold">
+                            {formatPrice(getProductPublicPrice(product, effectiveBusiness))}
+                          </div>
+                        )}
+                        <div className="absolute bottom-2.5 left-2.5 bg-white/95 backdrop-blur-xs text-[#1F1A17] px-2.5 py-1 rounded-full text-[11px] font-bold shadow-sm border border-[#E8E1D3]/80 inline-flex items-center gap-1 tabular-nums">
+                          <i className="bi bi-clock text-[10px] text-[#465945]"></i>
+                          <span>{estimatedDeliveryMinutes} min</span>
+                        </div>
+                      </div>
+                      <div className="p-4">
+                        <div className="flex gap-3 mb-2">
+                          <div className="relative w-8 h-8 rounded-full overflow-hidden border border-gray-100 flex-shrink-0 bg-white">
+                            {businessImage ? (
+                              <ProgressiveImage
+                                src={businessImage}
+                                alt={businessName || 'Tienda'}
+                                fill
+                                sizes="32px"
+                                className="object-cover"
+                              />
+                            ) : (
+                              <div className="w-full h-full flex items-center justify-center bg-gray-50">
+                                <i className="bi bi-shop text-gray-400"></i>
+                              </div>
+                            )}
+                          </div>
+                          <div className="flex-1 min-w-0">
+                            <h3 className="text-sm font-black text-gray-900 line-clamp-1 tracking-tight leading-tight">
+                              {product.name}
+                            </h3>
+                            {businessName ? (
+                              <p className="text-xs font-medium text-gray-500 line-clamp-1">
+                                {formatBusinessName(businessName)}
+                              </p>
+                            ) : null}
+                          </div>
+                        </div>
+                        <div className="flex items-start justify-between gap-2">
+                          {product.description ? (
+                            <p className="text-xs font-medium text-gray-500 line-clamp-2 leading-relaxed flex-1">
+                              {product.description}
+                            </p>
+                          ) : (
+                            <div className="flex-1" />
+                          )}
+                          {renderRecommendButton(product, effectiveBusiness)}
+                        </div>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+
+              {/* Flechas de navegación */}
+              <button
+                onClick={() => {
+                  const container = document.querySelector('.best-sellers-carousel')
+                  if (container) {
+                    container.scrollLeft -= 300
+                  }
+                }}
+                className="absolute left-0 top-1/2 -translate-y-1/2 -translate-x-4 w-10 h-10 bg-white rounded-full shadow-lg flex items-center justify-center text-gray-700 hover:bg-gray-50 transition-all z-10"
+              >
+                <i className="bi bi-chevron-left"></i>
+              </button>
+              <button
+                onClick={() => {
+                  const container = document.querySelector('.best-sellers-carousel')
+                  if (container) {
+                    container.scrollLeft += 300
+                  }
+                }}
+                className="absolute right-0 top-1/2 -translate-y-1/2 translate-x-4 w-10 h-10 bg-white rounded-full shadow-lg flex items-center justify-center text-gray-700 hover:bg-gray-50 transition-all z-10"
+              >
+                <i className="bi bi-chevron-right"></i>
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* VISTA RÁPIDA DE TIENDAS */}
+      <section className="pt-4 pb-2 bg-gray-50 border-b border-gray-100">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6">
+          <div className="flex items-center justify-between mb-2.5 px-1">
+            <h2 className="text-xs font-extrabold uppercase tracking-wider text-gray-500">
+              Tiendas disponibles
+            </h2>
+          </div>
+          <div className="flex gap-3.5 sm:gap-4 overflow-x-auto scrollbar-hide pb-2 px-1 items-start">
+            {storeCircles.length === 0 && (loading || loadingProducts) ? (
+              <div className="flex gap-4 items-start py-1">
+                {[1, 2, 3, 4, 5, 6].map((i) => (
+                  <div key={i} className="flex flex-col items-center gap-1.5 flex-shrink-0 w-20 animate-pulse">
+                    <div className="w-16 h-16 rounded-full bg-gray-200 border-2 border-white shadow-xs" />
+                    <div className="w-12 h-2.5 bg-gray-200 rounded-full" />
+                  </div>
+                ))}
+              </div>
+            ) : (
+              storeCircles.map((b) => {
+                const storeHref = b.username ? `/${b.username}` : `/restaurant/${b.id}`
+                const open = isStoreOpen(b)
+
+                return (
+                  <Link
+                    key={b.id}
+                    href={storeHref}
+                    className="flex flex-col items-center gap-1.5 flex-shrink-0 w-20 group transition-transform active:scale-95"
+                  >
+                    <div className="relative">
+                      <div
+                        className={`relative w-16 h-16 rounded-full overflow-hidden bg-white shadow-sm group-hover:shadow-md transition-all border-2 ${
+                          open
+                            ? 'border-white ring-1 ring-gray-200/80 group-hover:ring-[#C11640]/40'
+                            : 'border-white ring-1 ring-gray-200/60 opacity-70 grayscale-[25%]'
+                        }`}
+                      >
+                        {b.image ? (
+                          <ProgressiveImage
+                            src={b.image}
+                            alt={b.name}
+                            fill
+                            sizes="64px"
+                            priority
+                            className="object-cover group-hover:scale-105 transition-transform duration-300"
+                          />
+                        ) : (
+                          <div className="w-full h-full flex items-center justify-center bg-gray-50">
+                            <i className="bi bi-shop text-2xl text-gray-400"></i>
+                          </div>
+                        )}
+                      </div>
+                      <span
+                        className={`absolute bottom-0.5 right-0.5 w-3.5 h-3.5 rounded-full border-2 border-white shadow-xs ${
+                          open ? 'bg-emerald-500' : 'bg-gray-300'
+                        }`}
+                        title={open ? 'Abierto ahora' : 'Cerrado'}
+                      />
+                    </div>
+                    <span
+                      className={`text-[11px] font-bold text-center line-clamp-1 w-full px-0.5 transition-colors ${
+                        open
+                          ? 'text-gray-800 group-hover:text-[#C11640]'
+                          : 'text-gray-400 group-hover:text-gray-600'
+                      }`}
+                    >
+                      {formatBusinessName(b.name)}
+                    </span>
+                  </Link>
+                )
+              })
+            )}
+          </div>
+        </div>
+      </section>
+
       {/* LO MÁS NUEVO */}
       {filteredNewestProducts.length > 0 && (
         <section className="py-6 bg-white border-b border-gray-100">
-          <div className="max-w-6xl mx-auto px-6">
+          <div className="max-w-6xl mx-auto px-4 sm:px-6">
             <div className="mb-4">
               <div className="flex items-center gap-2">
                 <h2 className="text-xl sm:text-2xl font-black text-gray-900 tracking-tight leading-none">
@@ -1050,132 +1161,6 @@ function HomePageContent() {
               <button
                 onClick={() => {
                   const container = document.querySelector('.newest-products-carousel')
-                  if (container) {
-                    container.scrollLeft += 300
-                  }
-                }}
-                className="absolute right-0 top-1/2 -translate-y-1/2 translate-x-4 w-10 h-10 bg-white rounded-full shadow-lg flex items-center justify-center text-gray-700 hover:bg-gray-50 transition-all z-10"
-              >
-                <i className="bi bi-chevron-right"></i>
-              </button>
-            </div>
-          </div>
-        </section>
-      )}
-
-      {/* LOS MÁS VENDIDOS */}
-      {filteredBestSellers.length > 0 && (
-        <section className="py-6 bg-gray-50 border-b border-gray-100">
-          <div className="max-w-6xl mx-auto px-6">
-            <div className="mb-4">
-              <div className="flex items-center gap-2">
-                <h2 className="text-xl sm:text-2xl font-black text-gray-900 tracking-tight leading-none">
-                  Los más vendidos
-                </h2>
-                <span className="bg-amber-50 text-amber-700 border border-amber-100 text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full flex items-center gap-1">
-                  <i className="bi bi-fire text-xs text-amber-500"></i>
-                  Popular
-                </span>
-              </div>
-              <p className="text-xs font-medium text-gray-500 mt-1 leading-relaxed">
-                Platos preferidos y más pedidos por nuestra comunidad.
-              </p>
-            </div>
-
-            <div className="relative">
-              <div className="flex gap-4 overflow-x-auto scrollbar-hide pb-4 best-sellers-carousel">
-                {filteredBestSellers.map((product) => {
-                  const business = businesses.find(b => b.id === product.businessId)
-                  const businessName = business?.name || product.businessName || product.originalBusinessName || ''
-                  const businessImage = business?.image || product.businessImage || product.originalBusinessImage || ''
-                  const effectiveBusiness = business || (businessName ? ({ id: product.businessId, name: businessName, image: businessImage } as Business) : undefined)
-
-                  return (
-                    <div
-                      key={product.id}
-                      onClick={() => handleProductClick(product, effectiveBusiness)}
-                      className="flex-shrink-0 w-64 bg-white rounded-2xl shadow-sm hover:shadow-md transition-all overflow-hidden border border-gray-100 cursor-pointer"
-                    >
-                      <div className="relative h-40 bg-gray-100 flex items-center justify-center overflow-hidden">
-                        {product.image ? (
-                          <ProgressiveImage
-                            src={product.image}
-                            alt={product.name}
-                            fill
-                            sizes="256px"
-                            className="object-cover"
-                            style={{ objectPosition: 'center center' }}
-                          />
-                        ) : (
-                          <div className="w-full h-full bg-gradient-to-br from-gray-100 to-gray-200 flex items-center justify-center">
-                            <i className="bi bi-bag text-4xl text-gray-400"></i>
-                          </div>
-                        )}
-                        {product.price > 0 && (
-                          <div className="absolute top-3 right-3 bg-[#aa1918] text-white px-2 py-1 rounded-full text-xs font-bold">
-                            {formatPrice(getProductPublicPrice(product, effectiveBusiness))}
-                          </div>
-                        )}
-                      </div>
-                      <div className="p-4">
-                        <div className="flex gap-3 mb-2">
-                          <div className="relative w-8 h-8 rounded-full overflow-hidden border border-gray-100 flex-shrink-0 bg-white">
-                            {businessImage ? (
-                              <ProgressiveImage
-                                src={businessImage}
-                                alt={businessName || 'Tienda'}
-                                fill
-                                sizes="32px"
-                                className="object-cover"
-                              />
-                            ) : (
-                              <div className="w-full h-full flex items-center justify-center bg-gray-50">
-                                <i className="bi bi-shop text-gray-400"></i>
-                              </div>
-                            )}
-                          </div>
-                          <div className="flex-1 min-w-0">
-                            <h3 className="text-sm font-bold text-gray-900 line-clamp-1">
-                              {product.name}
-                            </h3>
-                            {businessName ? (
-                              <p className="text-xs font-medium text-gray-500 line-clamp-1">
-                                {formatBusinessName(businessName)}
-                              </p>
-                            ) : null}
-                          </div>
-                        </div>
-                        <div className="flex items-start justify-between gap-2">
-                          {product.description ? (
-                            <p className="text-xs text-gray-600 line-clamp-2 flex-1">
-                              {product.description}
-                            </p>
-                          ) : (
-                            <div className="flex-1" />
-                          )}
-                          {renderRecommendButton(product, effectiveBusiness)}
-                        </div>
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
-
-              {/* Flechas de navegación */}
-              <button
-                onClick={() => {
-                  const container = document.querySelector('.best-sellers-carousel')
-                  if (container) {
-                    container.scrollLeft -= 300
-                  }
-                }}
-                className="absolute left-0 top-1/2 -translate-y-1/2 -translate-x-4 w-10 h-10 bg-white rounded-full shadow-lg flex items-center justify-center text-gray-700 hover:bg-gray-50 transition-all z-10"
-              >
-                <i className="bi bi-chevron-left"></i>
-              </button>
-              <button
-                onClick={() => {
-                  const container = document.querySelector('.best-sellers-carousel')
                   if (container) {
                     container.scrollLeft += 300
                   }
@@ -1786,242 +1771,6 @@ function HomePageContent() {
         </div>
       </footer>
 
-      {/* MODALES ADICIONALES */}
-      {isStoryModalOpen && selectedStoryBusiness && (
-        <div className="fixed inset-0 z-[100] bg-black flex items-center justify-center overflow-hidden touch-none h-screen w-screen select-none" style={{ overscrollBehaviorX: 'none' }}>
-          <div className="relative w-full h-full max-w-lg mx-auto bg-black flex flex-col items-center justify-center">
-            {/* Progress Bars */}
-            <div className="absolute top-4 left-0 right-0 z-20 flex gap-1 px-4">
-              {storyProducts.length > 0 ? (
-                storyProducts.map((_, i) => (
-                  <div key={i} className="flex-1 h-0.5 bg-white/30 rounded-full overflow-hidden">
-                    <div
-                      className={`h-full bg-white ${i < currentStoryIndex
-                          ? 'w-full'
-                          : i === currentStoryIndex
-                            ? 'animate-story-progress'
-                            : 'w-0'
-                        }`}
-                      style={{
-                        animationPlayState: (isStoryPaused || isStoryHeld) ? 'paused' : 'running'
-                      }}
-                    ></div>
-                  </div>
-                ))
-              ) : (
-                <div className="flex-1 h-0.5 bg-white/30 rounded-full"></div>
-              )}
-            </div>
-
-            {/* Header */}
-            <div className="absolute top-10 left-0 right-0 z-20 flex items-center justify-between px-4">
-              <div className="flex items-center gap-3">
-                <Link
-                  href={selectedStoryBusiness.username ? `/${selectedStoryBusiness.username}` : `/restaurant/${selectedStoryBusiness.id}`}
-                  className="flex items-center gap-3 transition-opacity active:opacity-70"
-                >
-                  <div className="w-10 h-10 rounded-full border-2 border-white overflow-hidden bg-white shadow-lg">
-                    <img src={selectedStoryBusiness.image} alt={selectedStoryBusiness.name} loading="lazy" className="w-full h-full object-cover" />
-                  </div>
-                  <div className="drop-shadow-md">
-                    <h4 className="text-white text-sm font-bold leading-none">{formatBusinessName(selectedStoryBusiness.name)}</h4>
-                    <p className="text-[10px] text-white/70">Hace un momento</p>
-                  </div>
-                </Link>
-                <button
-                  onClick={(e) => handleFollowToggle(selectedStoryBusiness.id, e)}
-                  className={`w-10 h-10 flex items-center justify-center transition-all ${followedBusinesses.has(selectedStoryBusiness.id) ? 'text-[#aa1918]' : 'text-white/70 hover:text-[#aa1918]'}`}
-                >
-                  <i className={`bi bi-heart${followedBusinesses.has(selectedStoryBusiness.id) ? '-fill' : ''} text-xl`}></i>
-                </button>
-              </div>
-              <button
-                onClick={() => setIsStoryModalOpen(false)}
-                className="w-10 h-10 flex items-center justify-center text-white drop-shadow-md"
-              >
-                <i className="bi bi-x-lg text-2xl"></i>
-              </button>
-            </div>
-
-            {/* Content Player */}
-            <div className="w-full h-full relative overflow-hidden flex items-center justify-center bg-black">
-              {loadingStoryProducts ? (
-                <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-white mb-8"></div>
-              ) : storyProducts.length > 0 ? (
-                <>
-                  {/* Layered Images for Zero Flicker */}
-                  {storyProducts.map((p, idx) => (
-                    <img
-                      key={p.id}
-                      src={p.image}
-                      alt={p.name}
-                      loading={idx === currentStoryIndex ? "eager" : "lazy"}
-                      className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ${idx === currentStoryIndex ? 'opacity-100' : 'opacity-0'}`}
-                    />
-                  ))}
-
-                  {/* Overlay Gradient Background (Subtle) */}
-                  <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-black/20 pointer-events-none"></div>
-
-                  {/* Navigation Zones */}
-                  <div
-                    className="absolute inset-0 flex"
-                    onMouseDown={() => setIsStoryHeld(true)}
-                    onMouseUp={() => setIsStoryHeld(false)}
-                    onMouseLeave={() => setIsStoryHeld(false)}
-                    onTouchStart={(e) => {
-                      touchStartXRef.current = e.touches[0].clientX
-                      touchStartYRef.current = e.touches[0].clientY
-                      touchStartTimeRef.current = Date.now()
-                      setIsStoryHeld(true)
-                    }}
-                    onTouchMove={(e) => {
-                      // Prevenir la navegación del navegador si es un deslizamiento horizontal
-                      const currentX = e.touches[0].clientX
-                      const deltaX = currentX - touchStartXRef.current
-                      if (Math.abs(deltaX) > 10) {
-                        // Solo prevenimos si el movimiento es principalmente horizontal
-                        const deltaY = e.touches[0].clientY - touchStartYRef.current
-                        if (Math.abs(deltaX) > Math.abs(deltaY)) {
-                          if (e.cancelable) e.preventDefault()
-                        }
-                      }
-                    }}
-                    onTouchEnd={(e) => {
-                      setIsStoryHeld(false)
-                      const deltaX = e.changedTouches[0].clientX - touchStartXRef.current
-                      const deltaY = e.changedTouches[0].clientY - touchStartYRef.current
-                      const deltaTime = Date.now() - touchStartTimeRef.current
-
-                      // Si es un deslizamiento horizontal claro (más que vertical y mayor a 60px)
-                      if (Math.abs(deltaX) > Math.abs(deltaY) && Math.abs(deltaX) > 60) {
-                        if (deltaX > 0) {
-                          openPrevBusinessStory()
-                        } else {
-                          openNextBusinessStory()
-                        }
-                      }
-                      // Si es un deslizamiento vertical hacia abajo para cerrar
-                      else if (deltaY > 100 && Math.abs(deltaX) < 50) {
-                        setIsStoryModalOpen(false)
-                      }
-                    }}
-                  >
-                    <div
-                      className="w-1/3 h-full cursor-pointer"
-                      onClick={(e) => {
-                        if (currentStoryIndex > 0) {
-                          setCurrentStoryIndex(prev => prev - 1)
-                        }
-                      }}
-                    ></div>
-                    <div
-                      className="w-2/3 h-full cursor-pointer"
-                      onClick={(e) => {
-                        if (currentStoryIndex < storyProducts.length - 1) {
-                          setCurrentStoryIndex(prev => prev + 1)
-                        } else {
-                          openNextBusinessStory()
-                        }
-                      }}
-                    ></div>
-                  </div>
-
-                  {/* Product Info & Action (Using current index for dynamic info) */}
-                  <div className="absolute bottom-32 left-0 right-0 px-6 flex flex-col items-center">
-                    <div className="flex items-center gap-1 mb-1">
-                      <h3 className="text-white text-xl font-bold text-center drop-shadow-md">
-                        {storyProducts[currentStoryIndex].name}
-                      </h3>
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          handleGenerateReferral(storyProducts[currentStoryIndex], selectedStoryBusiness)
-                        }}
-                        className={`flex items-center gap-1 flex-shrink-0 transition-all ${generatedReferralProducts.has(storyProducts[currentStoryIndex].id)
-                            ? 'text-amber-400'
-                            : 'text-white/60 hover:text-amber-400'
-                          }`}
-                        title="Recomendar"
-                      >
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={generatedReferralProducts.has(storyProducts[currentStoryIndex].id) ? 3 : 1.5} strokeLinecap="round" strokeLinejoin="round"><path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z" /></svg>
-                        {referralCounts[storyProducts[currentStoryIndex].id] !== undefined && referralCounts[storyProducts[currentStoryIndex].id] > 0 && (
-                          <span className="text-xs font-bold text-white/70">
-                            {referralCounts[storyProducts[currentStoryIndex].id]}
-                          </span>
-                        )}
-                      </button>
-                    </div>
-                    {storyProducts[currentStoryIndex].variants && storyProducts[currentStoryIndex].variants.length > 0 ? (
-                      <div className="flex flex-col items-center gap-1.5 mb-6">
-                        {storyProducts[currentStoryIndex].variants.slice(0, 2).map((variant, vIdx) => (
-                          <div key={vIdx} className="text-[11px] font-bold text-white/80 flex gap-2 items-center">
-                            <span className="text-white/60 uppercase tracking-tighter">{variant.name}</span>
-                            <span className="text-white">{formatPrice(getProductPublicPrice(variant))}</span>
-                          </div>
-                        ))}
-                        {storyProducts[currentStoryIndex].variants.length > 2 && (
-                          <button
-                            onClick={() => handleProductClick(storyProducts[currentStoryIndex], selectedStoryBusiness)}
-                            className="text-white/70 text-[11px] font-bold flex items-center gap-1 mt-1 hover:text-white transition-colors"
-                          >
-                            Ver más <i className="bi bi-chevron-down text-[10px]"></i>
-                          </button>
-                        )}
-                      </div>
-                    ) : (
-                      <p className="text-white/90 text-sm mb-6 font-bold bg-white/20 backdrop-blur-md px-4 py-1 rounded-full border border-white/20">
-                        {formatPrice(getProductPublicPrice(storyProducts[currentStoryIndex]))}
-                      </p>
-                    )}
-
-                    <div className="flex gap-3 w-full">
-                      <button
-                        onClick={() => {
-                          handleProductClick(storyProducts[currentStoryIndex], selectedStoryBusiness)
-                        }}
-                        className="flex-1 bg-white text-black font-black py-4 rounded-2xl shadow-xl active:scale-95 transition-all text-sm uppercase tracking-wider"
-                      >
-                        Ver Detalle / Comprar
-                      </button>
-
-                      {cart.length > 0 && (
-                        <button
-                          onClick={() => {
-                            setIsCartOpen(true)
-                            setIsStoryModalOpen(false)
-                          }}
-                          className="bg-black text-white font-black py-4 px-4 rounded-2xl shadow-xl active:scale-95 transition-all relative"
-                        >
-                          <i className="bi bi-cart3 text-lg"></i>
-                          {cart.length > 0 && (
-                            <span className="absolute -top-2 -right-2 bg-red-500 text-white text-xs font-bold rounded-full w-6 h-6 flex items-center justify-center">
-                              {cart.reduce((sum, item) => sum + item.quantity, 0)}
-                            </span>
-                          )}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </>
-              ) : (
-                <div className="text-center text-white px-10">
-                  <i className="bi bi-image text-5xl mb-4 opacity-30"></i>
-                  <h4 className="text-xl font-bold mb-2">Próximamente...</h4>
-                  <p className="text-sm opacity-70 mb-8">Esta tienda pronto tendrá nuevas historias para ti.</p>
-                  <button
-                    onClick={() => setIsStoryModalOpen(false)}
-                    className="w-full bg-white text-black font-bold py-3 rounded-xl"
-                  >
-                    Cerrar
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* Modals & Sidebars */}
       {(hasOpenedProductSidebar || isProductSidebarOpen) && (
         <ProductDetailSidebar
@@ -2040,23 +1789,6 @@ function HomePageContent() {
               setIsRatingModalOpen(true)
             }
           }}
-        />
-      )}
-
-      {isStoryPaused && (
-        <StoryProductDetail
-          isOpen={true}
-          onClose={() => setIsStoryPaused(false)}
-          product={selectedProduct}
-          business={selectedProductBusiness}
-          onAddToCart={addItemToCart}
-          onOpenCart={() => {
-            setIsCartOpen(true)
-            setIsStoryModalOpen(false)
-          }}
-          onGenerateReferral={selectedProduct && selectedProductBusiness ? () => handleGenerateReferral(selectedProduct, selectedProductBusiness) : undefined}
-          hasRecommended={selectedProduct ? generatedReferralProducts.has(selectedProduct.id) : false}
-          referralCount={selectedProduct ? referralCounts[selectedProduct.id] : undefined}
         />
       )}
 
