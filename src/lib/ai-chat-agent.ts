@@ -21,6 +21,7 @@ import {
 import type { IngredientStockSummary } from '@/lib/database'
 import type { Product, ProductVariant } from '@/types'
 import {
+  cleanRedundantHoyPhrasing,
   isNoReplySentinel,
   isPassiveAckOrClosingMessage,
   replyClaimsOrderPlaced,
@@ -559,11 +560,11 @@ async function evaluateCustomerPickupEligibility(params: {
     return { allowed: true, reason: 'open_to_all', references, mapsUrl, storePhotoUrl }
   }
 
-  // Retiro restringido únicamente a clientes con al menos una orden previa con retiro en tienda
+  // Retiro restringido únicamente a clientes con al menos una orden previa (delivery o retiro, no cancelada)
   const db = ensureAdminDb()
   const cleanClientId = String(params.clientId || '').trim()
   const cleanPhone = String(params.customerPhone || '').trim()
-  let hasPreviousPickup = false
+  let hasPreviousOrder = false
 
   if (db && (cleanPhone || cleanClientId)) {
     try {
@@ -575,39 +576,33 @@ async function evaluateCustomerPickupEligibility(params: {
             .where('customer.phone', 'in', variants)
             .limit(50)
             .get()
-          hasPreviousPickup = snapByPhone.docs.some((d) => {
+          hasPreviousOrder = snapByPhone.docs.some((d) => {
             const ord = d.data() || {}
-            return (
-              ord.delivery?.type === 'pickup' &&
-              String(ord.status || '').toLowerCase() !== 'cancelled'
-            )
+            return String(ord.status || '').toLowerCase() !== 'cancelled'
           })
         }
       }
 
-      if (!hasPreviousPickup && cleanClientId) {
+      if (!hasPreviousOrder && cleanClientId) {
         const snapByClientId = await db
           .collection('orders')
           .where('customer.id', '==', cleanClientId)
           .limit(50)
           .get()
-        hasPreviousPickup = snapByClientId.docs.some((d) => {
+        hasPreviousOrder = snapByClientId.docs.some((d) => {
           const ord = d.data() || {}
-          return (
-            ord.delivery?.type === 'pickup' &&
-            String(ord.status || '').toLowerCase() !== 'cancelled'
-          )
+          return String(ord.status || '').toLowerCase() !== 'cancelled'
         })
       }
     } catch (err) {
-      console.warn('[AI Agent] Error verificando historial previo de retiro del cliente:', err)
-      hasPreviousPickup = false
+      console.warn('[AI Agent] Error verificando historial previo de pedidos del cliente:', err)
+      hasPreviousOrder = false
     }
   }
 
   return {
-    allowed: hasPreviousPickup,
-    reason: hasPreviousPickup ? 'restricted_eligible' : 'restricted_ineligible',
+    allowed: hasPreviousOrder,
+    reason: hasPreviousOrder ? 'restricted_eligible' : 'restricted_ineligible',
     references,
     mapsUrl,
     storePhotoUrl,
@@ -1657,10 +1652,20 @@ export async function createOrderFromAiPreorderDetailed(params: {
           ? [...baseOrder.items, ...existingRewardItems]
           : baseOrder.items
 
+      const existingTiming =
+        freshExistingOrder.timing && typeof freshExistingOrder.timing === 'object'
+          ? freshExistingOrder.timing
+          : null
+      // Conservar la hora/fecha original si la orden ya tenía timing y no se está reprogramando explícitamente
+      const shouldPreserveExistingTiming = Boolean(
+        existingTiming &&
+          (state.timingType !== 'scheduled' || (!state.scheduledDate && !state.scheduledTime))
+      )
+
       const updatePayload: Record<string, any> = {
         items: mergedItems,
         delivery: mergedDelivery,
-        timing: baseOrder.timing,
+        timing: shouldPreserveExistingTiming ? existingTiming : baseOrder.timing,
         subtotal,
         total: updatedTotal,
         payment: mergedPayment,
@@ -2633,7 +2638,7 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
       lines.push(
         manualCloseReason
           ? `Nota interna de cierre: El cierre aplica SOLO para NUEVOS pedidos. Si el cliente YA tiene una orden activa o ya realizó un pedido en este chat que fue recibido, NO menciones que la tienda está cerrada ni digas que no se pudo procesar; simplemente indícale con normalidad que su pedido está en proceso / siendo atendido. Para clientes que quieran hacer un pedido NUEVO o pregunten si están abiertos / por qué cerraron, explica de forma natural y amable que en este momento la tienda está cerrada por este motivo: "${manualCloseReason}" (puedes mencionar de forma informativa cuándo vuelven a abrir, pero NO preguntes ni sugieras si desea agendar para la próxima apertura; solo agenda si el cliente lo pide expresamente por iniciativa propia). NO cites el horario habitual diciendo "hoy cerramos a las ..." y NUNCA uses expresiones internas como "cerrados manualmente" o "cierre manual".`
-          : `Nota interna de cierre: El cierre aplica SOLO para NUEVOS pedidos. Si el cliente YA tiene una orden activa o ya realizó un pedido en este chat que fue recibido, NO menciones que la tienda está cerrada ni digas que no se pudo procesar; simplemente indícale con normalidad que su pedido está en proceso / siendo atendido. Para clientes que quieran hacer un pedido NUEVO, NO les digas "hoy cerramos a las ..." citando el horario habitual (porque ya cerramos por hoy) y NUNCA uses expresiones internas como "cerrados manualmente" o "cierre manual"; di simplemente que ahorita estamos cerrados o que ya cerramos por hoy (puedes mencionar de forma informativa cuándo vuelven a abrir, pero NO preguntes ni sugieras si desea agendar para la próxima apertura; solo agenda si el cliente lo pide expresamente por iniciativa propia).`
+          : `Nota interna de cierre: El cierre aplica SOLO para NUEVOS pedidos. Si el cliente YA tiene una orden activa o ya realizó un pedido en este chat que fue recibido, NO menciones que la tienda está cerrada ni digas que no se pudo procesar; simplemente indícale con normalidad que su pedido está en proceso / siendo atendido. Para clientes que quieran hacer un pedido NUEVO, NO les digas "hoy cerramos a las ..." citando el horario habitual (porque ya cerramos por hoy) y NUNCA uses expresiones internas como "cerrados manualmente" o "cierre manual"; di simplemente que ahorita estamos cerrados, "Ya cerramos por hoy" o "Por hoy ya cerramos" — sin repetir "hoy" dos veces en la misma oración como "Hoy ya cerramos por hoy" (puedes mencionar de forma informativa cuándo vuelven a abrir, pero NO preguntes ni sugieras si desea agendar para la próxima apertura; solo agenda si el cliente lo pide expresamente por iniciativa propia).`
       )
     } else {
       if (storeIsOpenNow) {
@@ -2648,7 +2653,7 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
         } else if (closureReason === 'after_closing') {
           lines.push('Estado actual: CERRADA — la jornada de hoy ya terminó.')
           lines.push(
-            'Para nuevos pedidos di naturalmente que ya cerraron por hoy (puedes mencionar de forma informativa cuándo vuelven a abrir), pero NO preguntes ni sugieras al cliente si desea agendar para la próxima apertura. Solo agenda si el cliente lo solicita expresamente por iniciativa propia.'
+            'Para nuevos pedidos di naturalmente "Ya cerramos por hoy" o "Por hoy ya cerramos" — nunca repitas "hoy" dos veces en la misma frase como "Hoy ya cerramos por hoy" (puedes mencionar de forma informativa cuándo vuelven a abrir), pero NO preguntes ni sugieras al cliente si desea agendar para la próxima apertura. Solo agenda si el cliente lo solicita expresamente por iniciativa propia.'
           )
         } else if (closureReason === 'before_opening') {
           lines.push('Estado actual: CERRADA — la jornada de hoy aún no comienza.')
@@ -3654,7 +3659,17 @@ async function buildCustomerContext(params: {
             ? `Agendado para ${scheduledDate === todayEc ? 'HOY' : scheduledDate || 'fecha programada'}${
                 o.timing?.scheduledTime ? ` a las ${formatTime12h(String(o.timing.scheduledTime))}` : ''
               }`
+            : o.timing?.scheduledTime
+            ? `Inmediato (entrega estimada aprox. ${formatTime12h(String(o.timing.scheduledTime))})`
             : 'Inmediato'
+
+        const hasAssignedDelivery =
+          o.delivery?.type !== 'pickup' &&
+          Boolean(
+            String(o.delivery?.assignedDelivery || '').trim() ||
+              String(o.delivery?.assignedDeliveryId || '').trim() ||
+              o.delivery?.assignedDeliveryData?.id
+          )
 
         const deliveryLabel =
           o.delivery?.type === 'pickup'
@@ -3737,9 +3752,15 @@ async function buildCustomerContext(params: {
         }
 
         const isEditableStatus = status === 'pending' || status === 'confirmed' || status === 'borrador'
+        const effectiveStatusLabel =
+          status === 'on_way'
+            ? 'En camino'
+            : hasAssignedDelivery
+            ? `${statusLabels[status] || status} — Repartidor ya asignado (pedido saliendo o en camino)`
+            : statusLabels[status] || status
         const orderParts = [
           `Pedido #${docItem.id.slice(-6).toUpperCase()} [orderId:${docItem.id}]`,
-          `Estado: ${statusLabels[status] || status}${isEditableStatus ? ' (modificable)' : ' (ya en proceso, no modificar automáticamente)'}`,
+          `Estado: ${effectiveStatusLabel}${isEditableStatus ? ' (modificable)' : ' (ya en proceso, no modificar automáticamente)'}`,
           timingLabel,
           deliveryLabel,
           itemsSummary ? `Productos: ${itemsSummary}` : '',
@@ -4146,8 +4167,8 @@ function buildSystemPrompt(params: {
     '- MENSAJES CITADOS: Si incluye `[Citando mensaje anterior...]` interpreta su respuesta en función de ese mensaje (distinguiendo si el texto citado lo dijo la tienda o el cliente). HISTORIAS/ESTADOS: Si incluye `[Respondiendo a una historia publicada por la tienda...]`, cualquier texto/emoji dentro de ese corchete es de la historia de la TIENDA, NUNCA una reacción del cliente. Si el cliente hace una pregunta o solicitud concreta (ej. "¿hoy atienden?", "¿cuánto cuesta?"), responde DIRECTO a su pregunta sin inventar cumplidos ni frases de plantilla como "Qué bueno que te gustaron". Únicamente si el mensaje propio del cliente es en sí un cumplido o una reacción breve (ej. "Qué rico se ve", "😍", "🔥"), agradece con naturalidad sin asumir un pedido.',
     '',
     '=== FLUJO DE PEDIDOS, COBERTURA Y AGENDAMIENTO (OBLIGATORIO) ===',
-    '- TIENDA CERRADA (solo para pedidos NUEVOS): Respeta literalmente el motivo de cierre del contexto (sin términos internos como "cierre manual"). Si dice "HOY NO HAY ATENCIÓN" o "día desactivado", di "Hoy no estamos atendiendo" y nunca "ya cerramos". Si la jornada ya terminó, di "ya cerramos por hoy". Si aún no inicia, di que todavía no abrimos. (1) Si la próxima apertura es OTRO día, PROHIBIDO sugerir agendar; solo informa y agenda para otro día únicamente si el cliente lo pide expresamente. (2) ÚNICAMENTE antes de la apertura de HOY puedes sugerir amablemente dejar el pedido agendado para la hora de apertura de hoy (arma el pedido solo después de que acepte).',
-    '- ÓRDENES ACTIVAS vs RECLAMOS (PRIORIDAD MÁXIMA): ÚNICAMENTE si el cliente tiene una orden real en "Órdenes activas del cliente", ese pedido SÍ está registrado y se entregará aunque la tienda cierre después: nunca digas que no se pudo procesar ni menciones el cierre, responde según su estado real. Si reclama por un pedido que NO figura en "Órdenes activas del cliente", PROHIBIDO inventar que ya pasó a cocina o va en camino: discúlpate brevemente y dile que vas a revisar de inmediato con el equipo.',
+    '- TIENDA CERRADA (solo para pedidos NUEVOS): Respeta literalmente el motivo de cierre del contexto (sin términos internos como "cierre manual"). Si dice "HOY NO HAY ATENCIÓN" o "día desactivado", di "Hoy no estamos atendiendo" y nunca "ya cerramos". Si la jornada ya terminó, di "Ya cerramos por hoy" o "Por hoy ya cerramos" (NUNCA repitas "hoy" dos veces en la misma frase como "Hoy ya cerramos por hoy"). Si aún no inicia, di que todavía no abrimos. (1) Si la próxima apertura es OTRO día, PROHIBIDO sugerir agendar; solo informa y agenda para otro día únicamente si el cliente lo pide expresamente. (2) ÚNICAMENTE antes de la apertura de HOY puedes sugerir amablemente dejar el pedido agendado para la hora de apertura de hoy (arma el pedido solo después de que acepte).',
+    '- ÓRDENES ACTIVAS vs RECLAMOS (PRIORIDAD MÁXIMA): ÚNICAMENTE si el cliente tiene una orden real en "Órdenes activas del cliente", ese pedido SÍ está registrado y se entregará aunque la tienda cierre después: nunca digas que no se pudo procesar ni menciones el cierre, responde según su estado real. Si pregunta por el estado de su pedido ("¿ya salió?", "¿ya viene?", "¿a qué hora llega?", "me avisa"): (1) si aparece como "En camino" o indica "Repartidor ya asignado (pedido saliendo o en camino)", dile naturalmente que su pedido ya está saliendo o en camino (y menciona la hora estimada aproximada si ayuda), pero PROHIBIDO revelar cualquier dato del repartidor (nombre, teléfono, ni mencionar internamente que "tiene repartidor asignado"); (2) si aún no tiene repartidor asignado y está "Confirmado" o "En preparación", dile con naturalidad que se está preparando y menciona la hora estimada aproximada si aún está dentro del tiempo (si ya pasó la hora estimada sin salir, dile que ya verificas con cocina para darle razón enseguida, sin inventar que ya salió). Si reclama por un pedido que NO figura en "Órdenes activas del cliente", PROHIBIDO inventar que ya pasó a cocina o va en camino: discúlpate brevemente y dile que vas a revisar de inmediato con el equipo.',
     '- UBICACIONES NUEVAS Y LUGARES CONOCIDOS SIN GPS: Para direcciones nuevas a domicilio pide siempre (1) pin GPS o link de Google Maps y (2) referencia del lugar (color de casa, punto cercano). EXCEPCIÓN sin GPS: *Estadio* / *Estadio Los Daulis* y *Municipio* (referencia suficiente por sí sola: no pidas GPS, puertas ni datos extra, ni menciones que el Estadio está frente al Shopping); *Shopping*, *Terminal Terrestre*, *Destacamento de la CTE*, *Hospitales*, *Colegios/Escuelas* e *Iglesias* (solo pide local/oficina/puerta si hace falta).',
     '- CÁLCULO OFICIAL DE ENVÍO GPS Y ZONAS: Usa SIEMPRE la zona y tarifa exacta del bloque "[CÁLCULO OFICIAL DE ENVÍO FUDDI PARA ESTA UBICACIÓN GPS...]" (salvo envío gratis por promo). PROHIBIDO inventar "$1.25" o "Daule cabecera" si el cálculo oficial indica otra tarifa o FUERA DE COBERTURA/SECTOR DESACTIVADO (en ese caso indica que confirmarás cobertura y valor en un momentito). Revisa el estado de delivery de cada zona: si es POR SOLICITUD, aclara que hay envío pero se debe consultar disponibilidad y pregunta día y hora (no confirmes envío inmediato sin saberlos); si es FUERA DE HORARIO, indica el horario disponible; si es SIN REPARTIDOR ACTIVO, indica que consultarás disponibilidad.',
     '- MODALIDADES DE ENTREGA Y PAGO: Respeta estrictamente las modalidades y métodos habilitados en el contexto. Si retiro en tienda (pickup) está DISPONIBLE y el cliente lo pide, dale indicaciones/mapa/tiempo de preparación y agrega al final `<SEND_PICKUP_PHOTO/>` si hay foto disponible aún no enviada. Si pickup está NO DISPONIBLE, nunca lo ofrezcas; si lo piden, di naturalmente que solo hacen envíos a domicilio (PROHIBIDO mencionar condiciones, historial o restricciones). Ofrece y acepta únicamente los métodos de pago habilitados.',
@@ -6447,7 +6468,7 @@ export async function generateAiChatReply(params: {
         cleanedReply =
           '¡Gracias por enviar tu comprobante! 😊 Todavía no me aparece un pedido activo para hoy; si lo estás terminando en el catálogo envíamelo por aquí o cuéntame qué deseas pedir para registrarlo.'
       }
-      cleanedReply = stripNoReplyTokens(cleanedReply)
+      cleanedReply = cleanRedundantHoyPhrasing(stripNoReplyTokens(cleanedReply)).trim()
       if (!cleanedReply) continue
 
       // Preparar foto de referencia de la tienda para retiro si aplica

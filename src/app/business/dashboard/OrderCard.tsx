@@ -344,8 +344,8 @@ export const OrderCard = memo(function OrderCard({
                                         if (primaryActionStatus === 'confirmed') {
                                             onStatusChange(order.id, 'confirmed');
                                             
-                                            // Imprimir automáticamente (silenciosamente)
-                                            if (autoPrintOnConfirm) {
+                                            // Imprimir automáticamente (silenciosamente) solo si no fue impresa previamente
+                                            if (autoPrintOnConfirm && !isPrinted) {
                                                 setTimeout(() => {
                                                     onPrint(order, true);
                                                 }, 500);

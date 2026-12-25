@@ -7,6 +7,7 @@ import {
   // @ts-expect-error Node --experimental-strip-types requiere extensión explícita .ts
 } from '../iris-structured-output.ts'
 import {
+  cleanRedundantHoyPhrasing,
   isNoReplySentinel,
   isPassiveAckOrClosingMessage,
   replyClaimsOrderPlaced,
@@ -284,4 +285,39 @@ test('Compatibilidad legacy: texto plano o etiquetas XML devuelven null en parse
   assert.equal(parseIrisStructuredJsonOutput('[NO_REPLY]'), null)
   assert.equal(parseIrisStructuredJsonOutput('Hola <PREORDER_JSON>{"hasOrderIntent":true}</PREORDER_JSON>'), null)
   assert.equal(parseIrisStructuredJsonOutput(''), null)
+})
+
+test('Limpia redundancia de "hoy" en avisos de cierre ("Hoy ya cerramos por hoy")', () => {
+  assert.equal(
+    cleanRedundantHoyPhrasing(
+      'Hoy ya cerramos por hoy, pero te esperamos con gusto desde el sábado a la 1:30 pm para atenderte con tus munchys favoritos.'
+    ),
+    'Ya cerramos por hoy, pero te esperamos con gusto desde el sábado a la 1:30 pm para atenderte con tus munchys favoritos.'
+  )
+  assert.equal(
+    cleanRedundantHoyPhrasing('¡Hola! Hoy, ya cerramos por hoy. Volvemos mañana a la 1:30 pm.'),
+    '¡Hola! Ya cerramos por hoy. Volvemos mañana a la 1:30 pm.'
+  )
+  assert.equal(
+    cleanRedundantHoyPhrasing('Hola, hoy ya cerramos por hoy, pero te esperamos el sábado.'),
+    'Hola, ya cerramos por hoy, pero te esperamos el sábado.'
+  )
+  assert.equal(
+    cleanRedundantHoyPhrasing('Por hoy ya cerramos por hoy, te esperamos mañana.'),
+    'Ya cerramos por hoy, te esperamos mañana.'
+  )
+  assert.equal(
+    cleanRedundantHoyPhrasing('Hoy no estamos atendiendo por hoy, volvemos el sábado.'),
+    'Hoy no estamos atendiendo, volvemos el sábado.'
+  )
+  // Sin redundancia debe permanecer intacto
+  assert.equal(
+    sanitizeOutgoingAiReply('Ya cerramos por hoy, te esperamos desde el sábado a la 1:30 pm.'),
+    'Ya cerramos por hoy, te esperamos desde el sábado a la 1:30 pm.'
+  )
+  // También se limpia automáticamente en sanitizeOutgoingAiReply
+  assert.equal(
+    sanitizeOutgoingAiReply('Hoy ya cerramos por hoy, pero te esperamos el sábado.'),
+    'Ya cerramos por hoy, pero te esperamos el sábado.'
+  )
 })

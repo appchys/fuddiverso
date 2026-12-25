@@ -11,6 +11,7 @@ import { searchClientByPhone, getClientLocations, createClient, type ClientLocat
 import { ClientLocationsModal } from '@/components/ClientLocationsModal';
 import type { Business, Product } from '@/types';
 import { getManualOrderStorePrice, getPriceMetadata } from '@/lib/price-utils';
+import { ChatComboBuilderModal } from '@/components/ChatComboBuilderModal';
 import { Motorbike } from 'lucide-react';
 import { usePersistedPreorderState, buildBasePreorderState } from '@/hooks/usePersistedPreorderState';
 import { WhatsAppBaileysModal, type BaileysStatus } from '@/components/WhatsAppBaileysModal';
@@ -36,6 +37,8 @@ export interface WhatsAppPreorderDraftItem {
     commissionType?: string;
     storeReceives?: number;
     ingredients?: any[];
+    isCombo?: boolean;
+    comboSelection?: Record<string, number>;
 }
 
 export interface WhatsAppPreorderDraft {
@@ -1498,6 +1501,7 @@ function WhatsAppConversationCard({
     renderOrderCard?: (order: any) => React.ReactNode;
 }) {
     const [isExpanded, setIsExpanded] = useState(false);
+    const [comboModalProduct, setComboModalProduct] = useState<Product | null>(null);
     const [localLabels, setLocalLabels] = useState<string[]>(
         Array.isArray(conversation.labels) ? conversation.labels : []
     );
@@ -1564,6 +1568,8 @@ function WhatsAppConversationCard({
     const [isOrderExpanded, setIsOrderExpanded] = useState(false);
     const [activeTab, setActiveTab] = useState<PreorderTabKey>('delivery');
     const [showLocationsModal, setShowLocationsModal] = useState(false);
+    const [openNewLocationFormInModal, setOpenNewLocationFormInModal] = useState(false);
+    const [localLocationsOverride, setLocalLocationsOverride] = useState<ClientLocation[] | null>(null);
 
     // Estado de preorden editable directamente desde los 4 íconos
     const [draftItems, setDraftItems] = useState<WhatsAppPreorderDraftItem[]>([]);
@@ -1677,7 +1683,7 @@ function WhatsAppConversationCard({
     );
 
     const isRegisteredClient = Boolean(resolvedProfile?.isRegistered || conversation.isRegisteredClient);
-    const savedLocations = resolvedProfile?.locations || [];
+    const savedLocations = localLocationsOverride ?? (resolvedProfile?.locations || []);
     const primaryLocation =
         selectedLocationId && selectedLocationId !== '__custom__'
             ? savedLocations.find(l => l.id === selectedLocationId) || null
@@ -1810,6 +1816,23 @@ function WhatsAppConversationCard({
         }
     };
 
+    const handleAddDraftComboItem = (comboItem: WhatsAppPreorderDraftItem) => {
+        const comboKey = JSON.stringify(comboItem.comboSelection || {});
+        setDraftItems(prev => {
+            const idx = prev.findIndex(
+                item =>
+                    item.productId === comboItem.productId &&
+                    (item.variant || '') === (comboItem.variant || '') &&
+                    Boolean(item.isCombo) &&
+                    JSON.stringify(item.comboSelection || {}) === comboKey
+            );
+            if (idx >= 0) {
+                return prev.map((item, i) => (i === idx ? { ...item, quantity: item.quantity + 1 } : item));
+            }
+            return [...prev, comboItem];
+        });
+    };
+
     const handleAddDraftProduct = (product: Product, variantObj?: any) => {
         const variantName = variantObj?.name as string | undefined;
         const priceSource = variantObj || product;
@@ -1892,16 +1915,33 @@ function WhatsAppConversationCard({
         notas: orderNotas.trim() || undefined,
     });
 
+    const checkoutProductsComplete = Boolean(linkedCheckout?.cartItems && linkedCheckout.cartItems.length > 0);
+    const checkoutTimingComplete = Boolean(
+        linkedCheckout &&
+            (linkedCheckout.timingData?.type === 'immediate' ||
+                (linkedCheckout.timingData?.type === 'scheduled' &&
+                    linkedCheckout.timingData?.scheduledDate &&
+                    linkedCheckout.timingData?.scheduledTime))
+    );
+    const checkoutDeliveryComplete = Boolean(
+        linkedCheckout &&
+            (linkedCheckout.deliveryData?.type === 'pickup' ||
+                (linkedCheckout.deliveryData?.type === 'delivery' &&
+                    (linkedCheckout.deliveryData?.address?.trim() || linkedCheckout.deliveryData?.latlong)))
+    );
+    const checkoutPaymentComplete = Boolean(
+        linkedCheckout &&
+            (linkedCheckout.paymentData?.method === 'cash' ||
+                linkedCheckout.paymentData?.method === 'mixed' ||
+                (linkedCheckout.paymentData?.method === 'transfer' && linkedCheckout.paymentData?.receiptImageUrl))
+    );
+
     const completedStepsCount = [
-        isProductsComplete,
-        isTimingComplete,
-        isDeliveryComplete,
-        isPaymentComplete,
+        isProductsComplete || checkoutProductsComplete,
+        isTimingComplete || checkoutTimingComplete,
+        isDeliveryComplete || checkoutDeliveryComplete,
+        isPaymentComplete || checkoutPaymentComplete,
     ].filter(Boolean).length;
-    const progressRatio = completedStepsCount / 4;
-    const ringRadius = 19;
-    const ringCircumference = 2 * Math.PI * ringRadius;
-    const ringStrokeDashoffset = ringCircumference * (1 - progressRatio);
     const completedStepsTooltip = `Crear pedido (${completedStepsCount}/4 pasos completados)`;
 
     const labelBadgesNode =
@@ -2435,137 +2475,26 @@ function WhatsAppConversationCard({
                                     <i className="bi bi-bag-check-fill text-sm"></i>
                                 </span>
                             </button>
-                        ) : onSelect && !isFuddiChat && (
-                            <button
-                                type="button"
-                                style={{ minHeight: 0, minWidth: 0 }}
+                        ) : (onSelect || (linkedCheckout && onOpenManualOrderFromCheckout)) && !isFuddiChat && (
+                            <CheckoutProgressCartButton
+                                completedStepsCount={completedStepsCount}
+                                title={completedStepsTooltip}
+                                isCheckout={Boolean(linkedCheckout)}
                                 onClick={(e) => {
                                     e.stopPropagation();
-                                    onSelect(enrichedConversation, buildDraft());
+                                    if (linkedCheckout && onOpenManualOrderFromCheckout) {
+                                        onOpenManualOrderFromCheckout(linkedCheckout);
+                                    } else if (onSelect) {
+                                        onSelect(enrichedConversation, buildDraft());
+                                    }
                                 }}
-                                title={completedStepsTooltip}
-                                aria-label={completedStepsTooltip}
-                                className="relative w-11 h-11 min-h-0 min-w-0 p-0 inline-flex items-center justify-center rounded-full shrink-0 cursor-pointer group active:scale-95 transition-transform"
-                            >
-                                {completedStepsCount > 0 && (
-                                    <svg
-                                        viewBox="0 0 44 44"
-                                        className="w-11 h-11 -rotate-90 pointer-events-none"
-                                        aria-hidden="true"
-                                    >
-                                        <circle
-                                            cx="22"
-                                            cy="22"
-                                            r={ringRadius}
-                                            fill="none"
-                                            stroke="#e5e7eb"
-                                            strokeWidth="3.2"
-                                        />
-                                        <circle
-                                            cx="22"
-                                            cy="22"
-                                            r={ringRadius}
-                                            fill="none"
-                                            stroke={completedStepsCount === 4 ? '#059669' : '#10b981'}
-                                            strokeWidth="3.2"
-                                            strokeLinecap="round"
-                                            strokeDasharray={ringCircumference}
-                                            strokeDashoffset={ringStrokeDashoffset}
-                                            className="transition-all duration-300"
-                                        />
-                                    </svg>
-                                )}
-                                <span
-                                    className={`absolute inset-[5px] rounded-full inline-flex items-center justify-center transition-colors ${
-                                        completedStepsCount === 4
-                                            ? 'bg-emerald-600 group-hover:bg-emerald-700 text-white shadow-xs'
-                                            : 'bg-transparent text-gray-500 group-hover:text-gray-700'
-                                    }`}
-                                >
-                                    <i className="bi bi-cart-plus-fill text-sm"></i>
-                                </span>
-                            </button>
+                            />
                         )}
                         {aiRobotBadgeNode}
                     </div>
                 </div>
                     </div>
                 </div>
-
-                {/* Subsección compacta si el cliente también tiene un Checkout web activo */}
-                {linkedCheckout && !activeOrder && (() => {
-                    const checkoutItems = Array.isArray(linkedCheckout.cartItems) ? linkedCheckout.cartItems : [];
-                    const checkoutItemsSummary = checkoutItems
-                        .map((it) => `${it.quantity || 1}x ${it.name || 'Producto'}`)
-                        .join(', ');
-                    const checkoutSubtotal = checkoutItems.reduce(
-                        (sum, it) => sum + Number(it.price || 0) * Number(it.quantity || 1),
-                        0
-                    );
-                    const checkoutDelivery =
-                        linkedCheckout.deliveryData?.type === 'pickup'
-                            ? 0
-                            : Number(parseFloat(linkedCheckout.deliveryData?.tarifa || '0') || 0);
-                    const checkoutTotal = checkoutSubtotal + checkoutDelivery;
-                    const stepLabel =
-                        linkedCheckout.currentStep >= 4
-                            ? 'Confirmando pago'
-                            : linkedCheckout.currentStep === 3
-                              ? 'Eligiendo pago'
-                              : linkedCheckout.currentStep === 2
-                                ? 'Eligiendo entrega'
-                                : 'En Checkout web';
-                    return (
-                        <div
-                            onClick={(e) => e.stopPropagation()}
-                            className="mt-2 rounded-xl bg-rose-50/70 border border-rose-200/80 px-2.5 py-2 space-y-1"
-                        >
-                            <div className="flex items-center justify-between gap-2">
-                                <div className="flex items-center gap-1.5 min-w-0">
-                                    <span className="w-4 h-4 rounded-full bg-rose-600 text-white inline-flex items-center justify-center shrink-0">
-                                        <i className="bi bi-cart-fill text-[9px]"></i>
-                                    </span>
-                                    <span className="text-[11px] font-black text-rose-800 tracking-tight truncate">
-                                        {stepLabel}
-                                    </span>
-                                    {checkoutTotal > 0 && (
-                                        <span className="text-[11px] font-black text-emerald-700 shrink-0">
-                                            ${checkoutTotal.toFixed(2)}
-                                        </span>
-                                    )}
-                                </div>
-                                <div className="flex items-center gap-1 shrink-0">
-                                    {onOpenManualOrderFromCheckout && (
-                                        <button
-                                            type="button"
-                                            style={{ minHeight: 0 }}
-                                            onClick={() => onOpenManualOrderFromCheckout(linkedCheckout)}
-                                            className="px-2 py-0.5 rounded-md bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-bold transition-colors cursor-pointer"
-                                        >
-                                            Pasar a pedido
-                                        </button>
-                                    )}
-                                    {onDismissLinkedCheckout && (
-                                        <button
-                                            type="button"
-                                            style={{ minHeight: 0, minWidth: 0 }}
-                                            onClick={() => onDismissLinkedCheckout(linkedCheckout)}
-                                            title="Ocultar aviso de checkout"
-                                            className="w-5 h-5 rounded-full text-rose-400 hover:text-rose-700 hover:bg-rose-100 inline-flex items-center justify-center transition-colors cursor-pointer"
-                                        >
-                                            <i className="bi bi-x text-xs"></i>
-                                        </button>
-                                    )}
-                                </div>
-                            </div>
-                            {checkoutItemsSummary && (
-                                <p className="text-[11px] font-medium text-rose-950/80 truncate">
-                                    {checkoutItemsSummary}
-                                </p>
-                            )}
-                        </div>
-                    );
-                })()}
             </div>
 
             {/* Expanded Details */}
@@ -2636,6 +2565,29 @@ function WhatsAppConversationCard({
                             {filteredProducts.length > 0 ? (
                                 <div className="max-h-36 overflow-y-auto divide-y divide-gray-100">
                                     {filteredProducts.map(prod => {
+                                        const isComboProd = prod.isCombo === true && Array.isArray(prod.variants) && prod.variants.length > 0;
+                                        if (isComboProd) {
+                                            const minCombo = Math.max(1, prod.minComboItems || 1);
+                                            return (
+                                                <button
+                                                    key={prod.id}
+                                                    type="button"
+                                                    style={{ minHeight: 0 }}
+                                                    onClick={() => setComboModalProduct(prod)}
+                                                    className="w-full py-1.5 px-1 text-left hover:bg-violet-50/70 rounded flex items-center justify-between gap-2 text-xs transition-colors cursor-pointer"
+                                                >
+                                                    <span className="flex items-center gap-1.5 min-w-0">
+                                                        <span className="font-bold text-gray-800 truncate">{prod.name}</span>
+                                                        <span className="shrink-0 text-[9px] font-bold px-1.5 py-0.5 rounded bg-violet-100 text-violet-700">
+                                                            Combo (mín. {minCombo})
+                                                        </span>
+                                                    </span>
+                                                    <span className="shrink-0 font-bold text-violet-700">
+                                                        Armar
+                                                    </span>
+                                                </button>
+                                            );
+                                        }
                                         const hasVariants = Array.isArray(prod.variants) && prod.variants.length > 0;
                                         if (hasVariants) {
                                             return (
@@ -2773,7 +2725,10 @@ function WhatsAppConversationCard({
                             ) : primaryLocation ? (
                                 <button
                                     type="button"
-                                    onClick={() => setShowLocationsModal(true)}
+                                    onClick={() => {
+                                        setOpenNewLocationFormInModal(false);
+                                        setShowLocationsModal(true);
+                                    }}
                                     className="w-full text-left bg-emerald-50/30 hover:bg-emerald-50/70 border border-emerald-100 hover:border-emerald-200 rounded-lg px-2.5 py-2 text-xs text-gray-700 flex items-start justify-between gap-2 transition-colors"
                                 >
                                     <div className="flex items-start gap-2 min-w-0">
@@ -2789,22 +2744,37 @@ function WhatsAppConversationCard({
                                         </div>
                                     </div>
                                     <span className="shrink-0 text-[10px] font-bold text-blue-600 hover:text-blue-700 bg-blue-50 px-2 py-0.5 rounded-full whitespace-nowrap mt-0.5">
-                                        {savedLocations.length > 1 ? `Ver todas (${savedLocations.length})` : 'Ver mapa'}
+                                        {savedLocations.length > 1 ? `Cambiar (${savedLocations.length})` : 'Cambiar / Nueva'}
                                     </span>
                                 </button>
                             ) : (
-                                <input
-                                    ref={customLocationInputRef}
-                                    type="text"
-                                    value={customLocationInput}
-                                    onFocus={() => { focusedFieldRef.current = 'customLocation'; }}
-                                    onChange={(e) => {
-                                        setCustomLocationInput(e.target.value);
-                                        if (deliveryType !== 'delivery') setDeliveryType('delivery');
-                                    }}
-                                    placeholder="Pegar enlace de Google Maps o escribir dirección..."
-                                    className="w-full px-2.5 py-1.5 text-xs border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-emerald-500/30 focus:border-emerald-400"
-                                />
+                                <div className="flex items-center gap-1.5">
+                                    <input
+                                        ref={customLocationInputRef}
+                                        type="text"
+                                        value={customLocationInput}
+                                        onFocus={() => { focusedFieldRef.current = 'customLocation'; }}
+                                        onChange={(e) => {
+                                            setCustomLocationInput(e.target.value);
+                                            if (deliveryType !== 'delivery') setDeliveryType('delivery');
+                                        }}
+                                        placeholder="Pegar enlace de Google Maps o escribir dirección..."
+                                        className="flex-1 min-w-0 px-2.5 py-1.5 text-xs border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-emerald-500/30 focus:border-emerald-400"
+                                    />
+                                    <button
+                                        type="button"
+                                        style={{ minHeight: 0 }}
+                                        onClick={() => {
+                                            setOpenNewLocationFormInModal(true);
+                                            setShowLocationsModal(true);
+                                        }}
+                                        className="shrink-0 px-2.5 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold inline-flex items-center gap-1 transition-colors cursor-pointer"
+                                        title="Crear nueva ubicación con mapa y tarifa"
+                                    >
+                                        <i className="bi bi-plus-lg text-[10px]"></i>
+                                        <span>Nueva</span>
+                                    </button>
+                                </div>
                             )}
                         </div>
                     )}
@@ -2979,14 +2949,129 @@ function WhatsAppConversationCard({
                 subtitle={displayName}
                 locations={savedLocations}
                 selectedLocationId={primaryLocation?.id}
-                onClose={() => setShowLocationsModal(false)}
+                clientId={resolvedProfile?.clientId || conversation.fuddiClientId || cleanPhone || undefined}
+                businessId={businessId}
+                initialOpenNewForm={openNewLocationFormInModal}
+                initialLocationInput={customLocationInput}
+                onClose={() => {
+                    setShowLocationsModal(false);
+                    setOpenNewLocationFormInModal(false);
+                }}
                 onSelectLocation={(location) => {
                     setSelectedLocationId(location.id);
+                    setCustomLocationInput('');
+                    setCustomLocationReference('');
                     setDeliveryType('delivery');
                     setShowLocationsModal(false);
+                    setOpenNewLocationFormInModal(false);
+                }}
+                onLocationCreated={(created) => {
+                    const nextLocs = [created as ClientLocation, ...savedLocations.filter((l) => l.id !== created.id)];
+                    setLocalLocationsOverride(nextLocs);
+                    if (resolvedProfile && onClientRegistered) {
+                        onClientRegistered({ ...resolvedProfile, locations: nextLocs });
+                    }
+                    setSelectedLocationId(created.id);
+                    setCustomLocationInput('');
+                    setCustomLocationReference('');
+                    setDeliveryType('delivery');
+                }}
+                onLocationUpdated={(updated) => {
+                    const nextLocs = savedLocations.map((l) =>
+                        l.id === updated.id ? ({ ...l, ...updated } as ClientLocation) : l
+                    );
+                    setLocalLocationsOverride(nextLocs);
+                    if (resolvedProfile && onClientRegistered) {
+                        onClientRegistered({ ...resolvedProfile, locations: nextLocs });
+                    }
+                }}
+                onLocationDeleted={(deletedId) => {
+                    const nextLocs = savedLocations.filter((l) => l.id !== deletedId);
+                    setLocalLocationsOverride(nextLocs);
+                    if (resolvedProfile && onClientRegistered) {
+                        onClientRegistered({ ...resolvedProfile, locations: nextLocs });
+                    }
+                    if (selectedLocationId === deletedId) setSelectedLocationId(null);
                 }}
             />
+            <ChatComboBuilderModal
+                product={comboModalProduct}
+                onClose={() => setComboModalProduct(null)}
+                onConfirm={handleAddDraftComboItem}
+            />
         </div>
+    );
+}
+
+function CheckoutProgressCartButton({
+    completedStepsCount,
+    title,
+    isCheckout = false,
+    onClick,
+}: {
+    completedStepsCount: number;
+    title: string;
+    isCheckout?: boolean;
+    onClick: (e: React.MouseEvent<HTMLButtonElement>) => void;
+}) {
+    const progressRatio = completedStepsCount / 4;
+    const ringRadius = 19;
+    const ringCircumference = 2 * Math.PI * ringRadius;
+    const ringStrokeDashoffset = ringCircumference * (1 - progressRatio);
+    const activeStrokeColor = isCheckout
+        ? completedStepsCount === 4 ? '#2563eb' : '#3b82f6'
+        : completedStepsCount === 4 ? '#059669' : '#10b981';
+    const completedFillClass = isCheckout
+        ? 'bg-blue-600 group-hover:bg-blue-700 text-white shadow-xs'
+        : 'bg-emerald-600 group-hover:bg-emerald-700 text-white shadow-xs';
+
+    return (
+        <button
+            type="button"
+            style={{ minHeight: 0, minWidth: 0 }}
+            onClick={onClick}
+            title={title}
+            aria-label={title}
+            className="relative w-11 h-11 min-h-0 min-w-0 p-0 inline-flex items-center justify-center rounded-full shrink-0 cursor-pointer group active:scale-95 transition-transform"
+        >
+            {completedStepsCount > 0 && (
+                <svg
+                    viewBox="0 0 44 44"
+                    className="w-11 h-11 -rotate-90 pointer-events-none"
+                    aria-hidden="true"
+                >
+                    <circle
+                        cx="22"
+                        cy="22"
+                        r={ringRadius}
+                        fill="none"
+                        stroke="#e5e7eb"
+                        strokeWidth="3.2"
+                    />
+                    <circle
+                        cx="22"
+                        cy="22"
+                        r={ringRadius}
+                        fill="none"
+                        stroke={activeStrokeColor}
+                        strokeWidth="3.2"
+                        strokeLinecap="round"
+                        strokeDasharray={ringCircumference}
+                        strokeDashoffset={ringStrokeDashoffset}
+                        className="transition-all duration-300"
+                    />
+                </svg>
+            )}
+            <span
+                className={`absolute inset-[5px] rounded-full inline-flex items-center justify-center transition-colors ${
+                    completedStepsCount === 4
+                        ? completedFillClass
+                        : 'bg-transparent text-gray-500 group-hover:text-gray-700'
+                }`}
+            >
+                <i className="bi bi-cart-plus-fill text-sm"></i>
+            </span>
+        </button>
     );
 }
 
@@ -3004,6 +3089,7 @@ function CheckoutSessionCard({
     onCloseCheckout?: () => void;
 }) {
     const [isExpanded, setIsExpanded] = useState(false);
+    const [comboModalProduct, setComboModalProduct] = useState<Product | null>(null);
     const [mapExpanded, setMapExpanded] = useState(false);
 
     const checkoutDate = getSessionUpdatedDate(session);
@@ -3041,65 +3127,14 @@ function CheckoutSessionCard({
         session.paymentData?.method === 'mixed' ||
         (session.paymentData?.method === 'transfer' && Boolean(session.paymentData?.receiptImageUrl));
 
-    const isCustomerComplete = Boolean(session.customerData?.name || linkedWhatsApp?.fuddiClientId);
     const isProductsComplete = Boolean(session.cartItems && session.cartItems.length > 0);
-    const isImmediateTiming = session.timingData?.type === 'immediate';
-
-    const stepIndicators = [
-        {
-            key: 'customer',
-            completed: isCustomerComplete,
-            completedClass: 'bg-emerald-100 text-emerald-600',
-            icon: <i className="bi bi-person-fill"></i>,
-            title: isCustomerComplete
-                ? `Cliente: ${session.customerData?.name || linkedWhatsApp?.fuddiClientName || 'Registrado'}`
-                : 'Falta registrar cliente',
-        },
-        {
-            key: 'products',
-            completed: isProductsComplete,
-            completedClass: 'bg-emerald-100 text-emerald-600',
-            icon: <i className="bi bi-bag-fill"></i>,
-            title: isProductsComplete
-                ? `${session.cartItems.length} producto${session.cartItems.length !== 1 ? 's' : ''} en carrito`
-                : 'Falta elegir productos',
-        },
-        {
-            key: 'timing',
-            completed: isTimingComplete,
-            completedClass: isImmediateTiming
-                ? 'bg-amber-100 text-amber-500'
-                : 'bg-emerald-100 text-emerald-600',
-            icon: <i className={`bi ${isImmediateTiming ? 'bi-lightning-charge-fill' : 'bi-clock-fill'}`}></i>,
-            title: isTimingComplete
-                ? session.timingData?.type === 'scheduled'
-                    ? 'Horario programado completo'
-                    : 'Entrega inmediata seleccionada'
-                : 'Falta elegir horario',
-        },
-        {
-            key: 'delivery',
-            completed: isDeliveryComplete,
-            completedClass: 'bg-emerald-100 text-emerald-600',
-            icon: isPickup ? <i className="bi bi-shop"></i> : <Motorbike className="w-3.5 h-3.5" strokeWidth={2.2} />,
-            title: isDeliveryComplete
-                ? isPickup
-                    ? 'Recoger en tienda'
-                    : 'Dirección de entrega completa'
-                : 'Falta completar entrega',
-        },
-        {
-            key: 'payment',
-            completed: isPaymentComplete,
-            completedClass: 'bg-emerald-100 text-emerald-600',
-            icon: <i className={`bi ${session.paymentData?.method === 'cash' ? 'bi-cash-coin' : 'bi-credit-card-fill'}`}></i>,
-            title: isPaymentComplete
-                ? 'Pago completo'
-                : session.paymentData?.method === 'transfer'
-                    ? 'Falta subir comprobante de transferencia'
-                    : 'Falta elegir método de pago',
-        },
-    ];
+    const completedStepsCount = [
+        isProductsComplete,
+        isTimingComplete,
+        isDeliveryComplete,
+        isPaymentComplete,
+    ].filter(Boolean).length;
+    const completedStepsTooltip = `Completar pedido (${completedStepsCount}/4 pasos completados)`;
 
     const deliveryCoordinates = getDeliveryCoordinates(session.deliveryData?.latlong);
     const displayReferences = cleanDeliveryReferences(session.deliveryData?.references);
@@ -3179,21 +3214,12 @@ function CheckoutSessionCard({
                             </div>
 
                             <div className="shrink-0 flex items-center gap-1">
-                                <div className="flex items-center gap-1">
-                                    {stepIndicators.map(step => (
-                                        <span
-                                            key={step.key}
-                                            title={step.title}
-                                            className={`w-6 h-6 rounded-full inline-flex items-center justify-center text-[11px] transition-colors ${
-                                                step.completed
-                                                    ? step.completedClass
-                                                    : 'bg-gray-100 text-gray-400'
-                                            }`}
-                                        >
-                                            {step.icon}
-                                        </span>
-                                    ))}
-                                </div>
+                                <CheckoutProgressCartButton
+                                    completedStepsCount={completedStepsCount}
+                                    title={completedStepsTooltip}
+                                    isCheckout
+                                    onClick={handleCompleteCheckout}
+                                />
                                 <span className="text-gray-400 text-xs flex items-center pl-0.5 font-medium">
                                     <i className={`bi bi-chevron-${isExpanded ? 'up' : 'down'} transition-transform duration-200`}></i>
                                 </span>
@@ -3201,8 +3227,8 @@ function CheckoutSessionCard({
                         </div>
 
                         {/* Fila inferior de acciones */}
-                        <div className="flex items-center justify-end gap-1.5 pt-0.5">
-                            {onCloseCheckout && (
+                        {onCloseCheckout && (
+                            <div className="flex items-center justify-end gap-1.5 pt-0.5">
                                 <button
                                     type="button"
                                     style={{ minHeight: 0 }}
@@ -3216,18 +3242,8 @@ function CheckoutSessionCard({
                                     <i className="bi bi-archive text-xs"></i>
                                     <span>Archivar</span>
                                 </button>
-                            )}
-                            <button
-                                type="button"
-                                style={{ minHeight: 0 }}
-                                onClick={handleCompleteCheckout}
-                                className="h-7 min-h-0 inline-flex items-center justify-center gap-1 bg-[#C11640] hover:bg-[#A31135] active:scale-95 text-white text-[11px] font-bold px-3 rounded-full transition-all shadow-xs shrink-0 whitespace-nowrap cursor-pointer"
-                                title="Completar información en formulario de orden manual"
-                            >
-                                <i className="bi bi-pencil-square text-[11px]"></i>
-                                <span>Completar</span>
-                            </button>
-                        </div>
+                            </div>
+                        )}
                     </div>
                 </div>
             </div>

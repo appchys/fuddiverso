@@ -201,6 +201,39 @@ function unwrapLeakedIrisJsonEnvelope(text: string): { isLeakedJson: boolean; re
 }
 
 /**
+ * Elimina redundancias frecuentes de "hoy" en avisos de cierre generados por el modelo
+ * (ej. "Hoy ya cerramos por hoy" -> "Ya cerramos por hoy",
+ * "Hola, hoy ya cerramos por hoy" -> "Hola, ya cerramos por hoy").
+ */
+export function cleanRedundantHoyPhrasing(text: string): string {
+  if (!text) return text
+
+  const matchCase = (originalPrefix: string, replacement: string): string => {
+    const firstChar = originalPrefix.trim().charAt(0)
+    if (firstChar && firstChar === firstChar.toUpperCase() && firstChar !== firstChar.toLowerCase()) {
+      return replacement.charAt(0).toUpperCase() + replacement.slice(1)
+    }
+    return replacement
+  }
+
+  let out = text
+
+  // 1) "Hoy no estamos atendiendo por hoy" / "Hoy no atendemos por hoy" / "Hoy no hay atención por hoy"
+  out = out.replace(
+    /\b(hoy)\s*,?\s+(no\s+(?:estamos\s+atendiendo|atendemos|hay\s+atenci[oó]n))\s+por\s+hoy\b/gi,
+    (_m, hoyWord: string, middle: string) => `${hoyWord} ${middle}`
+  )
+
+  // 2) "(Por )?hoy(,)? (ya )?(cerramos|estamos cerrados|terminamos|no atendemos|no estamos atendiendo|no recibimos nuevos/más pedidos) por hoy"
+  out = out.replace(
+    /\b((?:por\s+)?hoy)\s*,?\s+((?:ya\s+)?(?:cerramos|estamos\s+cerrad[oa]s|terminamos(?:\s+atenci[oó]n)?|no\s+(?:estamos\s+)?atend(?:emos|iendo)|no\s+(?:estamos\s+)?recib(?:imos|iendo)(?:\s+m[aá]s|\s+nuevos)?\s+pedidos)\s+por\s+hoy)\b/gi,
+    (_m, prefix: string, rest: string) => matchCase(prefix, rest)
+  )
+
+  return out
+}
+
+/**
  * Limpia el texto final que se enviará al cliente. Devuelve `null` si no debe enviarse nada
  * (centinela NO_REPLY, JSON interno filtrado sin mensaje rescatable o texto vacío tras la limpieza).
  * Usado por WhatsApp e Instagram.
@@ -218,6 +251,8 @@ export function sanitizeOutgoingAiReply(rawReply?: string | null): string | null
     }
     cleaned = stripNoReplyTokens(leakCheck.recoveredMessage)
   }
+
+  cleaned = cleanRedundantHoyPhrasing(cleaned).trim()
 
   return cleaned ? cleaned : null
 }

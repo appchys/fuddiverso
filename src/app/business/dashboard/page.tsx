@@ -2813,6 +2813,9 @@ export default function TodayOrdersPage() {
     }
 
     const handlePrint = useCallback(async (order: Order, silent: boolean = false) => {
+        if (silent && (order.isPrinted || (order as any).printed || order.printedAt)) {
+            return
+        }
         if (!silent) {
             showToastMessage('Imprimiendo...', 'bi-printer')
         }

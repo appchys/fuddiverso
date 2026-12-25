@@ -15,6 +15,7 @@ import { getDistanceMeters, parseLatLong } from '@/lib/location-utils'
 import { getManualOrderStorePrice, getPriceMetadata } from '@/lib/price-utils'
 import { Motorbike } from 'lucide-react'
 import type { WhatsAppPreorderDraft, WhatsAppPreorderDraftItem } from '@/components/LiveCheckoutsPanel'
+import { ChatComboBuilderModal } from '@/components/ChatComboBuilderModal'
 import { usePersistedPreorderState, buildBasePreorderState } from '@/hooks/usePersistedPreorderState'
 import { formatWhatsAppMessageText } from '@/lib/whatsapp-format'
 import { evaluateChatAiPause, isFuddiOfficialChat } from '@/lib/ai-pause-utils'
@@ -963,6 +964,7 @@ export function WhatsAppChatPreorderView({
   const [activeTab, setActiveTab] = useState<PreorderTabKey | null>(initialTab ?? null)
   const [resolvedProfile, setResolvedProfile] = useState<ResolvedWhatsAppClientProfile | undefined>(initialProfile)
   const [showLocationsModal, setShowLocationsModal] = useState(false)
+  const [openNewLocationFormInModal, setOpenNewLocationFormInModal] = useState(false)
   const [showClientInfoModal, setShowClientInfoModal] = useState(false)
   const [editingRegisteredName, setEditingRegisteredName] = useState(false)
   const [registeredNameInput, setRegisteredNameInput] = useState('')
@@ -976,6 +978,7 @@ export function WhatsAppChatPreorderView({
   const [draftItems, setDraftItems] = useState<WhatsAppPreorderDraftItem[]>([])
   const [productSearch, setProductSearch] = useState('')
   const [showProductSearch, setShowProductSearch] = useState(false)
+  const [comboModalProduct, setComboModalProduct] = useState<Product | null>(null)
   const [expandedProductIds, setExpandedProductIds] = useState<Record<string, boolean>>({})
   const [expandedOrderReceiptKeys, setExpandedOrderReceiptKeys] = useState<Record<string, boolean>>({})
   // Control de días comprimidos/expandidos en el chat: por defecto solo "Hoy" inicia expandido
@@ -3150,6 +3153,23 @@ export function WhatsAppChatPreorderView({
     }
   }
 
+  const handleAddDraftComboItem = (comboItem: WhatsAppPreorderDraftItem) => {
+    const comboKey = JSON.stringify(comboItem.comboSelection || {})
+    setDraftItems(prev => {
+      const idx = prev.findIndex(
+        item =>
+          item.productId === comboItem.productId &&
+          (item.variant || '') === (comboItem.variant || '') &&
+          Boolean(item.isCombo) &&
+          JSON.stringify(item.comboSelection || {}) === comboKey
+      )
+      if (idx >= 0) {
+        return prev.map((item, i) => (i === idx ? { ...item, quantity: item.quantity + 1 } : item))
+      }
+      return [...prev, comboItem]
+    })
+  }
+
   const handleAddDraftProduct = (product: Product, variantObj?: any) => {
     const variantName = variantObj?.name as string | undefined
     const priceSource = variantObj || product
@@ -3883,7 +3903,8 @@ export function WhatsAppChatPreorderView({
             Array.isArray(it.ingredients) && it.ingredients.length > 0
               ? it.ingredients
               : matchedVariantObj?.ingredients || catalogProduct?.ingredients || [],
-          isCombo: Boolean((catalogProduct as any)?.isCombo),
+          isCombo: Boolean(it.isCombo || (catalogProduct as any)?.isCombo),
+          ...(it.comboSelection ? { comboSelection: it.comboSelection } : {}),
         }
       })
 
@@ -6324,44 +6345,40 @@ export function WhatsAppChatPreorderView({
               {filteredProducts.length > 0 ? (
                 <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-gray-100 bg-white rounded-lg border border-gray-100 px-2">
                   {filteredProducts.map(prod => {
-                    const hasVariants = Array.isArray(prod.variants) && prod.variants.length > 0
-                    if (hasVariants) {
-                      const isExpanded = Boolean(expandedProductIds[prod.id])
+                    const isComboProd = prod.isCombo === true && Array.isArray(prod.variants) && prod.variants.length > 0
+                    const hasVariants = !isComboProd && Array.isArray(prod.variants) && prod.variants.length > 0
+                    const hasOptions = Array.isArray(prod.optionGroups) && prod.optionGroups.length > 0
+                    const needsModal = isComboProd || hasVariants || hasOptions
+                    if (needsModal) {
+                      const minCombo = Math.max(1, prod.minComboItems || 1)
                       return (
-                        <div key={prod.id} className="py-1">
-                          <button
-                            type="button"
-                            style={{ minHeight: 0 }}
-                            onClick={() =>
-                              setExpandedProductIds((prev) => ({
-                                ...prev,
-                                [prod.id]: !prev[prod.id],
-                              }))
-                            }
-                            className="w-full py-1 text-left flex items-center justify-between gap-2 rounded hover:bg-slate-50 transition-colors cursor-pointer"
-                          >
-                            <span className="text-xs font-bold text-gray-800 truncate">{prod.name}</span>
-                            <span className="shrink-0 inline-flex items-center gap-1 text-[10px] font-semibold text-slate-400">
-                              <span>{prod.variants!.length} opc.</span>
-                              <i className={`bi bi-chevron-${isExpanded ? 'up' : 'down'} text-[10px]`}></i>
-                            </span>
-                          </button>
-                          {isExpanded && (
-                            <div className="flex flex-wrap gap-1 pt-1 pb-1 pl-1 animate-in fade-in duration-100">
-                              {prod.variants!.map(v => (
-                                <button
-                                  key={v.name}
-                                  type="button"
-                                  style={{ minHeight: 0 }}
-                                  onClick={() => handleAddDraftProduct(prod, v)}
-                                  className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-gray-100 hover:bg-emerald-100 hover:text-emerald-700 text-gray-700 transition-colors cursor-pointer"
-                                >
-                                  + {v.name} (${getManualOrderStorePrice(v).toFixed(2)})
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </div>
+                        <button
+                          key={prod.id}
+                          type="button"
+                          style={{ minHeight: 0 }}
+                          onClick={() => setComboModalProduct(prod)}
+                          className="w-full py-2 text-left hover:bg-blue-50/60 rounded flex items-center justify-between gap-2 text-xs transition-colors cursor-pointer"
+                        >
+                          <span className="flex items-center gap-1.5 min-w-0">
+                            <span className="font-bold text-gray-800 truncate">{prod.name}</span>
+                            {isComboProd ? (
+                              <span className="shrink-0 text-[9px] font-bold px-1.5 py-0.5 rounded bg-violet-100 text-violet-700">
+                                Combo (mín. {minCombo})
+                              </span>
+                            ) : hasVariants ? (
+                              <span className="shrink-0 text-[9px] font-semibold px-1.5 py-0.5 rounded bg-blue-50 text-blue-700">
+                                {prod.variants!.length} opc.
+                              </span>
+                            ) : (
+                              <span className="shrink-0 text-[9px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                                Personalizar
+                              </span>
+                            )}
+                          </span>
+                          <span className="shrink-0 font-bold text-blue-600">
+                            {isComboProd ? 'Armar' : hasVariants ? 'Elegir' : `+ $${getManualOrderStorePrice(prod).toFixed(2)}`}
+                          </span>
+                        </button>
                       )
                     }
                     return (
@@ -6370,7 +6387,7 @@ export function WhatsAppChatPreorderView({
                         type="button"
                         style={{ minHeight: 0 }}
                         onClick={() => handleAddDraftProduct(prod)}
-                        className="w-full py-1.5 text-left hover:bg-emerald-50/60 rounded flex items-center justify-between gap-2 text-xs transition-colors cursor-pointer"
+                        className="w-full py-2 text-left hover:bg-emerald-50/60 rounded flex items-center justify-between gap-2 text-xs transition-colors cursor-pointer"
                       >
                         <span className="font-medium text-gray-800 truncate">{prod.name}</span>
                         <span className="shrink-0 font-bold text-emerald-700">
@@ -6387,12 +6404,9 @@ export function WhatsAppChatPreorderView({
           )}
 
           {activeTab === 'timing' && (
-            <div className="bg-slate-50/80 border border-slate-200 rounded-xl p-2.5 space-y-2 animate-in slide-in-from-bottom-2 duration-150">
+            <div className="bg-white border border-gray-200 rounded-xl p-3 space-y-3 animate-in slide-in-from-bottom-2 duration-150">
               <div className="flex items-center justify-between gap-2">
-                <p className="text-[11px] font-bold uppercase tracking-wider text-gray-600 flex items-center gap-1.5">
-                  <i className="bi bi-clock-fill text-amber-500"></i>
-                  Horario de entrega
-                </p>
+                <h3 className="text-xs font-bold text-gray-900">Programación</h3>
                 {timingType && (
                   <button
                     type="button"
@@ -6402,11 +6416,10 @@ export function WhatsAppChatPreorderView({
                       setScheduledTime('')
                       setScheduledDate(getTodayDateString())
                     }}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white hover:bg-rose-50 text-rose-600 border border-rose-200/80 text-[10px] font-bold transition-colors cursor-pointer"
+                    className="text-xs text-red-500 hover:text-red-700 transition-colors font-medium cursor-pointer"
                     title="Quitar horario seleccionado"
                   >
-                    <i className="bi bi-x-circle"></i>
-                    Limpiar
+                    Quitar selección
                   </button>
                 )}
               </div>
@@ -6415,55 +6428,78 @@ export function WhatsAppChatPreorderView({
                   type="button"
                   style={{ minHeight: 0 }}
                   onClick={() => setTimingType('immediate')}
-                  className={`py-2 px-3 rounded-lg border text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
+                  className={`p-3 rounded-lg border-2 transition-all flex flex-col items-center space-y-1 cursor-pointer ${
                     timingType === 'immediate'
-                      ? 'bg-amber-50 border-amber-300 text-amber-700 ring-1 ring-amber-300'
-                      : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
+                      ? 'border-orange-500 bg-orange-50 text-orange-700'
+                      : 'border-gray-300 hover:border-gray-400 text-gray-700 bg-white'
                   }`}
                 >
-                  <i className="bi bi-lightning-charge-fill text-amber-500"></i>
-                  Inmediato
+                  <i className="bi bi-lightning-fill text-lg"></i>
+                  <span className="text-xs font-medium">Inmediato</span>
                 </button>
                 <button
                   type="button"
                   style={{ minHeight: 0 }}
                   onClick={() => setTimingType('scheduled')}
-                  className={`py-2 px-3 rounded-lg border text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
+                  className={`p-3 rounded-lg border-2 transition-all flex flex-col items-center space-y-1 cursor-pointer ${
                     timingType === 'scheduled'
-                      ? 'bg-emerald-50 border-emerald-300 text-emerald-700 ring-1 ring-emerald-300'
-                      : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
+                      ? 'border-indigo-500 bg-indigo-50 text-indigo-700'
+                      : 'border-gray-300 hover:border-gray-400 text-gray-700 bg-white'
                   }`}
                 >
-                  <i className="bi bi-clock-fill text-emerald-600"></i>
-                  Programado
+                  <i className="bi bi-calendar-event text-lg"></i>
+                  <span className="text-xs font-medium">Programado</span>
                 </button>
               </div>
-              {timingType === 'scheduled' && (
-                <div className="grid grid-cols-2 gap-2">
-                  <input
-                    type="date"
-                    value={scheduledDate}
-                    onChange={(e) => setScheduledDate(e.target.value)}
-                    className="px-2.5 py-1.5 text-xs bg-white border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
-                  />
-                  <input
-                    type="time"
-                    value={scheduledTime}
-                    onChange={(e) => setScheduledTime(e.target.value)}
-                    className="px-2.5 py-1.5 text-xs bg-white border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
-                  />
-                </div>
-              )}
+              {timingType === 'scheduled' && (() => {
+                const tomorrow = new Date()
+                tomorrow.setDate(tomorrow.getDate() + 1)
+                const tomorrowStr = `${tomorrow.getFullYear()}-${String(tomorrow.getMonth() + 1).padStart(2, '0')}-${String(tomorrow.getDate()).padStart(2, '0')}`
+                const isTomorrowSelected = scheduledDate === tomorrowStr
+                return (
+                  <div className="space-y-2">
+                    <div>
+                      <label className="block text-xs font-medium text-gray-600 mb-1">Fecha</label>
+                      <div className="flex gap-2">
+                        <input
+                          type="date"
+                          value={scheduledDate}
+                          onChange={(e) => setScheduledDate(e.target.value)}
+                          className="flex-1 px-2.5 py-1.5 text-xs border border-gray-300 rounded focus:ring-1 focus:ring-blue-500 focus:border-blue-500 bg-white"
+                        />
+                        <button
+                          type="button"
+                          style={{ minHeight: 0 }}
+                          onClick={() => setScheduledDate(tomorrowStr)}
+                          className={`px-3 py-1.5 text-xs font-semibold rounded border transition-all cursor-pointer ${
+                            isTomorrowSelected
+                              ? 'bg-blue-600 border-blue-600 text-white hover:bg-blue-700'
+                              : 'bg-gray-100 border-gray-300 text-gray-700 hover:bg-gray-200'
+                          }`}
+                        >
+                          Mañana
+                        </button>
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-gray-600 mb-1">Hora</label>
+                      <input
+                        type="time"
+                        value={scheduledTime}
+                        onChange={(e) => setScheduledTime(e.target.value)}
+                        className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded focus:ring-1 focus:ring-blue-500 focus:border-blue-500 bg-white"
+                      />
+                    </div>
+                  </div>
+                )
+              })()}
             </div>
           )}
 
           {activeTab === 'delivery' && (
-            <div className="bg-slate-50/80 border border-slate-200 rounded-xl p-2.5 space-y-2 animate-in slide-in-from-bottom-2 duration-150">
+            <div className="bg-white border border-gray-200 rounded-xl p-3 space-y-3 animate-in slide-in-from-bottom-2 duration-150">
               <div className="flex items-center justify-between gap-2">
-                <p className="text-[11px] font-bold uppercase tracking-wider text-gray-600 flex items-center gap-1.5">
-                  <Motorbike className="w-3.5 h-3.5 text-emerald-600" strokeWidth={2.2} />
-                  Entrega
-                </p>
+                <h3 className="text-xs font-bold text-gray-900">Tipo de entrega</h3>
                 {(effectiveDeliveryType || primaryLocation || customLocationInput.trim() || customLocationReference.trim()) && (
                   <button
                     type="button"
@@ -6474,11 +6510,10 @@ export function WhatsAppChatPreorderView({
                       setCustomLocationInput('')
                       setCustomLocationReference('')
                     }}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white hover:bg-rose-50 text-rose-600 border border-rose-200/80 text-[10px] font-bold transition-colors cursor-pointer"
+                    className="text-xs text-red-500 hover:text-red-700 transition-colors font-medium cursor-pointer"
                     title="Quitar entrega seleccionada"
                   >
-                    <i className="bi bi-x-circle"></i>
-                    Limpiar
+                    Quitar selección
                   </button>
                 )}
               </div>
@@ -6486,59 +6521,84 @@ export function WhatsAppChatPreorderView({
                 <button
                   type="button"
                   style={{ minHeight: 0 }}
-                  onClick={() => setDeliveryType('delivery')}
-                  className={`py-1.5 px-3 rounded-lg border text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
-                    effectiveDeliveryType === 'delivery'
-                      ? 'bg-emerald-50 border-emerald-300 text-emerald-700'
-                      : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
+                  onClick={() => setDeliveryType('pickup')}
+                  className={`p-3 rounded-lg border-2 transition-all flex flex-col items-center space-y-1 cursor-pointer ${
+                    effectiveDeliveryType === 'pickup'
+                      ? 'border-blue-500 bg-blue-50 text-blue-700'
+                      : 'border-gray-300 hover:border-gray-400 text-gray-700 bg-white'
                   }`}
                 >
-                  <Motorbike className="w-4 h-4" strokeWidth={2.2} />
-                  Delivery
+                  <i className="bi bi-shop text-lg"></i>
+                  <span className="text-xs font-medium">Recoger en tienda</span>
                 </button>
                 <button
                   type="button"
                   style={{ minHeight: 0 }}
-                  onClick={() => setDeliveryType('pickup')}
-                  className={`py-1.5 px-3 rounded-lg border text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
-                    effectiveDeliveryType === 'pickup'
-                      ? 'bg-amber-50 border-amber-300 text-amber-700'
-                      : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
+                  onClick={() => {
+                    setDeliveryType('delivery')
+                    if (!primaryLocation && !customLocationPreview) {
+                      setOpenNewLocationFormInModal(savedLocations.length === 0)
+                      setShowLocationsModal(true)
+                    }
+                  }}
+                  className={`p-3 rounded-lg border-2 transition-all flex flex-col items-center space-y-1 cursor-pointer ${
+                    effectiveDeliveryType === 'delivery'
+                      ? 'border-blue-500 bg-blue-50 text-blue-700'
+                      : 'border-gray-300 hover:border-gray-400 text-gray-700 bg-white'
                   }`}
                 >
-                  <i className="bi bi-shop"></i>
-                  Recoger en tienda
+                  <Motorbike className="w-5 h-5" strokeWidth={2} />
+                  <span className="text-xs font-medium">Delivery</span>
                 </button>
               </div>
 
               {effectiveDeliveryType === 'pickup' ? (
-                <p className="text-xs text-amber-700 font-medium bg-amber-50/70 rounded-lg px-3 py-2 flex items-center gap-1.5">
+                <p className="text-xs text-blue-700 font-medium bg-blue-50/70 rounded-lg px-3 py-2 flex items-center gap-1.5">
                   <i className="bi bi-shop"></i>
                   El cliente retirará el pedido en la tienda
                 </p>
               ) : primaryLocation ? (
-                <button
-                  type="button"
-                  style={{ minHeight: 0 }}
-                  onClick={() => setShowLocationsModal(true)}
-                  className="w-full text-left bg-white hover:bg-emerald-50/40 border border-emerald-100 hover:border-emerald-200 rounded-lg px-3 py-2 text-xs text-gray-700 flex items-start justify-between gap-2 transition-colors"
+                <div
+                  className="p-3 bg-green-50 border border-green-200 rounded-md cursor-pointer hover:bg-green-100 transition-colors"
+                  onClick={() => {
+                    setOpenNewLocationFormInModal(false)
+                    setShowLocationsModal(true)
+                  }}
                 >
-                  <div className="flex items-start gap-2 min-w-0">
-                    <i className="bi bi-geo-alt-fill text-emerald-600 mt-0.5 shrink-0"></i>
+                  <div className="flex justify-between items-center mb-2">
                     <div className="min-w-0">
-                      <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-700">
-                        Dirección guardada
-                      </p>
-                      <p className="font-medium text-gray-800 leading-snug">
+                      <p className="text-sm font-medium text-green-800 truncate">
                         {primaryLocation.referencia || primaryLocation.sector || 'Ubicación registrada'}
-                        {primaryLocation.sector && primaryLocation.referencia ? ` · ${primaryLocation.sector}` : ''}
+                      </p>
+                      <p className="text-xs text-green-600">
+                        {primaryLocation.sector ? `${primaryLocation.sector} · ` : ''}
+                        Tarifa: $
+                        {!primaryLocation.latlong ||
+                        primaryLocation.tarifa === '1' ||
+                        primaryLocation.tarifa === '1.0' ||
+                        primaryLocation.tarifa === '1.00' ||
+                        !primaryLocation.tarifa
+                          ? '1.25'
+                          : parseFloat(primaryLocation.tarifa).toFixed(2)}
                       </p>
                     </div>
+                    <div className="text-green-600 shrink-0 ml-2">
+                      <i className="bi bi-chevron-down"></i>
+                    </div>
                   </div>
-                  <span className="shrink-0 text-[10px] font-bold text-blue-600 bg-blue-50 px-2 py-0.5 rounded-full whitespace-nowrap">
-                    {savedLocations.length > 1 ? `Ver todas (${savedLocations.length})` : 'Ver mapa'}
-                  </span>
-                </button>
+                  {primaryLocation.latlong && !primaryLocation.latlong.startsWith('pluscode:') && (
+                    <div className="w-full h-[76px] bg-gray-200 rounded-md overflow-hidden relative">
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img
+                        src={`https://maps.googleapis.com/maps/api/staticmap?center=${primaryLocation.latlong}&zoom=14&size=512x152&scale=2&maptype=roadmap&markers=color:red%7C${primaryLocation.latlong}&key=${GOOGLE_MAPS_API_KEY}`}
+                        alt="Ubicación en mapa"
+                        className="w-full h-full object-cover"
+                        loading="lazy"
+                        decoding="async"
+                      />
+                    </div>
+                  )}
+                </div>
               ) : customLocationPreview ? (
                 <div className="space-y-2">
                   <div className="bg-white border border-slate-200/90 rounded-xl overflow-hidden shadow-2xs flex items-stretch">
@@ -6676,20 +6736,21 @@ export function WhatsAppChatPreorderView({
                       </div>
                     </div>
                   )}
-                  <input
-                    ref={customLocationInputRef}
-                    type="text"
-                    value={customLocationInput}
-                      onChange={(e) => {
-                      setCustomLocationInput(e.target.value)
-                      if (e.target.value.trim()) {
-                        setSelectedLocationId('__custom__')
-                        if (deliveryType !== 'delivery') setDeliveryType('delivery')
-                      }
+                  <button
+                    type="button"
+                    style={{ minHeight: 0 }}
+                    onClick={() => {
+                      setDeliveryType('delivery')
+                      setOpenNewLocationFormInModal(savedLocations.length === 0)
+                      setShowLocationsModal(true)
                     }}
-                    placeholder="Pegar enlace de Google Maps o dirección..."
-                    className="w-full px-3 py-1.5 text-xs bg-white border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
-                  />
+                    className="w-full p-3 rounded-lg border-2 border-gray-300 hover:border-gray-400 transition-all flex items-center justify-center space-x-2 text-gray-700 bg-white cursor-pointer"
+                  >
+                    <i className="bi bi-geo-alt"></i>
+                    <span className="text-sm font-medium">
+                      {savedLocations.length > 0 ? 'Seleccionar o crear ubicación' : 'Seleccionar ubicación'}
+                    </span>
+                  </button>
                 </div>
               )}
 
@@ -6786,50 +6847,102 @@ export function WhatsAppChatPreorderView({
           )}
 
           {activeTab === 'payment' && (
-            <div className="bg-slate-50/80 border border-slate-200 rounded-xl p-2.5 space-y-2 animate-in slide-in-from-bottom-2 duration-150">
+            <div className="bg-white border border-gray-200 rounded-xl p-3 space-y-3 animate-in slide-in-from-bottom-2 duration-150">
               <div className="flex items-center justify-between gap-2">
-                <p className="text-[11px] font-bold uppercase tracking-wider text-gray-600 flex items-center gap-1.5">
-                  <i className="bi bi-credit-card-fill text-emerald-600"></i>
-                  Método de pago
-                </p>
+                <h3 className="text-xs font-bold text-gray-900">Método de pago</h3>
                 {paymentMethod && (
                   <button
                     type="button"
                     style={{ minHeight: 0 }}
                     onClick={() => {
                       setPaymentMethod('')
+                      setPaymentStatus('')
                       setCashAmountInput('')
                       setTransferAmountInput('')
                     }}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white hover:bg-rose-50 text-rose-600 border border-rose-200/80 text-[10px] font-bold transition-colors cursor-pointer"
+                    className="text-xs text-red-500 hover:text-red-700 transition-colors font-medium cursor-pointer"
                     title="Quitar método de pago"
                   >
-                    <i className="bi bi-x-circle"></i>
-                    Limpiar
+                    Quitar selección
                   </button>
                 )}
               </div>
               <div className="grid grid-cols-3 gap-2">
                 {[
-                  { key: 'cash' as const, label: 'Efectivo', icon: 'bi-cash-coin' },
-                  { key: 'transfer' as const, label: 'Transfer.', icon: 'bi-bank' },
-                  { key: 'mixed' as const, label: 'Mixto', icon: 'bi-wallet2' },
-                ].map(opt => (
-                  <button
-                    key={opt.key}
-                    type="button"
-                    style={{ minHeight: 0 }}
-                    onClick={() => setPaymentMethod(opt.key)}
-                    className={`py-2 px-2 rounded-lg border text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
-                      paymentMethod === opt.key
-                        ? 'bg-emerald-50 border-emerald-300 text-emerald-700 ring-1 ring-emerald-300'
-                        : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
-                    }`}
-                  >
-                    <i className={`bi ${opt.icon}`}></i>
-                    {opt.label}
-                  </button>
-                ))}
+                  {
+                    key: 'cash' as const,
+                    label: 'Efectivo',
+                    icon: 'bi-cash',
+                    activeClass: 'border-green-500 bg-green-50 text-green-700',
+                  },
+                  {
+                    key: 'transfer' as const,
+                    label: 'Transferencia',
+                    icon: 'bi-bank',
+                    activeClass: 'border-blue-500 bg-blue-50 text-blue-700',
+                  },
+                  {
+                    key: 'mixed' as const,
+                    label: 'Mixto',
+                    icon: 'bi-cash-coin',
+                    activeClass: 'border-purple-500 bg-purple-50 text-purple-700',
+                  },
+                ].map(opt => {
+                  const isSelected = paymentMethod === opt.key
+                  const effectiveStatus = paymentStatus || (opt.key === 'cash' ? 'paid' : 'validating')
+                  const statusLabel =
+                    effectiveStatus === 'paid'
+                      ? 'Pagado'
+                      : effectiveStatus === 'pre_validated'
+                        ? 'Pre validado'
+                        : effectiveStatus === 'rejected'
+                          ? 'Rechazado'
+                          : 'Validando'
+                  return (
+                    <div
+                      key={opt.key}
+                      role="button"
+                      onClick={() => {
+                        if (opt.key === 'mixed') {
+                          setPaymentMethod('mixed')
+                          if (!cashAmountInput && !transferAmountInput && draftSubtotal > 0) {
+                            const half = (draftSubtotal / 2).toFixed(2)
+                            setCashAmountInput(half)
+                            setTransferAmountInput(half)
+                          }
+                        } else if (paymentMethod === opt.key) {
+                          const statuses: ('paid' | 'pre_validated' | 'validating' | 'rejected')[] = [
+                            'paid',
+                            'pre_validated',
+                            'validating',
+                            'rejected',
+                          ]
+                          const normalized =
+                            paymentStatus === 'pending' || !paymentStatus ? 'validating' : paymentStatus
+                          const nextStatus =
+                            statuses[(statuses.indexOf(normalized) + 1) % statuses.length]
+                          setPaymentStatus(nextStatus)
+                        } else {
+                          setPaymentMethod(opt.key)
+                          setPaymentStatus(opt.key === 'cash' ? 'paid' : 'validating')
+                          setCashAmountInput('')
+                          setTransferAmountInput('')
+                        }
+                      }}
+                      className={`p-3 rounded-lg border-2 transition-all flex flex-col items-center space-y-1 cursor-pointer ${
+                        isSelected
+                          ? opt.activeClass
+                          : 'border-gray-300 hover:border-gray-400 text-gray-700 bg-white'
+                      }`}
+                    >
+                      <i className={`bi ${opt.icon} text-lg`}></i>
+                      <span className="text-xs font-medium">{opt.label}</span>
+                      {isSelected && opt.key !== 'mixed' && (
+                        <span className="text-[10px] font-bold uppercase mt-0.5">{statusLabel}</span>
+                      )}
+                    </div>
+                  )
+                })}
               </div>
               {paymentMethod === 'mixed' && (
                 <div className="grid grid-cols-2 gap-2 pt-0.5">
@@ -7973,11 +8086,64 @@ export function WhatsAppChatPreorderView({
         subtitle={displayName}
         locations={savedLocations}
         selectedLocationId={primaryLocation?.id}
-        onClose={() => setShowLocationsModal(false)}
+        clientId={resolvedProfile?.clientId || conversation.fuddiClientId || cleanPhone || undefined}
+        businessId={businessId}
+        initialOpenNewForm={openNewLocationFormInModal}
+        initialLocationInput={customLocationInput}
+        onClose={() => {
+          setShowLocationsModal(false)
+          setOpenNewLocationFormInModal(false)
+        }}
         onSelectLocation={(location) => {
           setSelectedLocationId(location.id)
+          setCustomLocationInput('')
+          setCustomLocationReference('')
           setDeliveryType('delivery')
           setShowLocationsModal(false)
+          setOpenNewLocationFormInModal(false)
+        }}
+        onLocationCreated={(created) => {
+          const loc = created as ClientLocation
+          setResolvedProfile((prev) => {
+            if (!prev) {
+              return {
+                clientId: loc.id_cliente,
+                isRegistered: true,
+                locations: [loc],
+              }
+            }
+            return {
+              ...prev,
+              locations: [loc, ...(prev.locations || []).filter((l) => l.id !== loc.id)],
+            }
+          })
+          setSelectedLocationId(created.id)
+          setCustomLocationInput('')
+          setCustomLocationReference('')
+          setDeliveryType('delivery')
+        }}
+        onLocationUpdated={(updated) => {
+          setResolvedProfile((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  locations: (prev.locations || []).map((l) =>
+                    l.id === updated.id ? ({ ...l, ...updated } as ClientLocation) : l
+                  ),
+                }
+              : prev
+          )
+        }}
+        onLocationDeleted={(deletedId) => {
+          setResolvedProfile((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  locations: (prev.locations || []).filter((l) => l.id !== deletedId),
+                }
+              : prev
+          )
+          if (selectedLocationId === deletedId) setSelectedLocationId(null)
         }}
       />
 
@@ -8195,6 +8361,11 @@ export function WhatsAppChatPreorderView({
           </div>,
           document.body
         )}
+      <ChatComboBuilderModal
+        product={comboModalProduct}
+        onClose={() => setComboModalProduct(null)}
+        onConfirm={handleAddDraftComboItem}
+      />
     </div>
   )
 }
