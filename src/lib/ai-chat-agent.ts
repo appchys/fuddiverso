@@ -464,6 +464,9 @@ export interface AiPreorderItem {
   price: number
   quantity: number
   image?: string
+  originalBusinessId?: string
+  storeName?: string
+  storeImage?: string
 }
 
 export interface AiPreorderState {
@@ -496,6 +499,9 @@ interface CatalogProductSummary {
   name: string
   price: number
   image?: string
+  originalBusinessId?: string
+  storeName?: string
+  storeImage?: string
   availableUnits?: number | null
   variants: Array<{ name: string; price: number; availableUnits?: number | null }>
 }
@@ -1452,9 +1458,18 @@ export async function createOrderFromAiPreorderDetailed(params: {
       }
     : null
 
+  const resolvedOrderBusinessIds = Array.from(
+    new Set(
+      [
+        params.businessId,
+        ...state.items.map((it) => String(it.originalBusinessId || '').trim()).filter(Boolean),
+      ].filter(Boolean)
+    )
+  )
+
   const baseOrder = {
     businessId: params.businessId,
-    businessIds: [params.businessId],
+    businessIds: resolvedOrderBusinessIds,
     businessSnapshot: {
       id: params.businessId,
       name: String(business.name || ''),
@@ -1462,18 +1477,25 @@ export async function createOrderFromAiPreorderDetailed(params: {
       logo: String(business.image || ''),
       username: String(business.username || ''),
     },
-    items: state.items.map((item) => ({
-      ...item,
-      name: item.productName || item.name,
-      productName: item.productName || item.name,
-      variant: item.variantName || item.variant || '',
-      variantName: item.variantName || item.variant || '',
-      basePrice: Number(item.price || 0),
-      commission: 0,
-      commissionType: 'no_commission',
-      storeReceives: Number(item.price || 0),
-      ingredients: [],
-    })),
+    items: state.items.map((item) => {
+      const itemOwnerBusinessId = String(item.originalBusinessId || '').trim() || params.businessId
+      const itemStoreName = String(item.storeName || '').trim() || String(business.name || '')
+      return {
+        ...item,
+        name: item.productName || item.name,
+        productName: item.productName || item.name,
+        variant: item.variantName || item.variant || '',
+        variantName: item.variantName || item.variant || '',
+        originalBusinessId: itemOwnerBusinessId,
+        storeName: itemStoreName,
+        ...(item.storeImage ? { storeImage: item.storeImage } : {}),
+        basePrice: Number(item.price || 0),
+        commission: 0,
+        commissionType: 'no_commission',
+        storeReceives: Number(item.price || 0),
+        ingredients: [],
+      }
+    }),
     customer: { name: customerName, phone: customerPhone, ...(customerId ? { id: customerId } : {}) },
     delivery: {
       type: state.deliveryType,
@@ -3103,6 +3125,236 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
         lines.push('Catálogo disponible (ÚNICO listado de productos y opciones con stock para ofrecer):')
         lines.push(...catalogLines)
       }
+
+      // Cargar productos compartidos de tiendas aliadas (sharedPartnerBusinessIds y sharedProductIds)
+      const partnerBizIds: string[] = Array.isArray(bizData?.sharedPartnerBusinessIds)
+        ? Array.from(
+            new Set(
+              bizData.sharedPartnerBusinessIds
+                .map((id: any) => String(id || '').trim())
+                .filter((id: string) => id && id !== businessId)
+            )
+          )
+        : []
+      const legacySharedProdIds: string[] = Array.isArray(bizData?.sharedProductIds)
+        ? Array.from(
+            new Set(
+              bizData.sharedProductIds
+                .map((id: any) => String(id || '').trim())
+                .filter(Boolean)
+            )
+          )
+        : []
+      const excludedSharedSet = new Set<string>(
+        Array.isArray(bizData?.excludedSharedProductIds)
+          ? bizData.excludedSharedProductIds.map((id: any) => String(id || '').trim()).filter(Boolean)
+          : []
+      )
+
+      if (partnerBizIds.length > 0 || legacySharedProdIds.length > 0) {
+        try {
+          const seenProductIds = new Set<string>(catalogProducts.map((cp) => cp.id))
+          const sharedRawDocs: Array<{ id: string; data: Record<string, any> }> = []
+
+          const [partnerProdSnaps, legacyProdSnaps] = await Promise.all([
+            partnerBizIds.length > 0
+              ? Promise.all(
+                  partnerBizIds.slice(0, 8).map((pBizId) =>
+                    db
+                      .collection('products')
+                      .where('businessId', '==', pBizId)
+                      .limit(60)
+                      .get()
+                      .catch(() => null)
+                  )
+                )
+              : Promise.resolve([]),
+            legacySharedProdIds.length > 0
+              ? Promise.all(
+                  legacySharedProdIds.slice(0, 30).map((prodId) =>
+                    db.collection('products').doc(prodId).get().catch(() => null)
+                  )
+                )
+              : Promise.resolve([]),
+          ])
+
+          for (const snap of partnerProdSnaps) {
+            if (!snap) continue
+            for (const d of snap.docs) {
+              if (seenProductIds.has(d.id) || excludedSharedSet.has(d.id)) continue
+              const pd = d.data() || {}
+              if (String(pd.businessId || '') === businessId) continue
+              seenProductIds.add(d.id)
+              sharedRawDocs.push({ id: d.id, data: pd })
+            }
+          }
+          for (const d of legacyProdSnaps) {
+            if (!d || !d.exists) continue
+            if (seenProductIds.has(d.id) || excludedSharedSet.has(d.id)) continue
+            const pd = d.data() || {}
+            if (String(pd.businessId || '') === businessId) continue
+            seenProductIds.add(d.id)
+            sharedRawDocs.push({ id: d.id, data: pd })
+          }
+
+          const ownerBizIds = Array.from(
+            new Set(
+              sharedRawDocs
+                .map((item) => String(item.data.businessId || '').trim())
+                .filter((id) => id && id !== businessId)
+            )
+          )
+
+          const ownerBizMetaMap = new Map<string, { name: string; image?: string }>()
+          const ownerStockMapByBiz = new Map<string, Map<string, IngredientStockSummary>>()
+
+          if (ownerBizIds.length > 0) {
+            const ownerSnaps = await Promise.all(
+              ownerBizIds.map(async (oId) => {
+                const [bSnap, ingSnap] = await Promise.all([
+                  db.collection('businesses').doc(oId).get().catch(() => null),
+                  db.collection('businesses').doc(oId).collection('ingredientLibrary').get().catch(() => null),
+                ])
+                return { oId, bSnap, ingSnap }
+              })
+            )
+            for (const { oId, bSnap, ingSnap } of ownerSnaps) {
+              const bd = bSnap?.exists ? bSnap.data() || {} : {}
+              ownerBizMetaMap.set(oId, {
+                name: String(bd.name || oId).trim(),
+                image: typeof bd.image === 'string' ? bd.image : undefined,
+              })
+              const oStockMap = new Map<string, IngredientStockSummary>()
+              if (ingSnap && !ingSnap.empty) {
+                for (const ingDoc of ingSnap.docs) {
+                  const idata = ingDoc.data() || {}
+                  const rawName = String(idata.name || '').trim()
+                  if (!rawName) continue
+                  const isStockLimited = Boolean(idata.isStockLimited)
+                  const rawStock = idata.currentStock !== undefined ? idata.currentStock : idata.availableStock
+                  if (isStockLimited && rawStock === undefined) continue
+                  const normName = rawName.toLowerCase()
+                  oStockMap.set(normName, {
+                    ingredientId: `ing_${normName.replace(/\s+/g, '_')}`,
+                    libraryId: ingDoc.id,
+                    ingredientName: rawName,
+                    currentStock: rawStock !== undefined ? Number(rawStock) : 0,
+                    unit: 'unidad',
+                    unitCost: Number(idata.unitCost || 0),
+                    isStockLimited,
+                    minStock: idata.minStock !== undefined ? Number(idata.minStock) : 0,
+                    movements: [],
+                  })
+                }
+              }
+              ownerStockMapByBiz.set(oId, oStockMap)
+            }
+          }
+
+          const sharedCatalogLines: string[] = []
+          for (const { id: prodId, data: p } of sharedRawDocs) {
+            if (sharedCatalogLines.length >= 60) break
+            if (
+              p.isAvailable === false ||
+              p.isAvailable === 'false' ||
+              p.isActive === false ||
+              p.hidden === true
+            ) {
+              continue
+            }
+            const name = String(p.name || '').trim()
+            if (!name) continue
+            const ownerBizId = String(p.businessId || '').trim()
+            const ownerMeta = ownerBizMetaMap.get(ownerBizId)
+            const ownerName = ownerMeta?.name || 'Tienda aliada'
+            const ownerStockMap = ownerStockMapByBiz.get(ownerBizId) || new Map<string, IngredientStockSummary>()
+            const productForStock = { id: prodId, ...p } as unknown as Product
+            const rawVariants: any[] = Array.isArray(p.variants) ? p.variants : []
+
+            if (rawVariants.length > 0) {
+              const availableVariants: Array<{ name: string; price: number; availableUnits?: number | null }> = []
+              for (const v of rawVariants) {
+                if (!v || v.isAvailable === false || v.isAvailable === 'false') continue
+                const vName = String(v.name || '').trim()
+                let isVarInStock = true
+                let varUnits: number | null = null
+                if (ownerStockMap.size > 0) {
+                  const vCheck = checkVariantStockAvailability(productForStock, v as ProductVariant, ownerStockMap)
+                  if (vCheck.hasLimitedIngredients) isVarInStock = vCheck.isAvailableByStock
+                  else if (v.isStockAvailable === false) isVarInStock = false
+                } else if (v.isStockAvailable === false) {
+                  isVarInStock = false
+                }
+                const uInfo = getAvailableStockUnits(productForStock, v as ProductVariant, ownerStockMap)
+                varUnits = uInfo.availableUnits
+                if (varUnits !== null && varUnits <= 0) isVarInStock = false
+                if (!isVarInStock) continue
+                availableVariants.push({
+                  name: vName,
+                  price: Number(v.price ?? p.price ?? 0),
+                  availableUnits: varUnits,
+                })
+              }
+              if (availableVariants.length === 0) continue
+              const normalizedVariants = availableVariants.slice(0, 20)
+              const basePrice = Number(p.price ?? normalizedVariants[0]?.price ?? 0)
+              catalogProducts.push({
+                id: prodId,
+                name,
+                price: basePrice,
+                image: typeof p.image === 'string' ? p.image : Array.isArray(p.images) ? p.images[0] : undefined,
+                originalBusinessId: ownerBizId,
+                storeName: ownerName,
+                storeImage: ownerMeta?.image,
+                variants: normalizedVariants,
+              })
+              const varStr = normalizedVariants
+                .slice(0, 10)
+                .map((v) => (v.name ? `${v.name} ($${v.price.toFixed(2)})` : `$${v.price.toFixed(2)}`))
+                .join(', ')
+              sharedCatalogLines.push(`- [id:${prodId}] ${name} (de ${ownerName}): ${varStr}`)
+            } else {
+              let isProdInStock = true
+              if (ownerStockMap.size > 0) {
+                const evalRes = evaluateProductStock(productForStock, ownerStockMap)
+                if (evalRes.hasLimitedIngredients) isProdInStock = evalRes.isAvailableByStock
+                else if (p.isStockAvailable === false) isProdInStock = false
+              } else if (p.isStockAvailable === false) {
+                isProdInStock = false
+              }
+              const uInfo = getAvailableStockUnits(productForStock, undefined, ownerStockMap)
+              if (uInfo.availableUnits !== null && uInfo.availableUnits <= 0) isProdInStock = false
+              if (!isProdInStock) continue
+
+              const basePrice = Number(p.price ?? 0)
+              catalogProducts.push({
+                id: prodId,
+                name,
+                price: basePrice,
+                image: typeof p.image === 'string' ? p.image : Array.isArray(p.images) ? p.images[0] : undefined,
+                originalBusinessId: ownerBizId,
+                storeName: ownerName,
+                storeImage: ownerMeta?.image,
+                availableUnits: uInfo.availableUnits,
+                variants: [],
+              })
+              sharedCatalogLines.push(`- [id:${prodId}] ${name} (de ${ownerName}) ($${basePrice.toFixed(2)})`)
+            }
+          }
+
+          if (sharedCatalogLines.length > 0) {
+            const partnerNamesList = Array.from(ownerBizMetaMap.values()).map((m) => m.name).join(', ')
+            lines.push('')
+            lines.push(
+              `Productos compartidos de tiendas aliadas (${partnerNamesList} — se pueden combinar con el menú de ${storeName} en UN SOLO PEDIDO y un solo envío):`
+            )
+            lines.push(...sharedCatalogLines)
+          }
+        } catch (sharedErr) {
+          console.warn('[AI Agent] Error cargando productos compartidos de tiendas aliadas:', sharedErr)
+        }
+      }
+
       if (outOfStockLines.length > 0) {
         lines.push('')
         lines.push(
@@ -3616,17 +3868,32 @@ async function buildCustomerContext(params: {
       const targetPhone = normalizeDigits(clientData?.celular || cleanPhone)
       const todayEc = getTodayEcuadorDateKey(new Date())
 
-      const ordersSnap = await db
-        .collection('orders')
-        .where('businessId', '==', params.businessId)
-        .orderBy('createdAt', 'desc')
-        .limit(35)
-        .get()
+      const [primaryOrdersSnap, sharedOrdersSnap] = await Promise.all([
+        db
+          .collection('orders')
+          .where('businessId', '==', params.businessId)
+          .orderBy('createdAt', 'desc')
+          .limit(35)
+          .get(),
+        db
+          .collection('orders')
+          .where('businessIds', 'array-contains', params.businessId)
+          .limit(35)
+          .get()
+          .catch(() => null),
+      ])
 
-      const candidateDocs: Array<{ id: string; data: Record<string, any> }> = ordersSnap.docs.map((d) => ({
-        id: d.id,
-        data: (d.data() || {}) as Record<string, any>,
-      }))
+      const candidateMap = new Map<string, Record<string, any>>()
+      primaryOrdersSnap.docs.forEach((d) => candidateMap.set(d.id, (d.data() || {}) as Record<string, any>))
+      sharedOrdersSnap?.docs.forEach((d) => {
+        if (!candidateMap.has(d.id)) {
+          candidateMap.set(d.id, (d.data() || {}) as Record<string, any>)
+        }
+      })
+
+      const candidateDocs: Array<{ id: string; data: Record<string, any> }> = Array.from(
+        candidateMap.entries()
+      ).map(([id, data]) => ({ id, data }))
       const seenOrderIds = new Set(candidateDocs.map((c) => c.id))
 
       // Si algún ID mencionado en el chat no estuvo en las últimas 35 órdenes, consultarlo directamente
@@ -3635,7 +3902,8 @@ async function buildCustomerContext(params: {
         const directSnap = await db.collection('orders').doc(orderId).get().catch(() => null)
         if (directSnap?.exists) {
           const directData = (directSnap.data() || {}) as Record<string, any>
-          if (directData.businessId === params.businessId) {
+          const directBizIds: string[] = Array.isArray(directData.businessIds) ? directData.businessIds : []
+          if (directData.businessId === params.businessId || directBizIds.includes(params.businessId)) {
             candidateDocs.unshift({ id: directSnap.id, data: directData })
             seenOrderIds.add(directSnap.id)
           }
@@ -4222,6 +4490,7 @@ function buildSystemPrompt(params: {
     '- MODALIDADES DE ENTREGA Y PAGO: Respeta estrictamente las modalidades y métodos habilitados en el contexto. Si retiro en tienda (pickup) está DISPONIBLE y el cliente lo pide, dale indicaciones/mapa/tiempo de preparación y agrega al final `<SEND_PICKUP_PHOTO/>` si hay foto disponible aún no enviada. Si pickup está NO DISPONIBLE, nunca lo ofrezcas; si lo piden, di naturalmente que solo hacen envíos a domicilio (PROHIBIDO mencionar condiciones, historial o restricciones). Ofrece y acepta únicamente los métodos de pago habilitados.',
     '- TIEMPO DE ENTREGA: Cuando pregunten cuánto tarda, da siempre el tiempo promedio total del contexto (preparación + envío para delivery; solo preparación para pickup). Si piden entrega para ANTES de ese margen desde la hora actual de Ecuador, indícales el tiempo promedio y NO prometas que llegará antes.',
     '- STOCK, COMBOS Y ARITMÉTICA: Ofrece y agrega SOLO productos, variantes y opciones del "Catálogo disponible" (nunca agotados ni cantidades superiores al stock mostrado; si piden más, indica cuántas unidades quedan exactamente). Usa únicamente precios y porciones literales del catálogo sin inventar fracciones ni recargos. En combos armables (`[COMBO, mín. N opciones]`), usa múltiplos exactos de sus porciones (porciones × precio de cada porción) o sugiere las presentaciones reales más cercanas. Verifica siempre la suma antes de responder.',
+    '- PRODUCTOS COMPARTIDOS Y TIENDAS ALIADAS: Si el catálogo incluye una sección de "Productos compartidos de tiendas aliadas", esos productos pertenecen a tiendas aliadas pero SÍ se pueden pedir aquí junto con los productos de esta tienda en UN SOLO PEDIDO y pagando UN SOLO ENVÍO. Cada tienda prepara sus propios productos y el repartidor recoge todo para entregarlo junto. Si el cliente pregunta si puede combinar productos de ambas tiendas o cuánto cuesta el envío, explícale con naturalidad que va todo en un mismo pedido con un solo envío.',
     '- TOTAL ANTES DE TRANSFERIR: NUNCA des el total final ni envíes cuentas bancarias antes de conocer la dirección/zona y calcular el envío (salvo pickup habilitado). Espera a tener el total exacto (productos + envío) para que haga un solo pago.',
     '- RESUMEN Y CONFIRMACIÓN ANTES DE COCINA (PRIORIDAD MÁXIMA): Cuando tengas TODOS los datos de un pedido nuevo (productos, entrega/dirección, momento/hora, método de pago y nombre si es cliente nuevo), primero muestra un resumen claro y compacto con el total final y pregunta explícitamente si confirma para pasarlo a cocina. Si pide cambios, actualiza y vuelve a pedir confirmación. SOLO cuando el cliente confirme explícitamente ("sí", "confirmo", "dale", "listo", responda "efectivo" tras ver el resumen y total, o envíe su comprobante tras ver el resumen/total), avísale que ya pasó a cocina. Si aún no hay orden registrada y falta método de pago, nunca des por guardado el pedido: indica el total completo y pregunta cómo cancela.',
     '',
@@ -4908,6 +5177,9 @@ function parseAndResolvePreorderFromReply(
           price: Number(finalPrice || 0),
           quantity: safeQty,
           ...(prod.image ? { image: prod.image } : {}),
+          ...(prod.originalBusinessId ? { originalBusinessId: prod.originalBusinessId } : {}),
+          ...(prod.storeName ? { storeName: prod.storeName } : {}),
+          ...(prod.storeImage ? { storeImage: prod.storeImage } : {}),
         })
       }
     }

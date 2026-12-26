@@ -233,6 +233,50 @@ interface PublicStoreDirectoryEntry {
   schedule?: any
   manualStoreStatus?: any
   manualStatusExpiry?: any
+  sharedPartnerBusinessIds?: string[]
+}
+
+/** Verifica si una orden involucra a una tienda (como principal o como tienda aliada en pedido compartido). */
+function orderInvolvesBusiness(orderData: Record<string, any> | null | undefined, businessId: string): boolean {
+  if (!orderData || !businessId) return false
+  if (String(orderData.businessId || '').trim() === businessId) return true
+  if (Array.isArray(orderData.businessIds) && orderData.businessIds.includes(businessId)) return true
+  if (
+    Array.isArray(orderData.items) &&
+    orderData.items.some((it: any) => String(it?.originalBusinessId || '').trim() === businessId)
+  ) {
+    return true
+  }
+  return false
+}
+
+/** Indica si una orden incluye productos de más de una tienda (pedido compartido). */
+function isSharedMultiStoreOrder(orderData: Record<string, any> | null | undefined): boolean {
+  if (!orderData) return false
+  if (Array.isArray(orderData.businessIds) && new Set(orderData.businessIds.filter(Boolean)).size > 1) {
+    return true
+  }
+  const ownerIds = new Set<string>()
+  const primary = String(orderData.businessId || '').trim()
+  if (primary) ownerIds.add(primary)
+  if (Array.isArray(orderData.items)) {
+    for (const it of orderData.items) {
+      const oid = String(it?.originalBusinessId || '').trim()
+      if (oid) ownerIds.add(oid)
+    }
+  }
+  return ownerIds.size > 1
+}
+
+/** Retorna los ítems que pertenecen a una tienda específica dentro de una orden. */
+function getItemsForBusinessInOrder(orderData: Record<string, any>, businessId: string): any[] {
+  const itemsArr = Array.isArray(orderData.items) ? orderData.items : []
+  const primaryBizId = String(orderData.businessId || '').trim()
+  return itemsArr.filter((it: any) => {
+    const owner = String(it?.originalBusinessId || '').trim()
+    if (owner) return owner === businessId
+    return primaryBizId === businessId
+  })
 }
 
 interface CachedBusinessPhoneIndex {
@@ -360,6 +404,9 @@ async function getBusinessIndex(): Promise<CachedBusinessPhoneIndex> {
         schedule: data.schedule,
         manualStoreStatus: data.manualStoreStatus,
         manualStatusExpiry: data.manualStatusExpiry,
+        sharedPartnerBusinessIds: Array.isArray(data.sharedPartnerBusinessIds)
+          ? data.sharedPartnerBusinessIds.map((id: any) => String(id || '').trim()).filter(Boolean)
+          : undefined,
       }
       byId.set(docSnap.id, dirEntry)
       if (isActive && !data.isHidden && data.isVisible !== false) {
@@ -624,8 +671,22 @@ async function buildCustomerContext(
       for (const item of parsed) {
         const d = item.data
         const bizId = String(d.businessId || '').trim()
-        const bizName =
-          String(d.businessName || '').trim() || index.byId.get(bizId)?.name || 'Tienda Fuddi'
+        const involvedIds: string[] = Array.from(
+          new Set([
+            bizId,
+            ...(Array.isArray(d.businessIds) ? d.businessIds.map((id: any) => String(id || '').trim()) : []),
+          ].filter(Boolean))
+        )
+        const bizNames = involvedIds.map(
+          (id) =>
+            (id === bizId ? String(d.businessName || '').trim() : '') ||
+            index.byId.get(id)?.name ||
+            'Tienda Fuddi'
+        )
+        const bizLabel =
+          bizNames.length > 1
+            ? `${bizNames.join(' + ')} (pedido compartido)`
+            : bizNames[0] || 'Tienda Fuddi'
         const statusKey = String(d.status || 'pending').toLowerCase()
         const statusLabel = STATUS_LABELS_ES[statusKey] || statusKey
         const total = Number(d.total ?? d.subtotal ?? 0)
@@ -634,11 +695,11 @@ async function buildCustomerContext(
         const whenStr = dateParts ? `${dateParts.dateKey} ${dateParts.timeStr}` : 'fecha reciente'
         const itemsArr: any[] = Array.isArray(d.items) ? d.items : []
         const itemsSummary = itemsArr
-          .slice(0, 4)
+          .slice(0, 5)
           .map((it) => `${Number(it?.quantity || 1)}x ${String(it?.name || 'Producto').trim()}`)
           .join(', ')
         recentOrdersLines.push(
-          `- ${bizName} | Estado: ${statusLabel} | ${whenStr} | Total: ${totalStr}${itemsSummary ? ` | Productos: ${itemsSummary}` : ''}`
+          `- ${bizLabel} | Estado: ${statusLabel} | ${whenStr} | Total: ${totalStr}${itemsSummary ? ` | Productos: ${itemsSummary}` : ''}`
         )
       }
     }
@@ -654,7 +715,14 @@ async function buildCustomerContext(
     const link = s.username ? `https://fuddi.shop/${s.username}` : 'https://fuddi.shop'
     const statusTag = s.openNow ? 'Abierta ahora' : 'Cerrada en este momento'
     const desc = s.description ? ` — ${s.description}` : ''
-    return `- ${s.name} (${statusTag}) | Link: ${link}${desc}`
+    const partnerNames = (s.sharedPartnerBusinessIds || [])
+      .map((pid) => index.byId.get(pid)?.name)
+      .filter(Boolean)
+    const partnerTag =
+      partnerNames.length > 0
+        ? ` | Comparte pedido con: ${partnerNames.join(', ')}`
+        : ''
+    return `- ${s.name} (${statusTag}) | Link: ${link}${partnerTag}${desc}`
   })
 
   const lines = [
@@ -1053,18 +1121,35 @@ async function buildBusinessMetricsContext(
   const lastWeekEndKey = shiftDateKey(new Date(`${thisWeekStartKey}T12:00:00-05:00`), -1)
   const thisMonthPrefix = todayKey.slice(0, 7) // YYYY-MM
 
-  const [snap, bizSnap, productsSnap, ingLibSnap, deliveryNamesMap] = await Promise.all([
-    db.collection('orders').where('businessId', '==', biz.id).get(),
-    db.collection('businesses').doc(biz.id).get(),
-    db.collection('products').where('businessId', '==', biz.id).get(),
-    db
-      .collection('businesses')
-      .doc(biz.id)
-      .collection('ingredientLibrary')
-      .get()
-      .catch(() => null),
-    getDeliveryNamesMap(),
-  ])
+  const [primaryOrdersSnap, sharedOrdersSnap, bizSnap, productsSnap, ingLibSnap, deliveryNamesMap, bizIndex] =
+    await Promise.all([
+      db.collection('orders').where('businessId', '==', biz.id).get(),
+      db
+        .collection('orders')
+        .where('businessIds', 'array-contains', biz.id)
+        .get()
+        .catch(() => null),
+      db.collection('businesses').doc(biz.id).get(),
+      db.collection('products').where('businessId', '==', biz.id).get(),
+      db
+        .collection('businesses')
+        .doc(biz.id)
+        .collection('ingredientLibrary')
+        .get()
+        .catch(() => null),
+      getDeliveryNamesMap(),
+      getBusinessIndex(),
+    ])
+
+  // Unificar órdenes principales y compartidas (deduplicadas por doc.id)
+  const mergedOrderDocsMap = new Map<string, FirebaseFirestore.QueryDocumentSnapshot>()
+  for (const d of primaryOrdersSnap.docs) mergedOrderDocsMap.set(d.id, d)
+  if (sharedOrdersSnap) {
+    for (const d of sharedOrdersSnap.docs) {
+      if (!mergedOrderDocsMap.has(d.id)) mergedOrderDocsMap.set(d.id, d)
+    }
+  }
+  const snap = { docs: Array.from(mergedOrderDocsMap.values()) }
 
   const stockMap = new Map<string, IngredientStockSummary>()
   const limitedIngredientLines: string[] = []
@@ -1208,7 +1293,18 @@ async function buildBusinessMetricsContext(
     const customerPhone = String(data.customer?.phone || '').trim()
 
     const itemsArr = Array.isArray(data.items) ? data.items : []
-    const itemsSummary = itemsArr
+    const isSharedOrder = isSharedMultiStoreOrder(data)
+    const ownItemsArr = isSharedOrder ? getItemsForBusinessInOrder(data, biz.id) : itemsArr
+    const ownItemsSubtotal = ownItemsArr.reduce((sum: number, it: any) => {
+      const qty = Number(it?.quantity || 1)
+      const price = Number(it?.price ?? it?.basePrice ?? 0)
+      const sub = Number(it?.subtotal ?? price * qty)
+      return sum + (Number.isFinite(sub) ? sub : 0)
+    }, 0)
+    // En pedidos compartidos, las ventas de esta tienda corresponden a sus propios ítems
+    const effectiveStoreTotal = isSharedOrder ? ownItemsSubtotal : total
+
+    const baseItemsSummary = ownItemsArr
       .slice(0, 3)
       .map((it: any) => {
         const qty = Number(it?.quantity || 1)
@@ -1217,7 +1313,21 @@ async function buildBusinessMetricsContext(
         return `${qty}x ${name}${variant ? ` (${variant})` : ''}`
       })
       .join(', ')
-      .concat(itemsArr.length > 3 ? ` +${itemsArr.length - 3} más` : '')
+      .concat(ownItemsArr.length > 3 ? ` +${ownItemsArr.length - 3} más` : '')
+
+    let itemsSummary = baseItemsSummary
+    if (isSharedOrder) {
+      const otherStoreNames = Array.from(
+        new Set(
+          (Array.isArray(data.businessIds) ? data.businessIds : [])
+            .map((id: any) => String(id || '').trim())
+            .filter((id: string) => id && id !== biz.id)
+            .map((id: string) => bizIndex.byId.get(id)?.name || 'Tienda aliada')
+        )
+      )
+      const partnerSuffix = otherStoreNames.length > 0 ? ` con ${otherStoreNames.join(', ')}` : ''
+      itemsSummary = `[Pedido compartido${partnerSuffix} · Tus ítems: ${baseItemsSummary || 'ninguno'} | Tu subtotal: ${formatMoney(ownItemsSubtotal)} | Total global: ${formatMoney(total)}]`
+    }
 
     const compact: CompactOrder = {
       id: docSnap.id,
@@ -1229,7 +1339,7 @@ async function buildBusinessMetricsContext(
           ? customerPhone
           : undefined,
       status,
-      total,
+      total: effectiveStoreTotal,
       deliveryType,
       deliveryReferences,
       paymentMethod,
@@ -1245,28 +1355,28 @@ async function buildBusinessMetricsContext(
     }
 
     if (dateKey === todayKey) {
-      addOrderToBucket(todayBucket, status, total, paymentMethod)
+      addOrderToBucket(todayBucket, status, effectiveStoreTotal, paymentMethod)
       if (status !== 'cancelled') todayTiming.add(data)
       todayOrders.push(compact)
     }
     if (dateKey === yesterdayKey) {
-      addOrderToBucket(yesterdayBucket, status, total, paymentMethod)
+      addOrderToBucket(yesterdayBucket, status, effectiveStoreTotal, paymentMethod)
       if (status !== 'cancelled') yesterdayTiming.add(data)
     }
     if (dateKey === tomorrowKey) {
-      addOrderToBucket(tomorrowBucket, status, total, paymentMethod)
+      addOrderToBucket(tomorrowBucket, status, effectiveStoreTotal, paymentMethod)
       tomorrowOrders.push(compact)
     }
     if (dateKey >= thisWeekStartKey && dateKey <= todayKey) {
-      addOrderToBucket(thisWeekBucket, status, total, paymentMethod)
+      addOrderToBucket(thisWeekBucket, status, effectiveStoreTotal, paymentMethod)
       if (status !== 'cancelled') {
         thisWeekTiming.add(data)
         const prevDay = weekDailyTotals.get(dateKey) || { count: 0, sales: 0 }
         prevDay.count += 1
-        prevDay.sales += total
+        prevDay.sales += effectiveStoreTotal
         weekDailyTotals.set(dateKey, prevDay)
 
-        for (const it of itemsArr) {
+        for (const it of ownItemsArr) {
           const qty = Number(it?.quantity || 1)
           const name = String(it?.name || it?.product?.name || '').trim()
           if (!name) continue
@@ -1279,11 +1389,11 @@ async function buildBusinessMetricsContext(
       }
     }
     if (dateKey >= lastWeekStartKey && dateKey <= lastWeekEndKey) {
-      addOrderToBucket(lastWeekBucket, status, total, paymentMethod)
+      addOrderToBucket(lastWeekBucket, status, effectiveStoreTotal, paymentMethod)
       if (status !== 'cancelled') lastWeekTiming.add(data)
     }
     if (dateKey.startsWith(thisMonthPrefix) && dateKey <= todayKey) {
-      addOrderToBucket(thisMonthBucket, status, total, paymentMethod)
+      addOrderToBucket(thisMonthBucket, status, effectiveStoreTotal, paymentMethod)
       if (status !== 'cancelled') thisMonthTiming.add(data)
     }
     if (status !== 'cancelled' && dateKey >= last30DaysKey && dateKey <= todayKey) {
@@ -1448,6 +1558,11 @@ async function buildBusinessMetricsContext(
   const storeUsername = String(bizData?.username || biz.username || '').trim()
   const storeAddress = String(bizData?.address || '').trim()
   const storeDescription = String(bizData?.description || '').trim().slice(0, 220)
+  const sharedPartnerNames = Array.isArray(bizData?.sharedPartnerBusinessIds)
+    ? bizData.sharedPartnerBusinessIds
+        .map((pid: any) => bizIndex.byId.get(String(pid || '').trim())?.name)
+        .filter(Boolean)
+    : []
 
   const lines: string[] = [
     `=== TIENDA: ${biz.name} (ID: ${biz.id}) ===`,
@@ -1461,6 +1576,9 @@ async function buildBusinessMetricsContext(
     ...(storeEmail ? [`- Email: ${storeEmail}`] : []),
     ...(storeAddress ? [`- Dirección: ${storeAddress}`] : []),
     ...(storeDescription ? [`- Descripción: ${storeDescription}`] : []),
+    ...(sharedPartnerNames.length > 0
+      ? [`- Tiendas aliadas (productos compartidos en un solo pedido): ${sharedPartnerNames.join(', ')}`]
+      : []),
     '',
     `[ESTADO ACTUAL DE LA TIENDA]`,
     `- Estado ahora: ${currentlyOpen ? 'ABIERTA' : 'CERRADA'}`,
@@ -2656,7 +2774,7 @@ async function executeStoreAssistantActions(
           continue
         }
         const orderData = orderSnap.data() || {}
-        if (String(orderData.businessId || '') !== businessId) {
+        if (!orderInvolvesBusiness(orderData, businessId)) {
           results.push({ action, ok: false, summary: 'El pedido no pertenece a tu tienda' })
           continue
         }
@@ -2762,7 +2880,7 @@ async function executeStoreAssistantActions(
           continue
         }
         const orderData = orderSnap.data() || {}
-        if (String(orderData.businessId || '') !== businessId) {
+        if (!orderInvolvesBusiness(orderData, businessId)) {
           results.push({ action, ok: false, summary: 'El pedido no pertenece a tu tienda' })
           continue
         }
@@ -2804,7 +2922,7 @@ async function executeStoreAssistantActions(
           continue
         }
         const orderData = orderSnap.data() || {}
-        if (String(orderData.businessId || '') !== businessId) {
+        if (!orderInvolvesBusiness(orderData, businessId)) {
           results.push({ action, ok: false, summary: 'El pedido no pertenece a tu tienda' })
           continue
         }
@@ -2864,7 +2982,7 @@ async function executeStoreAssistantActions(
           continue
         }
         const orderData = orderSnap.data() || {}
-        if (String(orderData.businessId || '') !== businessId) {
+        if (!orderInvolvesBusiness(orderData, businessId)) {
           results.push({ action, ok: false, summary: 'El pedido no pertenece a tu tienda' })
           continue
         }
@@ -2897,7 +3015,7 @@ async function executeStoreAssistantActions(
           continue
         }
         const orderData = orderSnap.data() || {}
-        if (String(orderData.businessId || '') !== businessId) {
+        if (!orderInvolvesBusiness(orderData, businessId)) {
           results.push({ action, ok: false, summary: 'El pedido no pertenece a tu tienda' })
           continue
         }
@@ -2999,7 +3117,7 @@ async function executeStoreAssistantActions(
           continue
         }
         const orderData = orderSnap.data() || {}
-        if (String(orderData.businessId || '') !== businessId) {
+        if (!orderInvolvesBusiness(orderData, businessId)) {
           results.push({ action, ok: false, summary: 'El pedido no pertenece a tu tienda' })
           continue
         }
@@ -3880,7 +3998,7 @@ async function executeStoreAssistantActions(
           continue
         }
         const orderData = orderSnap.data() || {}
-        if (String(orderData.businessId || '') !== businessId) {
+        if (!orderInvolvesBusiness(orderData, businessId)) {
           results.push({ action, ok: false, summary: 'El pedido no pertenece a tu tienda' })
           continue
         }
@@ -4549,6 +4667,7 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
       'CÓMO AYUDARLO:',
       '- Ayúdale con dudas sobre Fuddi (https://fuddi.shop), dónde pedir, tiendas disponibles/abiertas ahora y sus propios pedidos recientes listados abajo.',
       '- Si pregunta por tiendas o comida/productos, recomiéndale opciones del directorio de abajo indicando cuáles están abiertas ahora y compártele su enlace directo (https://fuddi.shop/<username>).',
+      '- PEDIDOS COMPARTIDOS ENTRE TIENDAS ALIADAS: En Fuddi, algunas tiendas tienen alianzas de productos compartidos (marcadas en el directorio con "Comparte pedido con: ..."). El cliente puede agregar productos de esa tienda y de sus tiendas aliadas en el mismo carrito para hacer UN SOLO PEDIDO pagando UN SOLO ENVÍO. Cada tienda recibe automáticamente el detalle de los productos que le toca preparar y el repartidor recoge todo para entregarlo junto.',
       '- Si pregunta por el estado de su pedido, revisa la sección [PEDIDOS RECIENTES DE ESTE CLIENTE] y dale el estado real. Si no tiene pedidos registrados con este número, indícaselo amablemente y pídele verificar si pidió con otro número.',
       '- Si quiere registrar su propio negocio o tienda en Fuddi, dale la bienvenida e indícale que puede registrarse o conocer más en https://fuddi.shop (o dejar los datos de su negocio para que el equipo de Fuddi lo contacte).',
       '- Si dice ser dueño/administrador de una tienda y pide ver ventas, cierres o modificar una tienda, explícale amablemente que este número no figura registrado en ninguna tienda; para gestionar su tienda por WhatsApp debe escribir desde el número configurado en su tienda o agregar este número en su panel en https://fuddi.shop/business/dashboard.',
@@ -4679,6 +4798,11 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     '- Los pedidos en estado "Cancelado" NO se suman a las ventas totales; menciónalos aparte solo si es relevante o si el usuario pregunta.',
     '- Formatea tus respuestas para WhatsApp de forma clara y fácil de leer (usa *negritas*, viñetas cortas y emojis sobrios como 📦, 💰, 📅, ✅).',
     '- Cuando la tienda te pida el *cierre*, *cierre de caja*, *cierre por delivery* o *reporte de repartidores* (de hoy, ayer, pendientes o de un repartidor específico), usa EXACTAMENTE el formato de Cierre por Delivery de los datos de abajo (conservando las líneas "Valor cobrado en efectivo: $X", "Delivery (N entregas): $X", "*Diferencia a entregar:*" o "*Diferencia a recibir:*", y las listas "Efectivo" y "Transferencias" con "° Cliente $X"). Si hay varios repartidores, sepáralos claramente con su nombre y estado (Pendiente / Liquidado).',
+    '- PEDIDOS COMPARTIDOS ENTRE TIENDAS ALIADAS (IMPORTANTE): En Fuddi existen tiendas aliadas que comparten catálogo mutuamente para que el cliente haga UN SOLO PEDIDO con productos de ambas tiendas y pague UN SOLO ENVÍO. Cómo funciona:',
+    '  • Se crea una sola orden unificada en Fuddi que incluye a todas las tiendas involucradas (`businessIds`) y cada producto conserva su tienda dueña (`originalBusinessId`).',
+    '  • Cada tienda involucrada recibe su propia notificación (App, Telegram y WhatsApp) indicando exactamente los productos que le corresponden preparar y puede confirmar/gestionar el pedido normalmente.',
+    '  • El repartidor recoge los productos en las tiendas involucradas y realiza una sola entrega al cliente.',
+    '  • En ventas, reportes y cierre de cada tienda solo se contabilizan los productos propios de esa tienda (en los pedidos marcados como "[Pedido compartido...]" verás "Tus ítems" y "Tu subtotal" separado del "Total global"). Responde cualquier duda de la tienda sobre pedidos compartidos basándote en esta mecánica.',
     '- No saludes repetidamente si ya hay mensajes recientes en la conversación.',
     '- Si el número está asociado a más de una tienda y la pregunta no especifica cuál, muestra el resumen separado por cada tienda (y si pide una acción sin especificar qué tienda, pregunta primero cuál tienda antes de ejecutarla).',
     '- CONSULTAS DE STOCK (RESPUESTA CONCISA POR DEFECTO): Cuando la tienda pregunte por el stock disponible (en general o de un ingrediente, ej. "¿cuánto stock tengo de Wantancitos?" o "¿cómo está mi stock?"), responde ÚNICAMENTE con la cantidad exacta del stock de ingredientes de [STOCK DE INGREDIENTES LIMITADOS] (o, si preguntó específicamente por un producto o variante concreto que NO sea un ingrediente, solo el stock de ese producto/variante). PROHIBIDO desglosar o calcular automáticamente cuántas unidades/porciones se pueden vender de cada producto o variante del menú según ese stock; entrega ese cálculo o desglose por producto/variante ÚNICAMENTE si el usuario te lo pide explícitamente (ej. "¿cuánto puedo vender por producto?", "¿para cuántas porciones me alcanza?", "dame el detalle por variantes"). Si preguntan por un producto que aparece como "sin límite configurado", indícale claramente que ese producto no tiene un límite numérico de stock configurado en Fuddi (no digas que no puedes ver el stock).',
