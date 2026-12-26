@@ -127,7 +127,134 @@ export default function ProductDetailSidebar({ isOpen, onClose, product, busines
     const [guestLoading, setGuestLoading] = useState(false)
     const [otherProducts, setOtherProducts] = useState<Product[]>([])
     const sidebarContentRef = useRef<HTMLDivElement>(null)
+    const sidebarPanelRef = useRef<HTMLDivElement>(null)
     const [currentImgIndex, setCurrentImgIndex] = useState(0)
+
+    // Gesto táctil de arrastrar hacia la derecha para cerrar el sidebar
+    const [swipeOffsetX, setSwipeOffsetX] = useState(0)
+    const [isSwiping, setIsSwiping] = useState(false)
+    const [isClosingBySwipe, setIsClosingBySwipe] = useState(false)
+    const swipeStateRef = useRef<{
+        startX: number
+        startY: number
+        startTime: number
+        lastDx: number
+        direction: 'none' | 'horizontal' | 'vertical'
+        active: boolean
+    }>({
+        startX: 0,
+        startY: 0,
+        startTime: 0,
+        lastDx: 0,
+        direction: 'none',
+        active: false
+    })
+    const swipeCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+    useEffect(() => {
+        if (!isOpen) {
+            if (swipeCloseTimerRef.current) {
+                clearTimeout(swipeCloseTimerRef.current)
+                swipeCloseTimerRef.current = null
+            }
+            setSwipeOffsetX(0)
+            setIsSwiping(false)
+            setIsClosingBySwipe(false)
+            swipeStateRef.current.active = false
+            swipeStateRef.current.direction = 'none'
+        }
+        return () => {
+            if (swipeCloseTimerRef.current) {
+                clearTimeout(swipeCloseTimerRef.current)
+                swipeCloseTimerRef.current = null
+            }
+        }
+    }, [isOpen])
+
+    const handlePanelTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+        if (isClosingBySwipe || isRatingModalOpen || showGuestReviewModal || viewingPhotoModalUrl) return
+        if (e.touches.length !== 1) return
+
+        // No interceptar si el toque empezó dentro de un contenedor desplazado horizontalmente (ej. carrusel)
+        let el = e.target as HTMLElement | null
+        const panel = sidebarPanelRef.current
+        while (el && el !== panel) {
+            if (el.scrollWidth > el.clientWidth + 1 && el.scrollLeft > 0) {
+                return
+            }
+            el = el.parentElement
+        }
+
+        const touch = e.touches[0]
+        swipeStateRef.current = {
+            startX: touch.clientX,
+            startY: touch.clientY,
+            startTime: Date.now(),
+            lastDx: 0,
+            direction: 'none',
+            active: true
+        }
+    }
+
+    const handlePanelTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+        const state = swipeStateRef.current
+        if (!state.active || e.touches.length !== 1) return
+
+        const touch = e.touches[0]
+        const dx = touch.clientX - state.startX
+        const dy = touch.clientY - state.startY
+
+        if (state.direction === 'none') {
+            if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return
+            if (dx > 0 && dx > Math.abs(dy) * 1.2) {
+                state.direction = 'horizontal'
+                setIsSwiping(true)
+            } else {
+                state.direction = 'vertical'
+                state.active = false
+                return
+            }
+        }
+
+        if (state.direction === 'horizontal') {
+            const clampedX = Math.max(0, dx)
+            state.lastDx = clampedX
+            setSwipeOffsetX(clampedX)
+        }
+    }
+
+    const handlePanelTouchEnd = () => {
+        const state = swipeStateRef.current
+        if (!state.active || state.direction !== 'horizontal') {
+            state.active = false
+            state.direction = 'none'
+            state.lastDx = 0
+            return
+        }
+
+        const currentOffset = state.lastDx
+        const elapsed = Math.max(1, Date.now() - state.startTime)
+        const velocity = currentOffset / elapsed // px/ms
+        const panelWidth = sidebarPanelRef.current?.offsetWidth || window.innerWidth || 400
+        const distanceThreshold = Math.min(120, panelWidth * 0.28)
+        const shouldClose = currentOffset >= distanceThreshold || (currentOffset >= 45 && velocity >= 0.45)
+
+        state.active = false
+        state.direction = 'none'
+        state.lastDx = 0
+        setIsSwiping(false)
+
+        if (shouldClose) {
+            setIsClosingBySwipe(true)
+            setSwipeOffsetX(panelWidth)
+            swipeCloseTimerRef.current = setTimeout(() => {
+                swipeCloseTimerRef.current = null
+                onClose()
+            }, 200)
+        } else {
+            setSwipeOffsetX(0)
+        }
+    }
 
     const allImages = useMemo(() => {
         const imgs: string[] = []
@@ -973,15 +1100,33 @@ export default function ProductDetailSidebar({ isOpen, onClose, product, busines
 
     if (!isOpen || !product || !business) return null
 
+    const panelWidthForOpacity = sidebarPanelRef.current?.offsetWidth || 450
+    const backdropOpacity = isClosingBySwipe
+        ? 0
+        : swipeOffsetX > 0
+            ? Math.max(0, 1 - swipeOffsetX / panelWidthForOpacity)
+            : 1
+
     return (
         <div className="fixed inset-0 z-[120] overflow-hidden">
             <div
-                className="absolute inset-0 bg-black/60 backdrop-blur-sm transition-opacity duration-300"
+                className={`absolute inset-0 bg-black/60 backdrop-blur-sm ${isSwiping ? '' : 'transition-opacity duration-200'}`}
+                style={{ opacity: backdropOpacity }}
                 onClick={onClose}
             />
 
             <div
-                className={`fixed right-0 top-0 h-full w-full sm:w-[500px] bg-white shadow-2xl transform transition-transform duration-300 ease-in-out z-[130] ${isOpen ? 'translate-x-0' : 'translate-x-full'}`}
+                ref={sidebarPanelRef}
+                onTouchStart={handlePanelTouchStart}
+                onTouchMove={handlePanelTouchMove}
+                onTouchEnd={handlePanelTouchEnd}
+                onTouchCancel={handlePanelTouchEnd}
+                className={`fixed right-0 top-0 h-full w-full sm:w-[500px] bg-white shadow-2xl transform z-[130] ${isSwiping ? 'transition-none' : 'transition-transform duration-200 ease-out'} ${isOpen && !isClosingBySwipe ? 'translate-x-0' : 'translate-x-full'}`}
+                style={
+                    isSwiping || isClosingBySwipe || swipeOffsetX > 0
+                        ? { transform: `translateX(${swipeOffsetX}px)` }
+                        : undefined
+                }
             >
                 <div ref={sidebarContentRef} className="h-full overflow-y-auto scrollbar-hide bg-white">
                     <div className="min-h-full flex flex-col relative">

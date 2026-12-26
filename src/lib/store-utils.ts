@@ -415,6 +415,247 @@ export function getStoreScheduleForDate(business: Business | null, dateStr: stri
     }
 }
 
+function isManualStatusActiveNow(business: Business, status: 'open' | 'closed', now: Date = new Date()): boolean {
+    if (business.manualStoreStatus !== status) return false
+    if (!business.manualStatusExpiry) return true
+    const expiryTime = business.manualStatusExpiry instanceof Date
+        ? business.manualStatusExpiry
+        : (business.manualStatusExpiry as any).seconds
+            ? new Date((business.manualStatusExpiry as any).seconds * 1000)
+            : new Date(business.manualStatusExpiry)
+    return now < expiryTime
+}
+
+function minutesToHHMM(totalMinutes: number): string {
+    const wrapped = ((totalMinutes % (24 * 60)) + (24 * 60)) % (24 * 60)
+    const h = Math.floor(wrapped / 60)
+    const m = wrapped % 60
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
+}
+
+/**
+ * Indica si TODAS las tiendas involucradas en un pedido están abiertas en este momento.
+ */
+export function areAllStoresOpen(businesses: Array<Business | null | undefined>): boolean {
+    const valid = businesses.filter((b): b is Business => Boolean(b))
+    if (valid.length === 0) return false
+    return valid.every(b => isStoreOpen(b))
+}
+
+/**
+ * Valida si una fecha y hora específicas están dentro de la intersección de horarios
+ * de todas las tiendas involucradas.
+ */
+export function isSpecificTimeOpenForAll(
+    businesses: Array<Business | null | undefined>,
+    dateStr: string,
+    timeStr: string
+): boolean {
+    const valid = businesses.filter((b): b is Business => Boolean(b))
+    if (valid.length === 0 || !dateStr || !timeStr) return false
+    return valid.every(b => isSpecificTimeOpen(b, dateStr, timeStr))
+}
+
+export interface SharedScheduleForDate {
+    isOpen: boolean
+    dayName: string
+    open: string | null
+    close: string | null
+    openMinutes: number | null
+    closeMinutes: number | null
+    noOverlap?: boolean
+    closedStoreNames: string[]
+}
+
+/**
+ * Calcula la ventana de intersección de horarios para una fecha específica
+ * entre todas las tiendas involucradas en un pedido compartido.
+ */
+export function getSharedScheduleForDate(
+    businesses: Array<Business | null | undefined>,
+    dateStr: string
+): SharedScheduleForDate | null {
+    const valid = businesses.filter((b): b is Business => Boolean(b))
+    if (valid.length === 0 || !dateStr) return null
+
+    const [year, month, day] = dateStr.split('-').map(Number)
+    const requestedDate = new Date(year, month - 1, day)
+    const dayIndex = requestedDate.getDay()
+    const dayNamesEs = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado']
+    const dayName = dayNamesEs[dayIndex] || ''
+
+    const now = new Date()
+    const todayStr = getTodayDateString(now)
+    const isToday = dateStr === todayStr
+
+    const closedStoreNames: string[] = []
+    let maxOpenMinutes = 0
+    let minCloseMinutes = 24 * 60 - 1
+    let hasFiniteBounds = false
+
+    for (const biz of valid) {
+        if (isToday && isManualStatusActiveNow(biz, 'open', now)) {
+            // Abierta manualmente hoy: no restringe la intersección de hoy
+            continue
+        }
+        if (isToday && isManualStatusActiveNow(biz, 'closed', now)) {
+            closedStoreNames.push(biz.name || 'Tienda')
+            continue
+        }
+
+        const entry = getScheduleEntryForDay(biz.schedule, dayIndex)
+        if (!entry || !entry.isOpen || !entry.open || !entry.close) {
+            closedStoreNames.push(biz.name || 'Tienda')
+            continue
+        }
+
+        const [openH, openM] = normalizeTime(entry.open).split(':').map(Number)
+        const [closeH, closeM] = normalizeTime(entry.close).split(':').map(Number)
+        if ([openH, openM, closeH, closeM].some(n => Number.isNaN(n))) {
+            closedStoreNames.push(biz.name || 'Tienda')
+            continue
+        }
+
+        const openMin = openH * 60 + openM
+        const rawCloseMin = closeH * 60 + closeM
+        const effectiveCloseMin = rawCloseMin < openMin ? rawCloseMin + 24 * 60 : rawCloseMin
+
+        if (!hasFiniteBounds) {
+            maxOpenMinutes = openMin
+            minCloseMinutes = effectiveCloseMin
+            hasFiniteBounds = true
+        } else {
+            maxOpenMinutes = Math.max(maxOpenMinutes, openMin)
+            minCloseMinutes = Math.min(minCloseMinutes, effectiveCloseMin)
+        }
+    }
+
+    if (closedStoreNames.length > 0) {
+        return {
+            isOpen: false,
+            dayName,
+            open: null,
+            close: null,
+            openMinutes: null,
+            closeMinutes: null,
+            closedStoreNames
+        }
+    }
+
+    if (!hasFiniteBounds) {
+        // Todas abiertas manualmente hoy sin restricción
+        return {
+            isOpen: true,
+            dayName,
+            open: '00:00',
+            close: '23:59',
+            openMinutes: 0,
+            closeMinutes: 23 * 60 + 59,
+            closedStoreNames: []
+        }
+    }
+
+    if (maxOpenMinutes >= minCloseMinutes) {
+        return {
+            isOpen: false,
+            dayName,
+            open: null,
+            close: null,
+            openMinutes: null,
+            closeMinutes: null,
+            noOverlap: true,
+            closedStoreNames: []
+        }
+    }
+
+    return {
+        isOpen: true,
+        dayName,
+        open: minutesToHHMM(maxOpenMinutes),
+        close: minutesToHHMM(minCloseMinutes),
+        openMinutes: maxOpenMinutes,
+        closeMinutes: minCloseMinutes,
+        closedStoreNames: []
+    }
+}
+
+/**
+ * Calcula el próximo slot disponible dentro de la intersección de horarios
+ * de todas las tiendas involucradas (en los próximos `maxDaysAhead` días).
+ */
+export function getNextSharedAvailableSlot(
+    businesses: Array<Business | null | undefined>,
+    maxDaysAhead: number = 7
+): { date: string; time: string } | null {
+    const valid = businesses.filter((b): b is Business => Boolean(b))
+    if (valid.length === 0) return null
+    if (valid.length === 1) return getNextAvailableSlot(valid[0])
+
+    const now = new Date()
+    const { hours: ecHours, minutes: ecMinutes } = getEcuadorDate(now)
+    const currentMinutes = ecHours * 60 + ecMinutes
+    const bufferMinutes = 30
+
+    for (let i = 0; i < maxDaysAhead; i++) {
+        const d = new Date(now)
+        d.setDate(d.getDate() + i)
+        const dateStr = getTodayDateString(d)
+        const shared = getSharedScheduleForDate(valid, dateStr)
+
+        if (!shared || !shared.isOpen || shared.openMinutes == null || shared.closeMinutes == null) {
+            continue
+        }
+
+        if (i === 0) {
+            const potentialStart = currentMinutes + bufferMinutes
+            if (potentialStart <= shared.openMinutes) {
+                return { date: dateStr, time: minutesToHHMM(shared.openMinutes) }
+            }
+            if (potentialStart < shared.closeMinutes) {
+                return { date: dateStr, time: minutesToHHMM(potentialStart) }
+            }
+            continue
+        }
+
+        return { date: dateStr, time: minutesToHHMM(shared.openMinutes) }
+    }
+
+    return null
+}
+
+/**
+ * Etiqueta amigable para mostrar cuándo vuelven a coincidir en horario las tiendas
+ * de un pedido compartido (usada en el botón "Inmediato" cuando está deshabilitado).
+ */
+export function getSharedOpeningLabel(businesses: Array<Business | null | undefined>): string | null {
+    const valid = businesses.filter((b): b is Business => Boolean(b))
+    if (valid.length === 0) return null
+    if (valid.length === 1) return getStoreOpeningLabel(valid[0])
+    if (areAllStoresOpen(valid)) return null
+
+    const nextSlot = getNextSharedAvailableSlot(valid, 7)
+    if (!nextSlot) return 'Sin horario compartido'
+
+    const now = new Date()
+    const todayStr = getTodayDateString(now)
+    const tomorrow = new Date(now)
+    tomorrow.setDate(tomorrow.getDate() + 1)
+    const tomorrowStr = getTodayDateString(tomorrow)
+
+    if (nextSlot.date === todayStr) {
+        return `Coinciden hoy ${nextSlot.time}`
+    }
+    if (nextSlot.date === tomorrowStr) {
+        return `Coinciden mañana ${nextSlot.time}`
+    }
+
+    const [year, month, day] = nextSlot.date.split('-').map(Number)
+    const slotDate = new Date(year, month - 1, day)
+    const dayNamesEs = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado']
+    const dayName = dayNamesEs[slotDate.getDay()] || ''
+    return `Coinciden ${dayName} ${nextSlot.time}`
+}
+
 /**
  * Calcula el próximo slot disponible para programar un pedido.
  * Busca en los próximos 7 días el primer horario de apertura válido.

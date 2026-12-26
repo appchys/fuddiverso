@@ -42,15 +42,23 @@ export interface PreProfileFormData {
   published: boolean
 }
 
+export interface SavedPreProfileResult {
+  id?: string
+  slug: string
+  name: string
+}
+
 interface PreProfileFormModalProps {
   isOpen: boolean
   initialData: PreProfileFormData | null
+  mode?: 'create' | 'edit'
   saving: boolean
   enriching?: boolean
   enrichmentSources?: string[]
   onEnrich?: (currentData: PreProfileFormData) => Promise<void>
   onClose: () => void
-  onSave: (data: PreProfileFormData) => Promise<void>
+  onSave: (data: PreProfileFormData) => Promise<SavedPreProfileResult | null | void>
+  onCopyCreatedLink?: (saved: SavedPreProfileResult) => void
 }
 
 export const PRE_PROFILE_CATEGORIES = [
@@ -92,12 +100,14 @@ const PRICE_LEVELS = ['', '$', '$$', '$$$', '$$$$']
 export default function PreProfileFormModal({
   isOpen,
   initialData,
+  mode,
   saving,
   enriching = false,
   enrichmentSources = [],
   onEnrich,
   onClose,
   onSave,
+  onCopyCreatedLink,
 }: PreProfileFormModalProps) {
   const [name, setName] = useState('')
   const [slug, setSlug] = useState('')
@@ -124,6 +134,8 @@ export default function PreProfileFormModal({
   const [published, setPublished] = useState(true)
   const [error, setError] = useState('')
   const [copiedLink, setCopiedLink] = useState(false)
+  const [createdResult, setCreatedResult] = useState<SavedPreProfileResult | null>(null)
+  const [copiedCreatedLink, setCopiedCreatedLink] = useState(false)
 
   const dirtyRef = useRef<Set<string>>(new Set())
   const wasOpenRef = useRef(false)
@@ -132,6 +144,8 @@ export default function PreProfileFormModal({
     if (!isOpen) {
       wasOpenRef.current = false
       dirtyRef.current.clear()
+      setCreatedResult(null)
+      setCopiedCreatedLink(false)
       return
     }
     if (!initialData) return
@@ -140,6 +154,8 @@ export default function PreProfileFormModal({
     if (isFreshOpen) {
       wasOpenRef.current = true
       dirtyRef.current.clear()
+      setCreatedResult(null)
+      setCopiedCreatedLink(false)
       setName(initialData.name || '')
       setSlug(initialData.slug || slugifyPreProfileName(initialData.name || ''))
       setCategory(initialData.category || 'Restaurante')
@@ -262,6 +278,9 @@ export default function PreProfileFormModal({
     }
   }
 
+  const effectiveMode: 'create' | 'edit' =
+    mode || (!initialData.id || !initialData.slug?.trim() ? 'create' : 'edit')
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!name.trim()) {
@@ -269,7 +288,15 @@ export default function PreProfileFormModal({
       return
     }
     setError('')
-    await onSave(buildPayload())
+    try {
+      const result = await onSave(buildPayload())
+      if (result && result.slug) {
+        setCreatedResult(result)
+        setCopiedCreatedLink(false)
+      }
+    } catch (err: any) {
+      setError(err?.message || 'No se pudo guardar el pre-perfil.')
+    }
   }
 
   const categoryOptions = PRE_PROFILE_CATEGORIES.includes(category)
@@ -277,6 +304,10 @@ export default function PreProfileFormModal({
     : [category, ...PRE_PROFILE_CATEGORIES]
 
   const allServiceOptions = Array.from(new Set([...SERVICE_OPTIONS, ...services]))
+
+  const createdFullUrl = createdResult
+    ? `https://www.fuddi.shop/${createdResult.slug}?src=gmaps`
+    : ''
 
   return (
     <div
@@ -290,14 +321,24 @@ export default function PreProfileFormModal({
         <div className="shrink-0 px-6 py-4 border-b border-[#E8E1D3] flex items-center justify-between gap-3">
           <div>
             <h2 className="text-lg font-black tracking-tight text-[#1F1A17]">
-              {initialData.id ? 'Editar pre-perfil local' : 'Nuevo pre-perfil local'}
+              {createdResult
+                ? effectiveMode === 'create'
+                  ? 'Pre-perfil creado'
+                  : 'Pre-perfil actualizado'
+                : effectiveMode === 'create'
+                  ? 'Crear pre-perfil local'
+                  : 'Editar pre-perfil local'}
             </h2>
             <p className="text-xs font-medium text-[#6E655D] mt-0.5">
-              Se guarda en Firestore para mostrarlo en la Guía Local de la página principal.
+              {createdResult
+                ? 'Copia el enlace con seguimiento para pegarlo en la ficha de Google Maps.'
+                : effectiveMode === 'create'
+                  ? 'Revisa o ajusta la información y el slug antes de crearlo.'
+                  : 'Se guarda en Firestore para mostrarlo en la Guía Local de la página principal.'}
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            {onEnrich && (
+            {onEnrich && !createdResult && (
               <button
                 type="button"
                 disabled={enriching}
@@ -318,6 +359,83 @@ export default function PreProfileFormModal({
           </div>
         </div>
 
+        {createdResult ? (
+          <div className="p-6 space-y-5">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-full bg-[#465945]/10 text-[#465945] flex items-center justify-center shrink-0">
+                <i className="bi bi-check-lg text-xl"></i>
+              </div>
+              <div className="min-w-0">
+                <p className="text-base font-black text-[#1F1A17] tracking-tight leading-tight">
+                  {createdResult.name}
+                </p>
+                <p className="text-xs font-medium text-[#6E655D] mt-1">
+                  El enlace ya está activo y listo para pegar en Google Maps.
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <label className="block text-xs font-bold text-[#1F1A17]">
+                Enlace para Google Maps
+              </label>
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                <input
+                  type="text"
+                  readOnly
+                  value={createdFullUrl}
+                  onFocus={(e) => e.currentTarget.select()}
+                  className="flex-1 px-3.5 py-2.5 rounded-xl bg-[#F9F5E9] border border-[#E8E1D3] text-xs font-semibold text-[#1F1A17] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(createdFullUrl).catch(() => {})
+                    setCopiedCreatedLink(true)
+                    onCopyCreatedLink?.(createdResult)
+                    setTimeout(() => setCopiedCreatedLink(false), 2200)
+                  }}
+                  className={`inline-flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-full text-xs font-bold transition-colors shrink-0 ${
+                    copiedCreatedLink
+                      ? 'bg-[#465945] text-white'
+                      : 'bg-[#C11640] hover:bg-[#A31135] text-white shadow-[0_6px_16px_rgba(193,22,64,0.22)]'
+                  }`}
+                >
+                  <i className={`bi ${copiedCreatedLink ? 'bi-check2' : 'bi-clipboard'}`}></i>
+                  <span>{copiedCreatedLink ? '¡Enlace copiado!' : 'Copiar enlace'}</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-[#E8E1D3]">
+              <div className="flex items-center gap-2">
+                <a
+                  href={`https://www.fuddi.shop/${createdResult.slug}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#F9F5E9] hover:bg-[#F2ECE0] border border-[#E8E1D3] text-xs font-bold text-[#1F1A17]"
+                >
+                  <i className="bi bi-box-arrow-up-right text-[11px]"></i>
+                  <span>Abrir página</span>
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setCreatedResult(null)}
+                  className="px-3.5 py-2 rounded-full text-xs font-bold text-[#6E655D] hover:text-[#1F1A17] hover:bg-[#F2ECE0]"
+                >
+                  Seguir editando
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-5 py-2 rounded-full bg-[#465945] hover:bg-[#374736] text-white text-xs font-bold"
+              >
+                Listo
+              </button>
+            </div>
+          </div>
+        ) : (
         <form onSubmit={handleSubmit} className="flex flex-col flex-1 min-h-0">
           <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-6 space-y-4">
           {error && (
@@ -432,12 +550,12 @@ export default function PreProfileFormModal({
                   <button
                     type="button"
                     onClick={() => {
-                      navigator.clipboard?.writeText(`https://fuddi.shop/${slug}`).catch(() => {})
+                      navigator.clipboard?.writeText(`https://www.fuddi.shop/${slug}?src=gmaps`).catch(() => {})
                       setCopiedLink(true)
                       setTimeout(() => setCopiedLink(false), 1800)
                     }}
                     className="px-3 py-2.5 rounded-xl bg-[#F2ECE0] hover:bg-[#E8E1D3] text-xs font-bold text-[#1F1A17] shrink-0"
-                    title="Copiar link directo"
+                    title="Copiar link directo para Google Maps (?src=gmaps)"
                   >
                     <i className={`bi ${copiedLink ? 'bi-check2 text-[#465945]' : 'bi-clipboard'}`}></i>
                   </button>
@@ -883,10 +1001,17 @@ export default function PreProfileFormModal({
               disabled={saving}
               className="px-6 py-2.5 rounded-full bg-[#C11640] hover:bg-[#A31135] text-white text-xs font-bold shadow-[0_6px_16px_rgba(193,22,64,0.22)] disabled:opacity-60"
             >
-              {saving ? 'Guardando...' : 'Guardar pre-perfil'}
+              {saving
+                ? effectiveMode === 'create'
+                  ? 'Creando...'
+                  : 'Guardando...'
+                : effectiveMode === 'create'
+                  ? 'Crear pre-perfil'
+                  : 'Guardar cambios'}
             </button>
           </div>
         </form>
+        )}
       </div>
     </div>
   )

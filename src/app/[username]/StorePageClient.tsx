@@ -7,7 +7,7 @@ import { getProductPublicPrice, formatPrice, getPriceMetadata, getPackagingFee }
 import { Business, Product } from '@/types'
 import { getProductsByBusiness, getProductsByIds, getBusinessesByIds, incrementVisitFirestore, unredeemQRCodePrize, generateReferralLink, trackReferralClick, getUserReferredProductIds, getProductsReferralCounts, getBranchesForBusiness, getIngredientStockSummary, IngredientStockSummary, getCachedBusinessByUsername, getCachedProductsByBusiness, cacheBusiness, cacheProductsByBusiness, getBusinessRatings, BusinessRating, syncProductsStockAvailability, getAllBusinesses } from '@/lib/database'
 import { filterAvailableStoreProducts } from '@/lib/stock-utils'
-import { hasSharedProductsConfig, getResolvedSharedProductsForBusiness } from '@/lib/shared-products'
+import { hasSharedProductsConfig, getSharedProductsConfigKey, getResolvedSharedProductsForBusiness } from '@/lib/shared-products'
 import { detectVisitSource } from '@/lib/visit-source'
 
 function prepareInitialStoreProducts(
@@ -31,8 +31,8 @@ function prepareInitialStoreProducts(
   const availableShared = filterAvailableStoreProducts(sharedProducts)
     .filter(p => {
       const ownerBiz = ownerBizs.find(b => b.id === p.businessId)
-      if (!ownerBiz || ownerBiz.isHidden) return false
-      return isStoreOpen(ownerBiz)
+      if (!ownerBiz || ownerBiz.isHidden || ownerBiz.isActive === false) return false
+      return true
     })
     .map(p => {
       const ownerBiz = ownerBizs.find(b => b.id === p.businessId)
@@ -822,10 +822,12 @@ function RestaurantContent() {
 
     // 1. CARGA INMEDIATA DE CACHÉ LOCAL (Síncrona - 0ms de latencia)
     productsLoadedRef.current = false
+    let loadedSharedConfigKey = ''
     const fastBiz = getCachedBusinessByUsername(username)
     if (fastBiz) {
       setBusiness(fastBiz)
       productsLoadedRef.current = true
+      loadedSharedConfigKey = getSharedProductsConfigKey(fastBiz)
       void loadProductsForStore(fastBiz)
     }
 
@@ -861,8 +863,10 @@ function RestaurantContent() {
       cacheBusiness(updatedBusiness)
       setBusiness(updatedBusiness)
 
-      if (!productsLoadedRef.current) {
+      const nextSharedConfigKey = getSharedProductsConfigKey(updatedBusiness)
+      if (!productsLoadedRef.current || nextSharedConfigKey !== loadedSharedConfigKey) {
         productsLoadedRef.current = true
+        loadedSharedConfigKey = nextSharedConfigKey
         void loadProductsForStore(updatedBusiness)
       }
     }, (error) => {

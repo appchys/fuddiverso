@@ -11,6 +11,7 @@ import {
   createOrder,
   generateShortOrderCode,
   getBusiness,
+  getBusinessesByIds,
   searchClientByPhone,
   createClient,
   updateClient,
@@ -52,7 +53,17 @@ import { Timestamp } from 'firebase/firestore'
 import { ensureCartItemMetadata } from '@/lib/price-utils'
 import { isCartItemEffectivelyAvailable, resolveItemIngredients } from '@/lib/stock-utils'
 import { sendOrderToStoreFromClient } from '@/components/WhatsAppUtils'
-import { isStoreOpen, isSpecificTimeOpen, getStoreScheduleForDate, isAnyDeliveryAvailable, getStoreOpeningLabel } from '@/lib/store-utils'
+import {
+  isStoreOpen,
+  isSpecificTimeOpen,
+  getStoreScheduleForDate,
+  isAnyDeliveryAvailable,
+  getStoreOpeningLabel,
+  areAllStoresOpen,
+  isSpecificTimeOpenForAll,
+  getSharedScheduleForDate,
+  getSharedOpeningLabel
+} from '@/lib/store-utils'
 import { checkCartAvailability, getNextAvailableSlotForCart } from '@/lib/product-availability-utils'
 import { logDebug } from '@/lib/debug-log'
 
@@ -157,6 +168,7 @@ export function CheckoutContent({
   const [deliveryData, setDeliveryData] = useState<DeliveryData>({ type: '', address: '', references: '', tarifa: '0' })
 
   const [errors, setErrors] = useState<Record<string, string>>({})
+  const [showIncompleteWarning, setShowIncompleteWarning] = useState(false)
   const [calculatingTariff, setCalculatingTariff] = useState(false)
   const [calculatedDistance, setCalculatedDistance] = useState<number | null>(null)
   const [showStoreImageModal, setShowStoreImageModal] = useState(false)
@@ -185,7 +197,110 @@ export function CheckoutContent({
     }
   }, [])
 
-  const storeOpenNow = useMemo(() => isStoreOpen(business), [business, timeTick])
+  // Cargar datos del carrito específico de este negocio desde localStorage
+  const getCartItems = () => {
+    if (isEmbedded) return embeddedCartItems || []
+    if (typeof window === 'undefined') return []
+
+    const businessId = searchParams?.get('businessId')
+    if (!businessId) return []
+
+    const cartsData = localStorage.getItem('carts')
+    if (!cartsData) return []
+
+    try {
+      const allCarts = JSON.parse(cartsData)
+      return allCarts[businessId] || []
+    } catch (e) {
+      console.error('Error parsing carts from localStorage', e)
+      return []
+    }
+  }
+
+  const [cartItems, setCartItems] = useState(() => {
+    if (typeof window === 'undefined') return []
+    return getCartItems()
+  })
+
+  // IDs de tiendas aliadas presentes en el carrito (distintas a la tienda principal)
+  const partnerBusinessIds = useMemo(() => {
+    if (!Array.isArray(cartItems) || cartItems.length === 0) return [] as string[]
+    const primaryBizId = String(
+      embeddedBusinessId || searchParams?.get('businessId') || business?.id || ''
+    ).trim()
+    const partnerIds = new Set<string>()
+    for (const item of cartItems as any[]) {
+      const ownerId = String(item?.originalBusinessId || item?.businessId || '').trim()
+      if (ownerId && ownerId !== primaryBizId) {
+        partnerIds.add(ownerId)
+      }
+    }
+    return Array.from(partnerIds).sort()
+  }, [cartItems, embeddedBusinessId, searchParams, business?.id])
+
+  const partnerBusinessIdsKey = partnerBusinessIds.join(',')
+
+  // Detectar si el carrito actual incluye productos de más de una tienda (pedido compartido)
+  const isSharedMultiStoreCart = partnerBusinessIds.length > 0
+
+  const [partnerBusinesses, setPartnerBusinesses] = useState<Business[]>([])
+  const [partnerBusinessesLoaded, setPartnerBusinessesLoaded] = useState(true)
+
+  useEffect(() => {
+    if (partnerBusinessIds.length === 0) {
+      setPartnerBusinesses([])
+      setPartnerBusinessesLoaded(true)
+      return
+    }
+
+    let cancelled = false
+    setPartnerBusinessesLoaded(false)
+    getBusinessesByIds(partnerBusinessIds)
+      .then(bizs => {
+        if (!cancelled) {
+          setPartnerBusinesses(bizs)
+          setPartnerBusinessesLoaded(true)
+        }
+      })
+      .catch(err => {
+        console.error('Error loading partner businesses in CheckoutContent:', err)
+        if (!cancelled) {
+          setPartnerBusinesses([])
+          setPartnerBusinessesLoaded(true)
+        }
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [partnerBusinessIdsKey])
+
+  const involvedBusinesses = useMemo(() => {
+    const list: Business[] = []
+    if (business) list.push(business)
+    for (const pb of partnerBusinesses) {
+      if (pb && pb.id !== business?.id) list.push(pb)
+    }
+    return list
+  }, [business, partnerBusinesses])
+
+  const storeOpenNow = useMemo(() => {
+    if (!business) return false
+    if (isSharedMultiStoreCart) {
+      if (!partnerBusinessesLoaded || involvedBusinesses.length < 2) return false
+      return areAllStoresOpen(involvedBusinesses)
+    }
+    return isStoreOpen(business)
+  }, [business, isSharedMultiStoreCart, partnerBusinessesLoaded, involvedBusinesses, timeTick])
+
+  const isTimeOpenForCart = (dateStr: string, timeStr: string): boolean => {
+    if (!business || !dateStr || !timeStr) return false
+    if (isSharedMultiStoreCart) {
+      if (!partnerBusinessesLoaded || involvedBusinesses.length < 2) return false
+      return isSpecificTimeOpenForAll(involvedBusinesses, dateStr, timeStr)
+    }
+    return isSpecificTimeOpen(business, dateStr, timeStr)
+  }
 
   // Estado para saber la zona de cobertura de la ubicación seleccionada
   const [selectedZoneId, setSelectedZoneId] = useState<string | null>(null)
@@ -483,7 +598,7 @@ export function CheckoutContent({
     if (stepId === 'step-3') {
       const step2Ok = Boolean(
         (timingData.type === 'immediate' && storeOpenNow && canOrderNow) ||
-        (timingData.type === 'scheduled' && timingData.scheduledDate && timingData.scheduledTime && isSpecificTimeOpen(business, timingData.scheduledDate, timingData.scheduledTime) && cartAvailability.available)
+        (timingData.type === 'scheduled' && timingData.scheduledDate && timingData.scheduledTime && isTimeOpenForCart(timingData.scheduledDate, timingData.scheduledTime) && cartAvailability.available)
       )
       if (!step2Ok) {
         return // No hacer nada si el paso 2 no está completo
@@ -505,46 +620,6 @@ export function CheckoutContent({
       [stepId]: !prev[stepId]
     }))
   }
-
-  // Cargar datos del carrito específico de este negocio desde localStorage
-  const getCartItems = () => {
-    if (isEmbedded) return embeddedCartItems || []
-    if (typeof window === 'undefined') return []
-
-    const businessId = searchParams?.get('businessId')
-    if (!businessId) return []
-
-    const cartsData = localStorage.getItem('carts')
-    if (!cartsData) return []
-
-    try {
-      const allCarts = JSON.parse(cartsData)
-      return allCarts[businessId] || []
-    } catch (e) {
-      console.error('Error parsing carts from localStorage', e)
-      return []
-    }
-  }
-
-  const [cartItems, setCartItems] = useState(() => {
-    if (typeof window === 'undefined') return []
-    return getCartItems()
-  })
-
-  // Detectar si el carrito actual incluye productos de más de una tienda (pedido compartido)
-  const isSharedMultiStoreCart = useMemo(() => {
-    if (!Array.isArray(cartItems) || cartItems.length === 0) return false
-    const primaryBizId = String(
-      embeddedBusinessId || searchParams?.get('businessId') || business?.id || ''
-    ).trim()
-    const involvedIds = new Set<string>()
-    if (primaryBizId) involvedIds.add(primaryBizId)
-    for (const item of cartItems as any[]) {
-      const ownerId = String(item?.originalBusinessId || item?.businessId || '').trim()
-      if (ownerId) involvedIds.add(ownerId)
-    }
-    return involvedIds.size > 1
-  }, [cartItems, embeddedBusinessId, searchParams, business?.id])
 
   // Si es un pedido compartido, desactivar retiro en tienda automáticamente
   useEffect(() => {
@@ -1514,11 +1589,19 @@ export function CheckoutContent({
     if (step === 2) {
       if (!timingData.type) {
         newErrors.timing = 'Selecciona cuándo prefieres recibir tu pedido'
+      } else if (timingData.type === 'immediate') {
+        if (!storeOpenNow) {
+          newErrors.timing = isSharedMultiStoreCart
+            ? 'Alguna de las tiendas de tu pedido está cerrada en este momento'
+            : 'La tienda está cerrada en este momento'
+        }
       } else if (timingData.type === 'scheduled') {
         if (!timingData.scheduledDate || !timingData.scheduledTime) {
           newErrors.timing = 'Completa la fecha y hora programada'
-        } else if (!isSpecificTimeOpen(business, timingData.scheduledDate, timingData.scheduledTime)) {
-          newErrors.timing = 'La tienda está cerrada en el horario seleccionado'
+        } else if (!isTimeOpenForCart(timingData.scheduledDate, timingData.scheduledTime)) {
+          newErrors.timing = isSharedMultiStoreCart
+            ? 'El horario seleccionado no coincide con la atención de todas las tiendas del pedido'
+            : 'La tienda está cerrada en el horario seleccionado'
         } else if (!cartAvailability.available) {
           newErrors.timing = 'Algunos productos de tu carrito no están disponibles para esta fecha'
         }
@@ -1574,7 +1657,7 @@ export function CheckoutContent({
         timingData.type === 'scheduled' &&
         timingData.scheduledDate &&
         timingData.scheduledTime &&
-        isSpecificTimeOpen(business, timingData.scheduledDate, timingData.scheduledTime) &&
+        isTimeOpenForCart(timingData.scheduledDate, timingData.scheduledTime) &&
         cartAvailability.available
       ) {
         maxStep = 3;
@@ -1652,7 +1735,12 @@ export function CheckoutContent({
     }
     if (timingData.type === 'immediate') {
       if (!storeOpenNow) {
-        return { stepId: 'step-2', reason: 'La tienda cerró su horario de atención inmediata. Elige "Programar" en el Paso 2.' }
+        return {
+          stepId: 'step-2',
+          reason: isSharedMultiStoreCart
+            ? 'Alguna de las tiendas del pedido está fuera de horario de atención inmediata. Elige "Programar" en el Paso 2.'
+            : 'La tienda cerró su horario de atención inmediata. Elige "Programar" en el Paso 2.'
+        }
       }
       if (!canOrderNow) {
         return { stepId: 'step-2', reason: 'Algún producto no está disponible en este momento. Elige "Programar" en el Paso 2.' }
@@ -1662,8 +1750,13 @@ export function CheckoutContent({
       if (!timingData.scheduledDate || !timingData.scheduledTime) {
         return { stepId: 'step-2', reason: 'Selecciona la fecha y hora en el Paso 2.' }
       }
-      if (!isSpecificTimeOpen(business, timingData.scheduledDate, timingData.scheduledTime)) {
-        return { stepId: 'step-2', reason: 'La tienda está cerrada en la fecha y hora elegidas. Ajusta el horario en el Paso 2.' }
+      if (!isTimeOpenForCart(timingData.scheduledDate, timingData.scheduledTime)) {
+        return {
+          stepId: 'step-2',
+          reason: isSharedMultiStoreCart
+            ? 'La fecha y hora elegidas no coinciden con el horario compartido de las tiendas del pedido. Ajusta el horario en el Paso 2.'
+            : 'La tienda está cerrada en la fecha y hora elegidas. Ajusta el horario en el Paso 2.'
+        }
       }
       if (!cartAvailability.available) {
         return { stepId: 'step-2', reason: 'Algún producto no está disponible para la fecha u hora elegida en el Paso 2.' }
@@ -1721,39 +1814,44 @@ export function CheckoutContent({
   // Función para encontrar el primer paso incompleto
   const getFirstIncompleteStep = () => checkoutBlockingIssue?.stepId ?? null
 
+  // Expandir y hacer scroll al primer paso incompleto
+  const scrollToIncompleteStep = () => {
+    const incompleteStep = getFirstIncompleteStep()
+    if (!incompleteStep) return
+
+    if (incompleteStep === 'cart-items') {
+      setCollapsedSections(prev => ({
+        ...prev,
+        'step-4': false,
+        'cart-items': false
+      }))
+    } else {
+      setCollapsedSections(prev => ({
+        ...prev,
+        [incompleteStep]: false
+      }))
+    }
+
+    const targetId = incompleteStep === 'cart-items' ? 'step-4' : incompleteStep
+    setTimeout(() => {
+      const element = document.getElementById(targetId)
+      if (element) {
+        element.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      }
+    }, 100)
+  }
+
   // Función para manejar el clic en "Completa los pasos" / "Confirmar pedido"
   const handleCompleteStepsClick = () => {
     if (isSubmittingRef.current || loading || isProcessingOrder || calculatingTariff || orderCreatedIdRef.current) {
       return
     }
     if (!readyToConfirm) {
-      const incompleteStep = getFirstIncompleteStep();
-      if (incompleteStep) {
-        // Si el problema está en los ítems del carrito, expandir paso 4 y la lista de productos
-        if (incompleteStep === 'cart-items') {
-          setCollapsedSections(prev => ({
-            ...prev,
-            'step-4': false,
-            'cart-items': false
-          }));
-        } else {
-          // Expandir el paso incompleto y hacer scroll hacia él
-          setCollapsedSections(prev => ({
-            ...prev,
-            [incompleteStep]: false
-          }));
-        }
-
-        const targetId = incompleteStep === 'cart-items' ? 'step-4' : incompleteStep
-        setTimeout(() => {
-          const element = document.getElementById(targetId);
-          if (element) {
-            element.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          }
-        }, 100);
-      }
+      setShowIncompleteWarning(true)
+      scrollToIncompleteStep()
     } else {
-      handleSubmit();
+      setShowIncompleteWarning(false)
+      handleSubmit()
     }
   }
 
@@ -2632,7 +2730,9 @@ export function CheckoutContent({
                     <span className="font-bold text-center leading-tight">Inmediato</span>
                     <span suppressHydrationWarning className={`text-xs mt-1 text-center ${timingData.type === 'immediate' ? 'text-white/80' : 'text-gray-500'}`}>
                       {!storeOpenNow
-                        ? (getStoreOpeningLabel(business) || 'Tienda cerrada')
+                        ? (isSharedMultiStoreCart
+                            ? (getSharedOpeningLabel(involvedBusinesses) || 'Fuera de horario compartido')
+                            : (getStoreOpeningLabel(business) || 'Tienda cerrada'))
                         : !canOrderNow
                           ? 'Productos no disponibles hoy'
                           : `Aprox ${getImmediateEstimatedMinutes(deliveryData.type)} minutos`}
@@ -2651,7 +2751,7 @@ export function CheckoutContent({
                       const canKeepExisting =
                         timingData.type === 'scheduled' &&
                         Boolean(timingData.scheduledDate && timingData.scheduledTime) &&
-                        isSpecificTimeOpen(business, timingData.scheduledDate, timingData.scheduledTime)
+                        isTimeOpenForCart(timingData.scheduledDate, timingData.scheduledTime)
 
                       if (canKeepExisting) {
                         setTimingData(prev => ({ ...prev, type: 'scheduled' }))
@@ -2661,7 +2761,12 @@ export function CheckoutContent({
                         }))
                         setCurrentStep(prev => Math.max(prev, 3))
                       } else {
-                        const nextSlot = getNextAvailableSlotForCart(cartItems, business)
+                        const nextSlot = getNextAvailableSlotForCart(
+                          cartItems,
+                          business,
+                          7,
+                          isSharedMultiStoreCart ? partnerBusinesses : []
+                        )
                         const slotDate = nextSlot?.date || ''
                         const slotTime = nextSlot?.time || ''
                         setTimingData({
@@ -2669,7 +2774,7 @@ export function CheckoutContent({
                           scheduledDate: slotDate,
                           scheduledTime: slotTime
                         })
-                        if (slotDate && slotTime && isSpecificTimeOpen(business, slotDate, slotTime)) {
+                        if (slotDate && slotTime && isTimeOpenForCart(slotDate, slotTime)) {
                           setCollapsedSections(prev => ({
                             ...prev,
                             'step-3': false
@@ -2711,7 +2816,7 @@ export function CheckoutContent({
                             setCurrentStep(prev => Math.max(prev, 3))
                           }
                         }}
-                        className={`w-full px-4 py-3 bg-gray-50 border rounded-xl focus:outline-none focus:ring-2 focus:ring-gray-900 ${timingData.scheduledDate && timingData.scheduledTime && !isSpecificTimeOpen(business, timingData.scheduledDate, timingData.scheduledTime)
+                        className={`w-full px-4 py-3 bg-gray-50 border rounded-xl focus:outline-none focus:ring-2 focus:ring-gray-900 ${timingData.scheduledDate && timingData.scheduledTime && !isTimeOpenForCart(timingData.scheduledDate, timingData.scheduledTime)
                           ? 'border-red-300'
                           : 'border-gray-200'
                           }`}
@@ -2730,32 +2835,74 @@ export function CheckoutContent({
                             setCurrentStep(prev => Math.max(prev, 3))
                           }
                         }}
-                        className={`w-full px-4 py-3 bg-gray-50 border rounded-xl focus:outline-none focus:ring-2 focus:ring-gray-900 ${timingData.scheduledDate && timingData.scheduledTime && !isSpecificTimeOpen(business, timingData.scheduledDate, timingData.scheduledTime)
+                        className={`w-full px-4 py-3 bg-gray-50 border rounded-xl focus:outline-none focus:ring-2 focus:ring-gray-900 ${timingData.scheduledDate && timingData.scheduledTime && !isTimeOpenForCart(timingData.scheduledDate, timingData.scheduledTime)
                           ? 'border-red-300'
                           : 'border-gray-200'
                           }`}
                       />
                     </div>
 
-                    {timingData.scheduledDate && timingData.scheduledTime && !isSpecificTimeOpen(business, timingData.scheduledDate, timingData.scheduledTime) && (
+                    {isSharedMultiStoreCart && timingData.scheduledDate && (() => {
+                      const sharedInfo = getSharedScheduleForDate(involvedBusinesses, timingData.scheduledDate)
+                      if (!sharedInfo?.isOpen || !sharedInfo.open || !sharedInfo.close) return null
+                      return (
+                        <div className="col-span-2 px-3 py-2 bg-[#F9F5E9] border border-[#E8E1D3] rounded-xl flex items-center gap-2 text-xs text-[#1F1A17]">
+                          <i className="bi bi-clock-history text-[#465945]"></i>
+                          <span>
+                            Horario compartido el <span className="font-bold">{sharedInfo.dayName}</span>: <span className="font-bold">{sharedInfo.open} a {sharedInfo.close}</span>
+                          </span>
+                        </div>
+                      )
+                    })()}
+
+                    {timingData.scheduledDate && timingData.scheduledTime && !isTimeOpenForCart(timingData.scheduledDate, timingData.scheduledTime) && (
                       <div className="col-span-2 mt-2 p-3 bg-red-50 border border-red-100 rounded-xl flex items-start gap-2 animate-fadeIn">
                         <i className="bi bi-exclamation-circle-fill text-red-500 mt-0.5"></i>
                         <div className="text-sm text-red-700">
                           <p className="font-bold">Fuera de horario</p>
-                          <p>La tienda no recibe pedidos en el horario seleccionado.</p>
-                          {(() => {
-                            const info = getStoreScheduleForDate(business, timingData.scheduledDate);
-                            if (info?.schedule && info.schedule.isOpen) {
-                              return (
-                                <p className="mt-1 font-medium">
-                                  El {info.dayName} atendemos de {info.schedule.open} a {info.schedule.close}.
-                                </p>
-                              );
-                            } else if (info) {
-                              return <p className="mt-1 font-medium text-red-800">El {info.dayName} la tienda permanece cerrada.</p>;
-                            }
-                            return null;
-                          })()}
+                          {isSharedMultiStoreCart ? (
+                            <>
+                              <p>Para pedidos con tiendas aliadas, el horario debe coincidir con ambas tiendas.</p>
+                              {(() => {
+                                const sharedInfo = getSharedScheduleForDate(involvedBusinesses, timingData.scheduledDate)
+                                if (sharedInfo?.isOpen && sharedInfo.open && sharedInfo.close) {
+                                  return (
+                                    <p className="mt-1 font-medium">
+                                      El {sharedInfo.dayName} coinciden de {sharedInfo.open} a {sharedInfo.close}.
+                                    </p>
+                                  )
+                                }
+                                if (sharedInfo) {
+                                  return (
+                                    <p className="mt-1 font-medium text-red-800">
+                                      El {sharedInfo.dayName} no hay horario compartido
+                                      {sharedInfo.closedStoreNames.length > 0
+                                        ? ` (${sharedInfo.closedStoreNames.join(', ')} cierra ese día).`
+                                        : ' porque sus horarios no se cruzan.'}
+                                    </p>
+                                  )
+                                }
+                                return null
+                              })()}
+                            </>
+                          ) : (
+                            <>
+                              <p>La tienda no recibe pedidos en el horario seleccionado.</p>
+                              {(() => {
+                                const info = getStoreScheduleForDate(business, timingData.scheduledDate);
+                                if (info?.schedule && info.schedule.isOpen) {
+                                  return (
+                                    <p className="mt-1 font-medium">
+                                      El {info.dayName} atendemos de {info.schedule.open} a {info.schedule.close}.
+                                    </p>
+                                  );
+                                } else if (info) {
+                                  return <p className="mt-1 font-medium text-red-800">El {info.dayName} la tienda permanece cerrada.</p>;
+                                }
+                                return null;
+                              })()}
+                            </>
+                          )}
                         </div>
                       </div>
                     )}
@@ -3765,40 +3912,48 @@ export function CheckoutContent({
                 type="button"
                 onClick={handleCompleteStepsClick}
                 disabled={loading || isProcessingOrder || calculatingTariff}
-                className={`w-full sm:w-auto px-6 py-3 rounded-xl text-white font-bold transition-all ${loading || isProcessingOrder || calculatingTariff
-                  ? 'bg-gray-400 cursor-not-allowed'
+                aria-disabled={!readyToConfirm || loading || isProcessingOrder || calculatingTariff}
+                className={`w-full sm:w-auto px-6 py-3 rounded-xl font-bold transition-all ${loading || isProcessingOrder || calculatingTariff
+                  ? 'bg-gray-300 text-gray-500 cursor-not-allowed'
                   : readyToConfirm
-                    ? 'bg-emerald-600 hover:bg-emerald-700 shadow-md active:scale-[0.98]'
-                    : 'bg-gray-700 hover:bg-gray-800 active:scale-[0.98]'
+                    ? 'bg-emerald-600 text-white hover:bg-emerald-700 shadow-md active:scale-[0.98]'
+                    : 'bg-gray-200 text-gray-400 cursor-not-allowed'
                   }`}
               >
                 {loading || isProcessingOrder ? 'Procesando...' : (calculatingTariff ? 'Calculando tarifa...' : (readyToConfirm ? 'Confirmar pedido' : 'Completa los pasos'))}
               </button>
             </div>
 
-            {!readyToConfirm && !loading && !calculatingTariff && checkoutBlockingIssue && (
-              <div className="w-full bg-amber-50 border border-amber-200 rounded-xl p-3 text-left flex items-start gap-2.5 animate-fadeIn">
+            {showIncompleteWarning && !readyToConfirm && !loading && !calculatingTariff && checkoutBlockingIssue && (
+              <div
+                role="button"
+                tabIndex={0}
+                onClick={scrollToIncompleteStep}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    scrollToIncompleteStep()
+                  }
+                }}
+                className="w-full bg-amber-50 hover:bg-amber-100/70 active:scale-[0.99] border border-amber-200 rounded-xl p-3 text-left flex items-start gap-2.5 animate-fadeIn cursor-pointer transition-all"
+              >
                 <i className="bi bi-info-circle-fill text-amber-600 text-base flex-shrink-0 mt-0.5"></i>
                 <div className="flex-1 text-xs text-amber-900 leading-relaxed">
                   <p className="font-semibold">{checkoutBlockingIssue.reason}</p>
-                  <div className="mt-1.5 flex items-center gap-3">
-                    <button
-                      type="button"
-                      onClick={handleCompleteStepsClick}
-                      className="font-bold underline text-amber-800 hover:text-amber-950"
-                    >
-                      Ir al paso pendiente
-                    </button>
-                    {checkoutBlockingIssue.stepId === 'cart-items' && isEmbedded && onEmbeddedBack && (
+                  {checkoutBlockingIssue.stepId === 'cart-items' && isEmbedded && onEmbeddedBack && (
+                    <div className="mt-1.5">
                       <button
                         type="button"
-                        onClick={onEmbeddedBack}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          onEmbeddedBack()
+                        }}
                         className="font-bold underline text-rose-700 hover:text-rose-900"
                       >
                         Editar carrito
                       </button>
-                    )}
-                  </div>
+                    </div>
+                  )}
                 </div>
               </div>
             )}

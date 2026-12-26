@@ -109,6 +109,7 @@ export default function LocationSelectionModal({
     const [calculatedDistance, setCalculatedDistance] = useState<number | null>(null)
     const [isInsideCoverage, setIsInsideCoverage] = useState<boolean>(false)
     const [selectingLocationId, setSelectingLocationId] = useState<string | null>(null)
+    const [locationCoverageMap, setLocationCoverageMap] = useState<Record<string, { isOutOfCoverage: boolean; fee: number; zoneName?: string }>>({})
 
     // Identificadores de petición: descartan respuestas tardías (GPS / tarifa) que ya no aplican
     const feeRequestIdRef = useRef(0)
@@ -175,6 +176,48 @@ export default function LocationSelectionModal({
             resetLocationForm()
         }
     }, [isAddingNewLocation, resetLocationForm])
+
+    // Evaluar cobertura real para cada ubicación guardada al abrir la lista
+    useEffect(() => {
+        if (!isOpen || isAddingNewLocation || !businessId || clientLocations.length === 0) {
+            return
+        }
+
+        let cancelled = false
+        const evaluateSavedLocations = async () => {
+            const entries = await Promise.all(
+                clientLocations.map(async (loc) => {
+                    const coords = parseLatLong(loc.latlong)
+                    if (!coords) return [loc.id, null] as const
+                    try {
+                        const details = await getDeliveryDetailsForLocation(coords, businessId, business ?? undefined)
+                        return [
+                            loc.id,
+                            {
+                                isOutOfCoverage: Boolean(details.isOutOfCoverage),
+                                fee: typeof details.fee === 'number' ? details.fee : 0,
+                                zoneName: details.zoneName
+                            }
+                        ] as const
+                    } catch {
+                        return [loc.id, null] as const
+                    }
+                })
+            )
+
+            if (cancelled) return
+            const nextMap: Record<string, { isOutOfCoverage: boolean; fee: number; zoneName?: string }> = {}
+            for (const [id, info] of entries) {
+                if (info) nextMap[id] = info
+            }
+            setLocationCoverageMap(nextMap)
+        }
+
+        void evaluateSavedLocations()
+        return () => {
+            cancelled = true
+        }
+    }, [isOpen, isAddingNewLocation, businessId, business, clientLocations])
 
     // Helper puro para calcular tarifa (con tiempo límite para no bloquear el guardado)
     const calculateDeliveryFee = useCallback(async ({ lat, lng }: { lat: number; lng: number }) => {
@@ -678,11 +721,22 @@ export default function LocationSelectionModal({
                                                     )}
                                                 </div>
                                                 <div className="flex items-center gap-2 text-xs text-gray-500 font-medium">
-                                                    {(location.tarifa == null || Number(location.tarifa) <= 0) && (
-                                                        <span className="text-amber-700 bg-amber-50 px-2 py-0.5 rounded-md border border-amber-100">
-                                                            Fuera de zona
-                                                        </span>
-                                                    )}
+                                                    {(() => {
+                                                        const coverage = locationCoverageMap[location.id]
+                                                        if (!coverage) return null
+                                                        if (coverage.isOutOfCoverage) {
+                                                            return (
+                                                                <span className="text-amber-700 bg-amber-50 px-2 py-0.5 rounded-md border border-amber-100">
+                                                                    Fuera de zona
+                                                                </span>
+                                                            )
+                                                        }
+                                                        return (
+                                                            <span className="text-[#465945] bg-[#465945]/10 px-2 py-0.5 rounded-md font-bold">
+                                                                {coverage.fee <= 0 ? 'Envío gratis' : `Envío $${coverage.fee.toFixed(2)}`}
+                                                            </span>
+                                                        )
+                                                    })()}
                                                 </div>
                                             </div>
 

@@ -1,5 +1,11 @@
 import { Product, ProductSchedule, Business } from '../types'
-import { isSpecificTimeOpen, getNextAvailableSlot } from './store-utils'
+import {
+  isSpecificTimeOpen,
+  isSpecificTimeOpenForAll,
+  getNextAvailableSlot,
+  getNextSharedAvailableSlot,
+  getSharedScheduleForDate
+} from './store-utils'
 
 /**
  * Obtiene el día de la semana en formato "Monday", "Tuesday", etc.
@@ -273,17 +279,23 @@ export function formatAvailabilityMessage(product: Product): string {
 export function getNextAvailableSlotForCart(
   products: Product[],
   business: Business | null,
-  maxDaysAhead: number = 7
+  maxDaysAhead: number = 7,
+  partnerBusinesses: Business[] = []
 ): { date: string; time: string } | null {
   if (!business) return null
 
-  // 1. Empezamos con el slot base de la tienda (abre hoy o mañana)
-  const storeBaseSlot = getNextAvailableSlot(business)
+  const allStores = [business, ...partnerBusinesses].filter((b): b is Business => Boolean(b))
+  const isMultiStore = allStores.length > 1
+
+  // 1. Empezamos con el slot base de la tienda (o intersección de tiendas aliadas)
+  const storeBaseSlot = isMultiStore
+    ? getNextSharedAvailableSlot(allStores, maxDaysAhead)
+    : getNextAvailableSlot(business)
 
   // 2. Identificar productos con restricciones de horario activas
   const restrictedProducts = products.filter(p => p.scheduleAvailability?.enabled && p.scheduleAvailability.schedules?.length > 0)
 
-  // Si no hay productos restringidos, usamos el slot base de la tienda
+  // Si no hay productos restringidos, usamos el slot base de la tienda / intersección
   if (restrictedProducts.length === 0) {
     return storeBaseSlot
   }
@@ -291,20 +303,28 @@ export function getNextAvailableSlotForCart(
   const now = new Date()
   const bufferMinutes = 30 // Margen de seguridad para pedidos programados
 
-  // 3. Buscar el primer slot disponible en los próximos 7 días que satisfaga a TODOS
+  // 3. Buscar el primer slot disponible en los próximos días que satisfaga a TODOS
   for (let i = 0; i < maxDaysAhead; i++) {
     const checkDate = new Date(now)
     checkDate.setDate(checkDate.getDate() + i)
     const dateStr = `${checkDate.getFullYear()}-${String(checkDate.getMonth() + 1).padStart(2, '0')}-${String(checkDate.getDate()).padStart(2, '0')}`
 
-    // Obtener horarios de la tienda para este día
-    const dayNames = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday']
-    const storeSchedule = business.schedule?.[dayNames[checkDate.getDay()]]
-    if (!storeSchedule || !storeSchedule.isOpen) continue
+    // Obtener horario efectivo (tienda única o intersección multi-tienda) para este día
+    let dayOpenTime: string | null = null
+    if (isMultiStore) {
+      const sharedSchedule = getSharedScheduleForDate(allStores, dateStr)
+      if (!sharedSchedule || !sharedSchedule.isOpen || !sharedSchedule.open) continue
+      dayOpenTime = sharedSchedule.open
+    } else {
+      const dayNames = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday']
+      const storeSchedule = business.schedule?.[dayNames[checkDate.getDay()]]
+      if (!storeSchedule || !storeSchedule.isOpen) continue
+      dayOpenTime = storeSchedule.open
+    }
 
     // Recopilar todos los startTimes de todos los productos restringidos para este día
     const possibleStartTimes = new Set<string>()
-    possibleStartTimes.add(storeSchedule.open)
+    if (dayOpenTime) possibleStartTimes.add(dayOpenTime)
 
     // Si es hoy, considerar el tiempo actual + buffer
     if (i === 0) {
@@ -325,8 +345,11 @@ export function getNextAvailableSlotForCart(
     const sortedTimes = Array.from(possibleStartTimes).sort()
 
     for (const time of sortedTimes) {
-      // a) La tienda debe estar abierta
-      if (!isSpecificTimeOpen(business, dateStr, time)) continue
+      // a) Todas las tiendas involucradas deben estar abiertas en esa fecha/hora
+      const isTimeOpen = isMultiStore
+        ? isSpecificTimeOpenForAll(allStores, dateStr, time)
+        : isSpecificTimeOpen(business, dateStr, time)
+      if (!isTimeOpen) continue
 
       // b) Si es hoy, debe ser el futuro (ya lo cubrimos con el sortedTimes, pero por seguridad)
       if (i === 0) {

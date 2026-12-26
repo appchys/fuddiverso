@@ -15,7 +15,6 @@ import {
 import { normalizeEcuadorianPhone } from '@/lib/validation'
 import { formatPrice, getProductPublicPrice, getPriceMetadata, ensureCartItemMetadata, getPackagingFee } from '@/lib/price-utils'
 import { isCartItemEffectivelyAvailable, filterAvailableStoreProducts } from '@/lib/stock-utils'
-import { isStoreOpen } from '@/lib/store-utils'
 import { hasSharedProductsConfig, getResolvedSharedProductsForBusiness } from '@/lib/shared-products'
 import { CheckoutContent } from '@/components/CheckoutContent'
 import { CheckoutErrorBoundary } from '@/components/CheckoutErrorBoundary'
@@ -94,7 +93,9 @@ export default function CartSidebar({
 
     useEffect(() => {
         if (!isOpen || !business?.id || hasSharedInProps || !hasSharedProductsConfig(business)) {
-            if (hasSharedInProps) setFetchedPartnerProducts([])
+            if (hasSharedInProps || !hasSharedProductsConfig(business)) {
+                setFetchedPartnerProducts([])
+            }
             return
         }
 
@@ -114,7 +115,7 @@ export default function CartSidebar({
                     .filter(p => {
                         const ownerBiz = ownerBizs.find(b => b.id === p.businessId)
                         if (!ownerBiz || ownerBiz.isHidden || ownerBiz.isActive === false) return false
-                        return isStoreOpen(ownerBiz)
+                        return true
                     })
                     .map(p => {
                         const ownerBiz = ownerBizs.find(b => b.id === p.businessId)
@@ -822,7 +823,7 @@ export default function CartSidebar({
                                     {partnerCrossSellSections.map(partner => (
                                         <div
                                             key={partner.businessId}
-                                            className="bg-white rounded-2xl border border-[#E8E1D3] shadow-[0_2px_12px_rgba(38,30,22,0.04)] p-4 space-y-3"
+                                            className="pt-2 space-y-3"
                                         >
                                             <div className="flex items-start justify-between gap-2">
                                                 <div className="flex items-center gap-2.5 min-w-0">
@@ -850,14 +851,14 @@ export default function CartSidebar({
                                             </div>
 
                                             {/* Scroll horizontal — 3 tarjetas */}
-                                            <div className="flex gap-3 overflow-x-auto pb-1 scrollbar-hide -mx-4 px-4 snap-x snap-mandatory">
+                                            <div className="flex gap-3 overflow-x-auto pb-1 scrollbar-hide -mx-6 px-6 scroll-px-6 snap-x snap-mandatory">
                                                 {partner.products.map(product => {
                                                     const displayPrice = getCardDisplayPrice(product)
                                                     return (
                                                         <div
                                                             key={product.id}
                                                             onClick={() => handleProductClick(product)}
-                                                            className="flex-shrink-0 w-[136px] bg-[#F9F5E9]/40 border border-[#E8E1D3] rounded-2xl p-2.5 hover:border-[#465945]/40 transition-all active:scale-[0.98] cursor-pointer snap-start group flex flex-col justify-between"
+                                                            className="flex-shrink-0 w-[136px] bg-white border border-[#E8E1D3] rounded-2xl p-2.5 shadow-[0_2px_12px_rgba(38,30,22,0.04)] hover:border-[#465945]/40 transition-all active:scale-[0.98] cursor-pointer snap-start group flex flex-col justify-between"
                                                         >
                                                             <div>
                                                                 <div className="w-full aspect-square bg-white rounded-xl overflow-hidden mb-2 border border-[#E8E1D3]/70">

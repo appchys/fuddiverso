@@ -4,7 +4,10 @@ import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import Link from 'next/link'
 import { auth } from '@/lib/firebase'
 import { loadGoogleMapsAPI } from '@/components/GoogleMap'
-import PreProfileFormModal, { PreProfileFormData } from '@/components/PreProfileFormModal'
+import PreProfileFormModal, {
+  PreProfileFormData,
+  type SavedPreProfileResult,
+} from '@/components/PreProfileFormModal'
 import {
   FuddiMatchResult,
   FuddiStoreLite,
@@ -275,6 +278,7 @@ export default function AdminRestaurantScannerPage() {
 
   // Modal crear/editar pre-perfil
   const [modalOpen, setModalOpen] = useState(false)
+  const [modalMode, setModalMode] = useState<'create' | 'edit'>('create')
   const [modalInitialData, setModalInitialData] = useState<PreProfileFormData | null>(null)
   const [savingModal, setSavingModal] = useState(false)
   const [enrichingModal, setEnrichingModal] = useState(false)
@@ -1409,6 +1413,7 @@ export default function AdminRestaurantScannerPage() {
 
   const handleOpenNewManualModal = (restaurant?: EnrichedRestaurant) => {
     setEnrichmentSources([])
+    setModalMode('create')
     if (!restaurant) {
       setModalInitialData({
         name: '',
@@ -1444,11 +1449,17 @@ export default function AdminRestaurantScannerPage() {
     void enrichPreProfileData(initial)
   }
 
-  const handleOpenEditModal = (profile: SavedPreProfile) => {
+  const handleOpenEditModal = (profile: SavedPreProfile, mode: 'create' | 'edit' = 'edit') => {
     setEnrichmentSources([])
+    setModalMode(mode)
+    const suggestedSlug =
+      profile.slug?.trim() ||
+      (mode === 'create'
+        ? slugifyPreProfileName(profile.name) || profile.id.toLowerCase().replace(/[^a-z0-9]/g, '')
+        : '')
     setModalInitialData({
       id: profile.id,
-      slug: profile.slug || '',
+      slug: suggestedSlug,
       internationalPhone: profile.internationalPhone || '',
       shortAddress: profile.shortAddress || '',
       businessStatus: profile.businessStatus || '',
@@ -1478,16 +1489,18 @@ export default function AdminRestaurantScannerPage() {
       source: profile.source,
       osmId: profile.osmId,
       googlePlaceId: profile.googlePlaceId,
-      published: profile.published,
+      published: mode === 'create' ? true : profile.published,
     })
     setModalOpen(true)
   }
 
-  const handleSaveModalPreProfile = async (formData: PreProfileFormData) => {
+  const handleSaveModalPreProfile = async (
+    formData: PreProfileFormData
+  ): Promise<SavedPreProfileResult | null> => {
     setSavingModal(true)
     try {
       const user = auth.currentUser
-      if (!user) return
+      if (!user) return null
       const idToken = await user.getIdToken()
       const res = await fetch('/api/admin/pre-profiles', {
         method: 'POST',
@@ -1498,15 +1511,68 @@ export default function AdminRestaurantScannerPage() {
         body: JSON.stringify(formData),
       })
       const data = await res.json().catch(() => null)
-      if (res.ok && Array.isArray(data?.profiles)) {
-        setSavedProfiles((prev) => {
-          const map = new Map(prev.map((p) => [p.id, p]))
-          ;(data.profiles as SavedPreProfile[]).forEach((p) => map.set(p.id, p))
-          return Array.from(map.values())
-        })
-        setModalOpen(false)
-        setModalInitialData(null)
+      if (!res.ok || !Array.isArray(data?.profiles)) {
+        throw new Error(data?.error || 'No se pudo guardar el pre-perfil.')
       }
+
+      const returnedProfiles = data.profiles as SavedPreProfile[]
+      let primarySaved =
+        returnedProfiles.find((p) => (formData.id ? p.id === formData.id : true)) ||
+        returnedProfiles[0]
+
+      // Si tiene googlePlaceId y aún no tiene foto en Storage, intentar guardarla automáticamente
+      if (
+        primarySaved?.id &&
+        primarySaved.googlePlaceId &&
+        (!primarySaved.image || primarySaved.image.startsWith('/api/'))
+      ) {
+        try {
+          const imgRes = await fetch('/api/admin/pre-profiles', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify({ action: 'refresh-image', id: primarySaved.id }),
+          })
+          const imgData = await imgRes.json().catch(() => null)
+          if (imgRes.ok && imgData?.ok && imgData?.profile?.image) {
+            primarySaved = {
+              ...primarySaved,
+              image: imgData.profile.image,
+              photoAttribution: imgData.profile.photoAttribution || primarySaved.photoAttribution,
+            }
+          }
+        } catch {
+          // Continuar aunque falle el refresh de imagen
+        }
+      }
+
+      setSavedProfiles((prev) => {
+        const map = new Map(prev.map((p) => [p.id, p]))
+        returnedProfiles.forEach((p) => map.set(p.id, p))
+        if (primarySaved?.id) {
+          map.set(primarySaved.id, primarySaved)
+        }
+        return Array.from(map.values())
+      })
+
+      if (primarySaved?.slug) {
+        setProfileImageFeedback({
+          profileId: primarySaved.id,
+          message: `Pre-perfil guardado: www.fuddi.shop/${primarySaved.slug}?src=gmaps`,
+          isError: false,
+        })
+        return {
+          id: primarySaved.id,
+          slug: primarySaved.slug,
+          name: primarySaved.name,
+        }
+      }
+
+      setModalOpen(false)
+      setModalInitialData(null)
+      return null
     } finally {
       setSavingModal(false)
     }
@@ -2469,18 +2535,12 @@ export default function AdminRestaurantScannerPage() {
                                 <button
                                   type="button"
                                   disabled={savingPlaceId === profile.id}
-                                  onClick={() => void handlePromoteToCreated(profile)}
-                                  title="Crear pre-perfil público con link directo en Fuddi"
+                                  onClick={() => handleOpenEditModal(profile, 'create')}
+                                  title="Revisar datos, ajustar el slug y crear pre-perfil público"
                                   className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full bg-[#C11640] hover:bg-[#A31135] text-white text-[11px] font-bold shadow-[0_4px_12px_rgba(193,22,64,0.2)] disabled:opacity-60 transition-colors"
                                 >
-                                  <i
-                                    className={`bi ${
-                                      savingPlaceId === profile.id
-                                        ? 'bi-arrow-repeat animate-spin'
-                                        : 'bi-plus-lg'
-                                    }`}
-                                  ></i>
-                                  <span>{savingPlaceId === profile.id ? 'Creando...' : 'Crear'}</span>
+                                  <i className="bi bi-plus-lg"></i>
+                                  <span>Crear</span>
                                 </button>
                               )}
                               {profile.googlePlaceId && (
@@ -3219,6 +3279,7 @@ export default function AdminRestaurantScannerPage() {
       <PreProfileFormModal
         isOpen={modalOpen}
         initialData={modalInitialData}
+        mode={modalMode}
         saving={savingModal}
         enriching={enrichingModal}
         enrichmentSources={enrichmentSources}
@@ -3229,6 +3290,12 @@ export default function AdminRestaurantScannerPage() {
           setEnrichmentSources([])
         }}
         onSave={handleSaveModalPreProfile}
+        onCopyCreatedLink={(saved) => {
+          const target = savedProfiles.find((p) => p.id === saved.id)
+          if (target && (target.googleMapsLinkStatus || 'not_suggested') === 'not_suggested') {
+            void handleUpdateMapsLinkStatus(target, 'copied')
+          }
+        }}
       />
     </div>
   )
