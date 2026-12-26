@@ -451,10 +451,12 @@ async function notifyBusinessTelegramOnOrderCreation(orderData, orderId) {
         return;
       }
 
+      const isPartnerStoreInSharedOrder =
+        Boolean(orderData.businessId) && String(orderData.businessId) !== String(targetBizId);
       const notifyClient = businessData.notificationSettings?.telegramOrderClient !== false;
       const notifyManual = businessData.notificationSettings?.telegramOrderManual === true;
 
-      if (orderData.createdByAdmin && !notifyManual) {
+      if (orderData.createdByAdmin && !notifyManual && !isPartnerStoreInSharedOrder) {
         console.log(`ℹ️ Orden ${orderId} creada por admin y notificación manual desactivada, omitiendo.`);
         return;
       }

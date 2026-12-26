@@ -6681,10 +6681,12 @@ class WhatsAppBaileysManager {
         return { ok: false, skippedReason: 'borrador' }
       }
 
+      const isPartnerStoreInSharedOrder =
+        Boolean(orderData.businessId) && String(orderData.businessId) !== businessId
       const notifyManual =
         businessData.notificationSettings?.telegramOrderManual === true ||
         businessData.notificationSettings?.whatsappOrderManual === true
-      if (orderData.createdByAdmin && !notifyManual) {
+      if (orderData.createdByAdmin && !notifyManual && !isPartnerStoreInSharedOrder) {
         return { ok: false, skippedReason: 'created_by_admin' }
       }
 

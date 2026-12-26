@@ -1048,7 +1048,8 @@ export default function ProductDetailSidebar({ isOpen, onClose, product, busines
             category: product.category,
             imagePosition: product.imagePosition || 'center 50%',
             ...(product.isShared && {
-                originalBusinessId: product.originalBusinessId,
+                isShared: true,
+                originalBusinessId: product.originalBusinessId || product.businessId,
                 originalBusinessName: product.originalBusinessName,
                 originalBusinessImage: product.originalBusinessImage
             })
@@ -1529,14 +1530,18 @@ export default function ProductDetailSidebar({ isOpen, onClose, product, busines
                                                                     if (product.isCombo) {
                                                                         setComboSelection(prev => ({ ...prev, [variant.name]: 1 }))
                                                                     } else {
+                                                                        const feeContext = product.isShared ? undefined : business;
                                                                         const itemToAdd = {
                                                                             id: product.id,
+                                                                            productId: product.id,
                                                                             name: product.name,            // Nombre base del producto
                                                                             variant: variant.name,        // Nombre de la variante
                                                                             variantName: variant.name,    // Nombre de la variante
                                                                             productName: product.name,    // Nombre base (redundante pero claro)
-                                                                            price: getProductPublicPrice(variant, business),
-                                                                            ...getPriceMetadata(variant, business),
+                                                                            price: getProductPublicPrice(variant, feeContext),
+                                                                            ...getPriceMetadata(variant, feeContext),
+                                                                            isCartItem: true,
+                                                                            feeAlreadyApplied: true,
                                                                             image: product.image,
                                                                             imagePosition: product.imagePosition || 'center 50%',
                                                                             description: variant.description || product.description,
@@ -1545,7 +1550,8 @@ export default function ProductDetailSidebar({ isOpen, onClose, product, busines
                                                                             businessImage: business.image,
                                                                             category: product.category,
                                                                             ...(product.isShared && {
-                                                                                originalBusinessId: product.originalBusinessId,
+                                                                                isShared: true,
+                                                                                originalBusinessId: product.originalBusinessId || product.businessId,
                                                                                 originalBusinessName: product.originalBusinessName,
                                                                                 originalBusinessImage: product.originalBusinessImage
                                                                             })
@@ -1594,24 +1600,37 @@ export default function ProductDetailSidebar({ isOpen, onClose, product, busines
                                                 return (
                                                     <button
                                                         onClick={() => {
+                                                            const feeContext = product.isShared ? undefined : business;
+                                                            const publicPrice = getProductPublicPrice(product, feeContext);
                                                             const itemToAdd = {
                                                                 id: product.id,
+                                                                productId: product.id,
                                                                 name: product.name,
                                                                 variantName: null,
                                                                 productName: product.name,
-                                                                price: getProductPublicPrice(product, business),
-                                                                ...getPriceMetadata(product, business),
+                                                                price: publicPrice,
+                                                                ...getPriceMetadata(product, feeContext),
+                                                                publicPrice,
+                                                                isCartItem: true,
+                                                                feeAlreadyApplied: true,
                                                                 image: product.image,
                                                                 imagePosition: product.imagePosition || 'center 50%',
                                                                 description: product.description,
                                                                 businessId: business.id,
                                                                 businessName: business.name,
                                                                 businessImage: business.image,
-                                                                category: product.category
+                                                                category: product.category,
+                                                                ...(product.isShared && {
+                                                                    isShared: true,
+                                                                    originalBusinessId: product.originalBusinessId || product.businessId,
+                                                                    originalBusinessName: product.originalBusinessName,
+                                                                    originalBusinessImage: product.originalBusinessImage
+                                                                })
                                                             };
 
+                                                            const enriched = ensureCartItemMetadata(itemToAdd);
                                                             const currentCart = [...cart];
-                                                            currentCart.push({ ...itemToAdd, quantity: 1 });
+                                                            currentCart.push({ ...enriched, quantity: 1 });
                                                             setCart(currentCart);
                                                             updateCartInStorage(business.id, currentCart);
                                                             showNotification(`${product.name} agregado`);
@@ -2429,7 +2448,8 @@ export default function ProductDetailSidebar({ isOpen, onClose, product, busines
                                                         isCombo: true,
                                                         comboSelection: comboSelection,
                                                         ...(product.isShared && {
-                                                            originalBusinessId: product.originalBusinessId,
+                                                            isShared: true,
+                                                            originalBusinessId: product.originalBusinessId || product.businessId,
                                                             originalBusinessName: product.originalBusinessName,
                                                             originalBusinessImage: product.originalBusinessImage
                                                         })

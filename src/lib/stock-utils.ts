@@ -433,7 +433,11 @@ export function isCartItemEffectivelyAvailable(
   if (!dbProduct) {
     // Si el ítem pertenece a otra tienda (producto compartido) y allProducts solo tiene
     // los productos de la tienda actual, no marcarlo falsamente como no disponible.
-    if (item.originalBusinessId && !allProducts.some(p => p.businessId === item.originalBusinessId)) {
+    if (
+      (item.originalBusinessId && !allProducts.some(p => p.businessId === item.originalBusinessId)) ||
+      item.isShared === true ||
+      item.category === 'Compartidos'
+    ) {
       return true
     }
     return false

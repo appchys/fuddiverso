@@ -1010,9 +1010,9 @@ export default function ManualOrderSidebar({
               commissionType: item.commissionType,
               storeReceives: item.storeReceives,
               ingredients: item.ingredients,
-              originalBusinessId: effectiveBusinessId || undefined,
-              originalBusinessName: effectiveBusiness?.name || undefined,
-              originalBusinessImage: effectiveBusiness?.image || null
+              originalBusinessId: (item as any).originalBusinessId || effectiveBusinessId || undefined,
+              originalBusinessName: (item as any).originalBusinessName || effectiveBusiness?.name || undefined,
+              originalBusinessImage: (item as any).originalBusinessImage ?? effectiveBusiness?.image ?? null
             }
           })
         : null
