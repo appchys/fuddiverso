@@ -31,6 +31,7 @@ interface StoreVisitRow {
   businessName: string
   username: string
   image: string | null
+  isPreProfile?: boolean
   totalVisits: number
   trackedVisits: number
   untrackedVisits: number
@@ -720,8 +721,15 @@ export default function AdminMetricsOverview() {
                                   </div>
                                 )}
                                 <div className="min-w-0">
-                                  <div className="text-xs font-bold text-[#1F1A17] truncate max-w-[140px] sm:max-w-[180px]">
-                                    {store.businessName}
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="text-xs font-bold text-[#1F1A17] truncate max-w-[140px] sm:max-w-[180px]">
+                                      {store.businessName}
+                                    </span>
+                                    {store.isPreProfile && (
+                                      <span className="shrink-0 px-1.5 py-0.2 rounded-full bg-amber-50 border border-amber-200 text-[9px] font-bold text-amber-800">
+                                        Pre-perfil
+                                      </span>
+                                    )}
                                   </div>
                                   {store.username && (
                                     <div className="text-[10px] text-[#6E655D] truncate">

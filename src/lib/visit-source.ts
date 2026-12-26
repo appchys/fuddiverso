@@ -194,9 +194,30 @@ export function detectVisitSource(): VisitSource {
       params.get('src') ||
       params.get('source') ||
       params.get('from')
+    const utmContext = [
+      params.get('utm_medium'),
+      params.get('utm_campaign'),
+      params.get('utm_content'),
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase()
+    const isGoogleMapsContext =
+      /\b(maps|gmaps|gbp|gmb|google_maps|google-maps|googlemaps|local|ficha)\b/.test(utmContext) ||
+      utmContext.includes('google_maps') ||
+      utmContext.includes('google-maps')
+
     const normalizedParam = normalizeVisitSource(explicitParam)
     if (normalizedParam) {
+      // Si la ficha usa ?utm_source=google&utm_medium=maps (o gbp/gmb/local), atribuir a Google Maps
+      if (normalizedParam === 'google_search' && isGoogleMapsContext) {
+        return 'google_maps'
+      }
       return normalizedParam
+    }
+
+    if (isGoogleMapsContext || params.has('rwg_token')) {
+      return 'google_maps'
     }
 
     // Identificadores de click de plataformas
@@ -232,10 +253,26 @@ export function detectVisitSource(): VisitSource {
     // 3. document.referrer
     const referrer = (document.referrer || '').trim()
     if (referrer) {
+      const fullRef = referrer.toLowerCase()
+
+      // Referrers nativos de apps Android (Chrome Custom Tabs)
+      if (fullRef.startsWith('android-app://')) {
+        if (fullRef.includes('com.google.android.apps.maps')) return 'google_maps'
+        if (fullRef.includes('com.google.android.googlequicksearchbox')) return 'google_search'
+        if (fullRef.includes('com.instagram.android')) return 'instagram'
+        if (fullRef.includes('com.whatsapp')) return 'whatsapp'
+        if (fullRef.includes('com.facebook.')) return 'facebook'
+        if (
+          fullRef.includes('com.zhiliaoapp.musically') ||
+          fullRef.includes('com.ss.android.ugc.trill')
+        ) {
+          return 'tiktok'
+        }
+      }
+
       try {
         const refUrl = new URL(referrer)
         const host = refUrl.hostname.toLowerCase()
-        const fullRef = referrer.toLowerCase()
 
         if (host.includes('instagram.com')) return 'instagram'
         if (host.includes('whatsapp.com') || host === 'wa.me' || host.endsWith('.wa.me')) {
@@ -248,6 +285,7 @@ export function detectVisitSource(): VisitSource {
           host.includes('business.google.com') ||
           (host.includes('google.') && (
             refUrl.pathname.toLowerCase().startsWith('/maps') ||
+            refUrl.pathname.toLowerCase().includes('/maps/') ||
             refUrl.searchParams.get('source')?.toLowerCase() === 'maps' ||
             refUrl.searchParams.get('src')?.toLowerCase() === 'maps'
           )) ||

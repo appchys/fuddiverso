@@ -2376,7 +2376,7 @@ export default function AdminRestaurantScannerPage() {
                                   <button
                                     type="button"
                                     onClick={() => {
-                                      const fullUrl = `https://fuddi.shop/${profile.slug}`
+                                      const fullUrl = `https://www.fuddi.shop/${profile.slug}?src=gmaps`
                                       navigator.clipboard?.writeText(fullUrl).catch(() => {})
                                       setCopiedSlugId(profile.id)
                                       if ((profile.googleMapsLinkStatus || 'not_suggested') === 'not_suggested') {
@@ -2387,8 +2387,8 @@ export default function AdminRestaurantScannerPage() {
                                       }, 1800)
                                     }}
                                     className="w-7 h-7 rounded-full bg-[#F9F5E9] hover:bg-[#F2ECE0] border border-[#E8E1D3] text-[#1F1A17] flex items-center justify-center transition-colors"
-                                    title={copiedSlugId === profile.id ? 'Enlace copiado' : 'Copiar enlace'}
-                                    aria-label="Copiar enlace del pre-perfil"
+                                    title={copiedSlugId === profile.id ? 'Enlace copiado (?src=gmaps)' : 'Copiar enlace para Google Maps (?src=gmaps)'}
+                                    aria-label="Copiar enlace del pre-perfil para Google Maps"
                                   >
                                     <i
                                       className={`bi ${

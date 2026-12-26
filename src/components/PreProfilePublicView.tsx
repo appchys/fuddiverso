@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import Link from 'next/link'
 import {
   buildBusinessMenuWhatsAppUrl,
@@ -10,6 +10,8 @@ import {
   type PublicPreProfile,
   type SuggestedFuddiProduct,
 } from '@/lib/pre-profiles'
+import { incrementVisitFirestore } from '@/lib/database'
+import { detectVisitSource } from '@/lib/visit-source'
 
 interface PreProfilePublicViewProps {
   profile: PublicPreProfile
@@ -37,6 +39,34 @@ export default function PreProfilePublicView({
 }: PreProfilePublicViewProps) {
   const [staticMapFailed, setStaticMapFailed] = useState(false)
   const [showHours, setShowHours] = useState(false)
+
+  // Registrar visita del pre-perfil con su origen (Google Maps, Instagram, WhatsApp, etc.)
+  useEffect(() => {
+    if (!profile?.id) return
+    const visitSource = detectVisitSource()
+    try {
+      const sessionKey = `visited:preprofile:${profile.id}`
+      if (!sessionStorage.getItem(sessionKey)) {
+        sessionStorage.setItem(sessionKey, '1')
+        incrementVisitFirestore(profile.id, 1, visitSource).catch(() => {
+          const pendingRaw = localStorage.getItem('pendingVisits')
+          const pending = pendingRaw ? JSON.parse(pendingRaw) : {}
+          const prev = pending[profile.id]
+          if (typeof prev === 'number') {
+            pending[profile.id] = { count: prev + 1, sources: { [visitSource]: 1 } }
+          } else {
+            const prevObj = prev && typeof prev === 'object' ? prev : { count: 0, sources: {} }
+            const sources = { ...(prevObj.sources || {}) }
+            sources[visitSource] = (sources[visitSource] || 0) + 1
+            pending[profile.id] = { count: (prevObj.count || 0) + 1, sources }
+          }
+          localStorage.setItem('pendingVisits', JSON.stringify(pending))
+        })
+      }
+    } catch (e) {
+      console.error('Error registrando visita en pre-perfil:', e)
+    }
+  }, [profile?.id])
 
   // Determinar todos los celulares de WhatsApp (sin duplicados)
   const mobileNumbers = getProfileMobileNumbers(profile)

@@ -123,11 +123,16 @@ export async function GET(req: NextRequest) {
     const includesToday = todayStr >= startStr && todayStr <= endStr
 
     // 3. Consultas ligeras en paralelo
-    const [businessesSnap, ordersSnap, todayOrdersSnap, telegramSnap] = await Promise.all([
+    const [businessesSnap, preProfilesSnap, ordersSnap, todayOrdersSnap, telegramSnap] = await Promise.all([
       adminDb
         .collection('businesses')
         .select('name', 'username', 'image', 'isHidden', 'businessType')
         .get(),
+      adminDb
+        .collection('restaurantPreProfiles')
+        .select('name', 'slug', 'image', 'published')
+        .get()
+        .catch(() => null),
       adminDb
         .collection('orders')
         .where('createdAt', '>=', Timestamp.fromDate(startUtc))
@@ -151,10 +156,10 @@ export async function GET(req: NextRequest) {
         .catch(() => null),
     ])
 
-    // Mapear negocios
+    // Mapear negocios y pre-perfiles
     const businessMap = new Map<
       string,
-      { id: string; name: string; username: string; image: string | null; isHidden: boolean; businessType?: string }
+      { id: string; name: string; username: string; image: string | null; isHidden: boolean; businessType?: string; isPreProfile?: boolean }
     >()
     businessesSnap.forEach((d) => {
       const data = d.data() || {}
@@ -166,8 +171,26 @@ export async function GET(req: NextRequest) {
         image: data.image || null,
         isHidden: Boolean(data.isHidden),
         businessType: data.businessType,
+        isPreProfile: false,
       })
     })
+
+    const preProfileMap = new Map<
+      string,
+      { id: string; name: string; username: string; image: string | null }
+    >()
+    if (preProfilesSnap) {
+      preProfilesSnap.forEach((d) => {
+        const data = d.data() || {}
+        if (!data.name) return
+        preProfileMap.set(d.id, {
+          id: d.id,
+          name: String(data.name),
+          username: String(data.slug || ''),
+          image: data.image || null,
+        })
+      })
+    }
 
     // 4. Consultar visitas diarias del rango (collectionGroup con fallback por negocio)
     interface RawDailyDoc {
@@ -198,11 +221,18 @@ export async function GET(req: NextRequest) {
         .get()
       cgSnap.forEach((docSnap) => pushDailyDoc(docSnap))
     } catch (cgErr: any) {
-      // Fallback seguro si no existe índice de collectionGroup para 'daily.date'
-      const businessIds = Array.from(businessMap.keys())
+      // Fallback seguro si no existe índice de collectionGroup para 'daily.date'.
+      // Usamos listDocuments() de 'visits' para incluir tanto tiendas como pre-perfiles con tráfico sin consultar IDs vacíos.
+      const visitDocRefs = await adminDb.collection('visits').listDocuments().catch(() => [])
+      const targetIdsSet = new Set<string>(visitDocRefs.map((r) => r.id))
+      if (targetIdsSet.size === 0) {
+        businessMap.forEach((_, id) => targetIdsSet.add(id))
+        preProfileMap.forEach((_, id) => targetIdsSet.add(id))
+      }
+      const targetIds = Array.from(targetIdsSet)
       const BATCH_SIZE = 25
-      for (let i = 0; i < businessIds.length; i += BATCH_SIZE) {
-        const chunk = businessIds.slice(i, i + BATCH_SIZE)
+      for (let i = 0; i < targetIds.length; i += BATCH_SIZE) {
+        const chunk = targetIds.slice(i, i + BATCH_SIZE)
         const snaps = await Promise.all(
           chunk.map((bizId) =>
             adminDb
@@ -326,6 +356,7 @@ export async function GET(req: NextRequest) {
         businessName: string
         username: string
         image: string | null
+        isPreProfile: boolean
         totalVisits: number
         trackedVisits: number
         untrackedVisits: number
@@ -338,6 +369,7 @@ export async function GET(req: NextRequest) {
 
     for (const row of rawDailyVisits) {
       const biz = businessMap.get(row.businessId)
+      const preProfile = !biz ? preProfileMap.get(row.businessId) : undefined
       totalVisitsPeriod += row.count
       if (row.date === todayStr) {
         visitsToday += row.count
@@ -352,9 +384,10 @@ export async function GET(req: NextRequest) {
       if (!storeEntry) {
         storeEntry = {
           businessId: row.businessId,
-          businessName: biz?.name || row.businessId,
-          username: biz?.username || '',
-          image: biz?.image || null,
+          businessName: biz?.name || preProfile?.name || row.businessId,
+          username: biz?.username || preProfile?.username || '',
+          image: biz?.image || preProfile?.image || null,
+          isPreProfile: Boolean(!biz && preProfile),
           totalVisits: 0,
           trackedVisits: 0,
           untrackedVisits: 0,
