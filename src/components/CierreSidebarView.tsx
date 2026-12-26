@@ -457,38 +457,74 @@ export default function CierreSidebarView({
         // Cargar desde hace N días (empezando al inicio de ese día)
         const startDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysToShow)
 
-        const q = selectedBusinessId === 'all'
-            ? query(
+        if (selectedBusinessId === 'all') {
+            const qAll = query(
                 collection(db, 'orders'),
                 where('createdAt', '>=', Timestamp.fromDate(startDate))
-              )
-            : query(
-                collection(db, 'orders'),
-                where('businessId', '==', selectedBusinessId),
-                where('createdAt', '>=', Timestamp.fromDate(startDate))
-              )
-
-        const unsubscribe = onSnapshot(q, (snapshot) => {
-            const data = snapshot.docs.map(doc => ({
-                id: doc.id,
-                ...doc.data()
-            })) as Order[]
-            
-            // Ordenar descendentemente en el cliente por fecha de referencia/creación
-            data.sort((a, b) => {
-                const dateA = getOrderReferenceDate(a)
-                const dateB = getOrderReferenceDate(b)
-                return dateB.getTime() - dateA.getTime()
+            )
+            const unsubscribe = onSnapshot(qAll, (snapshot) => {
+                const data = snapshot.docs.map(doc => ({
+                    id: doc.id,
+                    ...doc.data()
+                })) as Order[]
+                data.sort((a, b) => getOrderReferenceDate(b).getTime() - getOrderReferenceDate(a).getTime())
+                setHistoryOrders(data)
+                setHistoryLoading(false)
+            }, (error) => {
+                console.error("Error loading history for settlement:", error)
+                setHistoryLoading(false)
             })
+            return () => unsubscribe()
+        }
 
+        const primaryMap = new Map<string, Order>()
+        const sharedMap = new Map<string, Order>()
+
+        const emitMerged = () => {
+            const merged = new Map<string, Order>()
+            primaryMap.forEach((v, k) => merged.set(k, v))
+            sharedMap.forEach((v, k) => {
+                if (!merged.has(k)) merged.set(k, v)
+            })
+            const data = Array.from(merged.values()).sort(
+                (a, b) => getOrderReferenceDate(b).getTime() - getOrderReferenceDate(a).getTime()
+            )
             setHistoryOrders(data)
             setHistoryLoading(false)
+        }
+
+        const qPrimary = query(
+            collection(db, 'orders'),
+            where('businessId', '==', selectedBusinessId),
+            where('createdAt', '>=', Timestamp.fromDate(startDate))
+        )
+        const qShared = query(
+            collection(db, 'orders'),
+            where('businessIds', 'array-contains', selectedBusinessId),
+            where('createdAt', '>=', Timestamp.fromDate(startDate))
+        )
+
+        const unsubPrimary = onSnapshot(qPrimary, (snapshot) => {
+            primaryMap.clear()
+            snapshot.docs.forEach(d => primaryMap.set(d.id, { id: d.id, ...d.data() } as Order))
+            emitMerged()
         }, (error) => {
-            console.error("Error loading history for settlement:", error)
+            console.error("Error loading primary history for settlement:", error)
             setHistoryLoading(false)
         })
 
-        return () => unsubscribe()
+        const unsubShared = onSnapshot(qShared, (snapshot) => {
+            sharedMap.clear()
+            snapshot.docs.forEach(d => sharedMap.set(d.id, { id: d.id, ...d.data() } as Order))
+            emitMerged()
+        }, (error) => {
+            console.warn("Error loading shared history for settlement:", error)
+        })
+
+        return () => {
+            unsubPrimary()
+            unsubShared()
+        }
     }, [selectedBusinessId, daysToShow])
 
     const [settling, setSettling] = useState(false)

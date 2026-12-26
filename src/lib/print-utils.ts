@@ -7,6 +7,7 @@ export interface PrintOrderOptions {
   businessName: string
   businessLogo?: string
   groupItemsByProduct?: boolean
+  currentBusinessId?: string
 }
 
 function getPrintableImageUrl(url: string): string {
@@ -25,7 +26,7 @@ function getPrintableImageUrl(url: string): string {
   return url
 }
 
-export async function printOrder({ order, businessName, businessLogo, groupItemsByProduct = true }: PrintOrderOptions) {
+export async function printOrder({ order, businessName, businessLogo, groupItemsByProduct = true, currentBusinessId }: PrintOrderOptions) {
   return new Promise((resolve, reject) => {
     try {
       // Crear un elemento HTML temporal para la impresión
@@ -37,12 +38,43 @@ export async function printOrder({ order, businessName, businessLogo, groupItems
       // Formatear Fecha y Hora de creación
       const createdAtDate = order.createdAt instanceof Timestamp ? order.createdAt.toDate() : new Date(order.createdAt);
 
-      // Calcular subtotal, envío y créditos
+      // Detectar pedido compartido multi-tienda (ticket unificado para el cliente con ambas tiendas)
+      const rawItems = Array.isArray(order.items) ? order.items : [];
+      const primaryBizId = String((order as any).businessId || '').trim();
+      const primaryStoreName = String((order as any).businessSnapshot?.name || businessName || 'Tienda').trim();
+      const involvedBizIds = Array.from(
+        new Set(
+          [
+            primaryBizId,
+            ...(Array.isArray((order as any).businessIds) ? (order as any).businessIds : []),
+            ...rawItems.map((it: any) => String(it?.originalBusinessId || primaryBizId || '').trim())
+          ].filter(Boolean)
+        )
+      );
+      const isSharedOrder = involvedBizIds.length > 1;
+
+      // Agrupar ítems por tienda (si es compartido) y dentro de cada tienda por producto
+      const storeGroupsMap = new Map<string, { storeName: string; isPrimary: boolean; items: any[] }>();
+      rawItems.forEach((item: any) => {
+        const storeId = String(item?.originalBusinessId || primaryBizId || 'main').trim();
+        const isPrimary = !item?.originalBusinessId || storeId === primaryBizId;
+        const storeName = isPrimary
+          ? primaryStoreName
+          : String(item?.originalBusinessName || 'Tienda aliada').trim();
+        if (!storeGroupsMap.has(storeId)) {
+          storeGroupsMap.set(storeId, { storeName, isPrimary, items: [] });
+        }
+        storeGroupsMap.get(storeId)!.items.push(item);
+      });
+      const storeGroups = Array.from(storeGroupsMap.values()).sort((a, b) =>
+        a.isPrimary === b.isPrimary ? 0 : a.isPrimary ? -1 : 1
+      );
+      const allStoreNames = storeGroups.map(g => g.storeName);
+
+      // Calcular subtotal, envío y créditos (totales unificados para el cliente)
       const deliveryCost = order.delivery?.type === 'delivery' ? Number(order.delivery?.deliveryCost || 0) : 0;
       const creditUsed = Number((order as any).creditUsed || (order.payment as any)?.creditsAmount || 0);
-      const itemsSubtotal = Array.isArray(order.items)
-        ? order.items.reduce((sum: number, item: any) => sum + ((Number(item.price ?? item.product?.price ?? 0)) * (Number(item.quantity) || 1)), 0)
-        : 0;
+      const itemsSubtotal = rawItems.reduce((sum: number, item: any) => sum + ((Number(item.price ?? item.product?.price ?? 0)) * (Number(item.quantity) || 1)), 0);
       const rawTotal = Number(order.total ?? 0);
       const subtotal = (typeof order.subtotal === 'number' && order.subtotal > 0)
         ? order.subtotal
@@ -62,7 +94,7 @@ export async function printOrder({ order, businessName, businessLogo, groupItems
                           order.payment?.method === 'mixed' ? 'Pago Mixto' : 
                           'Sin especificar';
 
-      // Valor pendiente de cobrar
+      // Valor pendiente de cobrar (total unificado del cliente)
       let pendingAmount = 0;
       if (order.payment?.method === 'cash') {
           pendingAmount = effectiveTotal;
@@ -70,21 +102,22 @@ export async function printOrder({ order, businessName, businessLogo, groupItems
           pendingAmount = (order.payment as any)?.cashAmount || 0;
       }
 
-      // Agrupar productos
-      const groupedProducts = new Map<string, { hasRealVariant: boolean; items: any[] }>();
-      order.items?.forEach(item => {
+      const buildGroupedProductsForItems = (itemsList: any[]) => {
+        const grouped = new Map<string, { hasRealVariant: boolean; items: any[] }>();
+        itemsList.forEach((item: any) => {
           const productName = item.product?.name || item.name || 'Producto';
           const variantName = item.variant || item.name || productName;
           const hasRealVariant = Boolean(
-              item.variant ||
-              (item.product?.name && variantName !== productName)
+            item.variant ||
+            (item.product?.name && variantName !== productName)
           );
-          
-          const existingGroup = groupedProducts.get(productName) || { hasRealVariant: false, items: [] };
+          const existingGroup = grouped.get(productName) || { hasRealVariant: false, items: [] };
           if (hasRealVariant) existingGroup.hasRealVariant = true;
           existingGroup.items.push(item);
-          groupedProducts.set(productName, existingGroup);
-      });
+          grouped.set(productName, existingGroup);
+        });
+        return grouped;
+      };
 
       // Crear el contenido HTML para la impresión
       const printContent = `
@@ -155,7 +188,12 @@ export async function printOrder({ order, businessName, businessLogo, groupItems
         <body>
           <div class="header text-center">
             ${businessLogo ? `<img src="${getPrintableImageUrl(businessLogo)}" alt="Logo" style="width: 20mm; height: 20mm; object-fit: cover; border-radius: 50%; margin-bottom: 2mm;">` : ''}
-            <div class="business-name">${businessName}</div>
+            <div class="business-name">${isSharedOrder && allStoreNames.length > 1 ? allStoreNames.join(' + ') : businessName}</div>
+            ${isSharedOrder ? `
+              <div style="border: 1px dashed #000; padding: 1.5mm 2mm; margin-top: 2mm; font-weight: bold; font-size: 0.9em; text-transform: uppercase;">
+                PEDIDO COMPARTIDO • MISMO ENVIO
+              </div>
+            ` : ''}
           </div>
 
           <div class="info-section">
@@ -228,27 +266,34 @@ export async function printOrder({ order, businessName, businessLogo, groupItems
                 </tr>
               </thead>
               <tbody>
-                ${Array.from(groupedProducts.entries()).map(([productName, group]) => {
-                  if (!group.hasRealVariant || !groupItemsByProduct) {
-                    return group.items.map(item => `
-                      <tr>
-                        <td>${item.quantity}</td>
-                        <td>${item.variant || item.name || productName}</td>
-                      </tr>
-                    `).join('');
-                  } else {
-                    return `
-                      <tr>
-                        <td colspan="2" class="text-bold">${productName}</td>
-                      </tr>
-                      ${group.items.map(item => `
+                ${(isSharedOrder && storeGroups.length > 1 ? storeGroups : [{ storeName: businessName, isPrimary: true, items: rawItems }]).map((storeGroup, sIdx) => {
+                  const grouped = buildGroupedProductsForItems(storeGroup.items);
+                  const storeHeaderRow = isSharedOrder && storeGroups.length > 1
+                    ? `<tr><td colspan="2" class="text-bold" style="${sIdx > 0 ? 'padding-top: 3mm;' : 'padding-top: 1mm;'} border-bottom: 1px dotted #000; text-transform: uppercase;">${storeGroup.storeName}</td></tr>`
+                    : '';
+                  const productRows = Array.from(grouped.entries()).map(([productName, group]) => {
+                    if (!group.hasRealVariant || !groupItemsByProduct) {
+                      return group.items.map(item => `
                         <tr>
-                          <td style="padding-left: 2mm;">${item.quantity}</td>
-                          <td>${item.variant || item.name}</td>
+                          <td>${item.quantity}</td>
+                          <td>${item.variant || item.name || productName}</td>
                         </tr>
-                      `).join('')}
-                    `;
-                  }
+                      `).join('');
+                    } else {
+                      return `
+                        <tr>
+                          <td colspan="2" class="text-bold">${productName}</td>
+                        </tr>
+                        ${group.items.map(item => `
+                          <tr>
+                            <td style="padding-left: 2mm;">${item.quantity}</td>
+                            <td>${item.variant || item.name}</td>
+                          </tr>
+                        `).join('')}
+                      `;
+                    }
+                  }).join('');
+                  return storeHeaderRow + productRows;
                 }).join('')}
               </tbody>
             </table>

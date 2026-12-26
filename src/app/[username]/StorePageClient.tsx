@@ -39,7 +39,7 @@ function prepareInitialStoreProducts(
         ...p,
         category: 'Compartidos',
         isShared: true,
-        packagingFee: storePackagingFee,
+        packagingFee: ownerBiz ? getPackagingFee(ownerBiz) : storePackagingFee,
         variants: p.variants,
         originalBusinessId: p.businessId,
         originalBusinessName: ownerBiz?.name || 'Otra tienda',

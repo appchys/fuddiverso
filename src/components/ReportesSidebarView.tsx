@@ -60,30 +60,69 @@ export default function ReportesSidebarView({
         const now = new Date()
         const startDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysToShow, 0, 0, 0)
 
-        const q = (!selectedBusinessId || selectedBusinessId === 'all')
-            ? query(
+        if (!selectedBusinessId || selectedBusinessId === 'all') {
+            const qAll = query(
                 collection(db, 'orders'),
                 where('createdAt', '>=', Timestamp.fromDate(startDate))
-              )
-            : query(
-                collection(db, 'orders'),
-                where('businessId', '==', selectedBusinessId),
-                where('createdAt', '>=', Timestamp.fromDate(startDate))
-              )
+            )
+            const unsubscribe = onSnapshot(qAll, (snapshot) => {
+                const data = snapshot.docs.map(doc => ({
+                    id: doc.id,
+                    ...doc.data()
+                })) as Order[]
+                setOrders(data)
+                setLoading(false)
+            }, (error) => {
+                console.error("Error loading orders for reports:", error)
+                setLoading(false)
+            })
+            return () => unsubscribe()
+        }
 
-        const unsubscribe = onSnapshot(q, (snapshot) => {
-            const data = snapshot.docs.map(doc => ({
-                id: doc.id,
-                ...doc.data()
-            })) as Order[]
-            setOrders(data)
+        const primaryMap = new Map<string, Order>()
+        const sharedMap = new Map<string, Order>()
+        const emitMerged = () => {
+            const merged = new Map<string, Order>()
+            primaryMap.forEach((v, k) => merged.set(k, v))
+            sharedMap.forEach((v, k) => {
+                if (!merged.has(k)) merged.set(k, v)
+            })
+            setOrders(Array.from(merged.values()))
             setLoading(false)
+        }
+
+        const qPrimary = query(
+            collection(db, 'orders'),
+            where('businessId', '==', selectedBusinessId),
+            where('createdAt', '>=', Timestamp.fromDate(startDate))
+        )
+        const qShared = query(
+            collection(db, 'orders'),
+            where('businessIds', 'array-contains', selectedBusinessId),
+            where('createdAt', '>=', Timestamp.fromDate(startDate))
+        )
+
+        const unsubPrimary = onSnapshot(qPrimary, (snapshot) => {
+            primaryMap.clear()
+            snapshot.docs.forEach(d => primaryMap.set(d.id, { id: d.id, ...d.data() } as Order))
+            emitMerged()
         }, (error) => {
-            console.error("Error loading orders for reports:", error)
+            console.error("Error loading primary orders for reports:", error)
             setLoading(false)
         })
 
-        return () => unsubscribe()
+        const unsubShared = onSnapshot(qShared, (snapshot) => {
+            sharedMap.clear()
+            snapshot.docs.forEach(d => sharedMap.set(d.id, { id: d.id, ...d.data() } as Order))
+            emitMerged()
+        }, (error) => {
+            console.warn("Error loading shared orders for reports:", error)
+        })
+
+        return () => {
+            unsubPrimary()
+            unsubShared()
+        }
     }, [selectedBusinessId, daysToShow])
 
     const toggleDayExpand = (dateStr: string) => {

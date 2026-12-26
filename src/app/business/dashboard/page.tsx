@@ -2886,7 +2886,8 @@ export default function TodayOrdersPage() {
                         order: order as any,
                         businessName: orderBusiness?.name || "Negocio",
                         businessLogo: orderBusiness?.image,
-                        groupItemsByProduct: orderBusiness?.notificationSettings?.groupItemsByProduct ?? true
+                        groupItemsByProduct: orderBusiness?.notificationSettings?.groupItemsByProduct ?? true,
+                        currentBusinessId: business?.id || targetBusinessId || undefined
                     })
                     if (jobDocRef) {
                         await updateDoc(jobDocRef, {
@@ -2932,7 +2933,8 @@ export default function TodayOrdersPage() {
                         order: order as any,
                         businessName: orderBusiness?.name || "Negocio",
                         businessLogo: orderBusiness?.image,
-                        groupItemsByProduct: orderBusiness?.notificationSettings?.groupItemsByProduct ?? true
+                        groupItemsByProduct: orderBusiness?.notificationSettings?.groupItemsByProduct ?? true,
+                        currentBusinessId: business?.id || targetBusinessId || undefined
                     })
                     if (jobDocRef) {
                         await updateDoc(jobDocRef, {

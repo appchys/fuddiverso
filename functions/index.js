@@ -399,10 +399,31 @@ async function notifyDeliveryOnOrderCreationLogic(orderData, orderId) {
 }
 
 /**
- * Notificar a la tienda por Telegram cuando se crea una orden desde checkout
+ * Resuelve todos los IDs de tiendas involucradas en una orden (principal + tiendas aliadas compartidas).
+ */
+function getOrderTargetBusinessIds(orderData) {
+  const ids = new Set();
+  const primaryId = orderData?.businessId || orderData?.businessSnapshot?.id;
+  if (primaryId) ids.add(String(primaryId).trim());
+  if (Array.isArray(orderData?.businessIds)) {
+    orderData.businessIds.forEach(id => {
+      if (id) ids.add(String(id).trim());
+    });
+  }
+  if (Array.isArray(orderData?.items)) {
+    orderData.items.forEach(item => {
+      if (item?.originalBusinessId) ids.add(String(item.originalBusinessId).trim());
+    });
+  }
+  return Array.from(ids).filter(Boolean);
+}
+
+/**
+ * Notificar a la tienda (y tiendas aliadas en pedidos compartidos) por Telegram cuando se crea una orden desde checkout
  */
 async function notifyBusinessTelegramOnOrderCreation(orderData, orderId) {
-  if (!orderData.businessId) {
+  const targetBusinessIds = getOrderTargetBusinessIds(orderData);
+  if (targetBusinessIds.length === 0) {
     console.warn(`⚠️ Orden ${orderId} no tiene businessId, no se puede notificar a la tienda.`);
     return;
   }
@@ -413,44 +434,42 @@ async function notifyBusinessTelegramOnOrderCreation(orderData, orderId) {
     return;
   }
 
-  try {
-    console.log(`📬 [Telegram] Obteniendo datos de negocio ${orderData.businessId} para notificación...`);
-    // Obtener datos del negocio
-    const businessDoc = await admin.firestore().collection('businesses').doc(orderData.businessId).get();
-    if (!businessDoc.exists) {
-      console.warn(`⚠️ Negocio ${orderData.businessId} no encontrado`);
-      return;
+  await Promise.allSettled(targetBusinessIds.map(async (targetBizId) => {
+    try {
+      console.log(`📬 [Telegram] Obteniendo datos de negocio ${targetBizId} para notificación...`);
+      const businessDoc = await admin.firestore().collection('businesses').doc(targetBizId).get();
+      if (!businessDoc.exists) {
+        console.warn(`⚠️ Negocio ${targetBizId} no encontrado`);
+        return;
+      }
+
+      const businessData = { id: businessDoc.id, ...businessDoc.data() };
+
+      // Verificar si las notificaciones de Telegram están activadas para la tienda
+      if (businessData.notificationSettings?.telegramEnabled === false) {
+        console.log(`ℹ️ Notificaciones de Telegram desactivadas para tienda ${businessData.name || targetBizId}, omitiendo.`);
+        return;
+      }
+
+      const notifyClient = businessData.notificationSettings?.telegramOrderClient !== false;
+      const notifyManual = businessData.notificationSettings?.telegramOrderManual === true;
+
+      if (orderData.createdByAdmin && !notifyManual) {
+        console.log(`ℹ️ Orden ${orderId} creada por admin y notificación manual desactivada, omitiendo.`);
+        return;
+      }
+
+      if (!orderData.createdByAdmin && !notifyClient) {
+        console.log(`ℹ️ Orden ${orderId} de cliente y notificación Telegram de pedidos de clientes desactivada, omitiendo.`);
+        return;
+      }
+
+      console.log(`📨 [Telegram] Enviando notificación a tienda ${businessData.name || 'desconocida'}...`);
+      await telegramServices.sendBusinessTelegramNotification(businessData, orderData, orderId, 'admin_to_store');
+    } catch (error) {
+      console.error(`❌ Error enviando notificación de Telegram a tienda ${targetBizId} para orden ${orderId}:`, error);
     }
-
-    const businessData = businessDoc.data();
-
-    // Verificar si las notificaciones de Telegram están activadas para la tienda
-    if (businessData.notificationSettings?.telegramEnabled === false) {
-      console.log(`ℹ️ Notificaciones de Telegram desactivadas para tienda ${businessData.name || orderData.businessId}, omitiendo.`);
-      return;
-    }
-
-    // Solo notificar si la orden NO fue creada por un admin (es decir, fue creada por un cliente) y tiene activo telegramOrderClient
-    // O si fue creada por admin pero la tienda tiene habilitada la configuración de notificaciones para pedidos manuales por Telegram
-    const notifyClient = businessData.notificationSettings?.telegramOrderClient !== false;
-    const notifyManual = businessData.notificationSettings?.telegramOrderManual === true;
-
-    if (orderData.createdByAdmin && !notifyManual) {
-      console.log(`ℹ️ Orden ${orderId} creada por admin y notificación manual desactivada, omitiendo.`);
-      return;
-    }
-
-    if (!orderData.createdByAdmin && !notifyClient) {
-      console.log(`ℹ️ Orden ${orderId} de cliente y notificación Telegram de pedidos de clientes desactivada, omitiendo.`);
-      return;
-    }
-
-    console.log(`📨 [Telegram] Enviando notificación a tienda ${businessData.name || 'desconocida'}...`);
-    // Enviar notificación de Telegram a la tienda
-    await telegramServices.sendBusinessTelegramNotification(businessData, orderData, orderId, 'admin_to_store');
-  } catch (error) {
-    console.error(`❌ Error enviando notificación de Telegram a la tienda para orden ${orderId}:`, error);
-  }
+  }));
 }
 
 /**
@@ -654,60 +673,91 @@ function sanitizeTopicName(raw) {
 }
 
 async function sendStoreFcmPushOnOrderCreation(order, orderId) {
-  const businessId = order.businessId || order.businessSnapshot?.id;
-  if (!businessId) {
+  const targetBusinessIds = getOrderTargetBusinessIds(order);
+  if (targetBusinessIds.length === 0) {
     console.warn(`[FCM] Orden ${orderId} no tiene businessId, omitiendo push.`);
     return;
   }
 
+  const isSharedOrder = targetBusinessIds.length > 1;
+  const primaryBizId = String(order.businessId || order.businessSnapshot?.id || '').trim();
   const customerName = order.customer?.name || 'Cliente';
-  const totalAmount = typeof order.total === 'number' ? order.total.toFixed(2) : (order.total || '0.00');
-  const itemCount = Array.isArray(order.items)
-    ? order.items.reduce((acc, it) => acc + (Number(it?.quantity) || 1), 0)
-    : 0;
-
-  const finalTitle = '¡Nuevo Pedido Recibido! 🛍️';
-  const finalBody = `Cliente: ${customerName}${itemCount > 0 ? ` • ${itemCount} producto(s)` : ''} • Total: $${totalAmount}`;
-
-  const dataPayload = {
-    type: 'new_order',
-    businessId: String(businessId),
-    orderId: String(orderId || ''),
-    title: String(finalTitle),
-    body: String(finalBody),
-    message: String(finalBody)
-  };
-
-  const androidConfig = {
-    priority: 'high',
-    ttl: 3600 * 1000,
-    notification: {
-      channelId: 'fuddi_tienda_orders_alert_channel_v2',
-      sound: 'default',
-      priority: 'max',
-      defaultVibrateTimings: true,
-      defaultSound: true,
-      visibility: 'public',
-      tag: `order_${orderId}`
-    }
-  };
-
   const messaging = admin.messaging();
-  let deliveredDirectly = false;
 
-  // 1. Enviar directamente a los tokens únicos registrados en la tienda (evita enviar doble por topic + token)
-  try {
-    const bizDoc = await admin.firestore().collection('businesses').doc(businessId).get();
-    if (bizDoc.exists) {
-      const bizData = bizDoc.data() || {};
-      const rawTokens = Array.isArray(bizData.fcmTokens)
-        ? bizData.fcmTokens.filter(t => typeof t === 'string' && t.trim().length > 0).map(t => t.trim())
-        : [];
-      const tokens = [...new Set(rawTokens)];
+  await Promise.allSettled(targetBusinessIds.map(async (businessId) => {
+    const storeItems = isSharedOrder && Array.isArray(order.items)
+      ? order.items.filter(it => String(it?.originalBusinessId || primaryBizId).trim() === businessId)
+      : (Array.isArray(order.items) ? order.items : []);
+    const effectiveItems = storeItems.length > 0 ? storeItems : (Array.isArray(order.items) ? order.items : []);
+    const itemCount = effectiveItems.reduce((acc, it) => acc + (Number(it?.quantity) || 1), 0);
+    const storeAmount = isSharedOrder
+      ? effectiveItems.reduce((acc, it) => acc + (Number(it?.price || 0) * (Number(it?.quantity) || 1)), 0).toFixed(2)
+      : (typeof order.total === 'number' ? order.total.toFixed(2) : (order.total || '0.00'));
 
-      if (tokens.length > 0) {
-        const multiRes = await messaging.sendEachForMulticast({
-          tokens,
+    const finalTitle = isSharedOrder ? '¡Nuevo Pedido Compartido! 🤝' : '¡Nuevo Pedido Recibido! 🛍️';
+    const finalBody = `Cliente: ${customerName}${itemCount > 0 ? ` • ${itemCount} producto(s)` : ''} • ${isSharedOrder ? `Tu parte: $${storeAmount}` : `Total: $${storeAmount}`}`;
+
+    const dataPayload = {
+      type: 'new_order',
+      businessId: String(businessId),
+      orderId: String(orderId || ''),
+      title: String(finalTitle),
+      body: String(finalBody),
+      message: String(finalBody)
+    };
+
+    const androidConfig = {
+      priority: 'high',
+      ttl: 3600 * 1000,
+      notification: {
+        channelId: 'fuddi_tienda_orders_alert_channel_v2',
+        sound: 'default',
+        priority: 'max',
+        defaultVibrateTimings: true,
+        defaultSound: true,
+        visibility: 'public',
+        tag: `order_${orderId}_${businessId}`
+      }
+    };
+
+    let deliveredDirectly = false;
+
+    // 1. Enviar directamente a los tokens únicos registrados en la tienda (evita enviar doble por topic + token)
+    try {
+      const bizDoc = await admin.firestore().collection('businesses').doc(businessId).get();
+      if (bizDoc.exists) {
+        const bizData = bizDoc.data() || {};
+        const rawTokens = Array.isArray(bizData.fcmTokens)
+          ? bizData.fcmTokens.filter(t => typeof t === 'string' && t.trim().length > 0).map(t => t.trim())
+          : [];
+        const tokens = [...new Set(rawTokens)];
+
+        if (tokens.length > 0) {
+          const multiRes = await messaging.sendEachForMulticast({
+            tokens,
+            notification: {
+              title: finalTitle,
+              body: finalBody
+            },
+            data: dataPayload,
+            android: androidConfig
+          });
+          if (multiRes.successCount > 0) {
+            deliveredDirectly = true;
+          }
+          console.log(`✅ [FCM] Push directo enviado a ${tokens.length} dispositivos de ${businessId} para orden ${orderId} (éxitos: ${multiRes.successCount})`);
+        }
+      }
+    } catch (err) {
+      console.warn(`⚠️ [FCM] Error enviando a tokens directos para negocio ${businessId}:`, err.message);
+    }
+
+    // 2. Fallback al topic de la tienda únicamente si no se entregó por token directo
+    if (!deliveredDirectly) {
+      const topic = `store_${sanitizeTopicName(businessId)}`;
+      try {
+        const topicRes = await messaging.send({
+          topic,
           notification: {
             title: finalTitle,
             body: finalBody
@@ -715,34 +765,12 @@ async function sendStoreFcmPushOnOrderCreation(order, orderId) {
           data: dataPayload,
           android: androidConfig
         });
-        if (multiRes.successCount > 0) {
-          deliveredDirectly = true;
-        }
-        console.log(`✅ [FCM] Push directo enviado a ${tokens.length} dispositivos para orden ${orderId} (éxitos: ${multiRes.successCount})`);
+        console.log(`✅ [FCM] Push enviado a topic fallback ${topic} para orden ${orderId}:`, topicRes);
+      } catch (err) {
+        console.warn(`⚠️ [FCM] Error enviando a topic ${topic}:`, err.message);
       }
     }
-  } catch (err) {
-    console.warn(`⚠️ [FCM] Error enviando a tokens directos para negocio ${businessId}:`, err.message);
-  }
-
-  // 2. Fallback al topic de la tienda únicamente si no se entregó por token directo
-  if (!deliveredDirectly) {
-    const topic = `store_${sanitizeTopicName(businessId)}`;
-    try {
-      const topicRes = await messaging.send({
-        topic,
-        notification: {
-          title: finalTitle,
-          body: finalBody
-        },
-        data: dataPayload,
-        android: androidConfig
-      });
-      console.log(`✅ [FCM] Push enviado a topic fallback ${topic} para orden ${orderId}:`, topicRes);
-    } catch (err) {
-      console.warn(`⚠️ [FCM] Error enviando a topic ${topic}:`, err.message);
-    }
-  }
+  }));
 }
 
   await Promise.allSettled([

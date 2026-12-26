@@ -99,6 +99,7 @@ export function OrderStatusColumn({
                                 onCustomerClick={handleCustomerClick}
                                 onPreparationTimeChange={handlePreparationTimeChange}
                                 sectionKey={sectionKey}
+                                currentBusinessId={business?.id}
                                 businessPhone={business?.phone}
                                 canChangeDelivery={canChangeDelivery}
                                 canDeleteOrders={canDeleteOrders}

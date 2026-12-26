@@ -231,6 +231,7 @@ export interface BluetoothPrintOptions {
     businessName: string
     businessLogo?: string
     groupItemsByProduct?: boolean
+    currentBusinessId?: string
 }
 
 /**
@@ -415,7 +416,7 @@ async function getCircularImageCommands(url: string, size: number = 120): Promis
     });
 }
 
-export async function printOrderBluetooth({ order, businessName, businessLogo, groupItemsByProduct = true }: BluetoothPrintOptions) {
+export async function printOrderBluetooth({ order, businessName, businessLogo, groupItemsByProduct = true, currentBusinessId }: BluetoothPrintOptions) {
     try {
         // 1. Obtener conexión persistente (sin diálogo si ya está conectado)
         const { characteristic } = await _getConnection();
@@ -595,34 +596,50 @@ export async function printOrderBluetooth({ order, businessName, businessLogo, g
         }
         addLine('.'.repeat(32));
 
-        // Items - Agrupados por producto
+        // Detectar pedido compartido multi-tienda (ticket unificado para el cliente con ambas tiendas)
+        const rawItems = Array.isArray(order.items) ? order.items : [];
+        const primaryBizId = String((order as any).businessId || '').trim();
+        const primaryStoreName = String((order as any).businessSnapshot?.name || businessName || 'Tienda').trim();
+        const involvedBizIds = Array.from(
+            new Set(
+                [
+                    primaryBizId,
+                    ...(Array.isArray((order as any).businessIds) ? (order as any).businessIds : []),
+                    ...rawItems.map((it: any) => String(it?.originalBusinessId || primaryBizId || '').trim())
+                ].filter(Boolean)
+            )
+        );
+        const isSharedOrder = involvedBizIds.length > 1;
+
+        const storeGroupsMap = new Map<string, { storeName: string; isPrimary: boolean; items: any[] }>();
+        rawItems.forEach((item: any) => {
+            const storeId = String(item?.originalBusinessId || primaryBizId || 'main').trim();
+            const isPrimary = !item?.originalBusinessId || storeId === primaryBizId;
+            const storeName = isPrimary
+                ? primaryStoreName
+                : String(item?.originalBusinessName || 'Tienda aliada').trim();
+            if (!storeGroupsMap.has(storeId)) {
+                storeGroupsMap.set(storeId, { storeName, isPrimary, items: [] });
+            }
+            storeGroupsMap.get(storeId)!.items.push(item);
+        });
+        const storeGroups = Array.from(storeGroupsMap.values()).sort((a, b) =>
+            a.isPrimary === b.isPrimary ? 0 : a.isPrimary ? -1 : 1
+        );
+
+        if (isSharedOrder && storeGroups.length > 1) {
+            commands.push(...ESC_POS.ALIGN_CENTER, ...ESC_POS.TEXT_BOLD_ON);
+            addLine('PEDIDO COMPARTIDO - MISMO ENVIO');
+            addLine(storeGroups.map(g => g.storeName.toUpperCase()).join(' + '));
+            commands.push(...ESC_POS.TEXT_BOLD_OFF, ...ESC_POS.ALIGN_LEFT);
+            addLine('.'.repeat(32));
+        }
+
+        // Items - Agrupados por tienda (si es compartido) y por producto
         commands.push(...ESC_POS.TEXT_BOLD_ON);
         addLine('Cant. Producto');
         commands.push(...ESC_POS.TEXT_BOLD_OFF);
-        
-        // Agrupar productos como en WhatsAppUtils
-        const groupedProducts = new Map<string, { hasRealVariant: boolean; lines: string[] }>();
-        
-        order.items?.forEach(item => {
-            const productName = item.product?.name || item.name || 'Producto';
-            const variantName = item.variant || item.name || productName;
-            const hasRealVariant = Boolean(
-                item.variant ||
-                (item.product?.name && variantName !== productName)
-            );
-            
-            const existingGroup = groupedProducts.get(productName) || { hasRealVariant: false, lines: [] };
-            
-            if (hasRealVariant) {
-                existingGroup.hasRealVariant = true;
-                existingGroup.lines.push(`${(item.quantity || 1).toString().padEnd(4)}${variantName}`);
-            } else {
-                existingGroup.lines.push(`${(item.quantity || 1).toString().padEnd(4)}${productName}`);
-            }
-            
-            groupedProducts.set(productName, existingGroup);
-        });
-        
+
         // Helper to wrap text for Bluetooth printing
         const wrapText = (text: string, maxWidth: number): string[] => {
             const words = text.split(/\s+/);
@@ -659,53 +676,80 @@ export async function printOrderBluetooth({ order, businessName, businessLogo, g
             return lines;
         };
 
-        // Imprimir productos agrupados
-        Array.from(groupedProducts.entries()).forEach(([productName, group]) => {
-            if (!group.hasRealVariant || !groupItemsByProduct) {
-                // Sin variantes (o agrupación desactivada) - imprimir líneas directamente
-                group.lines.forEach(line => {
-                    const qtyPrefix = line.substring(0, 4);
-                    const name = line.substring(4); // Quitar cantidad
-                    const wrappedNames = wrapText(name, 28);
-                    wrappedNames.forEach((wrappedName, idx) => {
-                        if (idx === 0) {
-                            addLine(`${qtyPrefix}${wrappedName}`);
-                        } else {
-                            addLine(`    ${wrappedName}`);
-                        }
-                    });
-                });
-            } else {
-                // Con variantes y agrupación activa - primero el nombre del producto, luego las variantes
-                const wrappedProductNames = wrapText(productName, 32);
+        const groupsToRender = isSharedOrder && storeGroups.length > 1
+            ? storeGroups
+            : [{ storeName: businessName, isPrimary: true, items: rawItems }];
+
+        groupsToRender.forEach((storeGroup, sIdx) => {
+            if (isSharedOrder && storeGroups.length > 1) {
+                if (sIdx > 0) addLine('-'.repeat(32));
                 commands.push(...ESC_POS.TEXT_BOLD_ON);
-                wrappedProductNames.forEach(wrappedName => {
-                    addLine(wrappedName);
-                });
+                addLine(`[ ${storeGroup.storeName.toUpperCase()} ]`);
                 commands.push(...ESC_POS.TEXT_BOLD_OFF);
-                
-                group.lines.forEach(line => {
-                    const qtyPrefix = line.substring(0, 4);
-                    const name = line.substring(4); // Quitar cantidad
-                    const wrappedNames = wrapText(name, 28);
-                    wrappedNames.forEach((wrappedName, idx) => {
-                        if (idx === 0) {
-                            addLine(`${qtyPrefix}${wrappedName}`);
-                        } else {
-                            addLine(`    ${wrappedName}`);
-                        }
-                    });
-                });
             }
+
+            const groupedProducts = new Map<string, { hasRealVariant: boolean; lines: string[] }>();
+            storeGroup.items.forEach((item: any) => {
+                const productName = item.product?.name || item.name || 'Producto';
+                const variantName = item.variant || item.name || productName;
+                const hasRealVariant = Boolean(
+                    item.variant ||
+                    (item.product?.name && variantName !== productName)
+                );
+
+                const existingGroup = groupedProducts.get(productName) || { hasRealVariant: false, lines: [] };
+                if (hasRealVariant) {
+                    existingGroup.hasRealVariant = true;
+                    existingGroup.lines.push(`${(item.quantity || 1).toString().padEnd(4)}${variantName}`);
+                } else {
+                    existingGroup.lines.push(`${(item.quantity || 1).toString().padEnd(4)}${productName}`);
+                }
+                groupedProducts.set(productName, existingGroup);
+            });
+
+            Array.from(groupedProducts.entries()).forEach(([productName, group]) => {
+                if (!group.hasRealVariant || !groupItemsByProduct) {
+                    group.lines.forEach(line => {
+                        const qtyPrefix = line.substring(0, 4);
+                        const name = line.substring(4);
+                        const wrappedNames = wrapText(name, 28);
+                        wrappedNames.forEach((wrappedName, idx) => {
+                            if (idx === 0) {
+                                addLine(`${qtyPrefix}${wrappedName}`);
+                            } else {
+                                addLine(`    ${wrappedName}`);
+                            }
+                        });
+                    });
+                } else {
+                    const wrappedProductNames = wrapText(productName, 32);
+                    commands.push(...ESC_POS.TEXT_BOLD_ON);
+                    wrappedProductNames.forEach(wrappedName => {
+                        addLine(wrappedName);
+                    });
+                    commands.push(...ESC_POS.TEXT_BOLD_OFF);
+
+                    group.lines.forEach(line => {
+                        const qtyPrefix = line.substring(0, 4);
+                        const name = line.substring(4);
+                        const wrappedNames = wrapText(name, 28);
+                        wrappedNames.forEach((wrappedName, idx) => {
+                            if (idx === 0) {
+                                addLine(`${qtyPrefix}${wrappedName}`);
+                            } else {
+                                addLine(`    ${wrappedName}`);
+                            }
+                        });
+                    });
+                }
+            });
         });
         addLine('.'.repeat(32));
 
-        // Totals
+        // Totals (unificados para el cliente)
         const deliveryCost = order.delivery?.type === 'delivery' ? Number(order.delivery?.deliveryCost || 0) : 0;
         const creditUsed = Number((order as any).creditUsed || (order.payment as any)?.creditsAmount || 0);
-        const itemsSubtotal = Array.isArray(order.items)
-            ? order.items.reduce((sum: number, item: any) => sum + ((Number(item.price ?? item.product?.price ?? 0)) * (Number(item.quantity) || 1)), 0)
-            : 0;
+        const itemsSubtotal = rawItems.reduce((sum: number, item: any) => sum + ((Number(item.price ?? item.product?.price ?? 0)) * (Number(item.quantity) || 1)), 0);
         const rawTotal = Number(order.total ?? 0);
         const subtotal = (typeof order.subtotal === 'number' && order.subtotal > 0)
             ? order.subtotal
@@ -719,6 +763,11 @@ export async function printOrderBluetooth({ order, businessName, businessLogo, g
                 : rawTotal
         );
 
+        const paymentMethod = order.payment?.method === 'cash' ? 'Efectivo' : 
+                            order.payment?.method === 'transfer' ? 'Transferencia' : 
+                            order.payment?.method === 'mixed' ? 'Pago Mixto' : 
+                            'Sin especificar';
+
         addLine(`Subtotal:      $${subtotal.toFixed(2).padStart(8)}`);
         if (order.delivery?.type === 'delivery') {
             addLine(`Envio:         $${deliveryCost.toFixed(2).padStart(8)}`);
@@ -729,13 +778,8 @@ export async function printOrderBluetooth({ order, businessName, businessLogo, g
         commands.push(...ESC_POS.TEXT_BOLD_ON);
         addLine(`TOTAL:         $${effectiveTotal.toFixed(2).padStart(8)}`);
         commands.push(...ESC_POS.TEXT_BOLD_OFF);
-        
-        const paymentMethod = order.payment?.method === 'cash' ? 'Efectivo' : 
-                            order.payment?.method === 'transfer' ? 'Transferencia' : 
-                            order.payment?.method === 'mixed' ? 'Pago Mixto' : 
-                            'Sin especificar';
         addLine(`Pago: ${paymentMethod}`);
-        
+
         // Valor pendiente de cobrar
         let pendingAmount = 0;
         if (order.payment?.method === 'cash') {
@@ -743,7 +787,7 @@ export async function printOrderBluetooth({ order, businessName, businessLogo, g
         } else if (order.payment?.method === 'mixed') {
             pendingAmount = (order.payment as any)?.cashAmount || 0;
         }
-        
+
         if (pendingAmount > 0) {
             addLine(`Pendiente de cobro`);
             commands.push(...ESC_POS.ALIGN_RIGHT, ...ESC_POS.TEXT_DOUBLE_HEIGHT, ...ESC_POS.TEXT_DOUBLE_WIDTH, ...ESC_POS.TEXT_BOLD_ON);

@@ -28,6 +28,7 @@ interface OrderCardProps {
     onCustomerClick: (order: Order) => void
     onPreparationTimeChange?: (id: string, minutes: number) => void
     sectionKey?: string
+    currentBusinessId?: string
     businessPhone?: string
     canChangeDelivery?: boolean
     canDeleteOrders?: boolean
@@ -50,6 +51,7 @@ export const OrderCard = memo(function OrderCard({
     onCustomerClick,
     onPreparationTimeChange,
     sectionKey,
+    currentBusinessId,
     businessPhone,
     canChangeDelivery,
     canDeleteOrders,
@@ -98,6 +100,38 @@ export const OrderCard = memo(function OrderCard({
     const primaryActionLabel = showReadyAction ? '¿Listo?' : (primaryActionStatus ? getActionText(primaryActionStatus) : '')
     const isDelivery = order.delivery?.type === 'delivery'
     const isPickup = order.delivery?.type === 'pickup'
+
+    // Detectar si el pedido es compartido multi-tienda y separar ítems propios vs de otra tienda
+    const effectiveBizId = currentBusinessId || ''
+    const primaryOrderBizId = order.businessId || ''
+    const orderInvolvedBizIds = Array.from(
+        new Set(
+            [
+                primaryOrderBizId,
+                ...(Array.isArray((order as any).businessIds) ? (order as any).businessIds : []),
+                ...(order.items || []).map((it: any) => it?.originalBusinessId || primaryOrderBizId)
+            ].filter(Boolean)
+        )
+    )
+    const isSharedOrder = orderInvolvedBizIds.length > 1 || (Boolean(effectiveBizId) && Boolean(primaryOrderBizId) && effectiveBizId !== primaryOrderBizId)
+    const isOwnOrderItem = (item: any) => {
+        if (!isSharedOrder || !effectiveBizId) return true
+        const itemBizId = item?.originalBusinessId || primaryOrderBizId
+        return itemBizId === effectiveBizId
+    }
+    const getItemOtherStoreLabel = (item: any) => {
+        if (item?.originalBusinessName) return item.originalBusinessName
+        if (order.businessSnapshot?.name && (item?.originalBusinessId || primaryOrderBizId) === primaryOrderBizId) {
+            return order.businessSnapshot.name
+        }
+        return 'Otra tienda'
+    }
+    const getItemStoreAmount = (item: any) =>
+        (item.storeReceives ?? (item.price && item.commission ? item.price - item.commission : (item.product?.basePrice || item.product?.price || item.price || 0))) * (item.quantity || 1)
+    const ownItemsForSubtotal = isSharedOrder && effectiveBizId
+        ? (order.items || []).filter(isOwnOrderItem)
+        : (order.items || [])
+    const ownStoreSubtotal = ownItemsForSubtotal.reduce((acc: number, item: any) => acc + getItemStoreAmount(item), 0)
     const [isExpanded, setIsExpanded] = useState(false)
     const [statusMenuOpen, setStatusMenuOpen] = useState(false)
     const [menuView, setMenuView] = useState<'main' | 'statuses' | 'whatsapp'>('main')
@@ -321,11 +355,17 @@ export const OrderCard = memo(function OrderCard({
                                 )}
                             </span>
 
-                            <div className="flex items-center gap-2 mt-0.5">
+                            <div className="flex items-center gap-2 mt-0.5 flex-wrap">
                                 <i className={`bi ${order.timing?.type === 'scheduled' ? 'bi-clock' : 'bi-lightning-fill'} ${order.timing?.type === 'scheduled' ? 'text-blue-600' : 'text-yellow-500'}`}></i>
                                 <span className="font-mono text-sm sm:font-medium text-gray-600">
                                     {getOrderDisplayTime(order)}
                                 </span>
+                                {isSharedOrder && (
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200/80 text-[10px] font-bold leading-none">
+                                        <i className="bi bi-arrow-left-right text-[9px]" />
+                                        Compartido
+                                    </span>
+                                )}
                             </div>
                         </div>
                     </div>
@@ -602,9 +642,15 @@ export const OrderCard = memo(function OrderCard({
                 {!isExpanded && (
                     <div className="flex flex-col gap-0.5">
                         {sortedItems.map((item: any, idx) => {
+                            const own = isOwnOrderItem(item)
                             return (
-                                <div key={idx} className="text-lg sm:text-sm leading-tight text-gray-600">
-                                    {item.quantity}x {item.variant || item.product?.name || item.name}
+                                <div key={idx} className={`text-lg sm:text-sm leading-tight flex items-center gap-1.5 flex-wrap ${own ? 'text-gray-700 font-medium' : 'text-gray-400'}`}>
+                                    <span>{item.quantity}x {item.variant || item.product?.name || item.name}</span>
+                                    {isSharedOrder && !own && (
+                                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-100 text-gray-500 font-semibold leading-none">
+                                            De: {getItemOtherStoreLabel(item)}
+                                        </span>
+                                    )}
                                 </div>
                             )
                         })}
@@ -743,21 +789,44 @@ export const OrderCard = memo(function OrderCard({
 
                     {/* Items */}
                     <div className="space-y-2 mb-4">
-                        {order.items?.map((item: any, idx: number) => (
-                            <div key={idx} className="flex justify-between text-base">
+                        {isSharedOrder && (
+                            <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-700">
+                                Tus productos a preparar
+                            </p>
+                        )}
+                        {order.items?.filter(isOwnOrderItem).map((item: any, idx: number) => (
+                            <div key={`own-${idx}`} className="flex justify-between text-base">
                                 <span className="text-gray-700">
                                     <span className="font-medium text-gray-900">{item.quantity}x</span> {item.variant || item.product?.name || item.name}
                                 </span>
                                 <div className="flex flex-col items-end">
                                     <span className="text-emerald-600 font-bold text-sm">
-                                        ${((item.storeReceives || (item.price && item.commission ? item.price - item.commission : (item.product?.basePrice || item.product?.price || item.price || 0))) * item.quantity).toFixed(2)}
+                                        ${getItemStoreAmount(item).toFixed(2)}
                                     </span>
-                                    {((item.price || item.product?.price || 0) > (item.storeReceives || (item.price && item.commission ? item.price - item.commission : (item.product?.basePrice || item.product?.price || item.price || 0)))) && (
+                                    {((item.price || item.product?.price || 0) * (item.quantity || 1) > getItemStoreAmount(item)) && (
                                         <span className="text-[9px] text-gray-400 font-medium">Público: ${((item.price || item.product?.price || 0) * item.quantity).toFixed(2)}</span>
                                     )}
                                 </div>
                             </div>
                         ))}
+
+                        {isSharedOrder && order.items?.some((it: any) => !isOwnOrderItem(it)) && (
+                            <div className="pt-2 mt-2 border-t border-dashed border-gray-200 space-y-1.5">
+                                <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
+                                    De otra tienda (no preparar aquí)
+                                </p>
+                                {order.items?.filter((it: any) => !isOwnOrderItem(it)).map((item: any, idx: number) => (
+                                    <div key={`other-${idx}`} className="flex justify-between items-center text-sm text-gray-400">
+                                        <span>
+                                            <span className="font-medium">{item.quantity}x</span> {item.variant || item.product?.name || item.name}
+                                        </span>
+                                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-100 text-gray-500 font-semibold shrink-0 ml-2">
+                                            {getItemOtherStoreLabel(item)}
+                                        </span>
+                                    </div>
+                                ))}
+                            </div>
+                        )}
                     </div>
 
                     <div className="border-t border-dashed border-gray-200 my-3"></div>
@@ -780,9 +849,11 @@ export const OrderCard = memo(function OrderCard({
                                     order.payment?.method === 'mixed' ? 'bi-cash-coin' : 'bi-cash'
                                     }`}></i>
                                 <div className="flex flex-col items-start leading-tight">
-                                    <span className="text-emerald-600 font-black">${(order.items?.reduce((acc, item) => acc + ((item.storeReceives || (item.price && item.commission ? item.price - item.commission : (item.product?.basePrice || item.product?.price || item.price || 0))) * item.quantity), 0) || order.total || 0).toFixed(2)}</span>
-                                    {((order.total || 0) > (order.items?.reduce((acc, item) => acc + ((item.storeReceives || (item.price && item.commission ? item.price - item.commission : (item.product?.basePrice || item.product?.price || item.price || 0))) * item.quantity), 0) || order.total || 0)) && (
-                                        <span className="text-[9px] text-gray-400 font-bold uppercase tracking-tighter">Público: ${(order.total || 0).toFixed(2)}</span>
+                                    <span className="text-emerald-600 font-black">${(ownStoreSubtotal || order.total || 0).toFixed(2)}</span>
+                                    {((order.total || 0) > (ownStoreSubtotal || order.total || 0)) && (
+                                        <span className="text-[9px] text-gray-400 font-bold uppercase tracking-tighter">
+                                            {isSharedOrder ? `Total pedido: $${(order.total || 0).toFixed(2)}` : `Público: $${(order.total || 0).toFixed(2)}`}
+                                        </span>
                                     )}
                                 </div>
                                 <i className="bi bi-pencil-square text-xs opacity-50 ml-1"></i>

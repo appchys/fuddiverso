@@ -13,7 +13,7 @@ import {
     IngredientStockSummary
 } from '@/lib/database'
 import { normalizeEcuadorianPhone } from '@/lib/validation'
-import { formatPrice, getProductPublicPrice, getPriceMetadata, ensureCartItemMetadata } from '@/lib/price-utils'
+import { formatPrice, getProductPublicPrice, getPriceMetadata, ensureCartItemMetadata, getPackagingFee } from '@/lib/price-utils'
 import { isCartItemEffectivelyAvailable, filterAvailableStoreProducts } from '@/lib/stock-utils'
 import { isStoreOpen } from '@/lib/store-utils'
 import { hasSharedProductsConfig, getResolvedSharedProductsForBusiness } from '@/lib/shared-products'
@@ -122,6 +122,7 @@ export default function CartSidebar({
                             ...p,
                             category: 'Compartidos',
                             isShared: true,
+                            packagingFee: ownerBiz ? getPackagingFee(ownerBiz) : undefined,
                             originalBusinessId: p.businessId,
                             originalBusinessName: ownerBiz?.name || 'Otra tienda',
                             originalBusinessImage: ownerBiz?.image || null
@@ -302,13 +303,16 @@ export default function CartSidebar({
     }, [cart, business?.id, business?.name, business?.image])
 
     const getCardDisplayPrice = (product: Product) => {
+        const feeContext = product.isShared ? undefined : business
         if (product.variants && product.variants.length > 0) {
             const availVariants = product.variants.filter(v => v.isAvailable !== false)
             const list = availVariants.length > 0 ? availVariants : product.variants
-            const prices = list.map(v => getProductPublicPrice(v, business)).filter(p => p > 0)
+            const prices = list
+                .map(v => getProductPublicPrice({ ...v, packagingFee: (product as any).packagingFee } as any, feeContext))
+                .filter(p => p > 0)
             if (prices.length > 0) return Math.min(...prices)
         }
-        return getProductPublicPrice(product, business)
+        return getProductPublicPrice(product, feeContext)
     }
 
     const handleProductClick = (productToAdd: Product) => {
@@ -326,14 +330,15 @@ export default function CartSidebar({
                 onClose()
             }
         } else {
-            const publicPrice = getProductPublicPrice(productToAdd, business)
+            const feeContext = productToAdd.isShared ? undefined : business
+            const publicPrice = getProductPublicPrice(productToAdd, feeContext)
             const itemToAdd = {
                 id: productToAdd.id,
                 name: productToAdd.name,
                 variantName: null,
                 productName: productToAdd.name,
                 price: publicPrice,
-                ...getPriceMetadata(productToAdd, business),
+                ...getPriceMetadata(productToAdd, feeContext),
                 publicPrice,
                 isCartItem: true,
                 feeAlreadyApplied: true,

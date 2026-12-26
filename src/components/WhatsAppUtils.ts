@@ -163,10 +163,10 @@ export const getDynamicPickupTimeInfo = (order: Order, business: Business | null
     }
 }
 
-const buildProductsList = (order: Order, includeStorePrice = false) => {
+const formatGroupedProductBlock = (items: any[], includeStorePrice = false) => {
     const groupedProducts = new Map<string, { hasRealVariant: boolean; lines: string[] }>()
 
-    order.items?.forEach((item: any) => {
+    items.forEach((item: any) => {
         const productName = item.productName || item.product?.name || item.name || 'Producto'
         const variantName = item.variant || item.variantName || item.name || productName
         const hasRealVariant = Boolean(
@@ -204,6 +204,39 @@ const buildProductsList = (order: Order, includeStorePrice = false) => {
 
             return `${productName}\n${group.lines.join('\n')}`
         })
+        .join('\n\n')
+}
+
+const buildProductsList = (order: Order, includeStorePrice = false, primaryBusinessName?: string) => {
+    const items = Array.isArray(order.items) ? order.items : []
+    if (items.length === 0) return 'Sin productos'
+
+    const primaryBizId = String(order.businessId || '').trim()
+    const distinctStoreIds = new Set(
+        items.map((it: any) => String(it?.originalBusinessId || primaryBizId || '').trim()).filter(Boolean)
+    )
+
+    if (distinctStoreIds.size <= 1) {
+        return formatGroupedProductBlock(items, includeStorePrice)
+    }
+
+    // Pedido compartido multi-tienda: agrupar productos por tienda para que el delivery/cliente vea claramente cada retiro
+    const byStore = new Map<string, { name: string; isPrimary: boolean; items: any[] }>()
+    items.forEach((it: any) => {
+        const storeId = String(it?.originalBusinessId || primaryBizId || 'main').trim()
+        const isPrimary = !it?.originalBusinessId || storeId === primaryBizId
+        const storeName = isPrimary
+            ? (primaryBusinessName || order.businessSnapshot?.name || 'Tienda principal')
+            : (it?.originalBusinessName || 'Tienda aliada')
+        if (!byStore.has(storeId)) {
+            byStore.set(storeId, { name: storeName, isPrimary, items: [] })
+        }
+        byStore.get(storeId)!.items.push(it)
+    })
+
+    return Array.from(byStore.values())
+        .sort((a, b) => (a.isPrimary === b.isPrimary ? 0 : a.isPrimary ? -1 : 1))
+        .map(group => `🏪 *${group.name}*\n${formatGroupedProductBlock(group.items, includeStorePrice)}`)
         .join('\n\n')
 }
 
@@ -322,7 +355,7 @@ export const buildDeliveryWhatsAppMessage = (
     const references = order.delivery?.references || (order.delivery as any)?.reference || 'Sin referencia'
     const locationLink = buildLocationLink(order)
     const locationLine = locationLink ? `Ubicación: ${locationLink}\n\n` : ''
-    const productsList = buildProductsList(order)
+    const productsList = buildProductsList(order, false, business?.name)
     const deliveryCost = order.delivery.type === 'delivery' ? (order.delivery?.deliveryCost || 1) : 0
     const creditUsed = Number((order as any).creditUsed || (order.payment as any)?.creditsAmount || 0)
     const itemsSubtotal = order.items?.reduce((sum: number, item: any) => {
@@ -462,7 +495,7 @@ export const sendWhatsAppToCustomer = async (order: Order) => {
         return
     }
 
-    const productsList = buildProductsList(order)
+    const productsList = buildProductsList(order, false, order.businessSnapshot?.name)
     const deliveryInfo = order.delivery?.type === 'delivery'
         ? `${order.delivery?.references || (order.delivery as any)?.reference || 'Sin referencia'}`
         : 'Retiro en tienda'
@@ -511,7 +544,7 @@ export const sendWhatsAppToCustomer = async (order: Order) => {
 export const sendOrderToStoreFromClient = async (order: Order, business: Business, targetWindow?: Window | null) => {
     const storePhone = business.phone || '0985985684'
     const customerName = order.customer?.name || 'Cliente'
-    const productsList = buildProductsList(order)
+    const productsList = buildProductsList(order, false, business?.name)
     
     // Calculate total as fallback if order.total is not available
     const calculatedTotal = order.items?.reduce((sum: number, item: any) => {
