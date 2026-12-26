@@ -1307,10 +1307,18 @@ export async function createOrderFromAiPreorderDetailed(params: {
   }
 
   // Extraer coordenadas reales incluso si customLocationInput vino como enlace completo o acortado de Google Maps.
+  // Si el modelo puso solo texto (ej. "Atrás de la clínica") pero el cliente envió un pin GPS en el chat,
+  // usar `conversation.detectedLocationLink` como respaldo de coordenadas.
   // Nunca guardar texto plano (ej. "Centro medico municipal") en el campo latlong.
   const rawStoredLatLong = String(selectedLocation?.latlong || '').trim()
   const rawLocationText = String(rawStoredLatLong || state.customLocationInput || '').trim()
-  const resolvedOrderCoords = await resolveCoordinatesFromTextAsync(rawLocationText)
+  let resolvedOrderCoords = await resolveCoordinatesFromTextAsync(rawLocationText)
+  if (!resolvedOrderCoords && !parseLatLongStr(rawStoredLatLong)) {
+    const convDetectedLink = String(conversation.detectedLocationLink || '').trim()
+    if (convDetectedLink) {
+      resolvedOrderCoords = await resolveCoordinatesFromTextAsync(convDetectedLink)
+    }
+  }
   const latlong = resolvedOrderCoords
     ? `${resolvedOrderCoords.lat},${resolvedOrderCoords.lng}`
     : parseLatLongStr(rawStoredLatLong)
@@ -1354,13 +1362,18 @@ export async function createOrderFromAiPreorderDetailed(params: {
       locationTextForLandmarkCheck
     )
 
-  // No confirmar automáticamente un delivery cuya zona no se haya podido validar o esté fuera de cobertura.
-  // Se permite continuar sin GPS cuando es una ubicación guardada del cliente o un lugar conocido exento de GPS.
+  const hasClearTextDeliveryAddress =
+    String(state.customLocationInput || state.customLocationReference || '').trim().length >= 3
+
+  // No confirmar automáticamente un delivery que esté confirmadamente fuera de cobertura
+  // o que no tenga NI coordenadas NI ubicación guardada NI una referencia de entrega clara.
+  // Si el cliente dio una referencia local clara (ej. "Bazar Lucy") y el pedido ya fue confirmado,
+  // permitimos registrarlo con la tarifa base de envío para no bloquear pedidos ya pagados/confirmados.
   if (
     state.deliveryType === 'delivery' &&
     (deliveryInfo?.outOfCoverage ||
-      (!latlong && !selectedLocation && !isKnownLandmarkLocation) ||
-      (latlong && !deliveryInfo && !selectedLocation && !isKnownLandmarkLocation))
+      (!latlong && !selectedLocation && !isKnownLandmarkLocation && !hasClearTextDeliveryAddress) ||
+      (latlong && !deliveryInfo && !selectedLocation && !isKnownLandmarkLocation && !hasClearTextDeliveryAddress))
   ) {
     console.log(
       `[AI Agent] No se creó orden (delivery sin zona validada o fuera de cobertura) conv=${params.conversationId} latlong="${latlong}" outOfCoverage=${Boolean(deliveryInfo?.outOfCoverage)}`
@@ -5151,11 +5164,21 @@ function parseAndResolvePreorderFromReply(
 
   try {
     const parsed = JSON.parse(jsonStr)
-    if (!parsed || parsed.hasOrderIntent !== true) {
+    if (!parsed || typeof parsed !== 'object') {
       return { cleanReply }
     }
     if (parsed.cancelled === true) {
       return { cleanReply, preorderState: null }
+    }
+    const hasImplicitOrderIntent =
+      parsed.hasOrderIntent === true ||
+      (parsed.hasOrderIntent !== false &&
+        (parsed.customerConfirmed === true ||
+          (Array.isArray(parsed.items) && parsed.items.length > 0) ||
+          Boolean(parsed.deliveryType) ||
+          Boolean(parsed.paymentMethod)))
+    if (!hasImplicitOrderIntent) {
+      return { cleanReply }
     }
 
     const items: AiPreorderItem[] = []
@@ -5166,11 +5189,50 @@ function parseAndResolvePreorderFromReply(
         const qty = Math.max(1, Math.min(99, Math.round(Number(rawItem?.quantity || 1))))
         const pid = String(rawItem?.productId || '').trim()
         const vNameInput = String(rawItem?.variantName || rawItem?.variant || '').trim()
+        const rawItemName = String(rawItem?.name || rawItem?.productName || '').trim()
 
         let prod = catalogProducts.find((p) => p.id === pid)
-        if (!prod && (rawItem?.name || rawItem?.productName)) {
-          const targetName = normalizeTextForComparison(String(rawItem.name || rawItem.productName))
+        let inferredVariantFromItemName: (typeof catalogProducts)[number]['variants'][number] | undefined
+        if (!prod && rawItemName) {
+          const targetName = normalizeTextForComparison(rawItemName)
           prod = catalogProducts.find((p) => normalizeTextForComparison(p.name) === targetName)
+          // Si vino el nombre de una variante (ej. desde catálogo WhatsApp: "30 wantancitos"),
+          // buscar el producto cuya variante coincida de forma única.
+          if (!prod) {
+            const variantMatches: Array<{
+              product: CatalogProductSummary
+              variant: CatalogProductSummary['variants'][number]
+            }> = []
+            for (const candidate of catalogProducts) {
+              for (const v of candidate.variants) {
+                const vn = normalizeTextForComparison(v.name)
+                if (!vn) continue
+                if (vn === targetName || (targetName.length >= 4 && (vn.includes(targetName) || targetName.includes(vn)))) {
+                  variantMatches.push({ product: candidate, variant: v })
+                }
+              }
+            }
+            const exactMatches = variantMatches.filter(
+              (m) => normalizeTextForComparison(m.variant.name) === targetName
+            )
+            if (exactMatches.length === 1) {
+              prod = exactMatches[0].product
+              inferredVariantFromItemName = exactMatches[0].variant
+            } else if (variantMatches.length === 1) {
+              prod = variantMatches[0].product
+              inferredVariantFromItemName = variantMatches[0].variant
+            }
+          }
+          // Respaldo: coincidencia parcial única por nombre del producto
+          if (!prod && targetName.length >= 4) {
+            const partialProds = catalogProducts.filter((p) => {
+              const pn = normalizeTextForComparison(p.name)
+              return pn.includes(targetName) || targetName.includes(pn)
+            })
+            if (partialProds.length === 1) {
+              prod = partialProds[0]
+            }
+          }
         }
         if (!prod) {
           unresolvedItemsCount++
@@ -5179,9 +5241,10 @@ function parseAndResolvePreorderFromReply(
 
         // Resolver variante: primero coincidencia exacta (sin tildes/mayúsculas); si no, coincidencia
         // parcial SOLO cuando es única (evita que "5 unidades" coincida con "15 unidades").
-        let matchedVariant: (typeof prod.variants)[number] | undefined
-        if (vNameInput && prod.variants.length > 0) {
-          const target = normalizeTextForComparison(vNameInput)
+        let matchedVariant: (typeof prod.variants)[number] | undefined = inferredVariantFromItemName
+        const effectiveVariantInput = vNameInput || (!matchedVariant && rawItemName && prod.variants.length > 0 ? rawItemName : '')
+        if (!matchedVariant && effectiveVariantInput && prod.variants.length > 0) {
+          const target = normalizeTextForComparison(effectiveVariantInput)
           matchedVariant = prod.variants.find((v) => normalizeTextForComparison(v.name) === target)
           if (!matchedVariant) {
             const partial = prod.variants.filter((v) => {
@@ -6765,21 +6828,24 @@ export async function generateAiChatReply(params: {
       }
 
       // Defensa 1: si el modelo afirmó haber confirmado/pasado el pedido a cocina pero omitió
-      // <PREORDER_JSON> o no marcó customerConfirmed=true, hacer 1 reintento correctivo.
+      // <PREORDER_JSON>, no incluyó ítems o no marcó customerConfirmed=true, hacer 1 reintento correctivo.
       const needsPreorderRetry =
         shouldExtractPreorder &&
         !hasActiveOrderInCustomerContext &&
         !isNoReplySentinel(parsedOut.cleanReply) &&
         replyClaimsOrderPlaced(parsedOut.cleanReply) &&
-        (!parsedOut.preorderState || parsedOut.preorderState.customerConfirmed !== true)
+        (!parsedOut.preorderState ||
+          parsedOut.preorderState.customerConfirmed !== true ||
+          !Array.isArray(parsedOut.preorderState.items) ||
+          parsedOut.preorderState.items.length === 0)
 
       if (needsPreorderRetry) {
         console.warn(
-          `[AI Agent] Modelo (${provider}/${result.model}) confirmó pedido sin <PREORDER_JSON> con customerConfirmed=true; reintentando conv=${params.conversationId || 'unknown'}`
+          `[AI Agent] Modelo (${provider}/${result.model}) confirmó pedido sin preorder completo con customerConfirmed=true; reintentando conv=${params.conversationId || 'unknown'}`
         )
         const missingPreorderInstruction = isUsingJsonMode
-          ? '[CORRECCIÓN OBLIGATORIA DEL SISTEMA — NO MENCIONES ESTE AVISO AL CLIENTE]: En tu respuesta indicaste que el pedido ya quedó confirmado o pasó a cocina, pero OMITISTE el objeto "preorder" completo con "hasOrderIntent":true y "customerConfirmed":true. Devuelve el objeto JSON completo manteniendo el mismo "message" cálido y breve, e incluye OBLIGATORIAMENTE el campo "preorder" con TODOS los campos acordados en la conversación (items, timingType, scheduledDate, scheduledTime, deliveryType, selectedLocationId/customLocationInput, customLocationReference, paymentMethod, customerConfirmed:true) y tu campo "reasoning".'
-          : '[CORRECCIÓN OBLIGATORIA DEL SISTEMA — NO MENCIONES ESTE AVISO AL CLIENTE]: En tu respuesta indicaste que el pedido ya quedó confirmado o pasó a cocina, pero OMITISTE el bloque <PREORDER_JSON> completo con "hasOrderIntent":true y "customerConfirmed":true. Reescribe tu respuesta completa para el cliente (manteniendo el mismo mensaje cálido y breve) e incluye OBLIGATORIAMENTE al final el bloque <PREORDER_JSON>...</PREORDER_JSON> con TODOS los campos acordados en la conversación (items, timingType, scheduledDate, scheduledTime, deliveryType, selectedLocationId/customLocationInput, customLocationReference, paymentMethod, customerConfirmed:true) y tu bloque <REASONING>.'
+          ? '[CORRECCIÓN OBLIGATORIA DEL SISTEMA — NO MENCIONES ESTE AVISO AL CLIENTE]: En tu respuesta indicaste que el pedido ya quedó confirmado o pasó a cocina, pero OMITISTE el objeto "preorder" completo con "hasOrderIntent":true, "customerConfirmed":true e "items" del catálogo. Devuelve el objeto JSON completo manteniendo el mismo "message" cálido y breve, e incluye OBLIGATORIAMENTE el campo "preorder" con TODOS los campos acordados en la conversación (hasOrderIntent:true, customerConfirmed:true, items con productId y variantName exactos del catálogo, timingType:"immediate"|"scheduled", scheduledDate, scheduledTime, deliveryType:"delivery"|"pickup", selectedLocationId o customLocationInput/customLocationReference, paymentMethod:"cash"|"transfer"|"mixed", selectedBank) y tu campo "reasoning".'
+          : '[CORRECCIÓN OBLIGATORIA DEL SISTEMA — NO MENCIONES ESTE AVISO AL CLIENTE]: En tu respuesta indicaste que el pedido ya quedó confirmado o pasó a cocina, pero OMITISTE el bloque <PREORDER_JSON> completo con "hasOrderIntent":true, "customerConfirmed":true e "items". Reescribe tu respuesta completa para el cliente (manteniendo el mismo mensaje cálido y breve) e incluye OBLIGATORIAMENTE al final el bloque <PREORDER_JSON>...</PREORDER_JSON> con TODOS los campos acordados en la conversación (hasOrderIntent:true, customerConfirmed:true, items con productId y variantName exactos del catálogo, timingType, scheduledDate, scheduledTime, deliveryType, selectedLocationId/customLocationInput, customLocationReference, paymentMethod, selectedBank) y tu bloque <REASONING>.'
         const retryMessages: FormattedChatMessage[] = [
           ...workingMessages,
           { role: 'assistant', content: result.text },
@@ -6790,9 +6856,12 @@ export async function generateAiChatReply(params: {
         )
         if (retryRes && retryRes.text.trim()) {
           const reparsed = parseModelOutput(retryRes.text)
-          const gotConfirmed = reparsed.parsedOut.preorderState?.customerConfirmed === true
+          const gotConfirmedWithItems =
+            reparsed.parsedOut.preorderState?.customerConfirmed === true &&
+            Array.isArray(reparsed.parsedOut.preorderState?.items) &&
+            reparsed.parsedOut.preorderState.items.length > 0
           const gotNewStateWhenMissing = !parsedOut.preorderState && Boolean(reparsed.parsedOut.preorderState)
-          if (gotConfirmed || gotNewStateWhenMissing) {
+          if (gotConfirmedWithItems || gotNewStateWhenMissing) {
             result = retryRes
             extractedLocationLabels = reparsed.extractedLocationLabels
             extractedClientNote = reparsed.extractedClientNote
