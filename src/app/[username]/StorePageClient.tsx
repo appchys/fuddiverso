@@ -689,32 +689,33 @@ function RestaurantContent() {
 
   // Carga diferida de tareas secundarias (visita + otras tiendas) para no competir con el menú ni las imágenes
   const scheduleBackgroundStoreTasks = useCallback((targetBiz: Business) => {
-    // Detectar origen de visita inmediatamente al entrar (antes de que cambie la URL o se pierda contexto)
+    // Detectar origen de visita inmediatamente al entrar y registrar sin esperar 2.5s
+    // (evita perder visitas rápidas desde Google Maps, Instagram o WhatsApp)
     const visitSource = detectVisitSource()
-    const timer = setTimeout(() => {
-      try {
-        const sessionKey = `visited:${targetBiz.id}`
-        if (!sessionStorage.getItem(sessionKey)) {
-          sessionStorage.setItem(sessionKey, '1')
-          incrementVisitFirestore(targetBiz.id, 1, visitSource).catch(() => {
-            const pendingRaw = localStorage.getItem('pendingVisits')
-            const pending = pendingRaw ? JSON.parse(pendingRaw) : {}
-            const prev = pending[targetBiz.id]
-            if (typeof prev === 'number') {
-              pending[targetBiz.id] = { count: prev + 1, sources: { [visitSource]: 1 } }
-            } else {
-              const prevObj = prev && typeof prev === 'object' ? prev : { count: 0, sources: {} }
-              const sources = { ...(prevObj.sources || {}) }
-              sources[visitSource] = (sources[visitSource] || 0) + 1
-              pending[targetBiz.id] = { count: (prevObj.count || 0) + 1, sources }
-            }
-            localStorage.setItem('pendingVisits', JSON.stringify(pending))
-          })
-        }
-      } catch (e) {
-        console.error('Error handling visit increment:', e)
+    try {
+      const sessionKey = `visited:${targetBiz.id}`
+      if (!sessionStorage.getItem(sessionKey)) {
+        sessionStorage.setItem(sessionKey, '1')
+        incrementVisitFirestore(targetBiz.id, 1, visitSource).catch(() => {
+          const pendingRaw = localStorage.getItem('pendingVisits')
+          const pending = pendingRaw ? JSON.parse(pendingRaw) : {}
+          const prev = pending[targetBiz.id]
+          if (typeof prev === 'number') {
+            pending[targetBiz.id] = { count: prev + 1, sources: { [visitSource]: 1 } }
+          } else {
+            const prevObj = prev && typeof prev === 'object' ? prev : { count: 0, sources: {} }
+            const sources = { ...(prevObj.sources || {}) }
+            sources[visitSource] = (sources[visitSource] || 0) + 1
+            pending[targetBiz.id] = { count: (prevObj.count || 0) + 1, sources }
+          }
+          localStorage.setItem('pendingVisits', JSON.stringify(pending))
+        })
       }
+    } catch (e) {
+      console.error('Error handling visit increment:', e)
+    }
 
+    const timer = setTimeout(() => {
       getAllBusinesses().then(all => {
         const others = all
           .filter(b => b.username !== username && b.isHidden !== true && b.businessType !== 'distributor')

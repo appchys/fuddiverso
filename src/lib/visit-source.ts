@@ -246,8 +246,13 @@ export function detectVisitSource(): VisitSource {
           host === 'maps.app.goo.gl' ||
           host === 'g.page' ||
           host.includes('business.google.com') ||
-          (host.includes('google.') && refUrl.pathname.toLowerCase().startsWith('/maps')) ||
-          fullRef.includes('goo.gl/maps')
+          (host.includes('google.') && (
+            refUrl.pathname.toLowerCase().startsWith('/maps') ||
+            refUrl.searchParams.get('source')?.toLowerCase() === 'maps' ||
+            refUrl.searchParams.get('src')?.toLowerCase() === 'maps'
+          )) ||
+          fullRef.includes('goo.gl/maps') ||
+          fullRef.includes('source=maps')
         ) {
           return 'google_maps'
         }
