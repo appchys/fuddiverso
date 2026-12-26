@@ -26,6 +26,7 @@ Copy-Item (Join-Path $RootDir "src\lib\message-batcher.ts") (Join-Path $BundleDi
 Copy-Item (Join-Path $RootDir "src\lib\ai-pause-utils.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\ai-agent-logs.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\ai-agent-insights.ts") (Join-Path $BundleDir "src\lib")
+Copy-Item (Join-Path $RootDir "src\lib\visit-source.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\ai-agent-trainer.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\store-assistant-agent.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\superadmin-tools.ts") (Join-Path $BundleDir "src\lib")
