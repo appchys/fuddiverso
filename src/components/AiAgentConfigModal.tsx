@@ -832,7 +832,7 @@ export function AiAgentConfigModal({
                             <span className="font-black text-emerald-700 mr-1">{idx + 1}.</span>
                             {item.rule}
                           </p>
-                          <div className="flex items-center gap-1.5 text-[10px] text-slate-400 font-medium">
+                          <div className="flex items-center flex-wrap gap-1.5 text-[10px] text-slate-400 font-medium">
                             <span>
                               {item.source === 'whatsapp_store'
                                 ? 'WhatsApp tienda'
@@ -841,6 +841,26 @@ export function AiAgentConfigModal({
                                 : 'Panel web'}
                             </span>
                             {item.addedByPhone && <span>• {item.addedByPhone}</span>}
+                            {typeof item.expiresAtMillis === 'number' && item.expiresAtMillis > 0 && (
+                              <span
+                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full font-bold ${
+                                  Date.now() >= item.expiresAtMillis
+                                    ? 'bg-rose-50 text-rose-600'
+                                    : 'bg-amber-50 text-amber-700'
+                                }`}
+                              >
+                                <i className="bi bi-clock-history"></i>
+                                {Date.now() >= item.expiresAtMillis
+                                  ? 'Expirada'
+                                  : `Hasta ${new Date(item.expiresAtMillis).toLocaleString('es-EC', {
+                                      day: '2-digit',
+                                      month: '2-digit',
+                                      hour: '2-digit',
+                                      minute: '2-digit',
+                                      hour12: true,
+                                    })}`}
+                              </span>
+                            )}
                           </div>
                         </div>
                         <button

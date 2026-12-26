@@ -1,7 +1,9 @@
 import { ensureAdminDb } from '@/lib/firebase-admin'
 import {
+  formatLearnedRuleExpiry,
   getAiAgentConfig,
   getGlobalAiAgentConfig,
+  isLearnedRuleActive,
   runTextCompletionWithProviders,
   saveAiAgentConfig,
   saveGlobalAiAgentConfig,
@@ -106,17 +108,164 @@ export async function isStoreTrainerAuthorized(
 }
 
 // ============================================================================
+// Detección y cálculo de vigencia temporal (Ecuador UTC-5)
+// ============================================================================
+
+const ECUADOR_OFFSET_MS = -5 * 60 * 60 * 1000
+const DAY_NAMES_ES = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado']
+
+function getEcuadorDateInfo(date: Date = new Date()): {
+  dateKey: string
+  timeStr: string
+  dayOfWeek: number
+  dayName: string
+} {
+  const shifted = new Date(date.getTime() + ECUADOR_OFFSET_MS)
+  const dateKey = shifted.toISOString().slice(0, 10)
+  const timeStr = shifted.toISOString().slice(11, 16)
+  const dayOfWeek = shifted.getUTCDay()
+  return { dateKey, timeStr, dayOfWeek, dayName: DAY_NAMES_ES[dayOfWeek] }
+}
+
+function ecuadorLocalToUtcMillis(dateKey: string, hour: number, minute: number, second = 59): number | null {
+  const m = dateKey.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+  if (!m) return null
+  const y = Number(m[1])
+  const mo = Number(m[2])
+  const d = Number(m[3])
+  // Ecuador es UTC-5 fijo todo el año => UTC = hora local + 5h
+  const ms = Date.UTC(y, mo - 1, d, hour + 5, minute, second, 0)
+  return Number.isFinite(ms) ? ms : null
+}
+
+function shiftEcuadorDateKey(dateKey: string, deltaDays: number): string {
+  const [y, mo, d] = dateKey.split('-').map(Number)
+  const dt = new Date(Date.UTC(y, mo - 1, d + deltaDays))
+  return dt.toISOString().slice(0, 10)
+}
+
+export function parseExpiryIsoToMillis(raw?: string | null): number | null {
+  if (!raw || typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+
+  // Si viene solo fecha YYYY-MM-DD, asumir fin de ese día en Ecuador (23:59:59-05:00)
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return ecuadorLocalToUtcMillis(trimmed, 23, 59, 59)
+  }
+
+  // Si viene YYYY-MM-DDTHH:mm sin zona horaria, asumir Ecuador (-05:00)
+  const isoNoTz = trimmed.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?$/)
+  if (isoNoTz) {
+    return ecuadorLocalToUtcMillis(
+      isoNoTz[1],
+      Number(isoNoTz[2]),
+      Number(isoNoTz[3]),
+      isoNoTz[4] ? Number(isoNoTz[4]) : 0
+    )
+  }
+
+  const dt = new Date(trimmed)
+  if (Number.isNaN(dt.getTime())) return null
+  return dt.getTime()
+}
+
+/**
+ * Fallback determinista para detectar vigencia temporal en lenguaje natural (Ecuador).
+ */
+export function inferExpiryFromText(rawText: string, now: Date = new Date()): number | null {
+  const norm = String(rawText || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+  if (!norm) return null
+  const ec = getEcuadorDateInfo(now)
+
+  // 1. Duración relativa en horas o minutos: "por 2 horas", "durante las próximas 3 horas", "por 45 minutos"
+  const hoursMatch = norm.match(/\b(?:por|durante(?:\s+las\s+proximas?)?)\s+(\d{1,2})\s+horas?\b/)
+  if (hoursMatch) {
+    const hrs = Number(hoursMatch[1])
+    if (hrs >= 1 && hrs <= 72) {
+      return now.getTime() + hrs * 60 * 60 * 1000
+    }
+  }
+  const minsMatch = norm.match(/\b(?:por|durante(?:\s+los\s+proximos?)?)\s+(\d{1,3})\s+minutos?\b/)
+  if (minsMatch) {
+    const mins = Number(minsMatch[1])
+    if (mins >= 5 && mins <= 360) {
+      return now.getTime() + mins * 60 * 1000
+    }
+  }
+
+  // 2. "hoy hasta las 8 pm" / "hasta las 20:00" / "solo hasta las 9:30 pm"
+  const untilTimeMatch = norm.match(
+    /\bhasta\s+(?:las?\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm|de la tarde|de la noche|del mediodia|de la manana)?\b/
+  )
+  if (untilTimeMatch && (norm.includes('hoy') || norm.includes('promo') || norm.includes('relampago') || norm.includes('solo hasta'))) {
+    let h = Number(untilTimeMatch[1])
+    const m = untilTimeMatch[2] ? Number(untilTimeMatch[2]) : 0
+    const meridiem = (untilTimeMatch[3] || '').trim()
+    if ((meridiem === 'pm' || meridiem === 'de la tarde' || meridiem === 'de la noche') && h < 12) {
+      h += 12
+    } else if (meridiem === 'am' && h === 12) {
+      h = 0
+    }
+    if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+      const targetKey = norm.includes('manana') && !norm.includes('de la manana')
+        ? shiftEcuadorDateKey(ec.dateKey, 1)
+        : ec.dateKey
+      const ms = ecuadorLocalToUtcMillis(targetKey, h, m, 0)
+      if (ms && ms > now.getTime()) return ms
+    }
+  }
+
+  // 3. "solo por hoy" / "por hoy" / "promo de hoy" / "hoy solo" / "unicamente hoy"
+  if (
+    /\b(solo\s+por\s+hoy|unicamente\s+hoy|solo\s+hoy|por\s+hoy|promo(?:cion)?\s+(?:de\s+|por\s+)?hoy|oferta\s+de\s+hoy|valido\s+(?:solo\s+)?hoy)\b/.test(
+      norm
+    )
+  ) {
+    return ecuadorLocalToUtcMillis(ec.dateKey, 23, 59, 59)
+  }
+
+  // 4. "solo mañana" / "por mañana"
+  if (/\b(solo\s+manana|solo\s+por\s+manana|unicamente\s+manana|promo(?:cion)?\s+de\s+manana)\b/.test(norm)) {
+    return ecuadorLocalToUtcMillis(shiftEcuadorDateKey(ec.dateKey, 1), 23, 59, 59)
+  }
+
+  // 5. "este fin de semana"
+  if (/\b(este\s+fin\s+de\s+semana|solo\s+este\s+fin\s+de\s+semana)\b/.test(norm)) {
+    const daysUntilSunday = ec.dayOfWeek === 0 ? 0 : 7 - ec.dayOfWeek
+    return ecuadorLocalToUtcMillis(shiftEcuadorDateKey(ec.dateKey, daysUntilSunday), 23, 59, 59)
+  }
+
+  return null
+}
+
+// ============================================================================
 // Refinamiento inteligente de reglas con IA (con fallback seguro)
 // ============================================================================
 
 async function refineRuleWithAi(
   rawInstruction: string,
   existingRules: AiLearnedRule[]
-): Promise<{ rule: string; replaceId: string | null }> {
+): Promise<{ rule: string; replaceId: string | null; expiresAtMillis: number | null }> {
   const cleaned = String(rawInstruction || '').replace(/\s+/g, ' ').trim().slice(0, 450)
   if (!cleaned) {
-    return { rule: '', replaceId: null }
+    return { rule: '', replaceId: null, expiresAtMillis: null }
   }
+
+  const now = new Date()
+  const ec = getEcuadorDateInfo(now)
+  const upcomingDays = Array.from({ length: 7 }, (_, i) => {
+    const dk = shiftEcuadorDateKey(ec.dateKey, i)
+    const dow = (ec.dayOfWeek + i) % 7
+    const prefix = i === 0 ? 'Hoy' : i === 1 ? 'Mañana' : DAY_NAMES_ES[dow]
+    return `${prefix} (${DAY_NAMES_ES[dow]}): ${dk}`
+  }).join(' | ')
 
   try {
     const existingList =
@@ -126,10 +275,16 @@ async function refineRuleWithAi(
 
     const systemPrompt = [
       'Eres un editor experto de instrucciones para un agente de atención al cliente por WhatsApp (llamado Iris).',
-      'Tu trabajo es convertir el mensaje informal del dueño en UNA regla clara, directa, accionable y breve en español (máximo 260 caracteres), preservando todos los datos concretos (precios, horarios, productos, condiciones, frases exactas).',
-      'Además, revisa si la nueva enseñanza contradice o actualiza directamente alguna de las reglas existentes. Si reemplaza a una existente, devuelve su ID exacto en "replaceId"; si es una regla nueva, devuelve "replaceId": null.',
+      `Fecha y hora actual en Ecuador (UTC-5): ${ec.dayName} ${ec.dateKey} ${ec.timeStr}.`,
+      `Calendario próximo: ${upcomingDays}.`,
+      'Tu trabajo es:',
+      '1) Convertir el mensaje informal del dueño en UNA regla clara, directa, accionable y breve en español (máximo 260 caracteres), preservando todos los datos concretos (precios, horarios, productos, condiciones, frases exactas).',
+      '2) Revisar si la nueva enseñanza contradice o actualiza directamente alguna de las reglas existentes. Si reemplaza a una existente, devuelve su ID exacto en "replaceId"; si es una regla nueva, devuelve "replaceId": null.',
+      '3) Detectar si la regla es TEMPORAL (ej. "solo por hoy", "promo relámpago hasta las 8 pm", "por 2 horas", "solo mañana", "este fin de semana", "válido hasta el 31 de diciembre", o una indicación para un día específico).',
+      '   - Si ES temporal, devuelve "expiresAtIso" con la fecha y hora exacta de expiración en Ecuador formato "YYYY-MM-DDTHH:mm:00-05:00" (para un día completo sin hora específica usa "YYYY-MM-DDT23:59:59-05:00").',
+      '   - Si es una regla permanente o recurrente (ej. "todos los viernes", "siempre ofrecer salsa", "no hacemos entregas fuera de Daule"), devuelve "expiresAtIso": null.',
       'Responde EXCLUSIVAMENTE con un JSON válido sin texto extra ni bloques markdown:',
-      '{"rule":"...","replaceId":null}',
+      '{"rule":"...","replaceId":null,"expiresAtIso":null}',
     ].join('\n')
 
     const userPrompt = [
@@ -153,8 +308,15 @@ async function refineRuleWithAi(
         const replaceIdRaw = typeof parsed?.replaceId === 'string' ? parsed.replaceId.trim() : ''
         const validReplaceId =
           replaceIdRaw && existingRules.some((r) => r.id === replaceIdRaw) ? replaceIdRaw : null
+        const aiExpiryMs = parseExpiryIsoToMillis(
+          typeof parsed?.expiresAtIso === 'string' ? parsed.expiresAtIso : null
+        )
+        const resolvedExpiry =
+          aiExpiryMs && aiExpiryMs > now.getTime()
+            ? aiExpiryMs
+            : inferExpiryFromText(cleaned, now)
         if (refinedRule.length >= 4) {
-          return { rule: refinedRule, replaceId: validReplaceId }
+          return { rule: refinedRule, replaceId: validReplaceId, expiresAtMillis: resolvedExpiry }
         }
       }
     }
@@ -162,7 +324,7 @@ async function refineRuleWithAi(
     console.warn('[AI Trainer] Fallback a texto directo al refinar regla:', err)
   }
 
-  return { rule: cleaned, replaceId: null }
+  return { rule: cleaned, replaceId: null, expiresAtMillis: inferExpiryFromText(cleaned, now) }
 }
 
 // ============================================================================
@@ -184,23 +346,49 @@ export async function addStoreLearnedRule(params: {
   addedByPhone?: string
   addedByName?: string
   skipAiRefinement?: boolean
+  expiresAtMillis?: number | null
+  expiresAtIso?: string | null
 }): Promise<RuleMutationResult> {
-  const { businessId, rawInstruction, source, addedByPhone, addedByName, skipAiRefinement } = params
+  const {
+    businessId,
+    rawInstruction,
+    source,
+    addedByPhone,
+    addedByName,
+    skipAiRefinement,
+    expiresAtMillis,
+    expiresAtIso,
+  } = params
   const cleanRaw = String(rawInstruction || '').trim()
   if (!cleanRaw) {
     return { ok: false, totalRules: 0, error: 'Escribe la instrucción o corrección que quieres guardar.' }
   }
 
+  const nowMs = Date.now()
   const config = await getAiAgentConfig(businessId)
-  const currentRules = Array.isArray(config.learnedRules) ? [...config.learnedRules] : []
+  // Auto-limpieza: descartar reglas ya caducadas al guardar una nueva
+  const currentRules = (Array.isArray(config.learnedRules) ? config.learnedRules : []).filter((r) =>
+    isLearnedRuleActive(r, nowMs)
+  )
 
   const refined = skipAiRefinement
-    ? { rule: cleanRaw.slice(0, 450), replaceId: null }
+    ? { rule: cleanRaw.slice(0, 450), replaceId: null, expiresAtMillis: inferExpiryFromText(cleanRaw) }
     : await refineRuleWithAi(cleanRaw, currentRules)
 
   if (!refined.rule) {
     return { ok: false, totalRules: currentRules.length, error: 'No se pudo procesar la regla.' }
   }
+
+  const explicitExpiry =
+    typeof expiresAtMillis === 'number' && Number.isFinite(expiresAtMillis) && expiresAtMillis > nowMs
+      ? Math.round(expiresAtMillis)
+      : parseExpiryIsoToMillis(expiresAtIso)
+  const finalExpiry =
+    explicitExpiry && explicitExpiry > nowMs
+      ? explicitExpiry
+      : refined.expiresAtMillis && refined.expiresAtMillis > nowMs
+        ? refined.expiresAtMillis
+        : undefined
 
   const newEntry: AiLearnedRule = {
     id: `rule_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -208,7 +396,8 @@ export async function addStoreLearnedRule(params: {
     source,
     addedByPhone: addedByPhone ? normalizeTrainerPhoneDigits(addedByPhone) : undefined,
     addedByName: addedByName?.trim().slice(0, 80) || undefined,
-    createdAtMillis: Date.now(),
+    createdAtMillis: nowMs,
+    ...(finalExpiry ? { expiresAtMillis: finalExpiry } : {}),
   }
 
   let replacedRule: AiLearnedRule | null = null
@@ -234,13 +423,17 @@ export async function addStoreLearnedRule(params: {
     ok: true,
     rule: newEntry,
     replacedRule,
-    totalRules: saved.learnedRules.length,
+    totalRules: saved.learnedRules.filter((r) => isLearnedRuleActive(r)).length,
   }
 }
 
-export async function listStoreLearnedRules(businessId: string): Promise<AiLearnedRule[]> {
+export async function listStoreLearnedRules(
+  businessId: string,
+  options?: { includeExpired?: boolean }
+): Promise<AiLearnedRule[]> {
   const config = await getAiAgentConfig(businessId)
-  return Array.isArray(config.learnedRules) ? config.learnedRules : []
+  const list = Array.isArray(config.learnedRules) ? config.learnedRules : []
+  return options?.includeExpired ? list : list.filter((r) => isLearnedRuleActive(r))
 }
 
 function findMatchingRuleIndex(rules: AiLearnedRule[], selector: string): number {
@@ -301,25 +494,47 @@ export async function addGlobalLearnedRule(params: {
   addedByPhone?: string
   addedByName?: string
   skipAiRefinement?: boolean
+  expiresAtMillis?: number | null
+  expiresAtIso?: string | null
 }): Promise<RuleMutationResult> {
-  const { rawInstruction, source, addedByPhone, addedByName, skipAiRefinement } = params
+  const {
+    rawInstruction,
+    source,
+    addedByPhone,
+    addedByName,
+    skipAiRefinement,
+    expiresAtMillis,
+    expiresAtIso,
+  } = params
   const cleanRaw = String(rawInstruction || '').trim()
   if (!cleanRaw) {
     return { ok: false, totalRules: 0, error: 'Escribe la regla global que quieres guardar.' }
   }
 
+  const nowMs = Date.now()
   const globalConfig = await getGlobalAiAgentConfig(true)
-  const currentRules = Array.isArray(globalConfig.globalLearnedRules)
-    ? [...globalConfig.globalLearnedRules]
-    : []
+  const currentRules = (
+    Array.isArray(globalConfig.globalLearnedRules) ? globalConfig.globalLearnedRules : []
+  ).filter((r) => isLearnedRuleActive(r, nowMs))
 
   const refined = skipAiRefinement
-    ? { rule: cleanRaw.slice(0, 450), replaceId: null }
+    ? { rule: cleanRaw.slice(0, 450), replaceId: null, expiresAtMillis: inferExpiryFromText(cleanRaw) }
     : await refineRuleWithAi(cleanRaw, currentRules)
 
   if (!refined.rule) {
     return { ok: false, totalRules: currentRules.length, error: 'No se pudo procesar la regla global.' }
   }
+
+  const explicitExpiry =
+    typeof expiresAtMillis === 'number' && Number.isFinite(expiresAtMillis) && expiresAtMillis > nowMs
+      ? Math.round(expiresAtMillis)
+      : parseExpiryIsoToMillis(expiresAtIso)
+  const finalExpiry =
+    explicitExpiry && explicitExpiry > nowMs
+      ? explicitExpiry
+      : refined.expiresAtMillis && refined.expiresAtMillis > nowMs
+        ? refined.expiresAtMillis
+        : undefined
 
   const newEntry: AiLearnedRule = {
     id: `grule_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -327,7 +542,8 @@ export async function addGlobalLearnedRule(params: {
     source,
     addedByPhone: addedByPhone ? normalizeTrainerPhoneDigits(addedByPhone) : undefined,
     addedByName: addedByName?.trim().slice(0, 80) || undefined,
-    createdAtMillis: Date.now(),
+    createdAtMillis: nowMs,
+    ...(finalExpiry ? { expiresAtMillis: finalExpiry } : {}),
   }
 
   let replacedRule: AiLearnedRule | null = null
@@ -352,13 +568,16 @@ export async function addGlobalLearnedRule(params: {
     ok: true,
     rule: newEntry,
     replacedRule,
-    totalRules: saved.globalLearnedRules.length,
+    totalRules: saved.globalLearnedRules.filter((r) => isLearnedRuleActive(r)).length,
   }
 }
 
-export async function listGlobalLearnedRules(): Promise<AiLearnedRule[]> {
+export async function listGlobalLearnedRules(options?: {
+  includeExpired?: boolean
+}): Promise<AiLearnedRule[]> {
   const globalConfig = await getGlobalAiAgentConfig(true)
-  return Array.isArray(globalConfig.globalLearnedRules) ? globalConfig.globalLearnedRules : []
+  const list = Array.isArray(globalConfig.globalLearnedRules) ? globalConfig.globalLearnedRules : []
+  return options?.includeExpired ? list : list.filter((r) => isLearnedRuleActive(r))
 }
 
 export async function removeGlobalLearnedRule(
@@ -403,7 +622,10 @@ function formatRulesListMessage(title: string, rules: AiLearnedRule[], removeHin
   if (rules.length === 0) {
     return `🧠 *${title}*\n\nTodavía no hay reglas guardadas.\nPuedes enseñarme enviando:\n*#aprender* seguido de la corrección o instrucción.`
   }
-  const lines = rules.map((r, i) => `${i + 1}. ${r.rule}`)
+  const lines = rules.map((r, i) => {
+    const exp = formatLearnedRuleExpiry(r.expiresAtMillis)
+    return `${i + 1}. ${r.rule}${exp ? ` _(⏱️ hasta ${exp})_` : ''}`
+  })
   return [
     `🧠 *${title}* (${rules.length})`,
     '',
@@ -497,11 +719,13 @@ export async function tryHandleStoreWhatsAppTrainingCommand(params: {
       return { handled: true, reply: `⚠️ ${res.error || 'No se pudo guardar la regla global.'}` }
     }
     const actionLabel = res.replacedRule ? 'Regla global actualizada' : 'Nueva regla global aprendida'
+    const expLabel = formatLearnedRuleExpiry(res.rule.expiresAtMillis)
     return {
       handled: true,
       reply: [
         `🌐 *${actionLabel}* (aplica a todas las tiendas):`,
         `• ${res.rule.rule}`,
+        expLabel ? `⏱️ _Vigente hasta: ${expLabel} (caduca automáticamente)_` : '',
         res.replacedRule ? `\n_(Reemplazó a: "${res.replacedRule.rule}")_` : '',
         `\nTotal globales activas: ${res.totalRules}`,
       ]
@@ -589,11 +813,13 @@ export async function tryHandleStoreWhatsAppTrainingCommand(params: {
   }
 
   const actionLabel = res.replacedRule ? 'Aprendizaje actualizado' : 'Listo, lo aprendí'
+  const expLabel = formatLearnedRuleExpiry(res.rule.expiresAtMillis)
   return {
     handled: true,
     reply: [
       `✅ *${actionLabel}:*`,
       `• ${res.rule.rule}`,
+      expLabel ? `⏱️ _Vigente hasta: ${expLabel} (se desactiva automáticamente)_` : '',
       res.replacedRule ? `\n_(Actualizó la regla anterior: "${res.replacedRule.rule}")_` : '',
       `\nAhora tengo ${res.totalRules} regla(s) aprendida(s). Envía *#reglas* para verlas todas.`,
     ]

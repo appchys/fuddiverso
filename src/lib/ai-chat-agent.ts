@@ -49,6 +49,41 @@ export interface AiLearnedRule {
   addedByPhone?: string
   addedByName?: string
   createdAtMillis: number
+  /** Timestamp UTC en ms hasta cuándo aplica esta regla (undefined/null = permanente) */
+  expiresAtMillis?: number
+}
+
+export function isLearnedRuleActive(rule: AiLearnedRule | null | undefined, nowMs: number = Date.now()): boolean {
+  if (!rule || !String(rule.rule || '').trim()) return false
+  if (typeof rule.expiresAtMillis === 'number' && Number.isFinite(rule.expiresAtMillis) && rule.expiresAtMillis > 0) {
+    return nowMs < rule.expiresAtMillis
+  }
+  return true
+}
+
+export function formatLearnedRuleExpiry(expiresAtMillis?: number | null): string | null {
+  if (typeof expiresAtMillis !== 'number' || !Number.isFinite(expiresAtMillis) || expiresAtMillis <= 0) {
+    return null
+  }
+  try {
+    const dt = new Date(expiresAtMillis)
+    if (Number.isNaN(dt.getTime())) return null
+    const datePart = dt.toLocaleDateString('es-EC', {
+      timeZone: 'America/Guayaquil',
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+    })
+    const timePart = dt.toLocaleTimeString('es-EC', {
+      timeZone: 'America/Guayaquil',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    })
+    return `${datePart} ${timePart}`
+  } catch {
+    return null
+  }
 }
 
 export interface AiAgentConfig {
@@ -297,6 +332,13 @@ export function sanitizeLearnedRules(raw: any, maxItems = 50): AiLearnedRule[] {
     if (addedByPhone) entry.addedByPhone = addedByPhone
     const addedByName = String(item.addedByName || '').trim().slice(0, 80)
     if (addedByName) entry.addedByName = addedByName
+    if (
+      typeof item.expiresAtMillis === 'number' &&
+      Number.isFinite(item.expiresAtMillis) &&
+      item.expiresAtMillis > 0
+    ) {
+      entry.expiresAtMillis = Math.round(item.expiresAtMillis)
+    }
     result.push(entry)
   }
   return result
@@ -4510,14 +4552,20 @@ function buildSystemPrompt(params: {
     parts.push('', '=== INSTRUCCIONES GENERALES DE FUDDI ===', extraGlobal)
   }
 
+  const nowRuleMs = Date.now()
+  const formatRuleLine = (r: AiLearnedRule) => {
+    const expLabel = formatLearnedRuleExpiry(r.expiresAtMillis)
+    return expLabel ? `- ${r.rule.trim()} [Temporal — vigente hasta ${expLabel}]` : `- ${r.rule.trim()}`
+  }
+
   const globalLearned = Array.isArray(globalConfig?.globalLearnedRules)
-    ? globalConfig.globalLearnedRules.filter((r) => r?.rule?.trim())
+    ? globalConfig.globalLearnedRules.filter((r) => isLearnedRuleActive(r, nowRuleMs))
     : []
   if (globalLearned.length > 0) {
     parts.push(
       '',
       '=== APRENDIZAJES Y CORRECCIONES GLOBALES DE FUDDI (OBLIGATORIO) ===',
-      ...globalLearned.map((r) => `- ${r.rule.trim()}`)
+      ...globalLearned.map(formatRuleLine)
     )
   }
 
@@ -4540,14 +4588,14 @@ function buildSystemPrompt(params: {
   }
 
   const storeLearned = Array.isArray(config.learnedRules)
-    ? config.learnedRules.filter((r) => r?.rule?.trim())
+    ? config.learnedRules.filter((r) => isLearnedRuleActive(r, nowRuleMs))
     : []
   if (storeLearned.length > 0) {
     parts.push(
       '',
       '=== APRENDIZAJES Y CORRECCIONES DEL NEGOCIO (PRIORIDAD MÁXIMA) ===',
       'Aplica estrictamente estas correcciones y enseñanzas del dueño de la tienda:',
-      ...storeLearned.map((r) => `- ${r.rule.trim()}`)
+      ...storeLearned.map(formatRuleLine)
     )
   }
 

@@ -8,6 +8,7 @@ import type { IngredientStockSummary } from '@/lib/database'
 import type { Product, ProductVariant } from '@/types'
 import {
   buildGeminiThinkingConfig,
+  formatLearnedRuleExpiry,
   getAiAgentConfig,
   runTextCompletionWithProviders,
   saveAiAgentConfig,
@@ -1720,7 +1721,8 @@ async function buildBusinessMetricsContext(
     lines.push('- (Ninguna regla aprendida todavía)')
   } else {
     learnedRules.forEach((r, idx) => {
-      lines.push(`${idx + 1}. [RULE:${r.id}] ${r.rule}`)
+      const exp = formatLearnedRuleExpiry(r.expiresAtMillis)
+      lines.push(`${idx + 1}. [RULE:${r.id}] ${r.rule}${exp ? ` (⏱️ vigente hasta ${exp})` : ''}`)
     })
   }
 
@@ -1883,6 +1885,7 @@ type StoreAssistantAction =
       type: 'teach_ai_agent'
       businessId: string
       rule: string
+      expiresAtIso?: string
       logId?: string
       feedback?: string
     }
@@ -1901,6 +1904,7 @@ type StoreAssistantAction =
   | {
       type: 'teach_global_ai_agent'
       rule: string
+      expiresAtIso?: string
     }
   | {
       type: 'pause_ai_chat'
@@ -2188,12 +2192,14 @@ async function executeStoreAssistantActions(
           source: 'whatsapp_admin',
           addedByPhone: meta.senderPhone,
           addedByName: meta.senderName,
+          expiresAtIso: typeof action.expiresAtIso === 'string' ? action.expiresAtIso : undefined,
         })
+        const expLabel = formatLearnedRuleExpiry(res.rule?.expiresAtMillis)
         results.push({
           action,
           ok: res.ok,
           summary: res.ok
-            ? `Regla global guardada: "${res.rule?.rule}"`
+            ? `Regla global guardada: "${res.rule?.rule}"${expLabel ? ` (vigente hasta ${expLabel}, caduca automáticamente)` : ''}`
             : res.error || 'No se pudo guardar la regla global',
         })
         continue
@@ -4144,6 +4150,7 @@ async function executeStoreAssistantActions(
           source: 'whatsapp_admin',
           addedByPhone: meta.senderPhone,
           addedByName: meta.senderName,
+          expiresAtIso: typeof action.expiresAtIso === 'string' ? action.expiresAtIso : undefined,
         })
         if (res.ok && action.logId) {
           await updateAiAgentLogReview({
@@ -4157,11 +4164,12 @@ async function executeStoreAssistantActions(
             reviewedBy: meta.senderName || meta.senderPhone || 'whatsapp_admin',
           }).catch(() => {})
         }
+        const expLabel = formatLearnedRuleExpiry(res.rule?.expiresAtMillis)
         results.push({
           action,
           ok: res.ok,
           summary: res.ok
-            ? `Regla guardada para Iris: "${res.rule?.rule}"${action.logId ? ' (registro del diario marcado como corregido)' : ''}`
+            ? `Regla guardada para Iris: "${res.rule?.rule}"${expLabel ? ` (vigente hasta ${expLabel}, caduca automáticamente)` : ''}${action.logId ? ' (registro del diario marcado como corregido)' : ''}`
             : res.error || 'No se pudo guardar la enseñanza',
         })
         continue
@@ -4763,7 +4771,10 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
       `[REGLAS GLOBALES APRENDIDAS DE FUDDI (TODAS LAS TIENDAS): ${globalRules.length}]`,
       ...(globalRules.length === 0
         ? ['- (Ninguna regla global aprendida todavía)']
-        : globalRules.map((r, idx) => `${idx + 1}. [GRULE:${r.id}] ${r.rule}`)),
+        : globalRules.map((r, idx) => {
+            const exp = formatLearnedRuleExpiry(r.expiresAtMillis)
+            return `${idx + 1}. [GRULE:${r.id}] ${r.rule}${exp ? ` (⏱️ vigente hasta ${exp})` : ''}`
+          })),
     ]
     globalRulesContext = globalLines.join('\n')
   }
@@ -4889,8 +4900,8 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     '   • Si NO hay variantes, ya tienes nombre y precio, y la tienda pidió crearlo/agregarlo al menú, créalo directamente con create_product (usando la foto si envió una foto de plato y tu descripción generada) y muéstrale cómo quedó publicado.',,
     '8. Marcar pedidos de un repartidor como liquidados:',
     '   {"type":"settle_driver_orders","businessId":"ID_TIENDA","orderIds":["ID1","ID2"]}',
-    '9. Entrenar o corregir al agente de pedidos por WhatsApp (Iris) de una tienda — guarda una regla aprendida permanente (si corriges una interacción específica del [DIARIO DE IRIS], incluye también su "logId" de [LOG:ID] y "feedback" con el error cometido):',
-    '   {"type":"teach_ai_agent","businessId":"ID_TIENDA","rule":"Regla clara y concisa en español","logId":"OPCIONAL_ID_LOG","feedback":"OPCIONAL_ERROR_DETECTADO"}',
+    '9. Entrenar o corregir al agente de pedidos por WhatsApp (Iris) de una tienda — guarda una regla aprendida permanente O TEMPORAL con caducidad automática (ej. promos relámpago, "solo por hoy", "hoy hasta las 8 pm", "solo mañana", "por 2 horas"). Si la indicación es temporal, incluye "expiresAtIso" en hora Ecuador ("YYYY-MM-DDTHH:mm:00-05:00" o "YYYY-MM-DD" para fin del día) y menciona en tu respuesta hasta cuándo estará vigente y que caducará automáticamente (si corriges una interacción específica del [DIARIO DE IRIS], incluye también "logId" y "feedback"):',
+    '   {"type":"teach_ai_agent","businessId":"ID_TIENDA","rule":"Regla clara y concisa en español","expiresAtIso":"OPCIONAL_YYYY-MM-DDTHH:mm:00-05:00","logId":"OPCIONAL_ID_LOG","feedback":"OPCIONAL_ERROR_DETECTADO"}',
     '   Ejemplo: si el dueño revisa el diario y dice "con Juan cometiste un error porque le pediste la dirección cuando ya la tenía, corrígelo así: ...", redacta la regla clara, coloca el logId de Juan y emite teach_ai_agent.',
     '   Si el usuario pide "revisa tu día", "¿qué respondiste hoy?" o "¿por qué respondiste eso a X?", consulta la sección [DIARIO DE IRIS] de abajo y resúmele a quiénes atendió Iris, qué modelo IA respondió, qué dijo y por qué dio esa respuesta.',
     '9b. Marcar una entrada del [DIARIO DE IRIS] como correcta o con error (sin crear regla aún):',
@@ -4906,8 +4917,8 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     '   Si el usuario pide que Iris no responda a una persona concreta, usa pause_ai_chat (NUNCA cierres la tienda para eso).',
     ...(isGlobalTrainer
       ? [
-          '14. [SUPER-ADMIN AUTORIZADO] Guardar una regla GLOBAL aprendida que aplica a TODAS las tiendas de Fuddi:',
-          '   {"type":"teach_global_ai_agent","rule":"Regla global clara y concisa en español"}',
+          '14. [SUPER-ADMIN AUTORIZADO] Guardar una regla GLOBAL aprendida que aplica a TODAS las tiendas de Fuddi (permanente o temporal con "expiresAtIso" opcional):',
+          '   {"type":"teach_global_ai_agent","rule":"Regla global clara y concisa en español","expiresAtIso":"OPCIONAL_YYYY-MM-DDTHH:mm:00-05:00"}',
           '   Usa esta acción SOLO cuando el usuario pida explícitamente que la regla sea "global" o "para todas las tiendas".',
           '15. [SUPER-ADMIN AUTORIZADO] Eliminar una regla GLOBAL aprendida (usa el ID de [GRULE:ID] o el número):',
           '   {"type":"remove_global_ai_agent_rule","ruleId":"ID_REGLA_GLOBAL"}',
