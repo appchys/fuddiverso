@@ -102,7 +102,7 @@ export function AiAgentInsightsPanel({ onRulesChanged }: { onRulesChanged?: () =
     evaluateOnOrderDelivered: true,
     evaluateUnsoldAfterClose: true,
     closeGraceMinutes: 30,
-    dailySummaryTime: '23:00',
+    dailySummaryTime: '21:00',
     sendDailyWhatsAppSummary: true,
     sendCriticalAlertsImmediately: true,
     storeOutreachDefaultTime: '09:30',

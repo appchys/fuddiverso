@@ -22,6 +22,12 @@ import {
   createScheduledWhatsAppMessage,
   formatEcuadorDateTime,
 } from '@/lib/scheduled-whatsapp-messages'
+import {
+  VISIT_SOURCES,
+  VISIT_SOURCE_ORDER,
+  normalizeVisitSource,
+  type VisitSource,
+} from '@/lib/visit-source'
 
 // ============================================================================
 // Tipos y modelos del Sistema de Evaluación y Aprendizaje Continuo de Iris
@@ -47,7 +53,7 @@ export interface AiInsightsConfig {
   evaluateOnOrderDelivered: boolean
   evaluateUnsoldAfterClose: boolean
   closeGraceMinutes: number
-  dailySummaryTime: string // HH:mm en America/Guayaquil (ej. "23:00")
+  dailySummaryTime: string // HH:mm en America/Guayaquil (ej. "21:00")
   sendDailyWhatsAppSummary: boolean
   sendCriticalAlertsImmediately: boolean
   storeOutreachDefaultTime: string // HH:mm en America/Guayaquil (ej. "09:30")
@@ -61,7 +67,7 @@ export const DEFAULT_AI_INSIGHTS_CONFIG: AiInsightsConfig = {
   evaluateOnOrderDelivered: true,
   evaluateUnsoldAfterClose: true,
   closeGraceMinutes: 30,
-  dailySummaryTime: '23:00',
+  dailySummaryTime: '21:00',
   sendDailyWhatsAppSummary: true,
   sendCriticalAlertsImmediately: true,
   storeOutreachDefaultTime: '09:30',
@@ -216,11 +222,26 @@ export interface AiDailyInsightsMetrics {
   byStore: StoreDailyInsightBreakdown[]
 }
 
+export interface StoreDailyVisitsItem {
+  businessId: string
+  storeName: string
+  totalVisits: number
+  sources: Partial<Record<VisitSource, number>>
+}
+
+export interface AiDailyVisitsReport {
+  totalVisits: number
+  trackedVisits: number
+  bySource: Partial<Record<VisitSource, number>>
+  byStore: StoreDailyVisitsItem[]
+}
+
 export interface AiDailyReport {
   dateKey: string
   generatedAtMillis: number
   updatedAtMillis: number
   metrics: AiDailyInsightsMetrics
+  visitsReport?: AiDailyVisitsReport
   executiveSummary: string
   topWins: string[]
   topImprovements: string[]
@@ -317,7 +338,7 @@ function parseHHMM(raw: unknown, fallback: string): string {
 
 function hhmmToMinutes(hhmm: string): number {
   const [h, m] = hhmm.split(':').map((n) => parseInt(n, 10))
-  if (Number.isNaN(h) || Number.isNaN(m)) return 23 * 60
+  if (Number.isNaN(h) || Number.isNaN(m)) return 21 * 60
   return h * 60 + m
 }
 
@@ -1831,6 +1852,75 @@ function computeDailyMetrics(
   }
 }
 
+async function loadDailyVisitsReport(
+  db: FirebaseFirestore.Firestore,
+  dateKey: string,
+  bizNameById: Map<string, string>
+): Promise<AiDailyVisitsReport> {
+  const bySource: Partial<Record<VisitSource, number>> = {}
+  const storeMap = new Map<string, StoreDailyVisitsItem>()
+  let totalVisits = 0
+  let trackedVisits = 0
+
+  const addDailyDoc = (docSnap: FirebaseFirestore.DocumentSnapshot, fallbackBizId?: string) => {
+    if (!docSnap.exists) return
+    const data = docSnap.data() || {}
+    const bizId = fallbackBizId || docSnap.ref.parent.parent?.id
+    if (!bizId) return
+    const count = typeof data.count === 'number' ? data.count : parseInt(String(data.count || 0), 10) || 0
+    if (count <= 0) return
+
+    totalVisits += count
+    let item = storeMap.get(bizId)
+    if (!item) {
+      item = {
+        businessId: bizId,
+        storeName: bizNameById.get(bizId) || bizId,
+        totalVisits: 0,
+        sources: {},
+      }
+      storeMap.set(bizId, item)
+    }
+    item.totalVisits += count
+
+    const rawSources = data.sources && typeof data.sources === 'object' ? data.sources : null
+    let rowTracked = 0
+    if (rawSources) {
+      for (const [rawKey, rawVal] of Object.entries(rawSources)) {
+        const val = typeof rawVal === 'number' ? rawVal : parseInt(String(rawVal || 0), 10) || 0
+        if (val <= 0) continue
+        const srcKey = normalizeVisitSource(rawKey) || 'other'
+        item.sources[srcKey] = (item.sources[srcKey] || 0) + val
+        bySource[srcKey] = (bySource[srcKey] || 0) + val
+        rowTracked += val
+      }
+    }
+    trackedVisits += Math.min(rowTracked, count)
+  }
+
+  try {
+    const cgSnap = await db.collectionGroup('daily').where('date', '==', dateKey).get()
+    cgSnap.forEach((d) => addDailyDoc(d))
+  } catch {
+    const bizIds = Array.from(bizNameById.keys())
+    const BATCH = 25
+    for (let i = 0; i < bizIds.length; i += BATCH) {
+      const chunk = bizIds.slice(i, i + BATCH)
+      const docs = await Promise.all(
+        chunk.map((bizId) =>
+          db.collection('visits').doc(bizId).collection('daily').doc(dateKey).get().catch(() => null)
+        )
+      )
+      docs.forEach((d, idx) => {
+        if (d) addDailyDoc(d, chunk[idx])
+      })
+    }
+  }
+
+  const byStore = Array.from(storeMap.values()).sort((a, b) => b.totalVisits - a.totalVisits)
+  return { totalVisits, trackedVisits, bySource, byStore }
+}
+
 export async function generateDailyAiReport(params?: {
   dateKey?: string
   runPendingEvaluations?: boolean
@@ -1878,6 +1968,12 @@ export async function generateDailyAiReport(params?: {
   }
 
   const metrics = computeDailyMetrics(insights, totalAiLogsToday)
+  const visitsReport = await loadDailyVisitsReport(db, dateKey, bizNameById).catch(() => ({
+    totalVisits: 0,
+    trackedVisits: 0,
+    bySource: {},
+    byStore: [],
+  }))
   const existingReport = await getDailyAiReport(dateKey)
   const preservedProposals = (existingReport?.proposals || []).filter(
     (p) => p.status === 'approved'
@@ -2038,6 +2134,7 @@ export async function generateDailyAiReport(params?: {
     generatedAtMillis: existingReport?.generatedAtMillis || nowMs,
     updatedAtMillis: nowMs,
     metrics,
+    visitsReport,
     executiveSummary,
     topWins,
     topImprovements,
@@ -2092,6 +2189,35 @@ export function formatDailyReportForWhatsApp(report: AiDailyReport): string {
   }
   if (m.agentMistakesCount > 0) {
     lines.push(`• Tropiezos/errores detectados: *${m.agentMistakesCount}*`)
+  }
+
+  if (report.visitsReport) {
+    const vr = report.visitsReport
+    const formatSourcesInline = (sourcesMap: Partial<Record<VisitSource, number>>, limit = 4) =>
+      VISIT_SOURCE_ORDER
+        .map((src) => ({ src, count: sourcesMap[src] || 0 }))
+        .filter((x) => x.count > 0)
+        .sort((a, b) => b.count - a.count)
+        .slice(0, limit)
+        .map((x) => `${VISIT_SOURCES[x.src].shortLabel} ${x.count}`)
+        .join(', ')
+
+    lines.push('', '👀 *Visitas por tienda y origen:*')
+    if (vr.totalVisits === 0) {
+      lines.push('• Sin visitas registradas hoy.')
+    } else {
+      const globalBreakdown = formatSourcesInline(vr.bySource, 6)
+      lines.push(
+        `• Total hoy: *${vr.totalVisits}* visitas${globalBreakdown ? ` (${globalBreakdown})` : ''}`
+      )
+      for (const st of vr.byStore.slice(0, 12)) {
+        const srcText = formatSourcesInline(st.sources, 4)
+        lines.push(`• *${st.storeName}*: ${st.totalVisits}${srcText ? ` (${srcText})` : ''}`)
+      }
+      if (vr.byStore.length > 12) {
+        lines.push(`• _+${vr.byStore.length - 12} tienda(s) más en /admin/dashboard_`)
+      }
+    }
   }
 
   if (report.executiveSummary) {
@@ -2783,7 +2909,7 @@ export async function runPeriodicAiInsightsTick(): Promise<void> {
       }
     }
 
-    // B) Enviar Resumen Diario Consolidado a la hora configurada (ej. 23:00)
+    // B) Enviar Resumen Diario Consolidado a la hora configurada (por defecto 21:00)
     if (config.sendDailyWhatsAppSummary) {
       const summaryTargetMins = hhmmToMinutes(config.dailySummaryTime)
       if (
