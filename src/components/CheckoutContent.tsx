@@ -531,6 +531,28 @@ export function CheckoutContent({
     return getCartItems()
   })
 
+  // Detectar si el carrito actual incluye productos de más de una tienda (pedido compartido)
+  const isSharedMultiStoreCart = useMemo(() => {
+    if (!Array.isArray(cartItems) || cartItems.length === 0) return false
+    const primaryBizId = String(
+      embeddedBusinessId || searchParams?.get('businessId') || business?.id || ''
+    ).trim()
+    const involvedIds = new Set<string>()
+    if (primaryBizId) involvedIds.add(primaryBizId)
+    for (const item of cartItems as any[]) {
+      const ownerId = String(item?.originalBusinessId || item?.businessId || '').trim()
+      if (ownerId) involvedIds.add(ownerId)
+    }
+    return involvedIds.size > 1
+  }, [cartItems, embeddedBusinessId, searchParams, business?.id])
+
+  // Si es un pedido compartido, desactivar retiro en tienda automáticamente
+  useEffect(() => {
+    if (isSharedMultiStoreCart && deliveryData.type === 'pickup') {
+      setDeliveryData(prev => ({ ...prev, type: 'delivery' }))
+    }
+  }, [isSharedMultiStoreCart, deliveryData.type])
+
   const [allProducts, setAllProducts] = useState<Product[]>(() => products || [])
   const [stockMap, setStockMap] = useState<Map<string, IngredientStockSummary>>(() => initialStockMap || new Map())
 
@@ -1833,6 +1855,11 @@ export function CheckoutContent({
       }
 
       // Validación de restricción de retiro en tienda
+      if (deliveryData.type === 'pickup' && isSharedMultiStoreCart) {
+        abortSubmission()
+        alert('El retiro en tienda no está disponible cuando tu pedido incluye productos de varias tiendas. Por favor elige Envío a Domicilio.')
+        return
+      }
       if (deliveryData.type === 'pickup' && business?.pickupSettings?.restrictToPrevious) {
         if (hasPreviousPickup === false) {
           abortSubmission()
@@ -2849,7 +2876,7 @@ export function CheckoutContent({
                   {(() => {
                     const isRestricted = !!business?.pickupSettings?.restrictToPrevious;
                     const isDisabledByRestriction = isRestricted && hasPreviousPickup === false;
-                    const isDisabled = !business?.pickupSettings?.enabled || isDisabledByRestriction;
+                    const isDisabled = !business?.pickupSettings?.enabled || isDisabledByRestriction || isSharedMultiStoreCart;
 
                     return (
                       <button
@@ -2875,7 +2902,7 @@ export function CheckoutContent({
                         <span className="font-bold">Retiro en Tienda</span>
                         {isDisabled && (
                           <span className="text-[11px] text-center mt-1 leading-tight text-gray-500">
-                            No disponible
+                            {isSharedMultiStoreCart ? 'No disponible en pedido compartido' : 'No disponible'}
                           </span>
                         )}
                         {deliveryData.type === 'pickup' && !isDisabled && (
