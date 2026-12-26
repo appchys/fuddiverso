@@ -7,6 +7,7 @@ import { getProduct, getProductBySlug, getBusinessByProduct, getProductsByBusine
 import { filterAvailableStoreProducts, isProductVisibleInStore } from '@/lib/stock-utils'
 import { getProductPublicPrice, formatPrice, ensureCartItemMetadata, getPackagingFee } from '@/lib/price-utils'
 import { normalizeEcuadorianPhone } from '@/lib/validation'
+import { preserveVisitSourceForRedirect } from '@/lib/visit-source'
 import type { Product, Business } from '@/types/index'
 import CartSidebar from '@/components/CartSidebar'
 import UserSidebar from '@/components/UserSidebar'
@@ -20,9 +21,15 @@ export default function ProductPageByUsername() {
 
   useEffect(() => {
     if (username && productSlug) {
-      const ref = searchParams?.get('ref')
-      const queryStr = ref ? `&ref=${ref}` : ''
-      window.location.replace(`/${username}?open=${productSlug}${queryStr}`)
+      preserveVisitSourceForRedirect()
+      const nextParams = new URLSearchParams()
+      nextParams.set('open', productSlug)
+      const preserveKeys = ['ref', 'utm_source', 'utm_medium', 'utm_campaign', 'src', 'source', 'from', 'igshid', 'igsh', 'fbclid', 'gclid', 'ttclid']
+      preserveKeys.forEach((key) => {
+        const val = searchParams?.get(key)
+        if (val) nextParams.set(key, val)
+      })
+      window.location.replace(`/${username}?${nextParams.toString()}`)
     }
   }, [username, productSlug, searchParams])
 

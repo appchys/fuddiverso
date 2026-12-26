@@ -176,7 +176,7 @@ function AdminLayoutContent({
     { href: '/admin', label: 'Negocios', icon: 'bi-shop' },
     { href: '/admin/shared-products', label: 'Productos Compartidos', icon: 'bi-share-fill' },
     { href: '/admin/restaurant-scanner', label: 'Escáner de Restaurantes', icon: 'bi-compass-fill' },
-    { href: '/admin/dashboard', label: 'Métricas y Dashboard', icon: 'bi-bar-chart-fill' },
+    { href: '/admin/dashboard', label: 'Estadísticas', icon: 'bi-bar-chart-fill' },
     { href: '/admin/messages', label: 'WhatsApp e Iris', icon: 'bi-whatsapp', isWaHub: true },
     { href: '/admin/deliveries', label: 'Deliveries', icon: 'bi-scooter' },
     { href: '/admin/credits', label: 'Gestión de Saldo', icon: 'bi-wallet2' },

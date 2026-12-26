@@ -3969,8 +3969,13 @@ export async function getBusinessesByOwner(ownerId: string): Promise<Business[]>
  * Incrementa el contador de visitas para un negocio en Firestore.
  * - Incrementa el contador GLOBAL en visits/{businessId}
  * - Incrementa el contador DIARIO en visits/{businessId}/daily/{YYYY-MM-DD}
+ * - Si se provee `source`, incrementa también `sources.{source}` en el documento diario.
  */
-export async function incrementVisitFirestore(businessId: string, count: number = 1) {
+export async function incrementVisitFirestore(
+  businessId: string,
+  count: number = 1,
+  source?: string
+) {
   if (!businessId) throw new Error('businessId is required')
   if (count <= 0) return false
   try {
@@ -3981,22 +3986,26 @@ export async function incrementVisitFirestore(businessId: string, count: number 
 
     const batch = writeBatch(db)
 
-    // 1. Actualizar global (crear si no existe)
-    // Nota: Como no podemos saber si existe dentro de un batch sin leer, 
-    // usamos set con merge: true para el global también es más seguro, 
-    // pero firestoreIncrement funciona bien con set+merge.
+    // 1. Actualizar global (solo count y updatedAt para cumplir reglas de Firestore anónimas)
     batch.set(visitRef, {
       count: firestoreIncrement(count),
       updatedAt: serverTimestamp()
     }, { merge: true })
 
-    // 2. Actualizar diario
+    // 2. Actualizar diario (con desglose por origen si está disponible)
     const dailyRef = doc(db, 'visits', businessId, 'daily', dateStr)
-    batch.set(dailyRef, {
+    const sanitizedSource = source && /^[a-z0-9_]+$/i.test(source) ? source.toLowerCase() : null
+    const dailyPayload: Record<string, any> = {
       count: firestoreIncrement(count),
       date: dateStr,
       updatedAt: serverTimestamp()
-    }, { merge: true })
+    }
+    if (sanitizedSource) {
+      dailyPayload.sources = {
+        [sanitizedSource]: firestoreIncrement(count)
+      }
+    }
+    batch.set(dailyRef, dailyPayload, { merge: true })
 
     await batch.commit()
     return true
@@ -4048,6 +4057,7 @@ export function getTodayVisitsDocRef(businessId: string) {
 export interface DailyVisit {
   date: string
   count: number
+  sources?: Record<string, number>
   updatedAt?: Date | any
 }
 
@@ -4066,30 +4076,32 @@ export async function getDailyVisitsForBusiness(
 
     const list: DailyVisit[] = []
 
-    if (!snap.empty) {
-      snap.forEach((d) => {
-        const data = d.data()
-        const dateStr = data.date || d.id
-        const count = typeof data.count === 'number' ? data.count : parseInt(data.count || 0, 10) || 0
-        list.push({
-          date: dateStr,
-          count,
-          updatedAt: data.updatedAt ? toSafeDate(data.updatedAt) : undefined
-        })
+    const parseDoc = (d: any) => {
+      const data = d.data()
+      const dateStr = data.date || d.id
+      const count = typeof data.count === 'number' ? data.count : parseInt(data.count || 0, 10) || 0
+      const rawSources = data.sources && typeof data.sources === 'object' ? data.sources : undefined
+      const sources: Record<string, number> | undefined = rawSources
+        ? Object.fromEntries(
+            Object.entries(rawSources)
+              .map(([k, v]) => [k, typeof v === 'number' ? v : parseInt(String(v || 0), 10) || 0])
+              .filter(([, v]) => (v as number) > 0)
+          )
+        : undefined
+      list.push({
+        date: dateStr,
+        count,
+        sources,
+        updatedAt: data.updatedAt ? toSafeDate(data.updatedAt) : undefined
       })
+    }
+
+    if (!snap.empty) {
+      snap.forEach(parseDoc)
     } else {
       // Fallback en caso de que date no tenga index o los docs no tengan el campo date pero su id sea YYYY-MM-DD
       const fallbackSnap = await getDocs(dailyColRef)
-      fallbackSnap.forEach((d) => {
-        const data = d.data()
-        const dateStr = data.date || d.id
-        const count = typeof data.count === 'number' ? data.count : parseInt(data.count || 0, 10) || 0
-        list.push({
-          date: dateStr,
-          count,
-          updatedAt: data.updatedAt ? toSafeDate(data.updatedAt) : undefined
-        })
-      })
+      fallbackSnap.forEach(parseDoc)
     }
 
     // Ordenar cronológicamente (ascendente)

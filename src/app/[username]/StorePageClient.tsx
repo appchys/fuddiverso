@@ -8,6 +8,7 @@ import { Business, Product } from '@/types'
 import { getProductsByBusiness, getProductsByIds, getBusinessesByIds, incrementVisitFirestore, unredeemQRCodePrize, generateReferralLink, trackReferralClick, getUserReferredProductIds, getProductsReferralCounts, getBranchesForBusiness, getIngredientStockSummary, IngredientStockSummary, getCachedBusinessByUsername, getCachedProductsByBusiness, cacheBusiness, cacheProductsByBusiness, getBusinessRatings, BusinessRating, syncProductsStockAvailability, getAllBusinesses } from '@/lib/database'
 import { filterAvailableStoreProducts } from '@/lib/stock-utils'
 import { hasSharedProductsConfig, getResolvedSharedProductsForBusiness } from '@/lib/shared-products'
+import { detectVisitSource } from '@/lib/visit-source'
 
 function prepareInitialStoreProducts(
   targetBiz: Business,
@@ -688,15 +689,25 @@ function RestaurantContent() {
 
   // Carga diferida de tareas secundarias (visita + otras tiendas) para no competir con el menú ni las imágenes
   const scheduleBackgroundStoreTasks = useCallback((targetBiz: Business) => {
+    // Detectar origen de visita inmediatamente al entrar (antes de que cambie la URL o se pierda contexto)
+    const visitSource = detectVisitSource()
     const timer = setTimeout(() => {
       try {
         const sessionKey = `visited:${targetBiz.id}`
         if (!sessionStorage.getItem(sessionKey)) {
           sessionStorage.setItem(sessionKey, '1')
-          incrementVisitFirestore(targetBiz.id).catch(() => {
+          incrementVisitFirestore(targetBiz.id, 1, visitSource).catch(() => {
             const pendingRaw = localStorage.getItem('pendingVisits')
             const pending = pendingRaw ? JSON.parse(pendingRaw) : {}
-            pending[targetBiz.id] = (pending[targetBiz.id] || 0) + 1
+            const prev = pending[targetBiz.id]
+            if (typeof prev === 'number') {
+              pending[targetBiz.id] = { count: prev + 1, sources: { [visitSource]: 1 } }
+            } else {
+              const prevObj = prev && typeof prev === 'object' ? prev : { count: 0, sources: {} }
+              const sources = { ...(prevObj.sources || {}) }
+              sources[visitSource] = (sources[visitSource] || 0) + 1
+              pending[targetBiz.id] = { count: (prevObj.count || 0) + 1, sources }
+            }
             localStorage.setItem('pendingVisits', JSON.stringify(pending))
           })
         }
@@ -923,9 +934,26 @@ function RestaurantContent() {
         const entries = Object.entries(pending)
         if (!entries.length) return
 
-        for (const [bId, cnt] of entries) {
+        for (const [bId, entry] of entries) {
           try {
-            await incrementVisitFirestore(bId, Number(cnt))
+            if (typeof entry === 'number') {
+              await incrementVisitFirestore(bId, Number(entry))
+            } else if (entry && typeof entry === 'object') {
+              const obj = entry as { count?: number; sources?: Record<string, number> }
+              const sourceEntries = Object.entries(obj.sources || {}).filter(([, c]) => Number(c) > 0)
+              if (sourceEntries.length > 0) {
+                for (const [src, cnt] of sourceEntries) {
+                  await incrementVisitFirestore(bId, Number(cnt), src)
+                }
+                const accounted = sourceEntries.reduce((s, [, c]) => s + Number(c), 0)
+                const remainder = Number(obj.count || 0) - accounted
+                if (remainder > 0) {
+                  await incrementVisitFirestore(bId, remainder)
+                }
+              } else if (Number(obj.count || 0) > 0) {
+                await incrementVisitFirestore(bId, Number(obj.count))
+              }
+            }
             delete pending[bId]
           } catch (e) {
             console.warn('Error flushing pending visit for', bId, e)
