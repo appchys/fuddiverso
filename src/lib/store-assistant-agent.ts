@@ -1559,11 +1559,117 @@ async function buildBusinessMetricsContext(
   const storeUsername = String(bizData?.username || biz.username || '').trim()
   const storeAddress = String(bizData?.address || '').trim()
   const storeDescription = String(bizData?.description || '').trim().slice(0, 220)
-  const sharedPartnerNames = Array.isArray(bizData?.sharedPartnerBusinessIds)
-    ? bizData.sharedPartnerBusinessIds
-        .map((pid: any) => bizIndex.byId.get(String(pid || '').trim())?.name)
-        .filter(Boolean)
+  const sharedPartnerIds: string[] = Array.isArray(bizData?.sharedPartnerBusinessIds)
+    ? Array.from(
+        new Set(
+          bizData.sharedPartnerBusinessIds
+            .map((pid: any) => String(pid || '').trim())
+            .filter((pid: string) => pid.length > 0 && pid !== biz.id)
+        )
+      )
     : []
+  const legacySharedProductIds: string[] = Array.isArray(bizData?.sharedProductIds)
+    ? Array.from(
+        new Set(
+          bizData.sharedProductIds
+            .map((pid: any) => String(pid || '').trim())
+            .filter(Boolean)
+        )
+      )
+    : []
+  const excludedSharedProductIds = new Set<string>(
+    Array.isArray(bizData?.excludedSharedProductIds)
+      ? bizData.excludedSharedProductIds.map((pid: any) => String(pid || '').trim()).filter(Boolean)
+      : []
+  )
+
+  const sharedProductLines: string[] = []
+  if (sharedPartnerIds.length > 0 || legacySharedProductIds.length > 0) {
+    try {
+      const ownProductIds = new Set<string>(productsSnap.docs.map((d) => d.id))
+      const seenSharedIds = new Set<string>()
+      const sharedDocs: Array<{ id: string; data: Record<string, any> }> = []
+
+      const [partnerProdSnaps, legacyProdSnaps] = await Promise.all([
+        sharedPartnerIds.length > 0
+          ? Promise.all(
+              sharedPartnerIds.slice(0, 8).map((pid) =>
+                db
+                  .collection('products')
+                  .where('businessId', '==', pid)
+                  .get()
+                  .catch(() => null)
+              )
+            )
+          : Promise.resolve([]),
+        legacySharedProductIds.length > 0
+          ? Promise.all(
+              legacySharedProductIds.slice(0, 40).map((prodId) =>
+                db
+                  .collection('products')
+                  .doc(prodId)
+                  .get()
+                  .catch(() => null)
+              )
+            )
+          : Promise.resolve([]),
+      ])
+
+      for (const pSnap of partnerProdSnaps) {
+        if (!pSnap) continue
+        for (const d of pSnap.docs) {
+          if (ownProductIds.has(d.id) || seenSharedIds.has(d.id) || excludedSharedProductIds.has(d.id)) continue
+          seenSharedIds.add(d.id)
+          sharedDocs.push({ id: d.id, data: d.data() || {} })
+        }
+      }
+      for (const d of legacyProdSnaps) {
+        if (!d || !d.exists) continue
+        if (ownProductIds.has(d.id) || seenSharedIds.has(d.id) || excludedSharedProductIds.has(d.id)) continue
+        seenSharedIds.add(d.id)
+        sharedDocs.push({ id: d.id, data: d.data() || {} })
+      }
+
+      for (const { id: prodId, data: p } of sharedDocs) {
+        if (sharedProductLines.length >= 80) break
+        const pName = String(p.name || '').trim()
+        if (!pName) continue
+        const ownerBizId = String(p.businessId || '').trim()
+        const ownerName = bizIndex.byId.get(ownerBizId)?.name || 'Tienda aliada'
+        const isUnavailable =
+          p.isAvailable === false ||
+          p.isAvailable === 'false' ||
+          p.isActive === false ||
+          p.hidden === true ||
+          p.isStockAvailable === false
+        const avail = isUnavailable ? 'No disponible (oculto/agotado)' : 'Visible/disponible'
+        const rawVariants: any[] = Array.isArray(p.variants) ? p.variants : []
+        const priceNum = Number(p.price)
+        const priceLabel = Number.isFinite(priceNum) && priceNum > 0 ? ` ${formatMoney(priceNum)}` : ''
+
+        if (rawVariants.length > 0) {
+          const variantSummaries = rawVariants.slice(0, 15).map((v) => {
+            const vName = String(v?.name || 'Opción').trim()
+            const vPriceNum = Number(v?.price ?? p.price)
+            const vPriceLabel = Number.isFinite(vPriceNum) && vPriceNum > 0 ? ` ${formatMoney(vPriceNum)}` : ''
+            const vDisabled = v?.isAvailable === false || v?.isAvailable === 'false' || v?.isStockAvailable === false
+            return `${vName}${vPriceLabel}${vDisabled ? ' (no disponible)' : ''}`
+          })
+          sharedProductLines.push(
+            `- [${ownerName}] ${pName}${priceLabel} (${avail}) | Variantes: ${variantSummaries.join('; ')}`
+          )
+        } else {
+          sharedProductLines.push(`- [${ownerName}] ${pName}${priceLabel} (${avail})`)
+        }
+      }
+    } catch (sharedErr) {
+      console.warn('[StoreAssistant] Error cargando productos de tiendas aliadas:', sharedErr)
+    }
+  }
+
+  const sharedPartnerNames = sharedPartnerIds
+    .map((pid) => bizIndex.byId.get(pid)?.name)
+    .filter(Boolean)
 
   const lines: string[] = [
     `=== TIENDA: ${biz.name} (ID: ${biz.id}) ===`,
@@ -1682,6 +1788,14 @@ async function buildBusinessMetricsContext(
     lines.push('')
     lines.push(`[PRODUCTOS DE LA TIENDA (${productLines.length})]`)
     lines.push(...productLines)
+  }
+
+  if (sharedProductLines.length > 0) {
+    lines.push('')
+    lines.push(
+      `[PRODUCTOS COMPARTIDOS DE TIENDAS ALIADAS (${sharedProductLines.length}) — SOLO LECTURA PARA CONSULTAS, SUGERENCIAS Y REGLAS DE IRIS]`
+    )
+    lines.push(...sharedProductLines)
   }
 
   if (limitedIngredientLines.length > 0) {
@@ -4814,6 +4928,7 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     '  • Cada tienda involucrada recibe su propia notificación (App, Telegram y WhatsApp) indicando exactamente los productos que le corresponden preparar y puede confirmar/gestionar el pedido normalmente.',
     '  • El repartidor recoge los productos en las tiendas involucradas y realiza una sola entrega al cliente.',
     '  • En ventas, reportes y cierre de cada tienda solo se contabilizan los productos propios de esa tienda (en los pedidos marcados como "[Pedido compartido...]" verás "Tus ítems" y "Tu subtotal" separado del "Total global"). Responde cualquier duda de la tienda sobre pedidos compartidos basándote en esta mecánica.',
+    '  • CATÁLOGO DE TIENDAS ALIADAS: Tienes acceso de lectura al menú, variantes y precios reales de las tiendas aliadas en la sección [PRODUCTOS COMPARTIDOS DE TIENDAS ALIADAS]. Úsalos libremente cuando la tienda te pida consultar precios, elegir opciones para sugerir/vender en conjunto, dar ejemplos de respuesta de Iris o guardar reglas de Iris mencionando productos reales de la tienda aliada con sus precios exactos. Nunca modifiques ni ocultes productos de la tienda aliada (solo puedes editar productos propios en [PRODUCTOS DE LA TIENDA]).',
     '- No saludes repetidamente si ya hay mensajes recientes en la conversación.',
     '- Si el número está asociado a más de una tienda y la pregunta no especifica cuál, muestra el resumen separado por cada tienda (y si pide una acción sin especificar qué tienda, pregunta primero cuál tienda antes de ejecutarla).',
     '- CONSULTAS DE STOCK (RESPUESTA CONCISA POR DEFECTO): Cuando la tienda pregunte por el stock disponible (en general o de un ingrediente, ej. "¿cuánto stock tengo de Wantancitos?" o "¿cómo está mi stock?"), responde ÚNICAMENTE con la cantidad exacta del stock de ingredientes de [STOCK DE INGREDIENTES LIMITADOS] (o, si preguntó específicamente por un producto o variante concreto que NO sea un ingrediente, solo el stock de ese producto/variante). PROHIBIDO desglosar o calcular automáticamente cuántas unidades/porciones se pueden vender de cada producto o variante del menú según ese stock; entrega ese cálculo o desglose por producto/variante ÚNICAMENTE si el usuario te lo pide explícitamente (ej. "¿cuánto puedo vender por producto?", "¿para cuántas porciones me alcanza?", "dame el detalle por variantes"). Si preguntan por un producto que aparece como "sin límite configurado", indícale claramente que ese producto no tiene un límite numérico de stock configurado en Fuddi (no digas que no puedes ver el stock).',
