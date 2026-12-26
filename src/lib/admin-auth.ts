@@ -7,6 +7,15 @@ export const DEFAULT_ADMIN_EMAILS = [
   'munchys.ec@gmail.com',
 ]
 
+export function getAllowedAdminEmails(): string[] {
+  const envList = String(process.env.FUDDI_ADMIN_INBOX_EMAILS || '')
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean)
+
+  return Array.from(new Set([...DEFAULT_ADMIN_EMAILS, ...envList]))
+}
+
 export interface AdminAuthResult {
   ok: true
   email: string
@@ -39,12 +48,7 @@ export async function verifyAdminRequest(
       return { ok: false, status: 400, error: 'La cuenta no tiene correo electrónico' }
     }
 
-    const envList = String(process.env.FUDDI_ADMIN_INBOX_EMAILS || '')
-      .split(',')
-      .map((e) => e.trim().toLowerCase())
-      .filter(Boolean)
-
-    const allowList = envList.length > 0 ? envList : DEFAULT_ADMIN_EMAILS
+    const allowList = getAllowedAdminEmails()
 
     if (!allowList.includes(email)) {
       return {

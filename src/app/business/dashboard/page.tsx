@@ -97,6 +97,7 @@ const QRCodesContent = dynamic(() => import('@/app/business/qr-codes/qr-codes-co
 const ExpensesView = dynamic(() => import('@/components/ExpensesView'), { ssr: false })
 
 import type { CheckoutSession, WhatsAppPreorderDraft } from '@/components/LiveCheckoutsPanel'
+import { CheckoutSessionChatView } from '@/components/CheckoutSessionChatView'
 import { WhatsAppChatPreorderView, type PreorderTabKey, type ResolvedWhatsAppClientProfile } from '@/components/WhatsAppChatPreorderView'
 import { WhatsAppOrderNoticeCard } from '@/components/WhatsAppOrderNoticeCard'
 const PaymentManagementModals = dynamic(() => import('@/components/PaymentManagementModals'), { ssr: false })
@@ -459,10 +460,12 @@ export default function TodayOrdersPage() {
         activeOrder?: any
         openedFromEmbeddedHistory?: boolean
     } | null>(null)
+    const [activeCheckoutChatSession, setActiveCheckoutChatSession] = useState<CheckoutSession | null>(null)
 
     useEffect(() => {
         setWhatsappModalOpen(false)
         setActiveWhatsAppChatView(null)
+        setActiveCheckoutChatSession(null)
     }, [activeTab])
     const [whatsappPendingConversations, setWhatsappPendingConversations] = useState<PendingWhatsAppConversation[]>([])
     const [whatsappLoading, setWhatsappLoading] = useState(true)
@@ -3101,16 +3104,21 @@ export default function TodayOrdersPage() {
     }
 
     const showChatEmbeddedInDesktop = Boolean(
-        activeWhatsAppChatView &&
-        (
-            activeWhatsAppChatView.openedFromEmbeddedHistory ||
+        (activeWhatsAppChatView &&
             (
-                isDesktopLg &&
-                activeTab === 'orders' &&
-                ordersSubTab === 'today' &&
-                !liveCheckoutsFullScreenOpen
-            )
-        )
+                activeWhatsAppChatView.openedFromEmbeddedHistory ||
+                (
+                    isDesktopLg &&
+                    activeTab === 'orders' &&
+                    ordersSubTab === 'today' &&
+                    !liveCheckoutsFullScreenOpen
+                )
+            )) ||
+        (activeCheckoutChatSession &&
+            isDesktopLg &&
+            activeTab === 'orders' &&
+            ordersSubTab === 'today' &&
+            !liveCheckoutsFullScreenOpen)
     )
     const showWhatsAppHistoryEmbeddedInDesktop = Boolean(
         whatsappModalOpen &&
@@ -3122,7 +3130,7 @@ export default function TodayOrdersPage() {
 
     const isMessagesFullScreenOverlay = Boolean(liveCheckoutsFullScreenOpen && businessId)
     const isHistoryFullScreenOverlay = Boolean(whatsappModalOpen && !showWhatsAppHistoryEmbeddedInDesktop)
-    const isChatFullScreenOverlay = Boolean(activeWhatsAppChatView && !showChatEmbeddedInDesktop)
+    const isChatFullScreenOverlay = Boolean((activeWhatsAppChatView || activeCheckoutChatSession) && !showChatEmbeddedInDesktop)
     const mobileMessagesOverlayDepth =
         (isMessagesFullScreenOverlay ? 1 : 0) +
         (isHistoryFullScreenOverlay ? 1 : 0) +
@@ -3181,6 +3189,7 @@ export default function TodayOrdersPage() {
                 if (isChat) {
                     isChat = false
                     setActiveWhatsAppChatView(null)
+                    setActiveCheckoutChatSession(null)
                 } else if (isHistory) {
                     isHistory = false
                     setWhatsappModalOpen(false)
@@ -3267,6 +3276,31 @@ export default function TodayOrdersPage() {
                 onInspectOrder={handleEditOrder}
                 onAssignDelivery={handleDeliveryStatusClick}
                 onPrintOrder={handlePrint}
+            />
+        )
+    }
+
+    const renderActiveCheckoutChat = (embedded: boolean) => {
+        if (!activeCheckoutChatSession) return null
+        return (
+            <CheckoutSessionChatView
+                embedded={embedded}
+                flushEmbedded={embedded}
+                key={activeCheckoutChatSession.id}
+                session={activeCheckoutChatSession}
+                onBack={() => setActiveCheckoutChatSession(null)}
+                onOpenManualOrder={(session) => handleOpenManualOrderFromCheckout(session)}
+                onCloseCheckout={async (session) => {
+                    try {
+                        await updateDoc(doc(db, 'checkoutProgress', session.id), {
+                            status: 'closed',
+                            closedAtMillis: Date.now(),
+                        })
+                    } catch (err) {
+                        console.error('[Dashboard] Error closing checkout session:', err)
+                    }
+                    setActiveCheckoutChatSession(null)
+                }}
             />
         )
     }
@@ -3582,6 +3616,8 @@ export default function TodayOrdersPage() {
                     {/* Main Content Area: Conditional Rendering */}
                     {activeWhatsAppChatView && !showChatEmbeddedInDesktop ? (
                         renderActiveWhatsAppChat(false)
+                    ) : activeCheckoutChatSession && !showChatEmbeddedInDesktop ? (
+                        renderActiveCheckoutChat(false)
                     ) : whatsappModalOpen && !showWhatsAppHistoryEmbeddedInDesktop ? (
                         renderWhatsAppHistory(false)
                     ) : liveCheckoutsFullScreenOpen && businessId ? (
@@ -3615,6 +3651,7 @@ export default function TodayOrdersPage() {
                             whatsappLoading={whatsappLoading}
                             onOpenWhatsApp={() => setWhatsappModalOpen(true)}
                             onOpenWhatsAppChat={(conv, initialTab, resolvedProfile, activeOrder) => {
+                                setActiveCheckoutChatSession(null)
                                 setActiveWhatsAppChatView({
                                     docId: conv.docId || conv.id,
                                     conversation: conv,
@@ -3622,6 +3659,10 @@ export default function TodayOrdersPage() {
                                     resolvedProfile,
                                     activeOrder
                                 })
+                            }}
+                            onOpenCheckoutChat={(session) => {
+                                setActiveWhatsAppChatView(null)
+                                setActiveCheckoutChatSession(session)
                             }}
                             onSelectWhatsAppConversation={(conv, draft) => {
                                 setSelectedWhatsAppConversation(conv)
@@ -3984,6 +4025,7 @@ export default function TodayOrdersPage() {
                                                                 whatsappLoading={whatsappLoading}
                                                                 onOpenWhatsApp={() => setWhatsappModalOpen(true)}
                                                                 onOpenWhatsAppChat={(conv, initialTab, resolvedProfile, activeOrder) => {
+                                                                    setActiveCheckoutChatSession(null)
                                                                     setActiveWhatsAppChatView({
                                                                         docId: conv.docId || conv.id,
                                                                         conversation: conv,
@@ -3991,6 +4033,10 @@ export default function TodayOrdersPage() {
                                                                         resolvedProfile,
                                                                         activeOrder
                                                                     })
+                                                                }}
+                                                                onOpenCheckoutChat={(session) => {
+                                                                    setActiveWhatsAppChatView(null)
+                                                                    setActiveCheckoutChatSession(session)
                                                                 }}
                                                                 onSelectWhatsAppConversation={(conv, draft) => {
                                                                     setSelectedWhatsAppConversation(conv)
@@ -4004,9 +4050,11 @@ export default function TodayOrdersPage() {
                                                             </div>
                                                         </div>
 
-                                                        {showChatEmbeddedInDesktop && activeWhatsAppChatView && (
+                                                        {showChatEmbeddedInDesktop && (activeWhatsAppChatView || activeCheckoutChatSession) && (
                                                             <div className="relative lg:w-[330px] xl:w-[380px] lg:shrink-0 h-full overflow-hidden animate-in fade-in slide-in-from-left-2 duration-150">
-                                                                {renderActiveWhatsAppChat(true)}
+                                                                {activeWhatsAppChatView
+                                                                    ? renderActiveWhatsAppChat(true)
+                                                                    : renderActiveCheckoutChat(true)}
                                                             </div>
                                                         )}
                                                     </div>

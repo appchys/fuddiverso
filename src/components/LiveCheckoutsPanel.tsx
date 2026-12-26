@@ -20,6 +20,7 @@ import { AiAgentConfigModal } from '@/components/AiAgentConfigModal';
 import { InstagramConnectModal } from '@/components/InstagramConnectModal';
 import { formatWhatsAppMessageText } from '@/lib/whatsapp-format';
 import { evaluateChatAiPause } from '@/lib/ai-pause-utils';
+import { CheckoutSessionChatView } from '@/components/CheckoutSessionChatView';
 
 const persistedLiveCheckoutsScrollByKey = new Map<string, number>();
 
@@ -139,6 +140,7 @@ interface LiveCheckoutsPanelProps {
         resolvedProfile?: ResolvedWhatsAppClientProfile,
         activeOrder?: any
     ) => void;
+    onOpenCheckoutChat?: (session: CheckoutSession) => void;
     onSelectWhatsAppConversation?: (conv: PendingWhatsAppConversation, draft?: WhatsAppPreorderDraft) => void;
     onCloseWhatsAppConversation?: (docId: string) => void;
     renderOrderCard?: (order: any) => React.ReactNode;
@@ -166,6 +168,7 @@ export function LiveCheckoutsPanel({
     whatsappLoading = false,
     onOpenWhatsApp,
     onOpenWhatsAppChat,
+    onOpenCheckoutChat,
     onSelectWhatsAppConversation,
     onCloseWhatsAppConversation,
     renderOrderCard,
@@ -176,6 +179,7 @@ export function LiveCheckoutsPanel({
 }: LiveCheckoutsPanelProps) {
     const [rawCheckouts, setRawCheckouts] = useState<CheckoutSession[]>([]);
     const [dismissedCheckoutIds, setDismissedCheckoutIds] = useState<Set<string>>(new Set());
+    const [internalCheckoutChatSession, setInternalCheckoutChatSession] = useState<CheckoutSession | null>(null);
     const [loading, setLoading] = useState(true);
     const [isExpanded, setIsExpanded] = useState(true);
     const [showBaileysModal, setShowBaileysModal] = useState(false);
@@ -681,7 +685,13 @@ export function LiveCheckoutsPanel({
                 key={entry.key}
                 session={entry.session}
                 onOpenManualOrder={onOpenManualOrder}
-                onCloseWhatsApp={onCloseWhatsAppConversation}
+                onOpenCheckoutChat={() => {
+                    if (onOpenCheckoutChat) {
+                        onOpenCheckoutChat(entry.session);
+                    } else {
+                        setInternalCheckoutChatSession(entry.session);
+                    }
+                }}
                 onCloseCheckout={() => handleCloseCheckout(entry.session)}
             />
         )
@@ -903,6 +913,14 @@ export function LiveCheckoutsPanel({
                     businessId={businessId}
                     onClose={() => setShowAutoRepliesModal(false)}
                 />
+                {internalCheckoutChatSession && (
+                    <CheckoutSessionChatView
+                        session={internalCheckoutChatSession}
+                        onBack={() => setInternalCheckoutChatSession(null)}
+                        onOpenManualOrder={onOpenManualOrder}
+                        onCloseCheckout={(s) => handleCloseCheckout(s)}
+                    />
+                )}
                 <AiAgentConfigModal
                     isOpen={showAiAgentModal}
                     businessId={businessId}
@@ -1131,6 +1149,14 @@ export function LiveCheckoutsPanel({
                 businessId={businessId}
                 onClose={() => setShowInstagramModal(false)}
             />
+            {internalCheckoutChatSession && (
+                <CheckoutSessionChatView
+                    session={internalCheckoutChatSession}
+                    onBack={() => setInternalCheckoutChatSession(null)}
+                    onOpenManualOrder={onOpenManualOrder}
+                    onCloseCheckout={(s) => handleCloseCheckout(s)}
+                />
+            )}
         </div>
     );
 }
@@ -3079,19 +3105,15 @@ function CheckoutSessionCard({
     session,
     onOpenManualOrder,
     linkedWhatsApp,
-    onCloseWhatsApp,
+    onOpenCheckoutChat,
     onCloseCheckout,
 }: {
     session: CheckoutSession;
     onOpenManualOrder?: (session: CheckoutSession) => void;
     linkedWhatsApp?: PendingWhatsAppConversation;
-    onCloseWhatsApp?: (docId: string) => void;
+    onOpenCheckoutChat?: () => void;
     onCloseCheckout?: () => void;
 }) {
-    const [isExpanded, setIsExpanded] = useState(false);
-    const [comboModalProduct, setComboModalProduct] = useState<Product | null>(null);
-    const [mapExpanded, setMapExpanded] = useState(false);
-
     const checkoutDate = getSessionUpdatedDate(session);
     const lastUpdate = linkedWhatsApp?.timestampMillis && linkedWhatsApp.timestampMillis > checkoutDate.getTime()
         ? new Date(linkedWhatsApp.timestampMillis)
@@ -3107,8 +3129,6 @@ function CheckoutSessionCard({
         }
     };
 
-    const cleanPhone = (session.customerData?.phone || '').replace(/\D/g, '');
-    const isPickup = session.deliveryData?.type === 'pickup';
     const totalEst = (session.cartItems?.reduce((acc, item) => acc + ((item.price || item.product?.price || 0) * item.quantity), 0) || 0) + (parseFloat(session.deliveryData?.tarifa || '0') || 0);
 
     // Estado de completitud por paso del checkout (omitiendo Paso 1: Cliente)
@@ -3136,15 +3156,6 @@ function CheckoutSessionCard({
     ].filter(Boolean).length;
     const completedStepsTooltip = `Completar pedido (${completedStepsCount}/4 pasos completados)`;
 
-    const deliveryCoordinates = getDeliveryCoordinates(session.deliveryData?.latlong);
-    const displayReferences = cleanDeliveryReferences(session.deliveryData?.references);
-    const deliveryMapsUrl = deliveryCoordinates
-        ? `https://www.google.com/maps/search/?api=1&query=${deliveryCoordinates.lat},${deliveryCoordinates.lng}`
-        : undefined;
-    const deliveryMapImageUrl = deliveryCoordinates
-        ? `https://maps.googleapis.com/maps/api/staticmap?center=${deliveryCoordinates.lat},${deliveryCoordinates.lng}&zoom=16&size=600x180&scale=2&maptype=roadmap&markers=color:red%7C${deliveryCoordinates.lat},${deliveryCoordinates.lng}&key=${GOOGLE_MAPS_API_KEY}`
-        : undefined;
-
     const displayName =
         session.customerData?.name ||
         linkedWhatsApp?.effectiveName ||
@@ -3158,10 +3169,10 @@ function CheckoutSessionCard({
 
     return (
         <div className="bg-white transition-colors">
-            {/* Header estilo WhatsApp: avatar con badge de carrito + nombre/hora + preview de productos y pasos */}
+            {/* Header estilo WhatsApp: al hacer clic se abre como chat */}
             <div
                 className="px-3.5 py-3 bg-white cursor-pointer hover:bg-gray-50/80 transition-colors"
-                onClick={() => setIsExpanded(!isExpanded)}
+                onClick={() => onOpenCheckoutChat?.()}
             >
                 <div className="flex items-start gap-3">
                     <ChatAvatar
@@ -3194,7 +3205,7 @@ function CheckoutSessionCard({
                             )}
                         </div>
 
-                        {/* Segunda fila: Vista previa de productos a la izquierda + indicadores de pasos y chevron a la derecha */}
+                        {/* Segunda fila: Vista previa de productos a la izquierda + indicador de pasos a la derecha */}
                         <div className="flex items-center justify-between gap-2">
                             <div className="flex-1 min-w-0 space-y-0.5">
                                 {session.cartItems?.slice(0, 2).map((item, idx) => {
@@ -3220,9 +3231,6 @@ function CheckoutSessionCard({
                                     isCheckout
                                     onClick={handleCompleteCheckout}
                                 />
-                                <span className="text-gray-400 text-xs flex items-center pl-0.5 font-medium">
-                                    <i className={`bi bi-chevron-${isExpanded ? 'up' : 'down'} transition-transform duration-200`}></i>
-                                </span>
                             </div>
                         </div>
 
@@ -3247,177 +3255,6 @@ function CheckoutSessionCard({
                     </div>
                 </div>
             </div>
-
-            {/* Expanded Body */}
-            {isExpanded && (
-                <div className="p-3.5 sm:p-4 bg-slate-50/70 border-t border-gray-100 text-xs space-y-3.5 animate-in slide-in-from-top-2 duration-200">
-                    {/* Delivery & Payment Info */}
-                    <div className="grid grid-cols-1 gap-2.5">
-                        {/* Delivery & Payment Info */}
-                        <div className="bg-white p-2.5 rounded-lg border border-gray-200/80 space-y-2">
-                            <p className="text-[10px] font-bold text-gray-400 uppercase tracking-wider">Entrega y Pago</p>
-                            
-                            <div className="space-y-1.5">
-                                {!isPickup && deliveryCoordinates && deliveryMapImageUrl && deliveryMapsUrl ? (
-                                    <>
-                                        <button
-                                            type="button"
-                                            onClick={(e) => {
-                                                e.stopPropagation();
-                                                setMapExpanded(!mapExpanded);
-                                            }}
-                                            className="group flex w-full max-w-full items-start justify-between gap-1.5 rounded-lg p-1.5 text-left text-xs text-gray-700 transition-colors hover:bg-red-50/70 hover:text-red-700 -m-1"
-                                            title={mapExpanded ? 'Ocultar mapa de entrega' : 'Ver mapa de entrega'}
-                                            aria-expanded={mapExpanded}
-                                        >
-                                            <div className="flex items-start gap-1.5 min-w-0 flex-1">
-                                                <i className="bi bi-geo-alt-fill text-red-500 mt-0.5 shrink-0 group-hover:scale-110 transition-transform"></i>
-                                                <div className="min-w-0 flex-1">
-                                                    <span className="line-clamp-2 leading-tight font-medium">
-                                                        {session.deliveryData?.address || "Ubicación"}
-                                                    </span>
-                                                    {displayReferences && (
-                                                        <span className="block text-[10px] text-gray-500 italic mt-0.5 group-hover:text-red-600">
-                                                            Ref: {displayReferences}
-                                                        </span>
-                                                    )}
-                                                </div>
-                                            </div>
-                                            <i className={`bi bi-chevron-${mapExpanded ? 'up' : 'down'} text-[10px] text-gray-400 group-hover:text-red-500 mt-0.5 shrink-0 transition-transform`}></i>
-                                        </button>
-
-                                        {mapExpanded && (
-                                            <div className="mt-1.5 overflow-hidden rounded-xl border border-red-100 bg-red-50/50 animate-in slide-in-from-top-1 duration-150">
-                                                <a
-                                                    href={deliveryMapsUrl}
-                                                    target="_blank"
-                                                    rel="noreferrer"
-                                                    onClick={(e) => e.stopPropagation()}
-                                                    className="block relative group/map"
-                                                    title="Abrir ubicación en Google Maps"
-                                                >
-                                                    <img
-                                                        src={deliveryMapImageUrl}
-                                                        alt="Mapa de entrega"
-                                                        className="h-28 w-full object-cover"
-                                                        loading="lazy"
-                                                    />
-                                                    <div className="absolute inset-0 bg-black/0 group-hover/map:bg-black/10 transition-colors flex items-center justify-center">
-                                                        <span className="opacity-0 group-hover/map:opacity-100 bg-white/90 text-gray-800 text-[10px] font-bold px-2 py-0.5 rounded shadow-xs transition-opacity">
-                                                            Abrir en Maps ↗
-                                                        </span>
-                                                    </div>
-                                                </a>
-                                            </div>
-                                        )}
-                                    </>
-                                ) : (
-                                    <div className="flex items-start gap-1.5 text-gray-700">
-                                        <i className="bi bi-geo-alt-fill text-red-500 mt-0.5 shrink-0"></i>
-                                        <div className="min-w-0">
-                                            <span className="line-clamp-2 leading-tight font-medium">
-                                                {session.deliveryData?.address || (isPickup ? "Retiro en local" : "Sin dirección todavía")}
-                                            </span>
-                                            {displayReferences && (
-                                                <span className="block text-[10px] text-gray-500 italic mt-0.5">
-                                                    Ref: {displayReferences}
-                                                </span>
-                                            )}
-                                        </div>
-                                    </div>
-                                )}
-                            </div>
-
-                            <div className="flex items-center gap-1.5 text-gray-700 pt-1 border-t border-gray-100">
-                                <i className="bi bi-credit-card-2-front text-gray-400 shrink-0"></i>
-                                <span className="capitalize font-medium">
-                                    {session.paymentData?.method ? (
-                                        session.paymentData.method === 'cash' ? 'Efectivo' :
-                                        session.paymentData.method === 'transfer' ? 'Transferencia' :
-                                        session.paymentData.method === 'mixed' ? 'Pago Mixto' : session.paymentData.method
-                                    ) : 'Método de pago pendiente'}
-                                </span>
-                            </div>
-                        </div>
-                    </div>
-
-                    {/* Cart Details */}
-                    <div className="bg-white p-3 rounded-lg border border-gray-200/80 space-y-2">
-                        <p className="text-[10px] font-bold text-gray-400 uppercase tracking-wider">Productos en Carrito</p>
-                        <div className="divide-y divide-gray-100">
-                            {session.cartItems?.map((item: any, idx: number) => {
-                                const variant = item.variant || item.variantName;
-                                const itemPrice = (item.price || item.product?.price || 0) * item.quantity;
-                                return (
-                                    <div key={idx} className="py-1.5 flex justify-between items-start gap-2">
-                                        <div className="min-w-0">
-                                            <div className="text-gray-800 font-medium leading-tight">
-                                                <span className="font-bold text-gray-900">{item.quantity}x</span> {item.name}
-                                            </div>
-                                            {variant && <div className="text-[10px] text-gray-500 mt-0.5">{variant}</div>}
-                                        </div>
-                                        <span className="font-bold text-gray-900 shrink-0">
-                                            ${itemPrice.toFixed(2)}
-                                        </span>
-                                    </div>
-                                );
-                            })}
-                        </div>
-
-                        {/* Delivery fee & Total */}
-                        <div className="border-t border-gray-200 pt-2 flex justify-between items-center">
-                            <span className="text-xs text-gray-500">
-                                {isPickup ? 'Retiro en local' : `Envío: $${parseFloat(session.deliveryData?.tarifa || '0').toFixed(2)}`}
-                            </span>
-                            <div className="flex items-center gap-1.5">
-                                <span className="text-[10px] font-bold uppercase text-gray-500">Total Est.:</span>
-                                <span className="text-sm font-black text-gray-900">${totalEst.toFixed(2)}</span>
-                            </div>
-                        </div>
-                    </div>
-
-                    {/* Linked WhatsApp Messages */}
-                    {linkedWhatsApp && (
-                        <div className="bg-green-50/50 p-3 rounded-lg border border-green-200/80 space-y-2">
-                            <div className="flex items-center justify-between gap-2">
-                                <p className="text-[10px] font-bold text-green-700 uppercase tracking-wider flex items-center gap-1.5">
-                                    <i className="bi bi-whatsapp"></i>
-                                    Mensajes de WhatsApp
-                                </p>
-                                {onCloseWhatsApp && (
-                                    <button
-                                        type="button"
-                                        onClick={(e) => {
-                                            e.stopPropagation();
-                                            onCloseWhatsApp(linkedWhatsApp.docId);
-                                        }}
-                                        className="text-[10px] font-bold text-gray-500 hover:text-gray-700 px-1.5 py-0.5 rounded hover:bg-white/80 transition-colors"
-                                        title="Archivar conversación"
-                                    >
-                                        <i className="bi bi-archive mr-0.5"></i>
-                                        Archivar chat
-                                    </button>
-                                )}
-                            </div>
-                            <div className="space-y-1.5">
-                                {(linkedWhatsApp.recentMessages && linkedWhatsApp.recentMessages.length > 0
-                                    ? linkedWhatsApp.recentMessages
-                                    : linkedWhatsApp.lastMessage
-                                        ? [linkedWhatsApp.lastMessage]
-                                        : []
-                                ).slice(-5).map((msg, idx) => (
-                                    <div
-                                        key={idx}
-                                        className="bg-white border border-green-100 rounded-lg px-2.5 py-1.5 text-xs text-gray-800 whitespace-pre-wrap break-words"
-                                    >
-                                        {formatWhatsAppMessageText(msg)}
-                                    </div>
-                                ))}
-                            </div>
-                        </div>
-                    )}
-                </div>
-            )}
         </div>
     );
 }

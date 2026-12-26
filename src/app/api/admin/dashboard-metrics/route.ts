@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { Timestamp } from 'firebase-admin/firestore'
 import { ensureAdminAuth, ensureAdminDb } from '@/lib/firebase-admin'
-import { DEFAULT_ADMIN_EMAILS } from '@/lib/admin-auth'
+import { getAllowedAdminEmails } from '@/lib/admin-auth'
 import { VISIT_SOURCE_ORDER, VisitSource, normalizeVisitSource } from '@/lib/visit-source'
 
 export const dynamic = 'force-dynamic'
@@ -83,11 +83,7 @@ export async function GET(req: NextRequest) {
 
     const decoded = await adminAuth.verifyIdToken(token)
     const email = String(decoded?.email || '').trim().toLowerCase()
-    const envList = String(process.env.FUDDI_ADMIN_INBOX_EMAILS || '')
-      .split(',')
-      .map((e) => e.trim().toLowerCase())
-      .filter(Boolean)
-    const allowList = envList.length > 0 ? envList : DEFAULT_ADMIN_EMAILS
+    const allowList = getAllowedAdminEmails()
     if (!email || !allowList.includes(email)) {
       return NextResponse.json({ error: 'Acceso denegado' }, { status: 403 })
     }

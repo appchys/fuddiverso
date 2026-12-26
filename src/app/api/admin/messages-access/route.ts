@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { FieldValue } from 'firebase-admin/firestore'
 import { ensureAdminAuth, ensureAdminDb } from '@/lib/firebase-admin'
-import { DEFAULT_ADMIN_EMAILS } from '@/lib/admin-auth'
+import { getAllowedAdminEmails } from '@/lib/admin-auth'
 
 /** Documento de Firestore del buzón de WhatsApp del Administrador (/admin/messages) */
 const ADMIN_INBOX_DOC_ID = 'fuddi_admin'
@@ -30,12 +30,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'La cuenta no tiene email' }, { status: 400 })
     }
 
-    const envList = String(process.env.FUDDI_ADMIN_INBOX_EMAILS || '')
-      .split(',')
-      .map((e) => e.trim().toLowerCase())
-      .filter(Boolean)
-
-    const allowList = envList.length > 0 ? envList : DEFAULT_ADMIN_EMAILS
+    const allowList = getAllowedAdminEmails()
 
     if (!allowList.includes(email)) {
       return NextResponse.json(
