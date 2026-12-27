@@ -143,6 +143,13 @@ export function CheckoutContent({
 
   const [business, setBusiness] = useState<Business | null>(embeddedBusiness ?? null)
 
+  // Mantener sincronizado el negocio cuando el padre (StorePageClient) recibe actualizaciones en tiempo real
+  useEffect(() => {
+    if (embeddedBusiness) {
+      setBusiness(embeddedBusiness)
+    }
+  }, [embeddedBusiness])
+
   const [clientFound, setClientFound] = useState<any | null>(null)
   const [clientSearching, setClientSearching] = useState(false)
   const [showNameField, setShowNameField] = useState(false)
@@ -1871,17 +1878,34 @@ export function CheckoutContent({
     }
 
     try {
-      // Validar disponibilidad fresca (manual + stock en tiempo real desde Firestore) antes de crear la orden
+      // Validar disponibilidad fresca (horario/estado de tienda + productos + stock desde Firestore) antes de crear la orden
       const targetBusinessId = embeddedBusinessId || searchParams?.get('businessId') || business?.id
       let productsForValidation = allProducts
       let stockMapForValidation = stockMap
+      let freshBusinessForValidation: Business | null = business
+      let freshPartnersForValidation: Business[] = partnerBusinesses
 
       if (targetBusinessId) {
         try {
-          const [freshProducts, freshStockSummary] = await Promise.all([
+          const [freshProducts, freshStockSummary, freshBusiness, freshPartners] = await Promise.all([
             getProductsByBusiness(targetBusinessId, true),
-            getIngredientStockSummary(targetBusinessId)
+            getIngredientStockSummary(targetBusinessId),
+            getBusiness(targetBusinessId, true),
+            partnerBusinessIds.length > 0
+              ? Promise.all(partnerBusinessIds.map((pid) => getBusiness(pid, true)))
+              : Promise.resolve([] as Array<Business | null>)
           ])
+          if (freshBusiness) {
+            freshBusinessForValidation = freshBusiness
+            setBusiness(freshBusiness)
+          }
+          if (partnerBusinessIds.length > 0) {
+            const validPartners = freshPartners.filter((b): b is Business => Boolean(b))
+            if (validPartners.length > 0) {
+              freshPartnersForValidation = validPartners
+              setPartnerBusinesses(validPartners)
+            }
+          }
           if (freshProducts.length > 0) {
             productsForValidation = freshProducts
             setAllProducts(freshProducts)
@@ -1895,7 +1919,58 @@ export function CheckoutContent({
           stockMapForValidation = freshMap
           setStockMap(freshMap)
         } catch (stockCheckErr) {
-          console.warn('No se pudo refrescar stock antes de confirmar; usando estado local:', stockCheckErr)
+          console.warn('No se pudo refrescar tienda/stock antes de confirmar; usando estado local:', stockCheckErr)
+        }
+      }
+
+      // Validación crítica de horario y estado de la tienda con datos frescos de Firestore
+      const freshInvolvedBusinesses: Business[] = []
+      if (freshBusinessForValidation) freshInvolvedBusinesses.push(freshBusinessForValidation)
+      for (const pb of freshPartnersForValidation) {
+        if (pb && pb.id !== freshBusinessForValidation?.id) freshInvolvedBusinesses.push(pb)
+      }
+
+      if (!timingData.type) {
+        abortSubmission()
+        alert('Por favor selecciona el horario de tu pedido (Inmediato o Programar) antes de confirmar.')
+        return
+      }
+
+      if (timingData.type === 'immediate') {
+        const openForImmediate = isSharedMultiStoreCart
+          ? freshInvolvedBusinesses.length >= 2 && areAllStoresOpen(freshInvolvedBusinesses)
+          : Boolean(freshBusinessForValidation && isStoreOpen(freshBusinessForValidation))
+        if (!openForImmediate) {
+          abortSubmission()
+          setTimingData({ type: '', scheduledDate: '', scheduledTime: '' })
+          alert(
+            isSharedMultiStoreCart
+              ? 'Alguna de las tiendas de tu pedido cerró su horario de atención inmediata. Por favor elige "Programar" para otro horario.'
+              : 'La tienda está cerrada en este momento y no acepta pedidos inmediatos. Por favor elige "Programar" para un horario disponible.'
+          )
+          return
+        }
+      } else if (timingData.type === 'scheduled') {
+        if (!timingData.scheduledDate || !timingData.scheduledTime) {
+          abortSubmission()
+          alert('Por favor completa la fecha y hora programada de tu pedido.')
+          return
+        }
+        const openForScheduled = isSharedMultiStoreCart
+          ? freshInvolvedBusinesses.length >= 2 &&
+            isSpecificTimeOpenForAll(freshInvolvedBusinesses, timingData.scheduledDate, timingData.scheduledTime)
+          : Boolean(
+              freshBusinessForValidation &&
+                isSpecificTimeOpen(freshBusinessForValidation, timingData.scheduledDate, timingData.scheduledTime)
+            )
+        if (!openForScheduled) {
+          abortSubmission()
+          alert(
+            isSharedMultiStoreCart
+              ? 'La fecha y hora elegidas ya no coinciden con el horario de atención de todas las tiendas del pedido. Por favor selecciona otro horario.'
+              : 'La tienda está cerrada en la fecha y hora elegidas. Por favor selecciona otro horario disponible.'
+          )
+          return
         }
       }
 

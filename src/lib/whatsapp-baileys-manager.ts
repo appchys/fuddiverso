@@ -1819,6 +1819,8 @@ class WhatsAppBaileysManager {
         s.socket?.ev?.removeAllListeners?.('connection.update')
         s.socket?.ev?.removeAllListeners?.('messages.upsert')
         s.socket?.ev?.removeAllListeners?.('messages.update')
+        s.socket?.ev?.removeAllListeners?.('messages.reaction')
+        s.socket?.ev?.removeAllListeners?.('chats.update')
         s.socket?.ev?.removeAllListeners?.('presence.update')
         s.socket?.ev?.removeAllListeners?.('creds.update')
       } catch {}
@@ -2260,6 +2262,8 @@ class WhatsAppBaileysManager {
           session.socket.ev?.removeAllListeners?.('connection.update')
           session.socket.ev?.removeAllListeners?.('messages.upsert')
           session.socket.ev?.removeAllListeners?.('messages.update')
+          session.socket.ev?.removeAllListeners?.('messages.reaction')
+          session.socket.ev?.removeAllListeners?.('chats.update')
           session.socket.ev?.removeAllListeners?.('presence.update')
           session.socket.ev?.removeAllListeners?.('creds.update')
           session.socket.end?.(undefined)
@@ -2454,7 +2458,8 @@ class WhatsAppBaileysManager {
         }
       })
 
-      // Capturar confirmaciones de entrega/lectura (1 check, 2 checks, 2 checks azules)
+      // Capturar confirmaciones de entrega/lectura (1 check, 2 checks, 2 checks azules),
+      // recibos de lectura propia desde otros dispositivos (read-self / played en celular, Web o Desktop),
       // y mensajes cuyo contenido llegó diferido tras retry de descifrado Signal
       sock.ev.on('messages.update', async (updates) => {
         const statusUpdates: Array<{
@@ -2462,24 +2467,36 @@ class WhatsAppBaileysManager {
           waMsgId: string
           status: MessageDeliveryStatus
         }> = []
+        const selfReadUpdates: Array<{
+          remoteJid: string
+          waMsgId: string
+          readAtMillis: number
+        }> = []
 
         for (const item of updates) {
           try {
             const remoteJid = item?.key?.remoteJid
             const waMsgId = item?.key?.id
             const mappedStatus = mapWaStatusToDeliveryStatus((item?.update as any)?.status)
-            if (
-              remoteJid &&
-              waMsgId &&
-              mappedStatus &&
-              item?.key?.fromMe !== false &&
+            const isDirectChat =
+              Boolean(remoteJid) &&
               remoteJid !== 'status@broadcast' &&
-              !remoteJid.endsWith('@g.us') &&
-              !remoteJid.endsWith('@newsletter') &&
-              !remoteJid.endsWith('@broadcast')
-            ) {
-              rememberPendingStatus(session, waMsgId, mappedStatus)
-              statusUpdates.push({ remoteJid, waMsgId, status: mappedStatus })
+              !remoteJid!.endsWith('@g.us') &&
+              !remoteJid!.endsWith('@newsletter') &&
+              !remoteJid!.endsWith('@broadcast')
+
+            if (remoteJid && waMsgId && mappedStatus && isDirectChat) {
+              if (item?.key?.fromMe !== false) {
+                rememberPendingStatus(session, waMsgId, mappedStatus)
+                statusUpdates.push({ remoteJid, waMsgId, status: mappedStatus })
+              } else if (mappedStatus === 'read') {
+                // Otro dispositivo nuestro (p. ej. la app de WhatsApp en el celular) leyó o reprodujo
+                // un mensaje entrante del cliente (receipt type="read-self" o "played")
+                const rawTs = Number((item?.update as any)?.messageTimestamp || 0)
+                const readAtMillis =
+                  rawTs > 0 ? (rawTs < 10_000_000_000 ? rawTs * 1000 : rawTs) : Date.now()
+                selfReadUpdates.push({ remoteJid, waMsgId, readAtMillis })
+              }
             }
 
             const updatedMessage = item?.update?.message
@@ -2500,6 +2517,12 @@ class WhatsAppBaileysManager {
         if (statusUpdates.length > 0) {
           await this.handleMessageStatusUpdates(session, statusUpdates).catch((err) =>
             console.warn('[Baileys] Error actualizando deliveryStatus:', err)
+          )
+        }
+
+        if (selfReadUpdates.length > 0) {
+          await this.handleSelfReadReceipts(session, selfReadUpdates).catch((err) =>
+            console.warn('[Baileys] Error sincronizando lectura desde otro dispositivo:', err)
           )
         }
       })
@@ -2568,36 +2591,25 @@ class WhatsAppBaileysManager {
         }
       })
 
-      // Sincronizar lectura desde WhatsApp → Firestore (si el usuario lee el chat en WhatsApp, poner unreadCount = 0)
+      // Sincronizar lectura desde WhatsApp → Firestore (si el usuario lee o marca como leído el chat en otro dispositivo, poner unreadCount = 0)
       sock.ev.on('chats.update', async (updates) => {
+        const readJids: string[] = []
         for (const chat of updates) {
-          try {
-            if (chat?.unreadCount !== 0) continue
-            const remoteJid = String(chat?.id || '').trim()
-            if (
-              !remoteJid ||
-              remoteJid === 'status@broadcast' ||
-              remoteJid.endsWith('@g.us') ||
-              remoteJid.endsWith('@newsletter')
-            ) {
-              continue
-            }
-            const db = ensureAdminDb()
-            if (!db) continue
-            const colRef = db
-              .collection('businesses')
-              .doc(toSafeFirestoreDocId(session.businessId))
-              .collection('whatsappPending')
-            const snap = await colRef.where('whatsappJid', '==', remoteJid).limit(3).get()
-            for (const docSnap of snap.docs) {
-              const data = docSnap.data() || {}
-              if (typeof data.unreadCount === 'number' && data.unreadCount > 0) {
-                await docSnap.ref.set({ unreadCount: 0 }, { merge: true })
-              }
-            }
-          } catch {
-            // Ignorar errores transitorios de sincronización de lectura
+          if (chat?.unreadCount !== 0) continue
+          const remoteJid = String(chat?.id || '').trim()
+          if (
+            !remoteJid ||
+            remoteJid === 'status@broadcast' ||
+            remoteJid.endsWith('@g.us') ||
+            remoteJid.endsWith('@newsletter') ||
+            remoteJid.endsWith('@broadcast')
+          ) {
+            continue
           }
+          readJids.push(remoteJid)
+        }
+        if (readJids.length > 0) {
+          await this.markChatsReadFromRemoteDevice(session, readJids).catch(() => {})
         }
       })
 
@@ -2635,6 +2647,8 @@ class WhatsAppBaileysManager {
         session.socket.ev?.removeAllListeners?.('connection.update')
         session.socket.ev?.removeAllListeners?.('messages.upsert')
         session.socket.ev?.removeAllListeners?.('messages.update')
+        session.socket.ev?.removeAllListeners?.('messages.reaction')
+        session.socket.ev?.removeAllListeners?.('chats.update')
         session.socket.ev?.removeAllListeners?.('presence.update')
         session.socket.ev?.removeAllListeners?.('creds.update')
         session.socket.ev?.removeAllListeners?.('messaging-history.set')
@@ -2957,6 +2971,208 @@ class WhatsAppBaileysManager {
           tx.set(targetDocRef, { chatHistory: nextHistory }, { merge: true })
         }
       })
+    }
+  }
+
+  private async resolveConversationDocIdsForJid(
+    session: ManagedSession,
+    colRef: FirebaseFirestore.CollectionReference,
+    remoteJid: string,
+    waMsgIds: string[] = []
+  ): Promise<string[]> {
+    const docIdSet = new Set<string>()
+    const normalizedJid = remoteJid.replace(/:\d+@/, '@')
+
+    // 1. Búsqueda instantánea por caché en memoria (waMsgId -> docId)
+    for (const waId of waMsgIds) {
+      const cachedDocId = session.waMsgIdToDocId.get(waId)
+      if (cachedDocId) {
+        docIdSet.add(cachedDocId)
+      }
+    }
+
+    // 2. Resolución directa por teléfono / LID (phone:${normPhone} / phone_${normPhone})
+    const isLid = normalizedJid.endsWith('@lid')
+    let phoneSource = normalizedJid.split('@')[0]
+    if (isLid) {
+      const mappedPhone = await this.resolvePhoneFromLid(session.businessId, normalizedJid)
+      if (mappedPhone) phoneSource = mappedPhone
+    }
+    const normPhone = normalizeEcuadorPhone(phoneSource)
+    if (normPhone.length >= 9) {
+      const [colonSnap, underscoreSnap] = await Promise.all([
+        colRef.doc(`phone:${normPhone}`).get(),
+        colRef.doc(`phone_${normPhone}`).get(),
+      ])
+      if (colonSnap.exists) docIdSet.add(colonSnap.id)
+      if (underscoreSnap.exists) docIdSet.add(underscoreSnap.id)
+    }
+
+    // 3. Búsqueda por whatsappJid (soporta tanto @s.whatsapp.net como @lid alterno)
+    if (docIdSet.size === 0) {
+      const jidCandidates = new Set<string>([remoteJid, normalizedJid])
+      if (normPhone.length >= 9) {
+        const canonicalPhoneJid = ecuadorPhoneToJid(normPhone, null)
+        if (canonicalPhoneJid) jidCandidates.add(canonicalPhoneJid)
+        if (!isLid) {
+          const mappedLid = await this.resolveLidFromPhone(session.businessId, normPhone)
+          if (mappedLid) jidCandidates.add(mappedLid)
+        }
+      }
+      for (const candidateJid of jidCandidates) {
+        const snap = await colRef.where('whatsappJid', '==', candidateJid).limit(3).get()
+        for (const docSnap of snap.docs) {
+          docIdSet.add(docSnap.id)
+        }
+        if (docIdSet.size > 0) break
+      }
+    }
+
+    // 4. Último recurso: buscar en conversaciones recientes por whatsappJid o waMsgIds en chatHistory
+    if (docIdSet.size === 0 && waMsgIds.length > 0) {
+      const recentSnap = await colRef.orderBy('timestampMillis', 'desc').limit(30).get()
+      const targetSet = new Set(waMsgIds)
+      for (const d of recentSnap.docs) {
+        const data = d.data() || {}
+        if (data.whatsappJid === remoteJid || data.whatsappJid === normalizedJid) {
+          docIdSet.add(d.id)
+          continue
+        }
+        const hist: any[] = Array.isArray(data.chatHistory) ? data.chatHistory : []
+        if (
+          hist.some(
+            (h) => (h?.id && targetSet.has(h.id)) || (h?.waMsgId && targetSet.has(h.waMsgId))
+          )
+        ) {
+          docIdSet.add(d.id)
+        }
+      }
+    }
+
+    return Array.from(docIdSet)
+  }
+
+  private async handleSelfReadReceipts(
+    session: ManagedSession,
+    updates: Array<{ remoteJid: string; waMsgId: string; readAtMillis: number }>
+  ) {
+    const db = ensureAdminDb()
+    if (!db || updates.length === 0) return
+
+    const colRef = db
+      .collection('businesses')
+      .doc(toSafeFirestoreDocId(session.businessId))
+      .collection('whatsappPending')
+
+    // Agrupar por remoteJid para minimizar lecturas/transacciones en Firestore
+    const byRemoteJid = new Map<string, { waMsgIds: Set<string>; latestReadAtMillis: number }>()
+    for (const u of updates) {
+      let bucket = byRemoteJid.get(u.remoteJid)
+      if (!bucket) {
+        bucket = { waMsgIds: new Set(), latestReadAtMillis: 0 }
+        byRemoteJid.set(u.remoteJid, bucket)
+      }
+      bucket.waMsgIds.add(u.waMsgId)
+      if (u.readAtMillis > bucket.latestReadAtMillis) {
+        bucket.latestReadAtMillis = u.readAtMillis
+      }
+    }
+
+    for (const [remoteJid, { waMsgIds, latestReadAtMillis }] of byRemoteJid.entries()) {
+      const targetWaIds = Array.from(waMsgIds)
+      const docIds = await this.resolveConversationDocIdsForJid(
+        session,
+        colRef,
+        remoteJid,
+        targetWaIds
+      )
+      if (docIds.length === 0) continue
+
+      for (const waId of targetWaIds) {
+        rememberWaMsgIdDoc(session, waId, docIds[0])
+      }
+
+      for (const docId of docIds) {
+        const targetDocRef = colRef.doc(docId)
+        await db.runTransaction(async (tx) => {
+          const snap = await tx.get(targetDocRef)
+          if (!snap.exists) return
+          const data = snap.data() || {}
+          const currentUnread = typeof data.unreadCount === 'number' ? data.unreadCount : 0
+          if (currentUnread <= 0) return
+
+          const currentHistory: any[] = Array.isArray(data.chatHistory) ? data.chatHistory : []
+          let matchedReadIdx = -1
+          for (let i = currentHistory.length - 1; i >= 0; i--) {
+            const h = currentHistory[i]
+            if (!h || h.fromMe) continue
+            const hId = String(h.id || '').trim()
+            const hWaId = String(h.waMsgId || '').trim()
+            if ((hId && waMsgIds.has(hId)) || (hWaId && waMsgIds.has(hWaId))) {
+              matchedReadIdx = i
+              break
+            }
+          }
+
+          let nextUnread = 0
+          if (matchedReadIdx >= 0) {
+            // Contar si llegó algún mensaje entrante posterior al último leído desde el otro dispositivo
+            let incomingAfter = 0
+            for (let i = matchedReadIdx + 1; i < currentHistory.length; i++) {
+              const h = currentHistory[i]
+              if (h && !h.fromMe) incomingAfter++
+            }
+            nextUnread = Math.min(currentUnread, incomingAfter)
+          } else {
+            // Si el waMsgId no figura en chatHistory, verificar contra el timestamp del último entrante
+            let lastIncomingTs = 0
+            for (let i = currentHistory.length - 1; i >= 0; i--) {
+              const h = currentHistory[i]
+              if (h && !h.fromMe) {
+                lastIncomingTs = Number(h.timestampMillis || 0)
+                break
+              }
+            }
+            if (lastIncomingTs > 0 && latestReadAtMillis > 0 && latestReadAtMillis + 5_000 < lastIncomingTs) {
+              // El recibo corresponde a un mensaje anterior a un mensaje nuevo más reciente
+              return
+            }
+            nextUnread = 0
+          }
+
+          if (nextUnread < currentUnread) {
+            tx.set(targetDocRef, { unreadCount: nextUnread }, { merge: true })
+          }
+        })
+      }
+    }
+  }
+
+  private async markChatsReadFromRemoteDevice(session: ManagedSession, remoteJids: string[]) {
+    const db = ensureAdminDb()
+    if (!db || remoteJids.length === 0) return
+
+    const colRef = db
+      .collection('businesses')
+      .doc(toSafeFirestoreDocId(session.businessId))
+      .collection('whatsappPending')
+
+    const uniqueJids = Array.from(new Set(remoteJids))
+    for (const remoteJid of uniqueJids) {
+      try {
+        const docIds = await this.resolveConversationDocIdsForJid(session, colRef, remoteJid)
+        for (const docId of docIds) {
+          const docRef = colRef.doc(docId)
+          const docSnap = await docRef.get()
+          if (!docSnap.exists) continue
+          const data = docSnap.data() || {}
+          if (typeof data.unreadCount === 'number' && data.unreadCount > 0) {
+            await docRef.set({ unreadCount: 0 }, { merge: true })
+          }
+        }
+      } catch {
+        // Ignorar errores transitorios de sincronización de lectura
+      }
     }
   }
 
@@ -3360,6 +3576,7 @@ class WhatsAppBaileysManager {
             lastMessage: text,
             timestampMillis: Math.max(Number(freshData.timestampMillis || 0), msgMillis),
             canReplyDirectly: true,
+            ...(isRecentHumanMessage ? { unreadCount: 0 } : {}),
             ...(pauseMinutes > 0 && isRecentHumanMessage && !keepIndefiniteAdminPause
               ? {
                   aiPaused: true,
@@ -3489,6 +3706,7 @@ class WhatsAppBaileysManager {
         }
       }
       recordBaileysHistoryEntry(session, docId, newBaileysEntry)
+      rememberWaMsgIdDoc(session, msgId, docId)
 
       const alreadyHasMsg = baseHistory.some((h) => h?.id === msgId)
       const txNextHistory = mergeWithBaileysRichHistory(session, docId, [
@@ -7105,6 +7323,8 @@ export function getWhatsAppBaileysManager(): WhatsAppBaileysManager {
               s.socket?.ev?.removeAllListeners?.('connection.update')
               s.socket?.ev?.removeAllListeners?.('messages.upsert')
               s.socket?.ev?.removeAllListeners?.('messages.update')
+              s.socket?.ev?.removeAllListeners?.('messages.reaction')
+              s.socket?.ev?.removeAllListeners?.('chats.update')
               s.socket?.ev?.removeAllListeners?.('creds.update')
             } catch {}
             try {

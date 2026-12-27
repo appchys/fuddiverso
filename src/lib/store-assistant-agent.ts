@@ -573,6 +573,56 @@ async function buildSuperAdminOverviewContext(
   ].join('\n')
 }
 
+function levenshteinDistance(a: string, b: string): number {
+  if (a === b) return 0
+  const m = a.length
+  const n = b.length
+  if (m === 0) return n
+  if (n === 0) return m
+  let prev = Array.from({ length: n + 1 }, (_, j) => j)
+  for (let i = 1; i <= m; i++) {
+    const curr = [i]
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+    }
+    prev = curr
+  }
+  return prev[n]
+}
+
+const GENERIC_STORE_TOKENS = new Set([
+  'tienda',
+  'local',
+  'restaurante',
+  'cafe',
+  'bar',
+  'shop',
+  'food',
+  'express',
+  'delivery',
+  'house',
+  'store',
+  'fuddi',
+  'ahora',
+  'todos',
+  'todas',
+  'cierra',
+  'cerrar',
+  'abrir',
+  'manualmente',
+  'horario',
+  'domingo',
+  'domingos',
+  'lunes',
+  'martes',
+  'miercoles',
+  'jueves',
+  'viernes',
+  'sabado',
+  'sabados',
+])
+
 function findMentionedStoresForSuperAdmin(
   allStores: PublicStoreDirectoryEntry[],
   texts: string[],
@@ -580,6 +630,9 @@ function findMentionedStoresForSuperAdmin(
 ): MatchedBusiness[] {
   const haystack = normalizeSearchText(texts.join(' '))
   if (!haystack) return []
+  const haystackTokens = haystack
+    .split(' ')
+    .filter((w) => w.length >= 4 && !GENERIC_STORE_TOKENS.has(w))
 
   const matched: MatchedBusiness[] = []
   const seen = new Set<string>()
@@ -595,13 +648,25 @@ function findMentionedStoresForSuperAdmin(
       (normUser.length >= 3 && haystack.includes(normUser)) ||
       (normId.length >= 6 && haystack.includes(normId))
 
-    // También permitir coincidencia por palabra distintiva (>= 4 chars) del nombre de la tienda
+    const storeTokens = [
+      ...normName.split(' '),
+      ...normUser.split(' '),
+    ].filter((w) => w.length >= 4 && !GENERIC_STORE_TOKENS.has(w))
+
+    // Coincidencia por palabra exacta, prefijo/subcadena (ej. "cinnahouse" -> "cinnahousec")
+    // o typo pequeño (distancia de edición <= 1 para palabras >= 5 chars, <= 2 para >= 8 chars)
     const tokenHit =
       !directHit &&
-      normName
-        .split(' ')
-        .filter((w) => w.length >= 4 && !['tienda', 'local', 'restaurante', 'cafe', 'bar', 'shop', 'food', 'express', 'delivery', 'house', 'store', 'fuddi'].includes(w))
-        .some((w) => new RegExp(`\\b${w}\\b`).test(haystack))
+      storeTokens.some((st) => {
+        if (new RegExp(`\\b${st}\\b`).test(haystack)) return true
+        return haystackTokens.some((ht) => {
+          if (ht.length >= 5 && (st.startsWith(ht) || ht.startsWith(st) || st.includes(ht))) {
+            return true
+          }
+          const maxDist = Math.min(st.length, ht.length) >= 8 ? 2 : Math.min(st.length, ht.length) >= 5 ? 1 : 0
+          return maxDist > 0 && Math.abs(st.length - ht.length) <= maxDist && levenshteinDistance(st, ht) <= maxDist
+        })
+      })
 
     if (directHit || tokenHit) {
       seen.add(store.id)
@@ -1690,6 +1755,27 @@ async function buildBusinessMetricsContext(
     `[ESTADO ACTUAL DE LA TIENDA]`,
     `- Estado ahora: ${currentlyOpen ? 'ABIERTA' : 'CERRADA'}`,
     `- Control manual: ${manualLabel}`,
+    ...(bizData?.schedule && typeof bizData.schedule === 'object'
+      ? [
+          `- Horario semanal: ${[
+            ['monday', 'Lun'],
+            ['tuesday', 'Mar'],
+            ['wednesday', 'Mié'],
+            ['thursday', 'Jue'],
+            ['friday', 'Vie'],
+            ['saturday', 'Sáb'],
+            ['sunday', 'Dom'],
+          ]
+            .map(([enKey, label]) => {
+              const keys = Object.keys(bizData.schedule || {})
+              const matchedKey = keys.find((k) => k.toLowerCase() === enKey)
+              const entry = matchedKey ? bizData.schedule[matchedKey] : null
+              if (!entry || entry.isOpen === false) return `${label}: Cerrado`
+              return `${label}: ${entry.open || '09:00'}-${entry.close || '18:00'}`
+            })
+            .join(' | ')}`,
+        ]
+      : []),
     ...(deliveryTimeMin > 0 ? [`- Tiempo de entrega configurado: ${deliveryTimeMin} min`] : []),
     '',
     `[HOY ${todayKey}]`,
@@ -1858,6 +1944,16 @@ type StoreAssistantAction =
       businessId: string
       mode: 'open' | 'closed' | 'auto'
       reason?: string
+    }
+  | {
+      type: 'update_store_schedule'
+      businessId: string
+      days: Array<{
+        day: string
+        isOpen?: boolean
+        open?: string
+        close?: string
+      }>
     }
   | {
       type: 'set_store_delivery_time'
@@ -2265,6 +2361,108 @@ async function syncProductsStockAvailabilityAdmin(
   }
 }
 
+const SCHEDULE_DAY_ALIASES: Record<string, { key: string; label: string }> = {
+  monday: { key: 'monday', label: 'Lunes' },
+  lunes: { key: 'monday', label: 'Lunes' },
+  lun: { key: 'monday', label: 'Lunes' },
+  tuesday: { key: 'tuesday', label: 'Martes' },
+  martes: { key: 'tuesday', label: 'Martes' },
+  mar: { key: 'tuesday', label: 'Martes' },
+  wednesday: { key: 'wednesday', label: 'Miércoles' },
+  miercoles: { key: 'wednesday', label: 'Miércoles' },
+  mie: { key: 'wednesday', label: 'Miércoles' },
+  thursday: { key: 'thursday', label: 'Jueves' },
+  jueves: { key: 'thursday', label: 'Jueves' },
+  jue: { key: 'thursday', label: 'Jueves' },
+  friday: { key: 'friday', label: 'Viernes' },
+  viernes: { key: 'friday', label: 'Viernes' },
+  vie: { key: 'friday', label: 'Viernes' },
+  saturday: { key: 'saturday', label: 'Sábado' },
+  sabado: { key: 'saturday', label: 'Sábado' },
+  sab: { key: 'saturday', label: 'Sábado' },
+  sunday: { key: 'sunday', label: 'Domingo' },
+  domingo: { key: 'sunday', label: 'Domingo' },
+  dom: { key: 'sunday', label: 'Domingo' },
+}
+
+function normalizeScheduleDayKey(raw: string): { key: string; label: string } | null {
+  const clean = normalizeSearchText(raw).replace(/\s+/g, '')
+  return SCHEDULE_DAY_ALIASES[clean] || null
+}
+
+function normalizeScheduleTimeHHMM(raw: string): string | null {
+  const m = String(raw || '').trim().match(/^(\d{1,2}):(\d{2})$/)
+  if (!m) return null
+  const hh = Number(m[1])
+  const mm = Number(m[2])
+  if (!Number.isInteger(hh) || !Number.isInteger(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+    return null
+  }
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`
+}
+
+async function resolveAuthorizedBusinessId(
+  rawBusinessId: string,
+  allowedBusinessIds: Set<string>,
+  isSuperAdmin: boolean,
+  recentTexts: string[]
+): Promise<string> {
+  const trimmed = String(rawBusinessId || '').trim()
+  const bizIndex = await getBusinessIndex()
+  const pool: PublicStoreDirectoryEntry[] = isSuperAdmin
+    ? Array.from(bizIndex.byId.values())
+    : Array.from(allowedBusinessIds)
+        .map((id) => bizIndex.byId.get(id))
+        .filter((b): b is PublicStoreDirectoryEntry => Boolean(b))
+
+  if (trimmed) {
+    // 1. Coincidencia exacta por ID
+    const exact = bizIndex.byId.get(trimmed)
+    if (exact && (isSuperAdmin || allowedBusinessIds.has(exact.id))) {
+      return exact.id
+    }
+
+    // 2. Coincidencia exacta case-insensitive por ID, nombre o username
+    const normNeedle = normalizeSearchText(trimmed)
+    const lowerNeedle = trimmed.toLowerCase()
+    const byNameOrUser = pool.find(
+      (s) =>
+        s.id.toLowerCase() === lowerNeedle ||
+        normalizeSearchText(s.name) === normNeedle ||
+        (s.username && normalizeSearchText(s.username) === normNeedle)
+    )
+    if (byNameOrUser) return byNameOrUser.id
+
+    // 3. Si parece un ID de Firestore ligeramente mal transcrito por el LLM (distancia <= 3)
+    if (/^[A-Za-z0-9_-]{12,28}$/.test(trimmed)) {
+      let bestStore: PublicStoreDirectoryEntry | null = null
+      let bestDist = Infinity
+      for (const s of pool) {
+        if (Math.abs(s.id.length - trimmed.length) > 3) continue
+        const dist = levenshteinDistance(s.id, trimmed)
+        if (dist < bestDist) {
+          bestDist = dist
+          bestStore = s
+        }
+      }
+      if (bestStore && bestDist <= 3) return bestStore.id
+    }
+
+    // 4. Coincidencia flexible por nombre/username (ej. "CinnaHouse" -> "Cinnahousec")
+    const fuzzyFromArg = findMentionedStoresForSuperAdmin(pool, [trimmed], 2)
+    if (fuzzyFromArg.length === 1) return fuzzyFromArg[0].id
+  }
+
+  // 5. Respaldo: si hay exactamente 1 tienda autorizada o 1 tienda mencionada en el historial reciente
+  if (!isSuperAdmin && allowedBusinessIds.size === 1) {
+    return Array.from(allowedBusinessIds)[0]
+  }
+  const mentioned = findMentionedStoresForSuperAdmin(pool, recentTexts, 2)
+  if (mentioned.length === 1) return mentioned[0].id
+
+  return trimmed
+}
+
 async function executeStoreAssistantActions(
   actions: StoreAssistantAction[],
   allowedBusinessIds: Set<string>,
@@ -2275,6 +2473,7 @@ async function executeStoreAssistantActions(
     senderPhone: string
     senderName?: string
     incomingText: string
+    recentTexts?: string[]
   }
 ): Promise<ActionExecutionResult[]> {
   const db = ensureAdminDb()
@@ -2340,12 +2539,108 @@ async function executeStoreAssistantActions(
         continue
       }
 
-      const businessId = String((action as any)?.businessId || '').trim()
+      const rawBusinessId = String((action as any)?.businessId || '').trim()
+      const businessId = await resolveAuthorizedBusinessId(
+        rawBusinessId,
+        allowedBusinessIds,
+        Boolean(meta.isSuperAdmin),
+        meta.recentTexts || (meta.incomingText ? [meta.incomingText] : [])
+      )
       if (!businessId || (!meta.isSuperAdmin && !allowedBusinessIds.has(businessId))) {
         results.push({
           action,
           ok: false,
           summary: 'Tienda no autorizada para este número',
+        })
+        continue
+      }
+      if (action.type === 'update_store_schedule') {
+        const rawDays = Array.isArray(action.days) ? action.days : []
+        if (rawDays.length === 0) {
+          results.push({ action, ok: false, summary: 'No se especificaron días para actualizar el horario' })
+          continue
+        }
+        const bizRef = db.collection('businesses').doc(businessId)
+        const bizSnap = await bizRef.get()
+        if (!bizSnap.exists) {
+          results.push({ action, ok: false, summary: 'Tienda no encontrada' })
+          continue
+        }
+        const bizData = bizSnap.data() || {}
+        const currentSchedule =
+          bizData.schedule && typeof bizData.schedule === 'object' ? { ...bizData.schedule } : {}
+        const updatedLabels: string[] = []
+        const invalidErrors: string[] = []
+
+        for (const item of rawDays) {
+          const dayInfo = normalizeScheduleDayKey(String(item?.day || ''))
+          if (!dayInfo) {
+            invalidErrors.push(`día inválido "${String(item?.day || '')}"`)
+            continue
+          }
+          const existingKey =
+            Object.keys(currentSchedule).find((k) => k.toLowerCase() === dayInfo.key) || dayInfo.key
+          const existing =
+            currentSchedule[existingKey] && typeof currentSchedule[existingKey] === 'object'
+              ? currentSchedule[existingKey]
+              : { isOpen: true, open: '09:00', close: '18:00' }
+
+          let nextOpen = typeof existing.open === 'string' && existing.open.trim() ? existing.open.trim() : '09:00'
+          let nextClose = typeof existing.close === 'string' && existing.close.trim() ? existing.close.trim() : '18:00'
+          if (item.open !== undefined) {
+            const normOpen = normalizeScheduleTimeHHMM(item.open)
+            if (!normOpen) {
+              invalidErrors.push(`hora de apertura inválida "${item.open}" para ${dayInfo.label}`)
+              continue
+            }
+            nextOpen = normOpen
+          }
+          if (item.close !== undefined) {
+            const normClose = normalizeScheduleTimeHHMM(item.close)
+            if (!normClose) {
+              invalidErrors.push(`hora de cierre inválida "${item.close}" para ${dayInfo.label}`)
+              continue
+            }
+            nextClose = normClose
+          }
+          const nextIsOpen =
+            typeof item.isOpen === 'boolean'
+              ? item.isOpen
+              : item.open !== undefined || item.close !== undefined
+                ? true
+                : Boolean(existing.isOpen)
+
+          if (existingKey !== dayInfo.key) {
+            delete currentSchedule[existingKey]
+          }
+          currentSchedule[dayInfo.key] = {
+            isOpen: nextIsOpen,
+            open: nextOpen,
+            close: nextClose,
+          }
+          updatedLabels.push(
+            nextIsOpen ? `${dayInfo.label} (${nextOpen}–${nextClose})` : `${dayInfo.label} (Cerrado)`
+          )
+        }
+
+        if (updatedLabels.length === 0) {
+          results.push({
+            action,
+            ok: false,
+            summary: invalidErrors.join('; ') || 'No se pudo aplicar ningún cambio al horario',
+          })
+          continue
+        }
+
+        await bizRef.update({
+          schedule: currentSchedule,
+          updatedAt: FieldValue.serverTimestamp(),
+        })
+        cachedBusinessPhoneIndex = null
+        results.push({
+          action,
+          ok: true,
+          summary: `Horario actualizado en ${bizData.name || businessId}: ${updatedLabels.join(', ')}`,
         })
         continue
       }
@@ -4958,10 +5253,13 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     'Para ejecutar una o más acciones, incluye AL FINAL de tu respuesta un bloque exacto:',
     '<FUDDI_ACTIONS>[{"type":"...","businessId":"..."}]</FUDDI_ACTIONS>',
     'Acciones disponibles (usa SIEMPRE los IDs reales que aparecen en los datos de abajo):',
-    '1. Abrir, cerrar manualmente o volver a horario automático una tienda:',
+    '1. Abrir, cerrar manualmente o volver a horario automático una tienda (cambios TEMPORALES para hoy/ahora):',
     '   {"type":"set_store_status","businessId":"ID_TIENDA","mode":"closed","reason":"Motivo opcional del cierre"} (o "open", o "auto")',
     '   Ejemplo: si pide "cierra la tienda por hoy" -> mode:"closed" (sin reason); si pide "cierra la tienda porque se nos acabó el pollo" o "cierra por lluvia fuerte" -> mode:"closed","reason":"Se nos acabó el pollo" / "Lluvia fuerte"; "abre la tienda" -> mode:"open"; "vuelve al horario normal" -> mode:"auto".',
     '   Si el usuario indica un motivo al cerrar la tienda, inclúyelo SIEMPRE en "reason" (claro y apropiado para que Iris pueda informarlo luego a los clientes). El motivo NO es obligatorio: si el usuario no da motivo, cierra directamente sin preguntar por uno.',
+    '1b. Modificar el horario semanal recurrente de una tienda (abrir/cerrar días fijos como "todos los domingos", o cambiar horas de apertura/cierre en formato 24h HH:mm):',
+    '   {"type":"update_store_schedule","businessId":"ID_TIENDA","days":[{"day":"sunday","isOpen":false},{"day":"monday","isOpen":true,"open":"13:30","close":"19:00"}]}',
+    '   Días válidos: "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday". Si solo cambia si abre o cierra un día (ej. "cierra todos los domingos"), envía solo {"day":"sunday","isOpen":false} y el sistema conserva las horas previas. Usa SIEMPRE esta acción (y NO set_store_status) cuando pidan cierres o cambios recurrentes por día de la semana.',
     '2. Cambiar tiempo estimado de entrega (en minutos, 5-180):',
     '   {"type":"set_store_delivery_time","businessId":"ID_TIENDA","minutes":45}',
     '2b. Registrar / crear un pedido nuevo directamente en Fuddi (con opción de asignar repartidor en el mismo paso):',
@@ -5201,6 +5499,13 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
       senderPhone: params.senderPhone,
       senderName: params.senderName,
       incomingText,
+      recentTexts: [
+        ...memory.messages
+          .filter((m) => m.role === 'user')
+          .slice(-3)
+          .map((m) => m.content),
+        incomingText,
+      ],
     })
     console.log(
       '[Store Assistant] Acciones ejecutadas:',

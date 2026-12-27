@@ -838,6 +838,9 @@ export async function updateBusiness(businessId: string, data: Partial<Business>
       }
     }
 
+    if (!('updatedAt' in updateData)) {
+      updateData.updatedAt = serverTimestamp()
+    }
     console.log('📤 Final update data for Firebase:', updateData)
     await commitWrite(updateDoc(docRef, updateData), { label: `updateBusiness:${businessId}` })
     invalidateBusinessCache(businessId)
