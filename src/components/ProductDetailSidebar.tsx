@@ -1109,7 +1109,7 @@ export default function ProductDetailSidebar({ isOpen, onClose, product, busines
             : 1
 
     return (
-        <div className="fixed inset-0 z-[120] overflow-hidden">
+        <div className="fixed inset-0 z-[140] overflow-hidden">
             <div
                 className={`absolute inset-0 bg-black/60 backdrop-blur-sm ${isSwiping ? '' : 'transition-opacity duration-200'}`}
                 style={{ opacity: backdropOpacity }}
@@ -1122,7 +1122,7 @@ export default function ProductDetailSidebar({ isOpen, onClose, product, busines
                 onTouchMove={handlePanelTouchMove}
                 onTouchEnd={handlePanelTouchEnd}
                 onTouchCancel={handlePanelTouchEnd}
-                className={`fixed right-0 top-0 h-full w-full sm:w-[500px] bg-white shadow-2xl transform z-[130] ${isSwiping ? 'transition-none' : 'transition-transform duration-200 ease-out'} ${isOpen && !isClosingBySwipe ? 'translate-x-0' : 'translate-x-full'}`}
+                className={`fixed right-0 top-0 h-full w-full sm:w-[500px] bg-white shadow-2xl transform z-[145] ${isSwiping ? 'transition-none' : 'transition-transform duration-200 ease-out'} ${isOpen && !isClosingBySwipe ? 'translate-x-0' : 'translate-x-full'}`}
                 style={
                     isSwiping || isClosingBySwipe || swipeOffsetX > 0
                         ? { transform: `translateX(${swipeOffsetX}px)` }
@@ -2372,6 +2372,7 @@ export default function ProductDetailSidebar({ isOpen, onClose, product, busines
                             <button
                                 onClick={() => {
                                     if (onOpenCart) {
+                                        onClose()
                                         onOpenCart()
                                     } else {
                                         router.push(`/${business.username || `restaurant/${business.id}`}`)
@@ -2505,7 +2506,7 @@ export default function ProductDetailSidebar({ isOpen, onClose, product, busines
             </div>
 
             {notification.show && (
-                <div className="fixed top-8 left-1/2 -translate-x-1/2 z-[140] w-[calc(100%-2rem)] max-w-xs pointer-events-none animate-[slideDown_0.3s_ease-out]">
+                <div className="fixed top-8 left-1/2 -translate-x-1/2 z-[150] w-[calc(100%-2rem)] max-w-xs pointer-events-none animate-[slideDown_0.3s_ease-out]">
                     <div className="bg-gray-900/95 backdrop-blur-xl border border-white/10 rounded-[2rem] px-6 py-4 shadow-[0_20px_50px_rgba(0,0,0,0.5)] flex items-center gap-4">
                         <div className="w-10 h-10 rounded-full bg-emerald-500/20 flex items-center justify-center flex-shrink-0">
                             <i className="bi bi-bag-check-fill text-emerald-400 text-lg"></i>

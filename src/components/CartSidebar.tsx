@@ -317,10 +317,17 @@ export default function CartSidebar({
     }
 
     const handleProductClick = (productToAdd: Product) => {
+        const hasVariants = Boolean(
+            productToAdd.variants &&
+            Array.isArray(productToAdd.variants) &&
+            productToAdd.variants.length > 0
+        )
         const hasRequiredOptions = Boolean(
             productToAdd.optionGroups?.some(g => (g.minSelect || 0) > 0)
         )
-        if ((productToAdd.variants && productToAdd.variants.length > 0) || hasRequiredOptions) {
+        const isCombo = productToAdd.isCombo === true
+
+        if (hasVariants || isCombo || hasRequiredOptions) {
             if (onShowProductDetails) {
                 onShowProductDetails(productToAdd)
             } else {
@@ -335,6 +342,7 @@ export default function CartSidebar({
             const publicPrice = getProductPublicPrice(productToAdd, feeContext)
             const itemToAdd = {
                 id: productToAdd.id,
+                productId: productToAdd.id,
                 name: productToAdd.name,
                 variantName: null,
                 productName: productToAdd.name,
