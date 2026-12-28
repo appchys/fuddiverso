@@ -25,6 +25,14 @@ const CartSidebar = dynamic(() => import('@/components/CartSidebar'), { ssr: fal
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage'
 import { optimizeImage } from '@/lib/image-utils'
 import { validateEcuadorianPhone, normalizeEcuadorianPhone } from '@/lib/validation'
+import {
+  addItemToBusinessCart,
+  buildQrPrizeItem,
+  clearBusinessCart,
+  readBusinessCart,
+  removeBusinessCartItem,
+  updateBusinessCartItemQuantity
+} from '@/lib/cart-store'
 import Link from 'next/link'
 import { useRef } from 'react'
 import UserSidebar from '@/components/UserSidebar'
@@ -149,9 +157,7 @@ export default function ProfileView({ isModal = false, onClose }: { isModal?: bo
           const allCodes = await getQRCodesByBusiness(p.businessId, true) // active only
 
           // Cargar carrito del negocio para ver qué hay en reserva local
-          const savedCarts = localStorage.getItem('carts')
-          const allCarts = savedCarts ? JSON.parse(savedCarts) : {}
-          const businessCart = allCarts[p.businessId] || []
+          const businessCart = readBusinessCart(p.businessId)
 
           // Obtener los detalles de los códigos que el usuario ya ha escaneado
           const scannedQRs = allCodes
@@ -444,67 +450,39 @@ export default function ProfileView({ isModal = false, onClose }: { isModal?: bo
   }
 
   // CART HELPERS FOR CARTSIDEBAR
-  const updateCartInStorage = (businessId: string, businessCart: any[]) => {
-    const savedCarts = localStorage.getItem('carts')
-    const allCarts = savedCarts ? JSON.parse(savedCarts) : {}
-    if (businessCart.length === 0) {
-      delete allCarts[businessId]
-    } else {
-      allCarts[businessId] = businessCart
-    }
-    localStorage.setItem('carts', JSON.stringify(allCarts))
-    // Despachar evento para que otros componentes (como el Header) se enteren
-    window.dispatchEvent(new Event('storage'))
-  }
-
   const removeFromCart = (productId: string, variantName?: string | null) => {
     if (!selectedBusiness?.id) return
 
-    // Si es un premio, intentar "des-canjear" en DB
-    const itemToRemove = selectedBusinessCart.find(item => item.id === productId && item.variantName === variantName)
-    if (itemToRemove?.esPremio && itemToRemove.qrCodeId && user?.celular) {
-      void unredeemQRCodePrize(normalizeEcuadorianPhone(user.celular), selectedBusiness.id, itemToRemove.qrCodeId)
+    const { items, removedQrCodeId } = removeBusinessCartItem(selectedBusiness.id, productId, variantName)
+    setSelectedBusinessCart(items)
+
+    if (removedQrCodeId && user?.celular) {
+      void unredeemQRCodePrize(normalizeEcuadorianPhone(user.celular), selectedBusiness.id, removedQrCodeId)
         .then(() => loadProfileData())
         .catch(e => console.error('Error unredeeming on remove:', e))
     }
-
-    const newCart = selectedBusinessCart.filter(item => !(item.id === productId && item.variantName === variantName))
-    setSelectedBusinessCart(newCart)
-    updateCartInStorage(selectedBusiness.id, newCart)
   }
 
   const updateQuantity = (productId: string, quantity: number, variantName?: string | null) => {
     if (!selectedBusiness?.id) return
-    if (quantity <= 0) {
+    if (!Number.isFinite(quantity) || quantity <= 0) {
       removeFromCart(productId, variantName)
       return
     }
-    const newCart = selectedBusinessCart.map(item =>
-      (item.id === productId && item.variantName === variantName)
-        ? { ...item, quantity }
-        : item
-    )
-    setSelectedBusinessCart(newCart)
-    updateCartInStorage(selectedBusiness.id, newCart)
+    const nextCart = updateBusinessCartItemQuantity(selectedBusiness.id, productId, quantity, variantName)
+    setSelectedBusinessCart(nextCart)
   }
 
   const addItemToCart = (item: any) => {
     if (!selectedBusiness?.id) return
-    const existing = selectedBusinessCart.find(i => i.id === item.id && i.variantName === item.variantName)
-    let newCart
-    if (existing) {
-      newCart = selectedBusinessCart.map(i => (i.id === item.id && i.variantName === item.variantName) ? { ...i, quantity: i.quantity + 1 } : i)
-    } else {
-      newCart = [...selectedBusinessCart, { ...item, quantity: 1 }]
-    }
-    setSelectedBusinessCart(newCart)
-    updateCartInStorage(selectedBusiness.id, newCart)
+    const nextCart = addItemToBusinessCart(selectedBusiness.id, item)
+    setSelectedBusinessCart(nextCart)
   }
 
   const clearCart = () => {
     if (!selectedBusiness?.id) return
+    clearBusinessCart(selectedBusiness.id)
     setSelectedBusinessCart([])
-    updateCartInStorage(selectedBusiness.id, [])
   }
 
   // REFERRAL HANDLERS
@@ -529,9 +507,7 @@ export default function ProfileView({ isModal = false, onClose }: { isModal?: bo
     if (qr.status === 'in_cart') {
       const business = await getBusiness(card.businessId)
       setSelectedBusiness(business)
-      const savedCarts = localStorage.getItem('carts')
-      const allCarts = savedCarts ? JSON.parse(savedCarts) : {}
-      setSelectedBusinessCart(allCarts[card.businessId] || [])
+      setSelectedBusinessCart(readBusinessCart(card.businessId))
       setIsCartOpen(true)
       return
     }
@@ -554,33 +530,21 @@ export default function ProfileView({ isModal = false, onClose }: { isModal?: bo
       const business = await getBusiness(card.businessId)
       setSelectedBusiness(business)
 
-      // 2. Cargar carrito actual
-      const savedCarts = localStorage.getItem('carts')
-      const allCarts = savedCarts ? JSON.parse(savedCarts) : {}
-      const currentCart = allCarts[card.businessId] || []
-
-      // 3. Crear item de premio
-      const premioId = `premio-qr-${qr.id}`
-      const premioQr = {
-        id: premioId,
+      // 2. Crear item de premio y agregar transaccionalmente al carrito
+      const premioQr = buildQrPrizeItem({
+        qrCodeId: qr.id,
         name: `🎁 ${qr.name}`,
-        variantName: null,
-        productName: `🎁 ${qr.name}`,
         description: `Premio canjeado por tarjeta: ${qr.name}`,
-        price: 0,
-        isAvailable: true,
-        esPremio: true,
-        quantity: 1,
         image: qr.image || business?.image || '/placeholder.png',
-        businessId: card.businessId,
-        businessName: business?.name || card.businessName,
-        businessImage: business?.image || card.businessImage,
-        qrCodeId: qr.id
-      }
+        business: {
+          id: card.businessId,
+          name: business?.name || card.businessName,
+          image: business?.image || card.businessImage
+        }
+      })
 
-      const newCart = [...currentCart, premioQr]
+      const newCart = addItemToBusinessCart(card.businessId, premioQr)
       setSelectedBusinessCart(newCart)
-      updateCartInStorage(card.businessId, newCart)
 
       // 4. Abrir sidebar y refrescar info
       setIsCartOpen(true)

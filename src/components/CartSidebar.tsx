@@ -13,7 +13,8 @@ import {
     IngredientStockSummary
 } from '@/lib/database'
 import { normalizeEcuadorianPhone } from '@/lib/validation'
-import { formatPrice, getProductPublicPrice, getPriceMetadata, ensureCartItemMetadata, getPackagingFee } from '@/lib/price-utils'
+import { formatPrice, getProductPublicPrice, getPackagingFee } from '@/lib/price-utils'
+import { buildCartItem } from '@/lib/cart-store'
 import { isCartItemEffectivelyAvailable, filterAvailableStoreProducts } from '@/lib/stock-utils'
 import { hasSharedProductsConfig, getResolvedSharedProductsForBusiness } from '@/lib/shared-products'
 import { CheckoutContent } from '@/components/CheckoutContent'
@@ -338,36 +339,8 @@ export default function CartSidebar({
                 onClose()
             }
         } else {
-            const feeContext = productToAdd.isShared ? undefined : business
-            const publicPrice = getProductPublicPrice(productToAdd, feeContext)
-            const itemToAdd = {
-                id: productToAdd.id,
-                productId: productToAdd.id,
-                name: productToAdd.name,
-                variantName: null,
-                productName: productToAdd.name,
-                price: publicPrice,
-                ...getPriceMetadata(productToAdd, feeContext),
-                publicPrice,
-                isCartItem: true,
-                feeAlreadyApplied: true,
-                image: productToAdd.image || null,
-                description: productToAdd.description || '',
-                isAvailable: productToAdd.isAvailable ?? true,
-                scheduleAvailability: productToAdd.scheduleAvailability || null,
-                businessId: business.id,
-                businessName: business.name,
-                businessImage: business.image || null,
-                category: productToAdd.category || '',
-                ...(productToAdd.isShared && {
-                    isShared: true,
-                    originalBusinessId: productToAdd.originalBusinessId || productToAdd.businessId,
-                    originalBusinessName: productToAdd.originalBusinessName,
-                    originalBusinessImage: productToAdd.originalBusinessImage || null
-                })
-            };
-            const enriched = ensureCartItemMetadata(itemToAdd)
-            addItemToCart(enriched);
+            const itemToAdd = buildCartItem(productToAdd, { business, quantity: 1 })
+            addItemToCart(itemToAdd)
         }
     }
     const prevQrPrizeIdsRef = useRef<string[]>([])

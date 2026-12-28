@@ -5,7 +5,18 @@ import { useParams, useSearchParams } from 'next/navigation'
 import Link from 'next/link'
 import { getProduct, getProductBySlug, getBusinessByProduct, getProductsByBusiness, unredeemQRCodePrize, trackReferralClick, getIngredientStockSummary } from '@/lib/database'
 import { filterAvailableStoreProducts, isProductVisibleInStore } from '@/lib/stock-utils'
-import { getProductPublicPrice, formatPrice, ensureCartItemMetadata, getPackagingFee } from '@/lib/price-utils'
+import { getProductPublicPrice, formatPrice, getPackagingFee } from '@/lib/price-utils'
+import {
+  addItemToBusinessCart,
+  buildCartItem,
+  clearBusinessCart,
+  getCartItemsCount,
+  getCartTotal,
+  readBusinessCart,
+  removeBusinessCartItem,
+  unredeemRemovedQrPrize,
+  updateBusinessCartItemQuantity
+} from '@/lib/cart-store'
 import { normalizeEcuadorianPhone } from '@/lib/validation'
 import { preserveVisitSourceForRedirect } from '@/lib/visit-source'
 import type { Product, Business } from '@/types/index'
@@ -157,42 +168,25 @@ export default function ProductPageByUsername() {
   useEffect(() => {
     if (!business?.id) return
 
-    if (initializedCartBusinessIdRef.current !== business.id) {
-      initializedCartBusinessIdRef.current = business.id
-      // Iniciar en blanco una sola vez al cargar la página del producto
-      try {
-        const savedCarts = localStorage.getItem('carts')
-        if (savedCarts) {
-          const allCarts = JSON.parse(savedCarts)
-          if (allCarts[business.id]) {
-            delete allCarts[business.id]
-            localStorage.setItem('carts', JSON.stringify(allCarts))
-          }
-        }
-      } catch (e) {
-        console.error('Error clearing cart on mount:', e)
-      }
-      setCart([])
+    const loadCart = () => setCart(readBusinessCart(business.id))
+    loadCart()
+
+    const handleCartUpdated = (event: Event) => {
+      const detail = (event as CustomEvent)?.detail
+      if (detail?.businessId && detail.businessId !== business.id) return
+      loadCart()
+    }
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key && event.key !== 'carts' && event.key !== 'carts_meta') return
+      loadCart()
     }
 
-    const loadCart = () => {
-      const savedCarts = localStorage.getItem('carts')
-      if (savedCarts) {
-        const allCarts = JSON.parse(savedCarts)
-        const businessCart = allCarts[business.id] || []
-        setCart(businessCart)
-      } else {
-        setCart([])
-      }
-    }
-
-    const handleStorageChange = () => loadCart()
-    window.addEventListener('storage', handleStorageChange)
-    window.addEventListener('cart-updated', handleStorageChange)
+    window.addEventListener('storage', handleStorage)
+    window.addEventListener('cart-updated', handleCartUpdated)
 
     return () => {
-      window.removeEventListener('storage', handleStorageChange)
-      window.removeEventListener('cart-updated', handleStorageChange)
+      window.removeEventListener('storage', handleStorage)
+      window.removeEventListener('cart-updated', handleCartUpdated)
     }
   }, [business?.id])
 
@@ -258,63 +252,20 @@ export default function ProductPageByUsername() {
     if (!product) return
 
     try {
-      const cartsData = localStorage.getItem('carts')
-      const allCarts = cartsData ? JSON.parse(cartsData) : {}
       const businessIdForCart = business?.id || product.businessId || 'unknown'
-      const currentCart = allCarts[businessIdForCart] || []
-
-      // Usar variantName de parámetro si existe (usado en la lista de variantes)
-      // de lo contrario usar el seleccionado por defecto
       const finalVariantName = variantNameOverride !== undefined ? variantNameOverride : (selectedVariant || null)
-
       const variantData = finalVariantName && product.variants
         ? product.variants.find((v: any) => v.name === finalVariantName)
         : null
 
-      const baseItem: any = {
-        id: product.id,
-        name: `${product.name}${finalVariantName ? ` - ${finalVariantName}` : ''}`,
-        variantName: finalVariantName,
-        productName: product.name,
-        // Siempre usar precio público calculado (con comisión aplicada si corresponde)
-        price: variantData ? getProductPublicPrice(variantData, business) : getProductPublicPrice(product, business),
-        image: product.image,
-        description: variantData?.description || product.description,
-        businessId: businessIdForCart,
-        businessName: business?.name || product.businessName,
-        businessImage: business?.image || product.businessImage,
-        category: product.category
-      }
+      const cartItem = buildCartItem(product, {
+        business: business || { id: businessIdForCart, name: product.businessName || '', image: product.businessImage || null },
+        variant: variantData,
+        quantity: variantNameOverride !== undefined ? 1 : quantity
+      })
 
-      // Adjuntar metadatos de precios desde el producto/variante original
-      if (variantData) {
-        baseItem.basePrice = variantData.basePrice
-        baseItem.commission = variantData.commission
-        baseItem.commissionType = variantData.commissionType
-      } else {
-        baseItem.basePrice = product.basePrice
-        baseItem.commission = product.commission
-        baseItem.commissionType = product.commissionType
-      }
-
-      const cartItem = ensureCartItemMetadata(baseItem)
-
-      // Buscar si el producto con ESA VARIANTE ya existe
-      const existingItemIndex = currentCart.findIndex((item: any) =>
-        item.id === product.id && item.variantName === (finalVariantName || null)
-      )
-
-      if (existingItemIndex > -1) {
-        currentCart[existingItemIndex].quantity += (variantNameOverride !== undefined ? 1 : quantity)
-      } else {
-        currentCart.push({ ...cartItem, quantity: variantNameOverride !== undefined ? 1 : quantity })
-      }
-
-      allCarts[businessIdForCart] = currentCart
-      localStorage.setItem('carts', JSON.stringify(allCarts))
-      window.dispatchEvent(new Event('storage'))
-      window.dispatchEvent(new Event('cart-updated'))
-      setCart([...currentCart])
+      const nextCart = addItemToBusinessCart(businessIdForCart, cartItem)
+      setCart(nextCart)
 
       showNotification(`${product.name}${finalVariantName ? ` - ${finalVariantName}` : ''} agregado al carrito`)
 
@@ -353,71 +304,33 @@ export default function ProductPageByUsername() {
   const removeFromCart = (productIdToRemove: string, variantName?: string | null) => {
     if (!business?.id) return
 
-    const itemToRemove = cart.find(item => item.id === productIdToRemove && item.variantName === variantName)
-    const isPremioQr = itemToRemove?.esPremio === true && (itemToRemove?.qrCodeId || String(itemToRemove?.id || '').startsWith('premio-qr-'))
-    const qrCodeIdToUnredeem = itemToRemove?.qrCodeId || (typeof itemToRemove?.id === 'string' && itemToRemove.id.startsWith('premio-qr-')
-      ? itemToRemove.id.replace('premio-qr-', '')
-      : null)
-
-    const newCart = cart.filter(item => !(item.id === productIdToRemove && item.variantName === variantName))
-    setCart(newCart)
-    updateCartInStorage(business.id, newCart)
-
-    if (isPremioQr && qrCodeIdToUnredeem) {
-      try {
-        const rawPhone = localStorage.getItem('loginPhone') || ''
-        const phone = normalizeEcuadorianPhone(rawPhone)
-        if (phone) {
-          void unredeemQRCodePrize(phone, business.id, qrCodeIdToUnredeem)
-            .catch((e) => console.error('Error unredeeming QR prize after cart removal:', e))
-        }
-      } catch (e) {
-        console.error('Error reading loginPhone for unredeem:', e)
-      }
+    const { items, removedQrCodeId } = removeBusinessCartItem(business.id, productIdToRemove, variantName)
+    setCart(items)
+    if (removedQrCodeId) {
+      unredeemRemovedQrPrize(removedQrCodeId, business.id, clientPhone)
     }
   }
 
   const updateQuantity = (productIdToUpdate: string, newQuantity: number, variantName?: string | null) => {
     if (!business?.id) return
 
-    if (newQuantity <= 0) {
+    if (!Number.isFinite(newQuantity) || newQuantity <= 0) {
       removeFromCart(productIdToUpdate, variantName)
       return
     }
 
-    const newCart = cart.map(item =>
-      (item.id === productIdToUpdate && item.variantName === variantName)
-        ? { ...item, quantity: newQuantity }
-        : item
-    )
-
-    setCart(newCart)
-    updateCartInStorage(business.id, newCart)
+    const nextCart = updateBusinessCartItemQuantity(business.id, productIdToUpdate, newQuantity, variantName)
+    setCart(nextCart)
   }
 
   const clearCart = () => {
     if (!business?.id) return
+    clearBusinessCart(business.id)
     setCart([])
-    updateCartInStorage(business.id, [])
   }
 
-  const updateCartInStorage = (businessId: string, businessCart: any[]) => {
-    const savedCarts = localStorage.getItem('carts')
-    const allCarts = savedCarts ? JSON.parse(savedCarts) : {}
-
-    if (businessCart.length === 0) {
-      delete allCarts[businessId]
-    } else {
-      allCarts[businessId] = businessCart
-    }
-
-    localStorage.setItem('carts', JSON.stringify(allCarts))
-    window.dispatchEvent(new Event('storage'))
-    window.dispatchEvent(new Event('cart-updated'))
-  }
-
-  const cartTotal = cart.reduce((sum, item) => sum + (item.price * item.quantity), 0)
-  const cartItemsCount = cart.reduce((sum, item) => sum + (item.esPremio ? 0 : item.quantity), 0)
+  const cartTotal = getCartTotal(cart)
+  const cartItemsCount = getCartItemsCount(cart, true)
 
   if (loading) {
     return (
@@ -772,17 +685,8 @@ export default function ProductPageByUsername() {
         clearCart={clearCart}
         addItemToCart={(item: any) => {
           if (!business?.id) return
-
-          const existingItem = cart.find((i: any) => i.id === item.id && i.variantName === (item.variantName ?? null))
-          const newCart = existingItem
-            ? cart.map((i: any) => (i.id === item.id && i.variantName === (item.variantName ?? null))
-              ? { ...i, quantity: (i.quantity || 1) + (item.quantity || 1) }
-              : i
-            )
-            : [...cart, { ...item, quantity: item.quantity || 1 }]
-
-          setCart(newCart)
-          updateCartInStorage(business.id, newCart)
+          const nextCart = addItemToBusinessCart(business.id, item)
+          setCart(nextCart)
         }}
         onOpenUserSidebar={() => setIsUserSidebarOpen(true)}
       />

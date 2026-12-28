@@ -20,6 +20,7 @@ import OrderSidebar from '@/components/OrderSidebar'
 import ReferralModal from '@/components/ReferralModal'
 import { ClientLocation } from '@/lib/database'
 import { formatRelativeTime } from '@/lib/date-utils'
+import { readBusinessCart } from '@/lib/cart-store'
 import { useClientRecommendations } from '@/hooks/useClientRecommendations'
 
 interface UserSidebarProps {
@@ -1740,9 +1741,7 @@ export default function UserSidebar({ isOpen, onClose, onLogin }: UserSidebarPro
                         try {
                             const business = await getBusiness(progress.businessId)
                             const allCodes = await getQRCodesByBusiness(progress.businessId, true)
-                            const savedCarts = typeof window !== 'undefined' ? localStorage.getItem('carts') : null
-                            const allCarts = savedCarts ? JSON.parse(savedCarts) : {}
-                            const businessCart = allCarts[progress.businessId] || []
+                            const businessCart = readBusinessCart(progress.businessId)
 
                             const scannedQRs = allCodes
                                 .filter(code => (progress.scannedCodes || []).includes(code.id))

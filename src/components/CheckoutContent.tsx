@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useRef, useMemo } from 'react'
+import { useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import Link from 'next/link'
 import { validateEcuadorianPhone, normalizeEcuadorianPhone } from '@/lib/validation'
@@ -46,8 +46,15 @@ import {
   buildImmediateSchedule,
   getCartSubtotal,
   evaluateFreeDeliveryCampaign,
-  computeOrderTotals
+  computeOrderTotals,
+  evaluateCheckout
 } from '@/components/checkout/checkout-utils'
+import {
+  addItemToBusinessCart,
+  buildQrPrizeItem,
+  clearBusinessCart,
+  readBusinessCart
+} from '@/lib/cart-store'
 import { useAuth } from '@/contexts/AuthContext'
 import { Timestamp } from 'firebase/firestore'
 import { ensureCartItemMetadata } from '@/lib/price-utils'
@@ -204,25 +211,14 @@ export function CheckoutContent({
     }
   }, [])
 
-  // Cargar datos del carrito específico de este negocio desde localStorage
-  const getCartItems = () => {
+  const queryBusinessId = searchParams?.get('businessId') || ''
+
+  // Cargar datos del carrito específico de este negocio desde cart-store
+  const getCartItems = useCallback(() => {
     if (isEmbedded) return embeddedCartItems || []
-    if (typeof window === 'undefined') return []
-
-    const businessId = searchParams?.get('businessId')
-    if (!businessId) return []
-
-    const cartsData = localStorage.getItem('carts')
-    if (!cartsData) return []
-
-    try {
-      const allCarts = JSON.parse(cartsData)
-      return allCarts[businessId] || []
-    } catch (e) {
-      console.error('Error parsing carts from localStorage', e)
-      return []
-    }
-  }
+    if (!queryBusinessId) return []
+    return readBusinessCart(queryBusinessId)
+  }, [isEmbedded, embeddedCartItems, queryBusinessId])
 
   const [cartItems, setCartItems] = useState(() => {
     if (typeof window === 'undefined') return []
@@ -300,14 +296,19 @@ export function CheckoutContent({
     return isStoreOpen(business)
   }, [business, isSharedMultiStoreCart, partnerBusinessesLoaded, involvedBusinesses, timeTick])
 
-  const isTimeOpenForCart = (dateStr: string, timeStr: string): boolean => {
+  const isTimeOpenForCart = useCallback((dateStr: string, timeStr: string): boolean => {
     if (!business || !dateStr || !timeStr) return false
     if (isSharedMultiStoreCart) {
       if (!partnerBusinessesLoaded || involvedBusinesses.length < 2) return false
       return isSpecificTimeOpenForAll(involvedBusinesses, dateStr, timeStr)
     }
     return isSpecificTimeOpen(business, dateStr, timeStr)
-  }
+  }, [business, isSharedMultiStoreCart, partnerBusinessesLoaded, involvedBusinesses])
+
+  const deliveryZoneSettingsKey = useMemo(
+    () => JSON.stringify(business?.deliveryZoneSettings || null),
+    [business?.deliveryZoneSettings]
+  )
 
   // Estado para saber la zona de cobertura de la ubicación seleccionada
   const [selectedZoneId, setSelectedZoneId] = useState<string | null>(null)
@@ -417,7 +418,7 @@ export function CheckoutContent({
     deliveryData.type,
     business?.id,
     business?.deliveryServiceType,
-    business?.deliveryZoneSettings
+    deliveryZoneSettingsKey
   ])
 
   const acceptsCash = business?.paymentMethods?.cash ?? true
@@ -521,7 +522,7 @@ export function CheckoutContent({
       setDeliveryData(prev => ({ ...prev, type: '', address: '', references: '', tarifa: '0' }))
       setSelectedLocation(null)
     }
-  }, [isDeliveryAvailableNow, timingData.type, business])
+  }, [isDeliveryAvailableNow, timingData.type, deliveryData.type, business?.deliveryServiceType])
 
   // Si la tienda está cerrada y se tenía seleccionado inmediato, limpiar selección de timing
   useEffect(() => {
@@ -552,7 +553,9 @@ export function CheckoutContent({
       try {
         const orders = await getOrdersByClient(normalized)
         if (cancelled) return
-        const hasPickup = orders.some(ord => ord.delivery?.type === 'pickup')
+        const hasPickup = orders.some(
+          ord => ord.businessId === business?.id && ord.delivery?.type === 'pickup'
+        )
         setHasPreviousPickup(hasPickup)
       } catch (error) {
         if (cancelled) return
@@ -562,13 +565,19 @@ export function CheckoutContent({
     }
     void checkPreviousPickup()
     return () => { cancelled = true }
-  }, [user?.celular, customerData.phone, business?.pickupSettings?.enabled, business?.pickupSettings?.restrictToPrevious])
+  }, [user?.celular, customerData.phone, business?.id, business?.pickupSettings?.enabled, business?.pickupSettings?.restrictToPrevious])
 
+  const shownPickupRestrictionAlertRef = useRef(false)
   // Cambiar selección de retiro si cambia el estado de validación a restringido
   useEffect(() => {
     if (deliveryData.type === 'pickup' && business?.pickupSettings?.restrictToPrevious && hasPreviousPickup === false) {
-      alert('El retiro en tienda en este negocio está restringido únicamente a clientes que ya han realizado retiros en tienda anteriormente. Se ha cambiado tu selección.')
+      if (!shownPickupRestrictionAlertRef.current) {
+        shownPickupRestrictionAlertRef.current = true
+        alert('El retiro en tienda en este negocio está restringido únicamente a clientes que ya han realizado retiros en tienda anteriormente. Se ha cambiado tu selección.')
+      }
       setDeliveryData(prev => ({ ...prev, type: '' }))
+    } else if (deliveryData.type !== 'pickup') {
+      shownPickupRestrictionAlertRef.current = false
     }
   }, [hasPreviousPickup, deliveryData.type, business?.pickupSettings?.restrictToPrevious])
   const [collapsedSections, setCollapsedSections] = useState<{ [key: string]: boolean }>({
@@ -581,9 +590,8 @@ export function CheckoutContent({
 
   const effectiveClientId = user?.id || clientFound?.id || ''
 
-  // Helper function to toggle section collapse
+  // Helper function to toggle section collapse (derivado de checkoutEvaluation)
   const toggleSection = (stepId: string) => {
-    // Para los items del carrito, permitir colapsar/expandir sin validaciones
     if (stepId === 'cart-items') {
       setCollapsedSections(prev => ({
         ...prev,
@@ -592,36 +600,10 @@ export function CheckoutContent({
       return
     }
 
-    // Validar que el paso anterior esté completo antes de permitir desplegar
-    if (stepId === 'step-2') {
-      const normalized = normalizeEcuadorianPhone(customerData.phone || '')
-      const hasValidPhone = Boolean(customerData.phone?.trim() && validateEcuadorianPhone(normalized))
-      const step1Ok = hasValidPhone && Boolean(user || clientFound || customerData.name.trim())
-      if (!step1Ok) {
-        return // No hacer nada si el paso 1 no está completo
-      }
-    }
-    
-    if (stepId === 'step-3') {
-      const step2Ok = Boolean(
-        (timingData.type === 'immediate' && storeOpenNow && canOrderNow) ||
-        (timingData.type === 'scheduled' && timingData.scheduledDate && timingData.scheduledTime && isTimeOpenForCart(timingData.scheduledDate, timingData.scheduledTime) && cartAvailability.available)
-      )
-      if (!step2Ok) {
-        return // No hacer nada si el paso 2 no está completo
-      }
-    }
-    
-    if (stepId === 'step-4') {
-      const step3Ok = deliveryData.type && (
-        (deliveryData.type === 'pickup') ||
-        (deliveryData.type === 'delivery' && selectedLocation && isLocationDeliveryAvailable && !isLocationOutOfCoverage && selectedLocation.tarifa != null && selectedLocation.tarifa !== '' && Number(selectedLocation.tarifa) >= 0)
-      )
-      if (!step3Ok) {
-        return // No hacer nada si el paso 3 no está completo o si la ubicación no es válida
-      }
-    }
-    
+    if (stepId === 'step-2' && !checkoutEvaluation.stepOk[1]) return
+    if (stepId === 'step-3' && !checkoutEvaluation.stepOk[2]) return
+    if (stepId === 'step-4' && !checkoutEvaluation.stepOk[3]) return
+
     setCollapsedSections(prev => ({
       ...prev,
       [stepId]: !prev[stepId]
@@ -644,13 +626,16 @@ export function CheckoutContent({
       return
     }
 
-    const businessId = embeddedBusinessId || searchParams?.get('businessId')
-    if (businessId) {
-      getProductsByBusiness(businessId, true)
-        .then((fetched) => setAllProducts(fetched))
-        .catch((e) => console.error('Error fetching products in CheckoutContent:', e))
-    }
-  }, [products, embeddedBusinessId, searchParams])
+    const businessId = embeddedBusinessId || queryBusinessId
+    if (!businessId) return
+    let cancelled = false
+    getProductsByBusiness(businessId, true)
+      .then((fetched) => {
+        if (!cancelled) setAllProducts(fetched)
+      })
+      .catch((e) => console.error('Error fetching products in CheckoutContent:', e))
+    return () => { cancelled = true }
+  }, [products, embeddedBusinessId, queryBusinessId])
 
   useEffect(() => {
     if (initialStockMap) {
@@ -658,38 +643,38 @@ export function CheckoutContent({
       return
     }
 
-    const businessId = embeddedBusinessId || searchParams?.get('businessId') || business?.id
-    if (businessId) {
-      getIngredientStockSummary(businessId)
-        .then((summary) => {
-          const map = new Map<string, IngredientStockSummary>()
-          summary.forEach((item) => {
-            if (item.ingredientName) {
-              map.set(item.ingredientName.toLowerCase().trim(), item)
-            }
-          })
-          setStockMap(map)
+    const businessId = embeddedBusinessId || queryBusinessId || business?.id
+    if (!businessId) return
+    let cancelled = false
+    getIngredientStockSummary(businessId)
+      .then((summary) => {
+        if (cancelled) return
+        const map = new Map<string, IngredientStockSummary>()
+        summary.forEach((item) => {
+          if (item.ingredientName) {
+            map.set(item.ingredientName.toLowerCase().trim(), item)
+          }
         })
-        .catch((e) => console.error('Error fetching stock summary in CheckoutContent:', e))
-    }
-  }, [initialStockMap, embeddedBusinessId, searchParams, business?.id])
+        setStockMap(map)
+      })
+      .catch((e) => console.error('Error fetching stock summary in CheckoutContent:', e))
+    return () => { cancelled = true }
+  }, [initialStockMap, embeddedBusinessId, queryBusinessId, business?.id])
 
-  // Sincronizar si cambian los props embebidos o localStorage
+  // Sincronizar si cambian los props embebidos o cart-store
   useEffect(() => {
     if (isEmbedded) {
       setCartItems(embeddedCartItems || [])
-    } else {
-      const handleStorageChange = () => {
-        setCartItems(getCartItems())
-      }
-      window.addEventListener('storage', handleStorageChange)
-      window.addEventListener('cart-updated', handleStorageChange)
-      return () => {
-        window.removeEventListener('storage', handleStorageChange)
-        window.removeEventListener('cart-updated', handleStorageChange)
-      }
+      return
     }
-  }, [embeddedCartItems, isEmbedded])
+    const handleSync = () => setCartItems(getCartItems())
+    window.addEventListener('storage', handleSync)
+    window.addEventListener('cart-updated', handleSync)
+    return () => {
+      window.removeEventListener('storage', handleSync)
+      window.removeEventListener('cart-updated', handleSync)
+    }
+  }, [embeddedCartItems, isEmbedded, getCartItems])
 
   // Si cambia el carrito antes de enviar, generar un nuevo ID de idempotencia en el próximo intento
   const cartFingerprint = useMemo(() => {
@@ -780,6 +765,96 @@ export function CheckoutContent({
         subtotal
       }),
     [business?.freeDeliveryCampaign, deliveryData.type, selectedLocation, selectedZoneId, subtotal]
+  )
+
+  const deliveryCost = useMemo(() => {
+    if (deliveryData.type !== 'delivery' || !selectedLocation) return 0
+    const parsed = parseFloat(selectedLocation.tarifa || '0')
+    return Number.isNaN(parsed) ? 0 : Math.max(0, parsed)
+  }, [deliveryData.type, selectedLocation])
+
+  const { totalBeforeCredits, creditToApply, total } = useMemo(
+    () =>
+      computeOrderTotals({
+        subtotal,
+        deliveryCost,
+        isFreeDeliveryActive,
+        availableCredits: userCredits.available,
+        useCredits: paymentData.useCredits,
+        creditsAmount: paymentData.creditsAmount
+      }),
+    [subtotal, deliveryCost, isFreeDeliveryActive, userCredits.available, paymentData.useCredits, paymentData.creditsAmount]
+  )
+
+  const unavailableCartItems = useMemo(
+    () =>
+      allProducts.length === 0
+        ? []
+        : cartItems.filter((item: any) => !isCartItemEffectivelyAvailable(item, allProducts, stockMap)),
+    [allProducts, cartItems, stockMap]
+  )
+
+  const isScheduledTimeOpen = useMemo(
+    () =>
+      timingData.type === 'scheduled' && timingData.scheduledDate && timingData.scheduledTime
+        ? isTimeOpenForCart(timingData.scheduledDate, timingData.scheduledTime)
+        : false,
+    [timingData.type, timingData.scheduledDate, timingData.scheduledTime, isTimeOpenForCart]
+  )
+
+  const checkoutEvaluation = useMemo(
+    () =>
+      evaluateCheckout({
+        unavailableCartItems,
+        customerData,
+        phoneConfirmation,
+        showNameField,
+        hasAuthenticatedUser: Boolean(user),
+        hasClientFound: Boolean(clientFound),
+        timingData,
+        storeOpenNow,
+        canOrderNow,
+        isSharedMultiStoreCart,
+        isScheduledTimeOpen,
+        cartAvailableForSchedule: cartAvailability.available,
+        deliveryData,
+        selectedLocation,
+        isLocationDeliveryAvailable,
+        isLocationOutOfCoverage,
+        locationDeliveryUnavailableReason,
+        calculatingTariff,
+        total,
+        paymentData,
+        acceptsCash,
+        acceptsTransfer,
+        hasSelectedStoreAccount: Boolean(selectedStoreAccount)
+      }),
+    [
+      unavailableCartItems,
+      customerData,
+      phoneConfirmation,
+      showNameField,
+      user,
+      clientFound,
+      timingData,
+      storeOpenNow,
+      canOrderNow,
+      isSharedMultiStoreCart,
+      isScheduledTimeOpen,
+      cartAvailability.available,
+      deliveryData,
+      selectedLocation,
+      isLocationDeliveryAvailable,
+      isLocationOutOfCoverage,
+      locationDeliveryUnavailableReason,
+      calculatingTariff,
+      total,
+      paymentData,
+      acceptsCash,
+      acceptsTransfer,
+      selectedStoreAccount,
+      timeTick
+    ]
   )
 
   // Indicar que estamos en cliente
@@ -975,19 +1050,16 @@ export function CheckoutContent({
     }
   }
 
-  // Effect para avance automático de pasos y expansión de secciones basado en datos completados
+  // Effect para avance automático de pasos y expansión/colapso basado en checkoutEvaluation
   useEffect(() => {
-    const maxStep = getMaxVisibleStep();
+    const maxStep = checkoutEvaluation.maxVisibleStep;
     if (maxStep > currentStep) {
       setCurrentStep(maxStep);
-      
-      // Expandir automáticamente el nuevo paso sin colapsar el anterior
       setCollapsedSections(prev => ({
         ...prev,
         [`step-${maxStep}`]: false
       }));
     } else if (maxStep < currentStep) {
-      // Si el paso máximo retrocedió (ej: ubicación sin cobertura), colapsar pasos posteriores
       setCurrentStep(maxStep);
       setCollapsedSections(prev => {
         const updated = { ...prev };
@@ -997,33 +1069,7 @@ export function CheckoutContent({
         return updated;
       });
     }
-  }, [
-    customerData,
-    deliveryData,
-    paymentData,
-    timingData,
-    user,
-    showNameField,
-    selectedLocation,
-    cartAvailability,
-    currentStep,
-    clientFound,
-    business,
-    storeOpenNow,
-    canOrderNow,
-    isLocationDeliveryAvailable,
-    isLocationOutOfCoverage
-  ]);
-
-  // Effect separado: colapsar paso 4 cuando la ubicación pierde cobertura
-  useEffect(() => {
-    if (!isLocationDeliveryAvailable && deliveryData.type === 'delivery') {
-      setCollapsedSections(prev => ({
-        ...prev,
-        'step-4': true
-      }));
-    }
-  }, [isLocationDeliveryAvailable, deliveryData.type]);
+  }, [checkoutEvaluation.maxVisibleStep, currentStep]);
 
   const lastSyncedCheckoutPayloadRef = useRef<string>('')
   const lastSyncedStepRef = useRef<number | null>(null)
@@ -1074,7 +1120,7 @@ export function CheckoutContent({
     if (payloadSignature === lastSyncedCheckoutPayloadRef.current) return
 
     const stepChanged = lastSyncedStepRef.current !== currentStep
-    const delayMs = stepChanged ? 0 : 150
+    const delayMs = stepChanged ? 0 : 900
 
     const syncCheckoutProgress = async () => {
       try {
@@ -1390,7 +1436,7 @@ export function CheckoutContent({
       type: 'delivery',
       address: location.referencia,
       references: `${location.sector || 'Sin especificar'} - ${location.latlong}`,
-      tarifa: prev.type === 'pickup' ? '0' : (location.tarifa || '0')
+      tarifa: location.tarifa || '0'
     }))
     closeLocationModal()
   }
@@ -1429,101 +1475,52 @@ export function CheckoutContent({
   }, [business?.id, clientFound?.celular, user?.celular])
 
   const handleRedeemQrPrize = async (code: any) => {
-    if (!code.prize) return
+    if (!code?.prize || !business?.id) return
+    const exists = cartItems.some((i: any) => i.qrCodeId === code.id)
+    if (exists) return
+
     setRedeemingQrId(code.id)
-
-    // Simular delay y agregar al carrito
-    setTimeout(() => {
-      // Verificar si ya existe en el carrito actual para evitar duplicados
-      const exists = cartItems.some((i: any) => i.qrCodeId === code.id)
-      if (exists) {
-        setRedeemingQrId(null)
-        return
-      }
-
-      const newItem = {
-        id: `qr-${code.id}`,
+    try {
+      const prizeItem = buildQrPrizeItem({
+        qrCodeId: code.id,
         name: code.prize,
-        price: 0,
-        quantity: 1,
-        image: code.image || business?.image,
-        esPremio: true,
-        qrCodeId: code.id
-      }
+        image: code.image || business.image || null,
+        business: { id: business.id, name: business.name, image: business.image }
+      })
 
       if (onAddItem) {
-        const enriched = ensureCartItemMetadata(newItem)
-        onAddItem(enriched)
+        onAddItem(prizeItem)
       } else {
-        // Actualizar estado local
-        const enriched = ensureCartItemMetadata(newItem)
-        const newItems = [...cartItems, enriched]
-        setCartItems(newItems)
-
-        // Persistir en localStorage
-        if (business?.id) {
-          try {
-            const savedCarts = localStorage.getItem('carts')
-            const parsedCarts = savedCarts ? JSON.parse(savedCarts) : {}
-            parsedCarts[business.id] = newItems
-            localStorage.setItem('carts', JSON.stringify(parsedCarts))
-            window.dispatchEvent(new Event('storage'))
-          } catch (e) {
-            console.error('Error updating cart with prize:', e)
-          }
-        }
+        const nextItems = addItemToBusinessCart(business.id, prizeItem)
+        setCartItems(nextItems)
       }
-
+    } catch (e) {
+      console.error('Error updating cart with prize:', e)
+    } finally {
       setRedeemingQrId(null)
-    }, 500)
+    }
   }
 
   useEffect(() => {
-    // Cargar datos del negocio y carrito desde localStorage
+    // Cargar datos del negocio y carrito desde cart-store
     if (isEmbedded) return
 
-    const businessIdFromQuery = searchParams?.get('businessId')
-
-    // Si no hay businessId en la query, redirigir
-    if (!businessIdFromQuery) {
+    if (!queryBusinessId) {
       router.push('/')
       return
     }
 
-    // Verificar que existe carrito para este negocio
-    const cartsData = typeof window !== 'undefined' ? localStorage.getItem('carts') : null
-    let hasCartForBusiness = false
-
-    if (cartsData) {
-      try {
-        const allCarts = JSON.parse(cartsData)
-        hasCartForBusiness = allCarts[businessIdFromQuery] && allCarts[businessIdFromQuery].length > 0
-      } catch (e) {
-        console.error('Error parsing carts from localStorage', e)
-      }
-    }
-
-    // Si no hay carrito para este negocio, redirigir
-    if (!hasCartForBusiness) {
+    const existingCart = readBusinessCart(queryBusinessId)
+    if (existingCart.length === 0) {
       router.push('/')
       return
     }
 
-    loadBusinessData(businessIdFromQuery)
-  }, [searchParams, router, user, isEmbedded])
+    loadBusinessData(queryBusinessId)
+  }, [queryBusinessId, router, isEmbedded])
 
   // Client-only guard: render nothing until mounted on client
   if (!isClient) return null;
-
-  const deliveryCost = getDeliveryCost()
-  const { totalBeforeCredits, creditToApply, total } = computeOrderTotals({
-    subtotal,
-    deliveryCost,
-    isFreeDeliveryActive,
-    availableCredits: userCredits.available,
-    useCredits: paymentData.useCredits,
-    creditsAmount: paymentData.creditsAmount
-  })
 
   // Calcular fecha mínima para programación
   const getMinScheduledDate = () => {
@@ -1566,254 +1563,14 @@ export function CheckoutContent({
   })
 
   const validateStep = (step: number) => {
-    const newErrors: Record<string, string> = {}
-
-    if (step === 1) {
-      if (!customerData.phone.trim()) {
-        newErrors.phone = 'El teléfono es requerido'
-      } else {
-        // Normalizar y validar el número de teléfono
-        const normalizedPhone = normalizeEcuadorianPhone(customerData.phone);
-        if (!validateEcuadorianPhone(normalizedPhone)) {
-          newErrors.phone = 'Ingrese un número de celular ecuatoriano válido'
-        }
-      }
-      if (showNameField && !customerData.name.trim()) {
-        newErrors.name = 'El nombre es requerido'
-      }
-      // Validar confirmación de teléfono para nuevos clientes (comparando números normalizados)
-      if (showNameField && !clientFound) {
-        const normalizedPhone = normalizeEcuadorianPhone(customerData.phone)
-        const normalizedConfirm = normalizeEcuadorianPhone(phoneConfirmation)
-        if (!phoneConfirmation.trim()) {
-          newErrors.phoneConfirmation = 'Por favor confirma tu número de celular'
-        } else if (normalizedConfirm !== normalizedPhone) {
-          newErrors.phoneConfirmation = 'Los números no coinciden'
-        }
-      }
-    }
-
-    if (step === 2) {
-      if (!timingData.type) {
-        newErrors.timing = 'Selecciona cuándo prefieres recibir tu pedido'
-      } else if (timingData.type === 'immediate') {
-        if (!storeOpenNow) {
-          newErrors.timing = isSharedMultiStoreCart
-            ? 'Alguna de las tiendas de tu pedido está cerrada en este momento'
-            : 'La tienda está cerrada en este momento'
-        }
-      } else if (timingData.type === 'scheduled') {
-        if (!timingData.scheduledDate || !timingData.scheduledTime) {
-          newErrors.timing = 'Completa la fecha y hora programada'
-        } else if (!isTimeOpenForCart(timingData.scheduledDate, timingData.scheduledTime)) {
-          newErrors.timing = isSharedMultiStoreCart
-            ? 'El horario seleccionado no coincide con la atención de todas las tiendas del pedido'
-            : 'La tienda está cerrada en el horario seleccionado'
-        } else if (!cartAvailability.available) {
-          newErrors.timing = 'Algunos productos de tu carrito no están disponibles para esta fecha'
-        }
-      }
-    }
-
-    if (step === 3) {
-      if (!deliveryData.type) {
-        newErrors.deliveryType = 'Selecciona un tipo de entrega'
-      } else if (deliveryData.type === 'delivery') {
-        if (!selectedLocation && !deliveryData.address.trim()) {
-          newErrors.address = 'La dirección es requerida para delivery'
-        }
-      }
-    }
-
-    if (step === 4) {
-      if (total > 0 && !paymentData.method) {
-        newErrors.paymentMethod = 'Selecciona un método de pago'
-      } else if (total > 0 && paymentData.method === 'transfer') {
-        if (!selectedStoreAccount && !paymentData.selectedBank) {
-          newErrors.selectedBank = 'Selecciona una cuenta bancaria para la transferencia'
-        }
-        if (!paymentData.receiptImageUrl) {
-          newErrors.receiptImage = 'Sube el comprobante de transferencia para continuar'
-        }
-      }
-    }
-
-    setErrors(newErrors)
-    return Object.keys(newErrors).length === 0
+    const stepKey = (step >= 1 && step <= 4 ? step : 1) as 1 | 2 | 3 | 4
+    const stepErrs = checkoutEvaluation.stepErrors[stepKey]
+    setErrors(stepErrs)
+    return Object.keys(stepErrs).length === 0
   }
-
-  // Función para calcular el máximo paso que se puede mostrar basado en los datos completados
-  function getMaxVisibleStep() {
-    let maxStep = 1;
-
-    // Paso 1: Validar datos del cliente
-    if (customerData.phone.trim()) {
-      const normalizedPhone = normalizeEcuadorianPhone(customerData.phone);
-      if (validateEcuadorianPhone(normalizedPhone)) {
-        if (user || clientFound || !showNameField || customerData.name.trim().length > 0) {
-          maxStep = 2;
-        }
-      }
-    }
-
-    // Paso 2: Validar timing (requiere selección válida)
-    if (maxStep >= 2 && timingData.type) {
-      if (timingData.type === 'immediate' && storeOpenNow && canOrderNow) {
-        maxStep = 3;
-      } else if (
-        timingData.type === 'scheduled' &&
-        timingData.scheduledDate &&
-        timingData.scheduledTime &&
-        isTimeOpenForCart(timingData.scheduledDate, timingData.scheduledTime) &&
-        cartAvailability.available
-      ) {
-        maxStep = 3;
-      }
-    }
-
-    // Paso 3: Validar datos de entrega
-    if (maxStep >= 3 && deliveryData.type) {
-      if (deliveryData.type === 'pickup') {
-        maxStep = 4;
-      } else if (deliveryData.type === 'delivery' && (deliveryData.address.trim() || selectedLocation)) {
-        const hasValidTariff = !selectedLocation || (selectedLocation.tarifa != null && selectedLocation.tarifa !== '' && Number(selectedLocation.tarifa) >= 0)
-        if (isLocationDeliveryAvailable && !isLocationOutOfCoverage && hasValidTariff) {
-          maxStep = 4;
-        }
-      }
-    }
-
-    // Paso 4: Validar pago (ahora el paso final es 4, se removió el paso de confirmación)
-    if (maxStep >= 4 && paymentData.method) {
-      if (paymentData.method === 'cash' ||
-        (paymentData.method === 'transfer' && (selectedStoreAccount || paymentData.selectedBank))) {
-        maxStep = 4;
-      }
-    }
-
-    return maxStep;
-  }
-
-  // Productos no disponibles en el carrito (para validación y alerta visible)
-  const unavailableCartItems = allProducts.length === 0
-    ? []
-    : cartItems.filter((item: any) => !isCartItemEffectivelyAvailable(item, allProducts, stockMap))
 
   // Fuente única de verdad para el primer requisito pendiente del checkout
-  const checkoutBlockingIssue: { stepId: 'step-1' | 'step-2' | 'step-3' | 'step-4' | 'cart-items'; reason: string } | null = (() => {
-    // 0. Validar disponibilidad de productos frescos desde la base de datos y control de stock
-    if (unavailableCartItems.length > 0) {
-      const names = unavailableCartItems
-        .map((i: any) => i.variantName || i.productName || i.name)
-        .filter(Boolean)
-        .slice(0, 2)
-        .join(', ')
-      return {
-        stepId: 'cart-items',
-        reason: `Hay productos no disponibles en tu pedido${names ? ` (${names})` : ''}. Quítalos desde el carrito para continuar.`
-      }
-    }
-
-    // 1. Paso 1: cliente
-    const phone = customerData.phone?.trim();
-    if (!phone) {
-      return { stepId: 'step-1', reason: 'Ingresa tu número de celular en el Paso 1.' }
-    }
-    const normalizedPhone = normalizeEcuadorianPhone(customerData.phone);
-    if (!validateEcuadorianPhone(normalizedPhone)) {
-      return { stepId: 'step-1', reason: 'Ingresa un número de celular ecuatoriano válido (10 dígitos empezando con 09) en el Paso 1.' }
-    }
-    if (showNameField && !customerData.name.trim()) {
-      return { stepId: 'step-1', reason: 'Ingresa tu nombre completo en el Paso 1.' }
-    }
-    if (showNameField && !clientFound) {
-      const normalizedConfirm = normalizeEcuadorianPhone(phoneConfirmation);
-      if (!phoneConfirmation.trim() || normalizedConfirm !== normalizedPhone) {
-        return { stepId: 'step-1', reason: 'Confirma tu número de celular en el Paso 1 para continuar.' }
-      }
-    }
-    if (!user && !clientFound && !(customerData.name.trim() && validateEcuadorianPhone(normalizedPhone))) {
-      return { stepId: 'step-1', reason: 'Completa tus datos en el Paso 1.' }
-    }
-
-    // 2. Paso 2: horario
-    if (!timingData.type) {
-      return { stepId: 'step-2', reason: 'Selecciona el horario de tu pedido (Inmediato o Programar) en el Paso 2.' }
-    }
-    if (timingData.type === 'immediate') {
-      if (!storeOpenNow) {
-        return {
-          stepId: 'step-2',
-          reason: isSharedMultiStoreCart
-            ? 'Alguna de las tiendas del pedido está fuera de horario de atención inmediata. Elige "Programar" en el Paso 2.'
-            : 'La tienda cerró su horario de atención inmediata. Elige "Programar" en el Paso 2.'
-        }
-      }
-      if (!canOrderNow) {
-        return { stepId: 'step-2', reason: 'Algún producto no está disponible en este momento. Elige "Programar" en el Paso 2.' }
-      }
-    }
-    if (timingData.type === 'scheduled') {
-      if (!timingData.scheduledDate || !timingData.scheduledTime) {
-        return { stepId: 'step-2', reason: 'Selecciona la fecha y hora en el Paso 2.' }
-      }
-      if (!isTimeOpenForCart(timingData.scheduledDate, timingData.scheduledTime)) {
-        return {
-          stepId: 'step-2',
-          reason: isSharedMultiStoreCart
-            ? 'La fecha y hora elegidas no coinciden con el horario compartido de las tiendas del pedido. Ajusta el horario en el Paso 2.'
-            : 'La tienda está cerrada en la fecha y hora elegidas. Ajusta el horario en el Paso 2.'
-        }
-      }
-      if (!cartAvailability.available) {
-        return { stepId: 'step-2', reason: 'Algún producto no está disponible para la fecha u hora elegida en el Paso 2.' }
-      }
-    }
-
-    // 3. Paso 3: entrega
-    if (!deliveryData.type) {
-      return { stepId: 'step-3', reason: 'Selecciona el tipo de entrega (Domicilio o Retiro en tienda) en el Paso 3.' }
-    }
-    if (deliveryData.type === 'delivery') {
-      if (!selectedLocation) {
-        return { stepId: 'step-3', reason: 'Selecciona una dirección de entrega en el Paso 3.' }
-      }
-      if (!isLocationDeliveryAvailable || isLocationOutOfCoverage) {
-        return {
-          stepId: 'step-3',
-          reason: locationDeliveryUnavailableReason === 'no_deliveries_in_zone'
-            ? 'No hay repartidores disponibles en tu zona. Cambia de ubicación o elige Retiro en tienda en el Paso 3.'
-            : 'La ubicación seleccionada está fuera de cobertura. Elige otra dirección o Retiro en tienda en el Paso 3.'
-        }
-      }
-      if (!calculatingTariff && (selectedLocation.tarifa == null || selectedLocation.tarifa === '' || Number(selectedLocation.tarifa) < 0)) {
-        return { stepId: 'step-3', reason: 'No se pudo calcular la tarifa de envío. Vuelve a seleccionar tu ubicación en el Paso 3.' }
-      }
-    }
-
-    // 4. Paso 4: pago
-    if (total > 0) {
-      if (!paymentData.method) {
-        return { stepId: 'step-4', reason: 'Selecciona un método de pago en el Paso 4.' }
-      }
-      if (paymentData.method === 'cash' && !acceptsCash) {
-        return { stepId: 'step-4', reason: 'Esta tienda no acepta pagos en efectivo. Elige transferencia en el Paso 4.' }
-      }
-      if (paymentData.method === 'transfer') {
-        if (!acceptsTransfer) {
-          return { stepId: 'step-4', reason: 'Esta tienda no acepta pagos por transferencia. Elige efectivo en el Paso 4.' }
-        }
-        if (!selectedStoreAccount && !paymentData.selectedBank) {
-          return { stepId: 'step-4', reason: 'Selecciona una cuenta bancaria en el Paso 4.' }
-        }
-        if (!paymentData.receiptImageUrl) {
-          return { stepId: 'step-4', reason: 'Sube el comprobante de transferencia en el Paso 4 para continuar.' }
-        }
-      }
-    }
-
-    return null
-  })()
+  const checkoutBlockingIssue = checkoutEvaluation.blockingIssue
 
   // Computed readiness for final confirmation (exactamente sincronizado con checkoutBlockingIssue)
   const readyToConfirm = checkoutBlockingIssue === null
@@ -1865,7 +1622,12 @@ export function CheckoutContent({
   const handleSubmit = async () => {
     // Guardia síncrona inmediata para impedir envíos duplicados por doble/triple tap
     if (isSubmittingRef.current || loading || isProcessingOrder || orderCreatedIdRef.current) return
-    if (!validateStep(currentStep)) return
+    if (checkoutEvaluation.blockingIssue) {
+      validateStep(currentStep)
+      setShowIncompleteWarning(true)
+      scrollToIncompleteStep()
+      return
+    }
 
     isSubmittingRef.current = true
     setLoading(true)
@@ -2022,6 +1784,24 @@ export function CheckoutContent({
 
           verifiedDeliveryCost = deliveryDetails.fee
           verifiedDeliverySector = deliveryDetails.zoneName || selectedLocation.sector || ''
+
+          const shownDeliveryCost = getDeliveryCost()
+          if (Math.abs(verifiedDeliveryCost - shownDeliveryCost) > 0.009) {
+            const feeStr = verifiedDeliveryCost.toString()
+            setSelectedLocation(prev => {
+              if (!prev) return prev
+              const updated = { ...prev, tarifa: feeStr, sector: verifiedDeliverySector || prev.sector }
+              try {
+                localStorage.setItem('userSelectedLocation', JSON.stringify(updated))
+              } catch {
+                // ignorar
+              }
+              return updated
+            })
+            abortSubmission()
+            alert(`El costo de envío se actualizó a ${formatPrice(verifiedDeliveryCost)}. Revisa el nuevo total y vuelve a confirmar tu pedido.`)
+            return
+          }
         } finally {
           setCalculatingTariff(false)
         }
@@ -2041,9 +1821,14 @@ export function CheckoutContent({
         }
       }
 
-      // Calcular totales finales una sola vez con el costo de envío verificado y los créditos
-      const submitSubtotal = getCartSubtotal(cartItems)
-      const submitDeliveryCost = deliveryData.type === 'delivery' ? (verifiedDeliveryCost ?? getDeliveryCost()) : 0
+      // Normalizar metadatos de precios antes de calcular totales finales
+      const normalizedItems = (cartItems || []).map((item: any) =>
+        ensureCartItemMetadata(item, item?.isShared ? undefined : freshBusinessForValidation)
+      )
+
+      // Calcular totales finales una sola vez con los ítems normalizados, envío verificado y créditos
+      const submitSubtotal = getCartSubtotal(normalizedItems)
+      const submitDeliveryCost = deliveryData.type === 'delivery' ? (verifiedDeliveryCost ?? deliveryCost) : 0
       const {
         subtotal: finalSubtotal,
         deliveryCost: finalOrderDeliveryCost,
@@ -2092,10 +1877,12 @@ export function CheckoutContent({
         }
       }
 
-      // Crear cliente si no está creado y es necesario
+      // Crear cliente si no está creado y capturar su ID recién creado
+      let createdClientId: string | null = null
       if (showNameField && customerData.name.trim()) {
-        await handleCreateClient()
+        createdClientId = await handleCreateClient()
       }
+      const resolvedClientId = createdClientId || clientFound?.id || user?.id || ''
 
       // Validar que la hora programada sea al menos 30 minutos en el futuro
       if (timingData.type === 'scheduled' && timingData.scheduledDate && timingData.scheduledTime) {
@@ -2129,17 +1916,7 @@ export function CheckoutContent({
       const scheduledDate: Timestamp = Timestamp.fromDate(canonicalTiming.scheduledDate);
       const scheduledTime: string = canonicalTiming.scheduledTime;
 
-      const subtotal = finalSubtotal;
-      const deliveryCost = finalOrderDeliveryCost;
-      const creditToApply = finalCreditToApply;
-      const total = finalOrderTotal;
-      const businessId = embeddedBusinessId || searchParams?.get('businessId') || business?.id || cartItems?.[0]?.originalBusinessId || ''
-
-      // El delivery se asignará automáticamente cuando la tienda confirme el pedido en el dashboard
-      const assignedDeliveryId = undefined;
-
-      // Normalizar metadatos de precios de todos los ítems del carrito
-      const normalizedItems = (cartItems || []).map((item: any) => ensureCartItemMetadata(item))
+      const businessId = embeddedBusinessId || queryBusinessId || business?.id || cartItems?.[0]?.originalBusinessId || ''
       const orderBusinessIds = Array.from(
         new Set(
           [
@@ -2159,10 +1936,10 @@ export function CheckoutContent({
         referralCode: pendingReferral || undefined,
         items: normalizedItems.map((item: any) => {
           const prodId = getProductId(item)
-          const productObj = products?.find(p => p.id === prodId)
+          const productObj = productsForValidation.find(p => p.id === prodId)
           const resolvedIngs = (Array.isArray(item.ingredients) && item.ingredients.length > 0)
             ? item.ingredients
-            : resolveItemIngredients(item, productObj, business?.rewardSettings)
+            : resolveItemIngredients(item, productObj, freshBusinessForValidation?.rewardSettings || business?.rewardSettings)
 
           return {
             productId: prodId,
@@ -2207,7 +1984,7 @@ export function CheckoutContent({
         customer: {
           name: customerData.name,
           phone: customerData.phone,
-          ...(clientFound?.id && { id: clientFound.id }),
+          ...(resolvedClientId && { id: resolvedClientId }),
           ...(clientFound?.telegramChatId && { telegramChatId: clientFound.telegramChatId })
         },
         // ESTRUCTURA IDÉNTICA A ÓRDENES MANUALES: conditional spread para delivery
@@ -2217,8 +1994,8 @@ export function CheckoutContent({
             latlong: selectedLocation?.latlong || '',
             references: deliveryData.address || selectedLocation?.referencia || '',
             sector: verifiedDeliverySector || selectedLocation?.sector || '',
-            tarifa: String(deliveryCost),
-            deliveryCost: deliveryCost,
+            tarifa: String(finalOrderDeliveryCost),
+            deliveryCost: finalOrderDeliveryCost,
             photo: selectedLocation?.photo || '',
             selectedLocation: selectedLocation ? {
               id: selectedLocation.id || '',
@@ -2226,10 +2003,9 @@ export function CheckoutContent({
               latlong: selectedLocation.latlong || '',
               referencia: deliveryData.address || selectedLocation.referencia || '',
               sector: verifiedDeliverySector || selectedLocation.sector || '',
-              tarifa: String(deliveryCost),
+              tarifa: String(finalOrderDeliveryCost),
               photo: selectedLocation.photo || ''
-            } : null,
-            assignedDelivery: assignedDeliveryId
+            } : null
           })
         },
         timing: {
@@ -2258,17 +2034,17 @@ export function CheckoutContent({
           ...(paymentData.receiptImageUrl && {
             receiptImageUrl: paymentData.receiptImageUrl
           }),
-          ...(creditToApply > 0 && {
+          ...(finalCreditToApply > 0 && {
             useCredits: true,
-            creditsAmount: creditToApply
+            creditsAmount: finalCreditToApply
           })
         },
-        total,
-        subtotal,
-        creditUsed: creditToApply,
+        total: finalOrderTotal,
+        subtotal: finalSubtotal,
+        creditUsed: finalCreditToApply,
         ...(isFreeDeliveryActive && {
           freeDeliveryApplied: true,
-          freeDeliveryAmount: deliveryCost // costo asumido por el restaurante
+          freeDeliveryAmount: finalOrderDeliveryCost // costo asumido por el restaurante
         }),
         status: 'pending' as const,
         preparationTime: (business?.deliveryTime ?? business?.defaultDeliveryTime ?? 30),
@@ -2280,14 +2056,15 @@ export function CheckoutContent({
       if (!pendingOrderIdRef.current) {
         pendingOrderIdRef.current = generateShortOrderCode(6)
       }
-      const orderId = await createOrder(orderData, { preferredOrderId: pendingOrderIdRef.current });
+      const orderId = await createOrder(orderData as any, { preferredOrderId: pendingOrderIdRef.current });
       orderCreatedIdRef.current = orderId;
       pendingOrderIdRef.current = null;
 
       // Descontar créditos si se usaron
-      if (creditToApply > 0) {
+      if (finalCreditToApply > 0) {
         try {
           const identifiers = [
+            resolvedClientId,
             user?.id,
             user?.celular,
             clientFound?.id,
@@ -2295,19 +2072,16 @@ export function CheckoutContent({
             clientFound?.phone,
             customerData.phone
           ].filter(Boolean) as string[]
-          await useUserCreditsFlexible(identifiers, businessId, creditToApply, orderId)
+          await useUserCreditsFlexible(identifiers, businessId, finalCreditToApply, orderId)
         } catch (creditError) {
           console.error('Error deducting credits:', creditError)
         }
       }
 
       // === LIMPIAR checkout progress INMEDIATAMENTE después de crear la orden ===
-      // Esto debe hacerse ANTES de navegar/redirigir, porque el useEffect de limpieza
-      // no se ejecuta si el componente se desmonta por la navegación.
       try {
-        const clientIdToClean = user?.id || clientFound?.id
-        if (clientIdToClean && businessId) {
-          await clearCheckoutProgress(clientIdToClean, businessId)
+        if (resolvedClientId && businessId) {
+          await clearCheckoutProgress(resolvedClientId, businessId)
         }
       } catch (e) {
         console.error('Error clearing checkout progress:', e)
@@ -2319,27 +2093,18 @@ export function CheckoutContent({
           .filter((item: any) => item.qrCodeId)
           .map((item: any) => item.qrCodeId)
 
-        if (qrPrizeIds.length > 0 && user?.celular) {
-          const normalizedPhone = normalizeEcuadorianPhone(user.celular)
+        const rawPhoneForQr = user?.celular || clientFound?.celular || customerData.phone
+        if (qrPrizeIds.length > 0 && rawPhoneForQr) {
+          const normalizedPhone = normalizeEcuadorianPhone(rawPhoneForQr)
           await completeQRRedemptions(normalizedPhone, businessId, qrPrizeIds)
         }
       } catch (error) {
         console.error('Error completing QR redemptions:', error)
-        // No interrumpir el flujo si hay error
       }
 
-      // Limpiar carrito específico de este negocio
+      // Limpiar carrito específico de este negocio (dispara cart-updated)
       if (businessId) {
-        try {
-          const cartsData = localStorage.getItem('carts')
-          if (cartsData) {
-            const allCarts = JSON.parse(cartsData)
-            delete allCarts[businessId] // Eliminar carrito de este negocio
-            localStorage.setItem('carts', JSON.stringify(allCarts))
-          }
-        } catch (e) {
-          console.error('Error updating carts in localStorage', e)
-        }
+        clearBusinessCart(businessId)
       }
 
       // Limpiar código de referido pendiente después de crear la orden
@@ -2367,6 +2132,8 @@ export function CheckoutContent({
           onOrderCreated(orderId)
         } catch (e) {
           console.error('Error calling onOrderCreated:', e)
+          setIsProcessingOrder(false)
+          setLoading(false)
         }
       } else {
         if (onClearCart) {
@@ -2383,8 +2150,10 @@ export function CheckoutContent({
     } catch (error: any) {
       console.error('Error creating order:', error)
 
-      // Si la orden ya se creó en Firestore, no permitir reenvío duplicado
+      // Si la orden ya se creó en Firestore, no permitir reenvío duplicado pero liberar spinner si no se navegó
       if (orderCreatedIdRef.current) {
+        setIsProcessingOrder(false)
+        setLoading(false)
         return
       }
 

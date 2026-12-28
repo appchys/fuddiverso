@@ -3,7 +3,21 @@
 import { useState, useEffect, useRef, useMemo, useCallback, memo, Suspense } from 'react'
 import { useParams } from 'next/navigation'
 import Link from 'next/link'
-import { getProductPublicPrice, formatPrice, getPriceMetadata, getPackagingFee } from '@/lib/price-utils'
+import { getProductPublicPrice, formatPrice, getPackagingFee } from '@/lib/price-utils'
+import {
+  addItemToBusinessCart,
+  buildAutoPrizeItem,
+  buildCartItem,
+  clearBusinessCart,
+  getCartItemKey,
+  getCartItemsCount,
+  getCartTotal,
+  readBusinessCart,
+  removeBusinessCartItem,
+  unredeemRemovedQrPrize,
+  updateBusinessCartItemQuantity,
+  writeBusinessCart
+} from '@/lib/cart-store'
 import { Business, Product } from '@/types'
 import { getProductsByBusiness, getProductsByIds, getBusinessesByIds, incrementVisitFirestore, unredeemQRCodePrize, generateReferralLink, trackReferralClick, getUserReferredProductIds, getProductsReferralCounts, getBranchesForBusiness, getIngredientStockSummary, IngredientStockSummary, getCachedBusinessByUsername, getCachedProductsByBusiness, cacheBusiness, cacheProductsByBusiness, getBusinessRatings, BusinessRating, syncProductsStockAvailability, getAllBusinesses } from '@/lib/database'
 import { filterAvailableStoreProducts } from '@/lib/stock-utils'
@@ -1009,30 +1023,7 @@ function RestaurantContent() {
     business?.rewardSettings?.ingredients
   ])
 
-  // 1. Iniciar en blanco ÚNICAMENTE una vez al cargar la tienda por primera vez
-  // (nunca en actualizaciones en tiempo real de onSnapshot del negocio como incremento de visitas o cambios de metadata)
-  useEffect(() => {
-    if (!business?.id) return
-    if (initializedCartBusinessIdRef.current === business.id) return
-    initializedCartBusinessIdRef.current = business.id
-
-    try {
-      const savedCarts = localStorage.getItem('carts')
-      if (savedCarts) {
-        const allCarts = JSON.parse(savedCarts)
-        if (allCarts[business.id]) {
-          delete allCarts[business.id]
-          localStorage.setItem('carts', JSON.stringify(allCarts))
-        }
-      }
-    } catch (e) {
-      console.error('Error clearing previous cart on store load:', e)
-    }
-    setCart([])
-    setPremioAgregado(false)
-  }, [business?.id])
-
-  // 2. Sincronizar carrito con localStorage y premio automático sin vaciar nunca los productos del cliente
+  // Sincronizar carrito con cart-store (TTL automático de 2h) y premio automático
   useEffect(() => {
     const currentBusinessId = business?.id
     if (!currentBusinessId) return
@@ -1041,12 +1032,7 @@ function RestaurantContent() {
       if (isSyncingCartRef.current) return
       isSyncingCartRef.current = true
       try {
-        const savedCarts = localStorage.getItem('carts')
-        let businessCart: any[] = []
-        if (savedCarts) {
-          const allCarts = JSON.parse(savedCarts)
-          businessCart = Array.isArray(allCarts[currentBusinessId]) ? [...allCarts[currentBusinessId]] : []
-        }
+        let businessCart: any[] = [...readBusinessCart(currentBusinessId)]
 
         const meta = businessCartMetaRef.current
         const rewardSettings = meta.rewardSettings
@@ -1066,27 +1052,14 @@ function RestaurantContent() {
           const currentIngredients = rewardSettings.ingredients || []
 
           if (!tienePremio) {
-            const premioEspecial = {
-              id: 'premio-especial-auto',
-              name: currentRewardName,
-              variantName: null,
-              productName: currentRewardName,
-              description: currentRewardDesc,
-              price: 0,
-              isAvailable: true,
-              esPremio: true,
-              quantity: 1,
-              image: meta.image || 'https://via.placeholder.com/150?text=Premio',
-              businessId: currentBusinessId,
-              businessName: meta.name,
-              businessImage: meta.image,
-              ingredients: currentIngredients // Persistir ingredientes para consumo de stock
-            }
+            const premioEspecial = buildAutoPrizeItem(
+              { id: currentBusinessId, name: meta.name, image: meta.image },
+              { name: currentRewardName, description: currentRewardDesc, ingredients: currentIngredients }
+            )
             businessCart = [...businessCart, premioEspecial]
             storageChanged = true
             setPremioAgregado(true)
           } else {
-            // Verificar si el nombre, descripción o ingredientes cambiaron
             const existingPremio = businessCart[premioIndex]
             const nameChanged = existingPremio.name !== currentRewardName
             const descChanged = existingPremio.description !== currentRewardDesc
@@ -1105,7 +1078,6 @@ function RestaurantContent() {
             setPremioAgregado(true)
           }
         } else if (tienePremio) {
-          // Si no hay productos reales o el premio fue deshabilitado, quitarlo del carrito
           businessCart = businessCart.filter((item: any) => item.id !== 'premio-especial-auto')
           storageChanged = true
           setPremioAgregado(false)
@@ -1114,14 +1086,7 @@ function RestaurantContent() {
         }
 
         if (storageChanged) {
-          const raw = localStorage.getItem('carts')
-          const allCarts = raw ? JSON.parse(raw) : {}
-          if (businessCart.length === 0) {
-            delete allCarts[currentBusinessId]
-          } else {
-            allCarts[currentBusinessId] = businessCart
-          }
-          localStorage.setItem('carts', JSON.stringify(allCarts))
+          writeBusinessCart(currentBusinessId, businessCart, { silent: true })
         }
 
         setCart(businessCart)
@@ -1132,16 +1097,24 @@ function RestaurantContent() {
       }
     }
 
-    // Re-evaluar el premio si cambió su configuración real (sin vaciar el carrito)
     syncCartFromStorage()
 
-    // Listen for storage changes and custom cart updates to sync state
-    window.addEventListener('storage', syncCartFromStorage)
-    window.addEventListener('cart-updated', syncCartFromStorage)
+    const handleCartUpdated = (event: Event) => {
+      const detail = (event as CustomEvent)?.detail
+      if (detail?.businessId && detail.businessId !== currentBusinessId) return
+      syncCartFromStorage()
+    }
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key && event.key !== 'carts' && event.key !== 'carts_meta') return
+      syncCartFromStorage()
+    }
+
+    window.addEventListener('storage', handleStorage)
+    window.addEventListener('cart-updated', handleCartUpdated)
 
     return () => {
-      window.removeEventListener('storage', syncCartFromStorage)
-      window.removeEventListener('cart-updated', syncCartFromStorage)
+      window.removeEventListener('storage', handleStorage)
+      window.removeEventListener('cart-updated', handleCartUpdated)
     }
   }, [business?.id, rewardSettingsKey])
 
@@ -1229,192 +1202,70 @@ function RestaurantContent() {
   const addToCart = useCallback((productInput: any) => {
     if (!business?.id) return;
 
-    // Si el producto tiene variantes, abrir modal
-    if (productInput.variants && productInput.variants.length > 0) {
+    // Si el producto tiene variantes, es combo o tiene opciones obligatorias, abrir detalle
+    const hasVariants = Boolean(productInput.variants && productInput.variants.length > 0)
+    const hasRequiredOptions = Boolean(productInput.optionGroups?.some((g: any) => (g.minSelect || 0) > 0))
+    if (hasVariants || productInput.isCombo === true || hasRequiredOptions) {
       setSelectedProduct(productInput)
       setHasOpenedDetail(true)
       setIsVariantModalOpen(true)
       return
     }
 
-    const isCartAlready = Boolean(productInput.isCartItem || productInput.feeAlreadyApplied)
-    const publicPrice = isCartAlready
-      ? (typeof productInput.price === 'number' ? productInput.price : 0)
-      : getProductPublicPrice(productInput, business)
+    const cartItem = buildCartItem(productInput, { business, quantity: 1 })
+    const prevCart = readBusinessCart(business.id)
+    const key = getCartItemKey(cartItem.id, cartItem.variantName)
+    const existed = prevCart.some(item => getCartItemKey(item.id, item.variantName) === key)
 
-    const priceMeta = isCartAlready
-      ? getPriceMetadata(productInput)
-      : getPriceMetadata(productInput, business)
-
-    const cartItem = {
-      id: productInput.id,
-      name: productInput.name,
-      variantName: null,
-      productName: productInput.name,
-      price: publicPrice,
-      ...priceMeta,
-      publicPrice: publicPrice,
-      isCartItem: true,
-      feeAlreadyApplied: true,
-      image: productInput.image,
-      description: productInput.description,
-      isAvailable: productInput.isAvailable,
-      scheduleAvailability: productInput.scheduleAvailability,
-      businessId: business.id,
-      businessName: business.name,
-      businessImage: business.image,
-      ...(productInput.isShared && {
-        originalBusinessId: productInput.originalBusinessId,
-        originalBusinessName: productInput.originalBusinessName,
-        originalBusinessImage: productInput.originalBusinessImage
-      })
-    }
-
-    setCart(prev => {
-      const existingItem = prev.find(item => item.id === cartItem.id && item.variantName === cartItem.variantName)
-      let newCart
-
-      if (existingItem) {
-        newCart = prev.map(item =>
-          (item.id === cartItem.id && item.variantName === cartItem.variantName)
-            ? { ...item, quantity: item.quantity + 1 }
-            : item
-        )
-        showNotification(`Se agregó otra ${productInput.name} al carrito`)
-      } else {
-        newCart = [...prev, {
-          ...cartItem,
-          quantity: 1
-        }]
-        showNotification(`${productInput.name} agregado al carrito`)
-      }
-
-      updateCartInStorage(business.id, newCart)
-      return newCart
-    })
+    const nextCart = addItemToBusinessCart(business.id, cartItem)
+    setCart(nextCart)
+    showNotification(existed ? `Se agregó otra ${productInput.name} al carrito` : `${productInput.name} agregado al carrito`)
     setHasOpenedCart(true)
     setIsCartOpen(true)
   }, [business])
 
-  const addVariantToCart = (product: any) => {
-    if (!business?.id) return;
-
-    const existingItem = cart.find(item => item.id === product.id && item.variantName === product.variantName)
-    let newCart
-
-    if (existingItem) {
-      newCart = cart.map(item =>
-        (item.id === product.id && item.variantName === product.variantName)
-          ? { ...item, quantity: item.quantity + 1 }
-          : item
-      )
-      showNotification(`Se agregó otra ${product.name} al carrito`)
-    } else {
-      newCart = [...cart, {
-        ...product,
-        quantity: 1,
-        // Garantizar que estos campos existan incluso si no vienen en el objeto product original
-        isAvailable: product.isAvailable ?? true,
-        scheduleAvailability: product.scheduleAvailability || null,
-        businessId: business.id,
-        businessName: business.name,
-        businessImage: business.image,
-        ...(product.isShared && {
-          originalBusinessId: product.originalBusinessId,
-          originalBusinessName: product.originalBusinessName,
-          originalBusinessImage: product.originalBusinessImage
-        })
-      }]
-      showNotification(`${product.name} agregado al carrito`)
-    }
-
-    setCart(newCart)
-    updateCartInStorage(business.id, newCart)
-    setHasOpenedCart(true)
-    setIsCartOpen(true)
-  }
-
   const removeFromCart = useCallback((productId: string, variantName?: string | null) => {
     if (!business?.id) return;
 
-    setCart(prev => {
-      // Verificar si el ítem a eliminar es un premio
-      const itemToRemove = prev.find(item => item.id === productId && item.variantName === variantName)
-      const isPremio = itemToRemove?.esPremio === true
-      const qrCodeIdToUnredeem = itemToRemove?.qrCodeId || (typeof itemToRemove?.id === 'string' && itemToRemove.id.startsWith('premio-qr-')
-        ? itemToRemove.id.replace('premio-qr-', '')
-        : null)
+    const { items, removedItem, removedQrCodeId } = removeBusinessCartItem(business.id, productId, variantName)
+    setCart(items)
 
-      const newCart = prev.filter(item => !(item.id === productId && item.variantName === variantName))
-      updateCartInStorage(business.id, newCart)
-
-      // Si se eliminó un premio, permitir reclamarlo de nuevo
-      if (isPremio) {
-        setPremioAgregado(false)
-
-        if (qrCodeIdToUnredeem && clientPhone) {
-          void unredeemQRCodePrize(clientPhone, business.id, qrCodeIdToUnredeem)
-            .catch((e) => console.error('Error unredeeming QR prize after cart removal:', e))
-        }
+    if (removedItem?.esPremio) {
+      setPremioAgregado(false)
+      if (removedQrCodeId) {
+        unredeemRemovedQrPrize(removedQrCodeId, business.id, clientPhone)
       }
-
-      return newCart
-    })
+    }
   }, [business?.id, clientPhone])
 
   const updateQuantity = useCallback((productId: string, quantity: number, variantName?: string | null) => {
     if (!business?.id) return;
 
-    if (quantity <= 0) {
+    if (!Number.isFinite(quantity) || quantity <= 0) {
       removeFromCart(productId, variantName)
       return
     }
 
-    setCart(prev => {
-      const newCart = prev.map(item =>
-        (item.id === productId && item.variantName === variantName)
-          ? { ...item, quantity }
-          : item
-      )
-      updateCartInStorage(business.id, newCart)
-      return newCart
-    })
+    const nextCart = updateBusinessCartItemQuantity(business.id, productId, quantity, variantName)
+    setCart(nextCart)
   }, [business?.id, removeFromCart])
 
-  // Función para actualizar el carrito en localStorage
-  const updateCartInStorage = (businessId: string, businessCart: any[]) => {
-    const savedCarts = localStorage.getItem('carts')
-    const allCarts = savedCarts ? JSON.parse(savedCarts) : {}
-
-    if (businessCart.length === 0) {
-      delete allCarts[businessId]
-    } else {
-      allCarts[businessId] = businessCart
-    }
-
-    localStorage.setItem('carts', JSON.stringify(allCarts))
-    // Diferir los eventos para evitar setState en otros componentes durante un updater de estado de React
-    queueMicrotask(() => {
-      window.dispatchEvent(new Event('storage'))
-      window.dispatchEvent(new Event('cart-updated'))
-    })
-  }
-
-  const clearCart = () => {
+  const clearCart = useCallback(() => {
     setCart([])
     setPremioAgregado(false)
     if (business?.id) {
-      updateCartInStorage(business.id, [])
+      clearBusinessCart(business.id)
     }
-  }
+  }, [business?.id])
 
   const getCartItemQuantity = useCallback((productId: string, variantName?: string | null) => {
-    const item = cart.find(item => item.id === productId && item.variantName === variantName)
+    const key = getCartItemKey(productId, variantName)
+    const item = cart.find(item => getCartItemKey(item.id, item.variantName) === key)
     return item ? item.quantity : 0
   }, [cart])
 
-  const cartTotal = useMemo(() => cart.reduce((sum, item) => sum + (item.price * item.quantity), 0), [cart])
-  const cartItemsCount = useMemo(() => cart.filter(item => !item.esPremio).reduce((sum, item) => sum + item.quantity, 0), [cart])
+  const cartTotal = useMemo(() => getCartTotal(cart), [cart])
+  const cartItemsCount = useMemo(() => getCartItemsCount(cart, true), [cart])
 
 
 
@@ -2139,17 +1990,8 @@ function RestaurantContent() {
             clearCart={clearCart}
             addItemToCart={(item: any) => {
               if (!business?.id) return
-
-              const existingItem = cart.find((i: any) => i.id === item.id && i.variantName === (item.variantName ?? null))
-              const newCart = existingItem
-                ? cart.map((i: any) => (i.id === item.id && i.variantName === (item.variantName ?? null))
-                  ? { ...i, quantity: (i.quantity || 1) + (item.quantity || 1) }
-                  : i
-                )
-                : [...cart, { ...item, quantity: item.quantity || 1 }]
-
-              setCart(newCart)
-              updateCartInStorage(business.id, newCart)
+              const nextCart = addItemToBusinessCart(business.id, item)
+              setCart(nextCart)
             }}
             onOpenUserSidebar={() => setIsUserSidebarOpen(true)}
             onShowProductDetails={(p) => {

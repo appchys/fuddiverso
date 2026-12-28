@@ -10,7 +10,15 @@ import {
   getGlobalProductReviews,
   GlobalProductReviewItem
 } from '@/lib/database'
-import { ensureCartItemMetadata, getProductPublicPrice, formatPrice } from '@/lib/price-utils'
+import { getProductPublicPrice, formatPrice } from '@/lib/price-utils'
+import {
+  addItemToBusinessCart,
+  clearBusinessCart,
+  readBusinessCart,
+  removeBusinessCartItem,
+  unredeemRemovedQrPrize,
+  updateBusinessCartItemQuantity
+} from '@/lib/cart-store'
 import { Business, Product } from '@/types'
 import { isStoreOpen, formatBusinessName, getNextOpeningMessage } from '@/lib/store-utils'
 import { getImmediateEstimatedMinutes } from '@/lib/delivery-time-utils'
@@ -471,95 +479,65 @@ function HomePageContent() {
     const currentBusinessId = selectedProductBusiness?.id
     if (!currentBusinessId) return
 
-    const loadCart = () => {
-      const savedCarts = localStorage.getItem('carts')
-      if (savedCarts) {
-        const allCarts = JSON.parse(savedCarts)
-        setCart(allCarts[currentBusinessId] || [])
-      } else {
-        setCart([])
-      }
+    const loadCart = () => setCart(readBusinessCart(currentBusinessId))
+    loadCart()
+
+    const handleCartUpdated = (event: Event) => {
+      const detail = (event as CustomEvent)?.detail
+      if (detail?.businessId && detail.businessId !== currentBusinessId) return
+      loadCart()
+    }
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key && event.key !== 'carts' && event.key !== 'carts_meta') return
+      loadCart()
     }
 
-    loadCart()
-    window.addEventListener('storage', loadCart)
-    window.addEventListener('cart-updated', loadCart)
+    window.addEventListener('storage', handleStorage)
+    window.addEventListener('cart-updated', handleCartUpdated)
 
     return () => {
-      window.removeEventListener('storage', loadCart)
-      window.removeEventListener('cart-updated', loadCart)
+      window.removeEventListener('storage', handleStorage)
+      window.removeEventListener('cart-updated', handleCartUpdated)
     }
   }, [selectedProductBusiness?.id, isCartOpen])
-
-  const updateCartInStorage = (businessId: string, businessCart: any[]) => {
-    const savedCarts = localStorage.getItem('carts')
-    const allCarts = savedCarts ? JSON.parse(savedCarts) : {}
-
-    if (businessCart.length === 0) {
-      delete allCarts[businessId]
-    } else {
-      allCarts[businessId] = businessCart
-    }
-
-    localStorage.setItem('carts', JSON.stringify(allCarts))
-    window.dispatchEvent(new Event('storage'))
-    window.dispatchEvent(new Event('cart-updated'))
-  }
 
   const updateQuantity = (productId: string, quantity: number, variantName?: string | null) => {
     const currentBusinessId = selectedProductBusiness?.id
     if (!currentBusinessId) return
 
-    if (quantity <= 0) {
+    if (!Number.isFinite(quantity) || quantity <= 0) {
       removeFromCart(productId, variantName)
       return
     }
 
-    const newCart = cart.map(item =>
-      (item.id === productId && item.variantName === variantName)
-        ? { ...item, quantity }
-        : item
-    )
-
-    setCart(newCart)
-    updateCartInStorage(currentBusinessId, newCart)
+    const nextCart = updateBusinessCartItemQuantity(currentBusinessId, productId, quantity, variantName)
+    setCart(nextCart)
   }
 
   const removeFromCart = (productId: string, variantName?: string | null) => {
     const currentBusinessId = selectedProductBusiness?.id
     if (!currentBusinessId) return
 
-    const newCart = cart.filter(item => !(item.id === productId && item.variantName === variantName))
-    setCart(newCart)
-    updateCartInStorage(currentBusinessId, newCart)
+    const { items, removedQrCodeId } = removeBusinessCartItem(currentBusinessId, productId, variantName)
+    setCart(items)
+    if (removedQrCodeId) {
+      unredeemRemovedQrPrize(removedQrCodeId, currentBusinessId, (user as any)?.celular)
+    }
   }
 
   const addItemToCart = (item: any) => {
     const currentBusinessId = selectedProductBusiness?.id
     if (!currentBusinessId) return
 
-    const existingItemIndex = cart.findIndex((cartItem) =>
-      cartItem.id === item.id && cartItem.variantName === item.variantName
-    )
-
-    let newCart: any[]
-    if (existingItemIndex >= 0) {
-      newCart = [...cart]
-      newCart[existingItemIndex].quantity += 1
-    } else {
-      const enriched = ensureCartItemMetadata({ ...item })
-      newCart = [...cart, { ...enriched, quantity: 1 }]
-    }
-
-    setCart(newCart)
-    updateCartInStorage(currentBusinessId, newCart)
+    const nextCart = addItemToBusinessCart(currentBusinessId, item)
+    setCart(nextCart)
   }
 
   const clearCart = () => {
     const currentBusinessId = selectedProductBusiness?.id
     if (!currentBusinessId) return
+    clearBusinessCart(currentBusinessId)
     setCart([])
-    updateCartInStorage(currentBusinessId, [])
   }
 
   const handleGenerateReferral = async (product: any, business: Business) => {

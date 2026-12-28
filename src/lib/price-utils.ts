@@ -105,9 +105,7 @@ export function getProductPublicPrice(
 ): number {
     if (!item) return 0;
     if ((item as any).isCartItem || (item as any).feeAlreadyApplied) {
-        const cartPrice = typeof item.price === 'number' ? item.price : 0;
-        console.log(`🛒 [getProductPublicPrice] (Cart Item - Fee Already Applied) item='${(item as any).name || 'item'}' => $${cartPrice}`)
-        return cartPrice;
+        return typeof item.price === 'number' ? item.price : 0;
     }
 
     const rawPrice = typeof item.price === 'number' ? item.price : 0;
@@ -225,12 +223,12 @@ export function ensureCartItemMetadata(item: any, packagingFeeOrBusiness?: numbe
     ...item,
     isCartItem: true,
     feeAlreadyApplied: true,
-    basePrice: item.basePrice ?? meta.basePrice,
+    basePrice: meta.basePrice,
     commission: item.commission ?? meta.commission,
     commissionType: item.commissionType ?? meta.commissionType,
-    storeReceives: item.storeReceives ?? meta.storeReceives,
-    packagingFee: item.packagingFee ?? meta.packagingFee,
-    publicPrice: item.publicPrice ?? meta.publicPrice,
-    price: item.price ?? meta.publicPrice
+    storeReceives: meta.storeReceives,
+    packagingFee: meta.packagingFee,
+    publicPrice: meta.publicPrice,
+    price: meta.publicPrice
   }
 }

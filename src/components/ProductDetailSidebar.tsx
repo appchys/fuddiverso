@@ -8,7 +8,15 @@ import { normalizeEcuadorianPhone, validateEcuadorianPhone } from '@/lib/validat
 import { unredeemQRCodePrize, getProductsByBusiness, getProductRatings, ProductRatingItem, generateReferralLink, searchClientByPhone, createClient, updateClient, addProductRatingComment, addStoreRatingReply, toggleRatingLike, updateProductRatingComment, deleteProductRatingComment } from '@/lib/database'
 import { useAuth } from '@/contexts/AuthContext'
 import dynamic from 'next/dynamic'
-import { getProductPublicPrice, formatPrice, getPriceMetadata, ensureCartItemMetadata, getPackagingFee } from '@/lib/price-utils'
+import { getProductPublicPrice, formatPrice, getPackagingFee } from '@/lib/price-utils'
+import {
+    addItemToBusinessCart,
+    buildCartItem,
+    readBusinessCart,
+    removeBusinessCartItem,
+    unredeemRemovedQrPrize,
+    updateBusinessCartItemQuantity
+} from '@/lib/cart-store'
 import { formatComboVariantSelection } from '@/lib/combo-utils'
 import { Flame, Star, MessageSquare, Phone, ArrowRight, ArrowUp, Loader2, Copy, Check, Share2, Heart, Camera, X, Pencil, Trash2, ShoppingBag } from 'lucide-react'
 import StarRating from '@/components/StarRating'
@@ -779,10 +787,12 @@ export default function ProductDetailSidebar({ isOpen, onClose, product, busines
 
     const comboPrice = useMemo(() => {
         if (!product || !product.isCombo) return 0;
+        const feeContext = product.isShared ? undefined : business;
         return Object.entries(comboSelection).reduce((total, [variantName, qty]) => {
             const variant = availableVariants.find(v => v.name === variantName);
             if (variant && qty > 0) {
-                return total + (getProductPublicPrice(variant, business) * qty);
+                const variantWithFee = { ...variant, packagingFee: (variant as any).packagingFee ?? (product as any).packagingFee };
+                return total + (getProductPublicPrice(variantWithFee, feeContext) * qty);
             }
             return total;
         }, 0);
@@ -810,16 +820,17 @@ export default function ProductDetailSidebar({ isOpen, onClose, product, busines
 
     const baseProductPrice = useMemo(() => {
         if (!product) return 0;
+        const feeContext = product.isShared ? undefined : business;
         if (activeVariantObj) {
-            return getProductPublicPrice(activeVariantObj, business);
+            return getProductPublicPrice({ ...activeVariantObj, packagingFee: (activeVariantObj as any).packagingFee ?? (product as any).packagingFee } as any, feeContext);
         }
         if (product.variants && product.variants.length > 0) {
             const available = product.variants.filter(v => v.isAvailable !== false);
             if (available.length > 0) {
-                return getProductPublicPrice(available[0], business);
+                return getProductPublicPrice({ ...available[0], packagingFee: (available[0] as any).packagingFee ?? (product as any).packagingFee } as any, feeContext);
             }
         }
-        return getProductPublicPrice(product, business);
+        return getProductPublicPrice(product, feeContext);
     }, [product, activeVariantObj, business]);
 
 
@@ -869,27 +880,25 @@ export default function ProductDetailSidebar({ isOpen, onClose, product, busines
     // Load cart for specific business
     useEffect(() => {
         if (business?.id && isOpen) {
-            const loadCart = () => {
-                const savedCarts = localStorage.getItem('carts')
-                if (savedCarts) {
-                    const allCarts = JSON.parse(savedCarts)
-                    const businessCart = allCarts[business.id] || []
-                    setCart(businessCart)
-                } else {
-                    setCart([])
-                }
-            }
+            const loadCart = () => setCart(readBusinessCart(business.id))
 
             loadCart()
-            // Listen for storage changes and custom cart updates
-            const handleStorageChange = () => loadCart()
-            window.addEventListener('storage', handleStorageChange)
-            window.addEventListener('cart-updated', handleStorageChange)
-            window.addEventListener('pageshow', handleStorageChange)
+            const handleCartUpdated = (event: Event) => {
+                const detail = (event as CustomEvent)?.detail
+                if (detail?.businessId && detail.businessId !== business.id) return
+                loadCart()
+            }
+            const handleStorage = (event: StorageEvent) => {
+                if (event.key && event.key !== 'carts' && event.key !== 'carts_meta') return
+                loadCart()
+            }
+            window.addEventListener('storage', handleStorage)
+            window.addEventListener('cart-updated', handleCartUpdated)
+            window.addEventListener('pageshow', loadCart)
             return () => {
-                window.removeEventListener('storage', handleStorageChange)
-                window.removeEventListener('cart-updated', handleStorageChange)
-                window.removeEventListener('pageshow', handleStorageChange)
+                window.removeEventListener('storage', handleStorage)
+                window.removeEventListener('cart-updated', handleCartUpdated)
+                window.removeEventListener('pageshow', loadCart)
             }
         }
     }, [business?.id, isOpen])
@@ -930,62 +939,23 @@ export default function ProductDetailSidebar({ isOpen, onClose, product, busines
     const updateQuantity = (productIdToUpdate: string, newQuantity: number, variantName?: string | null) => {
         if (!business?.id) return
 
-        if (newQuantity <= 0) {
+        if (!Number.isFinite(newQuantity) || newQuantity <= 0) {
             removeFromCart(productIdToUpdate, variantName)
             return
         }
 
-        const newCart = cart.map(item =>
-            (item.id === productIdToUpdate && item.variantName === variantName)
-                ? { ...item, quantity: newQuantity }
-                : item
-        )
-
-        setCart(newCart)
-        updateCartInStorage(business.id, newCart)
+        const nextCart = updateBusinessCartItemQuantity(business.id, productIdToUpdate, newQuantity, variantName)
+        setCart(nextCart)
     }
 
     const removeFromCart = (productIdToRemove: string, variantName?: string | null) => {
         if (!business?.id) return
 
-        const itemToRemove = cart.find(item => item.id === productIdToRemove && item.variantName === variantName)
-        const isPremioQr = itemToRemove?.esPremio === true && (itemToRemove?.qrCodeId || String(itemToRemove?.id || '').startsWith('premio-qr-'))
-        const qrCodeIdToUnredeem = itemToRemove?.qrCodeId || (typeof itemToRemove?.id === 'string' && itemToRemove.id.startsWith('premio-qr-')
-            ? itemToRemove.id.replace('premio-qr-', '')
-            : null)
-
-        const newCart = cart.filter(item => !(item.id === productIdToRemove && item.variantName === variantName))
-        setCart(newCart)
-        updateCartInStorage(business.id, newCart)
-
-        if (isPremioQr && qrCodeIdToUnredeem) {
-            try {
-                const rawPhone = localStorage.getItem('loginPhone') || ''
-                const phone = normalizeEcuadorianPhone(rawPhone)
-                if (phone) {
-                    void unredeemQRCodePrize(phone, business.id, qrCodeIdToUnredeem)
-                        .catch((e) => console.error('Error unredeeming QR prize after cart removal:', e))
-                }
-            } catch (e) {
-                console.error('Error reading loginPhone for unredeem:', e)
-            }
+        const { items, removedQrCodeId } = removeBusinessCartItem(business.id, productIdToRemove, variantName)
+        setCart(items)
+        if (removedQrCodeId) {
+            unredeemRemovedQrPrize(removedQrCodeId, business.id, (user as any)?.celular)
         }
-    }
-
-    const updateCartInStorage = (businessId: string, businessCart: any[]) => {
-        const savedCarts = localStorage.getItem('carts')
-        const allCarts = savedCarts ? JSON.parse(savedCarts) : {}
-
-        if (businessCart.length === 0) {
-            delete allCarts[businessId]
-        } else {
-            allCarts[businessId] = businessCart
-        }
-
-        localStorage.setItem('carts', JSON.stringify(allCarts))
-        // Dispatch events for other components to update
-        window.dispatchEvent(new Event('storage'))
-        window.dispatchEvent(new Event('cart-updated'))
     }
 
     const handleAddOptionProductToCart = () => {
@@ -996,78 +966,17 @@ export default function ProductDetailSidebar({ isOpen, onClose, product, busines
             return;
         }
 
-        const basePriceMeta = activeVariantObj 
-            ? getPriceMetadata(activeVariantObj) 
-            : getPriceMetadata(product);
-
-        // Format selectedOptions as a variant string
-        const optionsList: string[] = [];
-        Object.entries(selectedOptions).forEach(([groupId, selections]) => {
-            const group = product.optionGroups?.find(g => g.id === groupId);
-            if (selections.length > 0) {
-                const groupSelections = selections.map(s => {
-                    const priceStr = s.price > 0 ? ` (+$${s.price.toFixed(2)})` : '';
-                    return `${s.name}${priceStr}`;
-                }).join(', ');
-                optionsList.push(`${group?.name || 'Opción'}: ${groupSelections}`);
-            }
+        const itemToAdd = buildCartItem(product, {
+            business,
+            variant: activeVariantObj,
+            selectedOptions,
+            quantity
         });
-        const optionsStr = optionsList.join(' | ');
-        
-        let finalVariantName = '';
-        if (activeVariantObj) {
-            finalVariantName = optionsStr ? `${activeVariantObj.name} (${optionsStr})` : activeVariantObj.name;
-        } else {
-            finalVariantName = optionsStr;
-        }
 
-        // Generate cartItemId using the combined variant name
-        const cleanHash = finalVariantName.replace(/[^a-zA-Z0-9]/g, '');
-        const cartItemId = cleanHash ? `${product.id}-${cleanHash}` : product.id;
-
-        const itemToAdd = {
-            id: cartItemId,
-            productId: product.id, // ID original del producto para verificar disponibilidad en el carrito
-            name: product.name,
-            variantName: finalVariantName || null,
-            variantId: activeVariantObj?.id || null,
-            baseVariantName: activeVariantObj?.name || null,
-            productName: product.name,
-            price: baseProductPrice + optionsPrice,
-            ...basePriceMeta,
-            isCartItem: true,
-            feeAlreadyApplied: true,
-            // Include options price in basePrice and storeReceives
-            basePrice: (basePriceMeta.basePrice || baseProductPrice) + optionsPrice,
-            storeReceives: (basePriceMeta.storeReceives || baseProductPrice) + optionsPrice,
-            image: activeVariantObj?.image || product.image,
-            description: activeVariantObj?.description || product.description,
-            businessId: business.id,
-            businessName: business.name,
-            businessImage: business.image,
-            category: product.category,
-            imagePosition: product.imagePosition || 'center 50%',
-            ...(product.isShared && {
-                isShared: true,
-                originalBusinessId: product.originalBusinessId || product.businessId,
-                originalBusinessName: product.originalBusinessName,
-                originalBusinessImage: product.originalBusinessImage
-            })
-        };
-
-        const currentCart = [...cart];
-        const existingItemIndex = currentCart.findIndex(item => item.id === cartItemId);
-        
-        if (existingItemIndex > -1) {
-            currentCart[existingItemIndex].quantity += quantity;
-        } else {
-            currentCart.push({ ...itemToAdd, quantity });
-        }
-        
-        setCart(currentCart);
-        updateCartInStorage(business.id, currentCart);
+        const nextCart = addItemToBusinessCart(business.id, itemToAdd);
+        setCart(nextCart);
         showNotification(`${product.name} agregado`);
-        
+
         // Reset states
         setSelectedOptions({});
         setQuantity(1);
@@ -1530,38 +1439,13 @@ export default function ProductDetailSidebar({ isOpen, onClose, product, busines
                                                                     if (product.isCombo) {
                                                                         setComboSelection(prev => ({ ...prev, [variant.name]: 1 }))
                                                                     } else {
-                                                                        const feeContext = product.isShared ? undefined : business;
-                                                                        const itemToAdd = {
-                                                                            id: product.id,
-                                                                            productId: product.id,
-                                                                            name: product.name,            // Nombre base del producto
-                                                                            variant: variant.name,        // Nombre de la variante
-                                                                            variantName: variant.name,    // Nombre de la variante
-                                                                            productName: product.name,    // Nombre base (redundante pero claro)
-                                                                            price: getProductPublicPrice(variant, feeContext),
-                                                                            ...getPriceMetadata(variant, feeContext),
-                                                                            isCartItem: true,
-                                                                            feeAlreadyApplied: true,
-                                                                            image: product.image,
-                                                                            imagePosition: product.imagePosition || 'center 50%',
-                                                                            description: variant.description || product.description,
-                                                                            businessId: business.id,
-                                                                            businessName: business.name,
-                                                                            businessImage: business.image,
-                                                                            category: product.category,
-                                                                            ...(product.isShared && {
-                                                                                isShared: true,
-                                                                                originalBusinessId: product.originalBusinessId || product.businessId,
-                                                                                originalBusinessName: product.originalBusinessName,
-                                                                                originalBusinessImage: product.originalBusinessImage
-                                                                            })
-                                                                        };
-
-                                                                        const enriched = ensureCartItemMetadata(itemToAdd)
-                                                                        const currentCart = [...cart];
-                                                                        currentCart.push({ ...enriched, quantity: 1 });
-                                                                        setCart(currentCart);
-                                                                        updateCartInStorage(business.id, currentCart);
+                                                                        const itemToAdd = buildCartItem(product, {
+                                                                            business,
+                                                                            variant,
+                                                                            quantity: 1
+                                                                        });
+                                                                        const nextCart = addItemToBusinessCart(business.id, itemToAdd);
+                                                                        setCart(nextCart);
                                                                         showNotification(`${product.name} - ${variant.name} agregado`);
                                                                     }
                                                                 }}
@@ -1600,39 +1484,12 @@ export default function ProductDetailSidebar({ isOpen, onClose, product, busines
                                                 return (
                                                     <button
                                                         onClick={() => {
-                                                            const feeContext = product.isShared ? undefined : business;
-                                                            const publicPrice = getProductPublicPrice(product, feeContext);
-                                                            const itemToAdd = {
-                                                                id: product.id,
-                                                                productId: product.id,
-                                                                name: product.name,
-                                                                variantName: null,
-                                                                productName: product.name,
-                                                                price: publicPrice,
-                                                                ...getPriceMetadata(product, feeContext),
-                                                                publicPrice,
-                                                                isCartItem: true,
-                                                                feeAlreadyApplied: true,
-                                                                image: product.image,
-                                                                imagePosition: product.imagePosition || 'center 50%',
-                                                                description: product.description,
-                                                                businessId: business.id,
-                                                                businessName: business.name,
-                                                                businessImage: business.image,
-                                                                category: product.category,
-                                                                ...(product.isShared && {
-                                                                    isShared: true,
-                                                                    originalBusinessId: product.originalBusinessId || product.businessId,
-                                                                    originalBusinessName: product.originalBusinessName,
-                                                                    originalBusinessImage: product.originalBusinessImage
-                                                                })
-                                                            };
-
-                                                            const enriched = ensureCartItemMetadata(itemToAdd);
-                                                            const currentCart = [...cart];
-                                                            currentCart.push({ ...enriched, quantity: 1 });
-                                                            setCart(currentCart);
-                                                            updateCartInStorage(business.id, currentCart);
+                                                            const itemToAdd = buildCartItem(product, {
+                                                                business,
+                                                                quantity: 1
+                                                            });
+                                                            const nextCart = addItemToBusinessCart(business.id, itemToAdd);
+                                                            setCart(nextCart);
                                                             showNotification(`${product.name} agregado`);
                                                         }}
                                                         disabled={!product.isAvailable}
@@ -2415,51 +2272,14 @@ export default function ProductDetailSidebar({ isOpen, onClose, product, busines
                                                 onClick={() => {
                                                     if (!isComboComplete) return;
 
-                                                    const comboMeta = Object.entries(comboSelection).reduce((acc, [variantName, qty]) => {
-                                                        const variant = availableVariants.find(v => v.name === variantName);
-                                                        if (variant && qty > 0) {
-                                                            const meta = getPriceMetadata(variant);
-                                                            return {
-                                                                basePrice: acc.basePrice + (meta.basePrice * qty),
-                                                                commission: acc.commission + (meta.commission * qty),
-                                                                publicPrice: acc.publicPrice + (meta.publicPrice * qty),
-                                                                storeReceives: acc.storeReceives + (meta.storeReceives * qty),
-                                                            };
-                                                        }
-                                                        return acc;
-                                                    }, { basePrice: 0, commission: 0, publicPrice: 0, storeReceives: 0 });
+                                                    const itemToAdd = buildCartItem(product, {
+                                                        business,
+                                                        comboSelection,
+                                                        quantity: 1
+                                                    });
 
-                                                    const itemToAdd = {
-                                                        id: `${product.id}-combo-${Date.now()}`,
-                                                        name: product.name,
-                                                        variantName: `Combo: ${selectedVariantsStr}`,
-                                                        productName: product.name,
-                                                        price: comboMeta.publicPrice,
-                                                        basePrice: comboMeta.basePrice,
-                                                        commission: comboMeta.commission,
-                                                        storeReceives: comboMeta.storeReceives,
-                                                        commissionType: product.commissionType || 'no_commission',
-                                                        image: product.image,
-                                                        imagePosition: product.imagePosition || 'center 50%',
-                                                        description: product.description,
-                                                        businessId: business.id,
-                                                        businessName: business.name,
-                                                        businessImage: business.image,
-                                                        category: product.category,
-                                                        isCombo: true,
-                                                        comboSelection: comboSelection,
-                                                        ...(product.isShared && {
-                                                            isShared: true,
-                                                            originalBusinessId: product.originalBusinessId || product.businessId,
-                                                            originalBusinessName: product.originalBusinessName,
-                                                            originalBusinessImage: product.originalBusinessImage
-                                                        })
-                                                    };
-
-                                                    const currentCart = [...cart];
-                                                    currentCart.push({ ...itemToAdd, quantity: 1 });
-                                                    setCart(currentCart);
-                                                    updateCartInStorage(business.id, currentCart);
+                                                    const nextCart = addItemToBusinessCart(business.id, itemToAdd);
+                                                    setCart(nextCart);
                                                     showNotification(`${product.name} (Combo) agregado`);
                                                     setComboSelection({});
                                                     onClose();
