@@ -10,6 +10,7 @@ import {
   cleanRedundantHoyPhrasing,
   isNoReplySentinel,
   isPassiveAckOrClosingMessage,
+  reasoningClaimsOrderConfirmed,
   replyClaimsOrderPlaced,
   sanitizeOutgoingAiReply,
   stripNoReplyTokens,
@@ -18,9 +19,11 @@ import {
 import {
   applyPreorderGuards,
   decideDeterministicConfirmation,
+  extractPaymentMethodConfirmation,
   isAffirmativeReply,
   splitTrailingTurn,
   textAsksForConfirmation,
+  textAsksForPaymentToConfirm,
   // @ts-expect-error Node --experimental-strip-types requiere extensión explícita .ts
 } from '../iris-order-decision.ts'
 import {
@@ -320,4 +323,88 @@ test('Limpia redundancia de "hoy" en avisos de cierre ("Hoy ya cerramos por hoy"
     sanitizeOutgoingAiReply('Hoy ya cerramos por hoy, pero te esperamos el sábado.'),
     'Ya cerramos por hoy, pero te esperamos el sábado.'
   )
+})
+
+test('Regresión Ámbar Arteaga: detecta "pedido confirmado", razonamiento de confirmación y pago "Efectivo"', () => {
+  // 1) replyClaimsOrderPlaced debe detectar confirmaciones directas sin verbo copulativo
+  assert.equal(
+    replyClaimsOrderPlaced('Perfecto, pedido confirmado. Te lo enviamos de inmediato. ¡Gracias!'),
+    true
+  )
+  assert.equal(replyClaimsOrderPlaced('¡Orden confirmada! Ya estamos preparando tu pedido.'), true)
+  assert.equal(replyClaimsOrderPlaced('Tu pedido registrado, te lo mandamos enseguida.'), true)
+  // No debe disparar falsos positivos en preguntas, negaciones o condicionales
+  assert.equal(replyClaimsOrderPlaced('¿Pedido confirmado?'), false)
+  assert.equal(replyClaimsOrderPlaced('Tu pedido aún no está confirmado.'), false)
+  assert.equal(replyClaimsOrderPlaced('Para dejar tu pedido confirmado, indícame el pago.'), false)
+  assert.equal(replyClaimsOrderPlaced('Apenas confirmes te lo enviamos de inmediato.'), false)
+
+  // 2) reasoningClaimsOrderConfirmed detecta cuando el razonamiento afirma haber confirmado
+  assert.equal(
+    reasoningClaimsOrderConfirmed(
+      'El cliente confirmó el método de pago en efectivo tras ver el resumen, por lo que marcamos el pedido como confirmado.'
+    ),
+    true
+  )
+  assert.equal(
+    reasoningClaimsOrderConfirmed(
+      'Se muestra el resumen final y el total con envío para pedir la confirmación antes de pasar a cocina.'
+    ),
+    false
+  )
+  assert.equal(
+    reasoningClaimsOrderConfirmed('Falta confirmar si desea efectivo o transferencia.'),
+    false
+  )
+
+  // 3) Confirmación determinista cuando el cliente responde "Efectivo" tras resumen + pregunta de pago para pasar a cocina
+  const lastAssistantText =
+    'Perfecto, el valor de envío es de $1,25.\n\nTu pedido:\n• 20 wantancitos: $4,00\n• Envío: $1,25\n\nTotal a cancelar: $5,25\n\n¿Deseas pagar en efectivo o por transferencia para pasarlo a cocina?'
+  assert.equal(textAsksForPaymentToConfirm(lastAssistantText), true)
+  assert.equal(extractPaymentMethodConfirmation('Efectivo'), 'cash')
+  assert.equal(extractPaymentMethodConfirmation('En efectivo por favor'), 'cash')
+  assert.equal(extractPaymentMethodConfirmation('Transferencia'), 'transfer')
+  assert.equal(extractPaymentMethodConfirmation('¿Aceptan efectivo?'), null)
+
+  const now = Date.now()
+  const existingPreorderWithoutPayment = {
+    items: [{ productId: 'RJdtOLmoYvLORpmzJysL', name: 'Wantancitos BBQ', quantity: 1 }],
+    timingType: 'immediate',
+    deliveryType: 'delivery',
+    selectedLocationId: 'bc660702',
+    paymentMethod: '',
+    updatedAtMillis: now - 30_000,
+  }
+
+  const cashDecision = decideDeterministicConfirmation({
+    draft: null,
+    existing: existingPreorderWithoutPayment,
+    customerTurnText: 'Efectivo',
+    lastAssistantText,
+    replyText: 'Perfecto, pedido confirmado. Te lo enviamos de inmediato. ¡Gracias!',
+    replyClaimsPlaced: replyClaimsOrderPlaced(
+      'Perfecto, pedido confirmado. Te lo enviamos de inmediato. ¡Gracias!'
+    ),
+    pickupAllowed: true,
+    hasActiveOrder: false,
+    nowMillis: now,
+  })
+  assert.equal(cashDecision.confirmed, true)
+  assert.equal(cashDecision.source, 'existing')
+  assert.equal(cashDecision.preorder?.paymentMethod, 'cash')
+  assert.equal(cashDecision.reason, 'pago_efectivo_con_borrador_previo_completo')
+
+  // Transferencia NO debe auto-confirmarse determinísticamente (requiere enviar cuentas / comprobante)
+  const transferDecision = decideDeterministicConfirmation({
+    draft: null,
+    existing: existingPreorderWithoutPayment,
+    customerTurnText: 'Transferencia',
+    lastAssistantText,
+    replyText: 'Aquí tienes nuestras cuentas para transferir...',
+    replyClaimsPlaced: false,
+    pickupAllowed: true,
+    hasActiveOrder: false,
+    nowMillis: now,
+  })
+  assert.equal(transferDecision.confirmed, false)
 })

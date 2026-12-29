@@ -2,6 +2,7 @@ import { useState, useMemo, useCallback, useEffect, useRef } from 'react'
 import { GoogleMap } from './GoogleMap'
 import LocationMap from './LocationMap'
 import { ClientLocation, createClientLocation, getDeliveryDetailsForLocation, deleteLocation, updateLocation, uploadImage } from '@/lib/database'
+import { logDebug } from '@/lib/debug-log'
 import { optimizeImage } from '@/lib/image-utils'
 import {
     DEFAULT_MANUAL_LAT,
@@ -240,6 +241,23 @@ export default function LocationSelectionModal({
             }
         } catch (error) {
             console.error('Error calculating delivery fee:', error)
+            void logDebug(
+                'checkout',
+                'Error al calcular tarifa de envío en modal de ubicación',
+                {
+                    lat,
+                    lng,
+                    errorName: error instanceof Error ? error.name : 'Error',
+                    errorMessage: error instanceof Error ? error.message : String(error),
+                    userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : null,
+                },
+                {
+                    level: 'error',
+                    userId: clientId || undefined,
+                    businessId,
+                    businessName: business?.name,
+                }
+            )
             return { fee: 0, zoneName: '', isOutOfCoverage: true, distance: undefined as number | undefined, failed: true }
         }
     }, [businessId, business])
@@ -321,6 +339,20 @@ export default function LocationSelectionModal({
                 sector: ''
             }));
             setLocationPermissionError('Geolocalización no soportada por el navegador.')
+            void logDebug(
+                'checkout',
+                'Geolocalización no soportada al agregar ubicación',
+                {
+                    userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : null,
+                    isSecureContext: typeof window !== 'undefined' ? window.isSecureContext : null,
+                },
+                {
+                    level: 'warn',
+                    userId: clientId || undefined,
+                    businessId,
+                    businessName: business?.name,
+                }
+            )
             return
         }
 
@@ -334,6 +366,7 @@ export default function LocationSelectionModal({
                 if (geoId !== geoRequestIdRef.current) return
                 setIsRequestingLocation(false)
                 setIsManualMode(false)
+                setLocationPermissionError(null)
                 const { latitude, longitude } = position.coords
                 setHasMovedPin(true)
                 void handleLocationChange(latitude, longitude, { fromGps: true })
@@ -343,15 +376,63 @@ export default function LocationSelectionModal({
                 console.error('Error getting location:', error);
                 setIsRequestingLocation(false)
                 setGpsAttempts(prev => prev + 1)
+
+                const errorCodeLabel =
+                    error.code === error.PERMISSION_DENIED
+                        ? 'PERMISSION_DENIED'
+                        : error.code === error.POSITION_UNAVAILABLE
+                            ? 'POSITION_UNAVAILABLE'
+                            : error.code === error.TIMEOUT
+                                ? 'TIMEOUT'
+                                : 'UNKNOWN'
+
                 if (error.code === error.PERMISSION_DENIED) {
-                    setLocationPermissionError('Permiso de ubicación denegado.')
+                    setLocationPermissionError(
+                        'Tu navegador bloqueó el permiso de ubicación para esta página (aunque tengas el GPS encendido).'
+                    )
                 } else if (error.code === error.POSITION_UNAVAILABLE) {
-                    setLocationPermissionError('Ubicación no disponible. Verifica que el GPS esté activado.')
+                    setLocationPermissionError(
+                        'No pudimos detectar tu señal de GPS automáticamente.'
+                    )
                 } else if (error.code === error.TIMEOUT) {
-                    setLocationPermissionError('Tiempo de espera agotado al obtener tu ubicación.')
+                    setLocationPermissionError(
+                        'La ubicación automática tardó demasiado en responder.'
+                    )
                 } else {
-                    setLocationPermissionError('Error al obtener ubicación.')
+                    setLocationPermissionError('No pudimos obtener tu ubicación automática.')
                 }
+
+                // Abrir el mapa directamente en modo manual para que el cliente no quede atrapado
+                // en la pantalla de "Activar ubicación" cuando el navegador bloquea el GPS.
+                setIsManualMode(true)
+                setHasMovedPin(false)
+                setNewLocationData(prev => ({
+                    ...prev,
+                    latlong: '',
+                    tarifa: '0.00',
+                    sector: ''
+                }))
+
+                void logDebug(
+                    'checkout',
+                    'Error de geolocalización al agregar ubicación',
+                    {
+                        errorCode: error.code,
+                        errorCodeLabel,
+                        errorMessage: error.message || null,
+                        gpsAttempts: gpsAttempts + 1,
+                        openedManualMapFallback: true,
+                        url: typeof window !== 'undefined' ? window.location.href : null,
+                        isSecureContext: typeof window !== 'undefined' ? window.isSecureContext : null,
+                        userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : null,
+                    },
+                    {
+                        level: 'warn',
+                        userId: clientId || undefined,
+                        businessId,
+                        businessName: business?.name,
+                    }
+                )
             },
             {
                 // Sin timeout, algunos navegadores (WebViews de Instagram/Facebook, iOS) se quedan
@@ -500,6 +581,23 @@ export default function LocationSelectionModal({
             }
         } catch (error) {
             console.error('❌ Error saving location:', error);
+            void logDebug(
+                'checkout',
+                'Error al guardar nueva ubicación en checkout',
+                {
+                    latlong: newLocationData.latlong,
+                    isManualMode,
+                    errorName: error instanceof Error ? error.name : 'Error',
+                    errorMessage: error instanceof Error ? error.message : String(error),
+                    userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : null,
+                },
+                {
+                    level: 'error',
+                    userId: clientId || undefined,
+                    businessId,
+                    businessName: business?.name,
+                }
+            )
             alert('Error al guardar la ubicación. Revisa tu conexión e intenta de nuevo.');
         } finally {
             submittingRef.current = false;
@@ -574,6 +672,23 @@ export default function LocationSelectionModal({
             }
         } catch (error) {
             console.error('Error updating location:', error);
+            void logDebug(
+                'checkout',
+                'Error al actualizar ubicación en checkout',
+                {
+                    locationId: editingLocation.id,
+                    latlong: newLocationData.latlong,
+                    errorName: error instanceof Error ? error.name : 'Error',
+                    errorMessage: error instanceof Error ? error.message : String(error),
+                    userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : null,
+                },
+                {
+                    level: 'error',
+                    userId: clientId || undefined,
+                    businessId,
+                    businessName: business?.name,
+                }
+            )
             alert('Error al actualizar la ubicación. Revisa tu conexión e intenta de nuevo.');
         } finally {
             submittingRef.current = false;
@@ -906,8 +1021,8 @@ export default function LocationSelectionModal({
                                                     e.preventDefault();
                                                     handleManualLocation()
                                                 }}
-                                                className={`mt-4 font-bold text-sm py-2.5 px-5 rounded-xl transition-all transform active:scale-95 ${(gpsAttempts >= 1 || locationPermissionError)
-                                                    ? 'bg-gray-900 text-white shadow shadow-black/20 hover:bg-black'
+                                                className={`mt-4 font-bold text-sm py-2.5 px-5 rounded-full transition-all transform active:scale-95 ${(gpsAttempts >= 1 || locationPermissionError)
+                                                    ? 'bg-[#C11640] text-white shadow shadow-[#C11640]/20 hover:bg-[#A31135]'
                                                     : 'bg-white text-gray-800 border border-gray-200 hover:bg-gray-50'
                                                     }`}
                                             >
@@ -917,14 +1032,25 @@ export default function LocationSelectionModal({
                                         </div>
                                     )}
                                 </div>
-                                {locationPermissionError && !isManualMode && (
-                                    <p className="mt-4 text-xs text-red-500 font-medium px-2 py-3 bg-red-50 rounded-lg flex items-start gap-2 border border-red-100">
-                                        <i className="bi bi-exclamation-circle-fill text-red-500 mt-0.5"></i>
-                                        <span>
-                                            {locationPermissionError}
-                                            <span className="block mt-1 text-gray-700">Asegúrate de conceder permisos de GPS en tu navegador o intenta buscar manualmente.</span>
-                                        </span>
-                                    </p>
+                                {locationPermissionError && (!mapCoordinates || isManualPinPending) && (
+                                    <div className="mt-3 text-xs px-3 py-3 bg-amber-50/90 rounded-xl flex items-start gap-2.5 border border-amber-200/90 text-amber-950">
+                                        <i className="bi bi-info-circle-fill text-amber-600 mt-0.5 shrink-0"></i>
+                                        <div className="flex-1 leading-relaxed">
+                                            <span className="font-semibold block">{locationPermissionError}</span>
+                                            <span className="block mt-1 text-amber-900/90">
+                                                Ya abrimos el mapa para que ubiques tu dirección moviendo el pin. Si prefieres usar GPS, toca el ícono de ajustes junto a la barra de dirección para permitir la ubicación.
+                                            </span>
+                                            <button
+                                                type="button"
+                                                onClick={() => getCurrentLocation()}
+                                                disabled={isRequestingLocation}
+                                                className="mt-2 inline-flex items-center gap-1.5 font-bold text-[#C11640] hover:text-[#A31135] underline underline-offset-2 disabled:opacity-50"
+                                            >
+                                                <i className="bi bi-crosshair"></i>
+                                                {isRequestingLocation ? 'Intentando obtener GPS...' : 'Reintentar con GPS'}
+                                            </button>
+                                        </div>
+                                    </div>
                                 )}
                             </div>
 

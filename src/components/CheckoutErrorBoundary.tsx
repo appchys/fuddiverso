@@ -1,10 +1,13 @@
 'use client'
 
 import React, { Component, ErrorInfo, ReactNode } from 'react'
+import { logDebug } from '@/lib/debug-log'
 
 interface Props {
   children: ReactNode
   onReset?: () => void
+  businessId?: string
+  clientId?: string
 }
 
 interface State {
@@ -24,6 +27,23 @@ export class CheckoutErrorBoundary extends Component<Props, State> {
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     console.error('❌ [CheckoutErrorBoundary] Error capturado en Checkout:', error, errorInfo)
+    void logDebug(
+      'checkout',
+      'Error capturado por CheckoutErrorBoundary',
+      {
+        errorName: error?.name || 'Error',
+        errorMessage: error?.message || String(error),
+        stack: error?.stack?.slice(0, 1200) || null,
+        componentStack: errorInfo?.componentStack?.slice(0, 1200) || null,
+        url: typeof window !== 'undefined' ? window.location.href : null,
+        userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : null,
+      },
+      {
+        level: 'error',
+        businessId: this.props.businessId,
+        userId: this.props.clientId,
+      }
+    )
   }
 
   private handleReset = () => {

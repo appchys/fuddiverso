@@ -25,6 +25,7 @@ import {
   cleanRedundantHoyPhrasing,
   isNoReplySentinel,
   isPassiveAckOrClosingMessage,
+  reasoningClaimsOrderConfirmed,
   replyClaimsOrderPlaced,
   stripNoReplyTokens,
 } from '@/lib/iris-text-utils'
@@ -6833,7 +6834,7 @@ export async function generateAiChatReply(params: {
         shouldExtractPreorder &&
         !hasActiveOrderInCustomerContext &&
         !isNoReplySentinel(parsedOut.cleanReply) &&
-        replyClaimsOrderPlaced(parsedOut.cleanReply) &&
+        (replyClaimsOrderPlaced(parsedOut.cleanReply) || reasoningClaimsOrderConfirmed(reasoning)) &&
         (!parsedOut.preorderState ||
           parsedOut.preorderState.customerConfirmed !== true ||
           !Array.isArray(parsedOut.preorderState.items) ||

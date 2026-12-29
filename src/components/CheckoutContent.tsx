@@ -400,6 +400,24 @@ export function CheckoutContent({
       } catch (error) {
         if (cancelled || requestId !== locationEvalRequestIdRef.current) return
         console.error('Error evaluating location delivery details:', error)
+        void logDebug(
+          'checkout',
+          'Error al evaluar cobertura/tarifa de ubicación en checkout',
+          {
+            locationId: selectedLocation?.id || null,
+            latlong: selectedLocation?.latlong || null,
+            errorName: error instanceof Error ? error.name : 'Error',
+            errorMessage: error instanceof Error ? error.message : String(error),
+          },
+          {
+            level: 'error',
+            userId: user?.id || clientFound?.id || undefined,
+            businessId: business?.id,
+            businessName: business?.name,
+            customerName: customerData?.name || undefined,
+            customerPhone: customerData?.phone || undefined,
+          }
+        )
         setIsLocationOutOfCoverage(false)
         setIsLocationDeliveryAvailable(true)
         setLocationDeliveryUnavailableReason(null)

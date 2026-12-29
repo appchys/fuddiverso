@@ -89,15 +89,18 @@ export function replyClaimsOrderPlaced(text: string): boolean {
   const negationRe =
     /\b(?:no|nunca|a[uú]n\s+no|todav[ií]a\s+no|sin)\s+(?:se\s+)?(?:ha\s+|hemos\s+)?(?:(?:pas[oó]|pasamos|pasando|pasad[oa]|ingres[oó]|ingresad[oa]|enviamos|envi[eé]|envi[oó]|enviad[oa]|mand[eé]|mand[oó]|mandad[oa]|qued[oó]|est[aá]|encuentra)\s+(?:(?:tu|su|el|la)\s+(?:pedido|orden)\s+)?(?:a|en|para)\s+(?:la\s+)?cocina|(?:est[aá]|qued[oó]|fue)\s+(?:confirmad[oa]|registrad[oa]|agendad[oa])|(?:confirm[eé]|confirm[oó]|confirmamos|registr[eé]|registr[oó]|registramos|agend[eé]|agend[oó]|agendamos|dej[eé]|dejamos)\s+(?:tu|su|el|la)\s+(?:pedido|orden)|(?:confirmad[oa]|registrad[oa]|agendad[oa]))\b/i
   const conditionalOrOfferRe =
-    /\b(?:cuando\s+(?:nos\s+|me\s+)?confirmes|en\s+cuanto\s+(?:nos\s+|me\s+)?confirmes|apenas\s+(?:nos\s+|me\s+)?confirmes|si\s+(?:nos\s+|me\s+)?confirmas|si\s+(?:deseas|quieres|gustas)\s+(?:que\s+(?:lo|la)\s+)?(?:pasemos|enviemos|agendemos|confirmemos|registremos|dejar|agendar|confirmar|registrar)|al\s+confirmar|hasta\s+(?:que\s+)?(?:confirmes|recibir)|puedes?\s+(?:dejar|agendar|confirmar|registrar)|podemos\s+(?:dejar|agendar|confirmar|registrar|pasar|enviar)|para\s+(?:poder\s+)?(?:dejar|agendar|confirmar|registrar|pasar|enviar))\b/i
+    /\b(?:cuando\s+(?:nos\s+|me\s+)?confirmes|cuando\s+est[eé]\s+(?:list[oa]|confirmad[oa])|una\s+vez\s+(?:que\s+)?(?:nos\s+|me\s+)?(?:confirmes|confirmad[oa]|recibamos)|en\s+cuanto\s+(?:nos\s+|me\s+)?confirmes|apenas\s+(?:nos\s+|me\s+)?confirmes|si\s+(?:nos\s+|me\s+)?confirmas|si\s+(?:deseas|quieres|gustas)\s+(?:que\s+(?:lo|la)\s+)?(?:pasemos|enviemos|agendemos|confirmemos|registremos|dejar|agendar|confirmar|registrar)|al\s+confirmar|hasta\s+(?:que\s+)?(?:confirmes|recibir)|puedes?\s+(?:dejar|agendar|confirmar|registrar)|podemos\s+(?:dejar|agendar|confirmar|registrar|pasar|enviar)|para\s+(?:poder\s+)?(?:dejar|agendar|confirmar|registrar|pasar|enviar))\b/i
   const claimRe = new RegExp(
     [
       String.raw`\b(?:(?:ha|hemos)\s+(?:pasado|enviado|mandado|ingresado)|pas[oó]|pasamos|pasando|ingres[oó]|enviamos|envi[eé]|envi[oó]|mand[eé]|mand[oó]|qued[oó]|est[aá]|encuentra)\s+(?:(?:tu|su|el|la)\s+(?:pedido|orden)\s+)?(?:ya\s+)?(?:a|en|para)\s+(?:la\s+)?cocina\b`,
       String.raw`\b(?:pedido|orden)\s+(?:ya\s+)?(?:est[aá]|qued[oó]|fue)\s+(?:ya\s+)?(?:confirmad[oa]|registrad[oa]|agendad[oa])\b`,
       String.raw`\b(?:ya\s+)?(?:est[aá]|qued[oó]|fue)\s+(?:confirmad[oa]|registrad[oa]|agendad[oa])\s+(?:tu|su|el|la)\s+(?:pedido|orden)\b`,
+      String.raw`\b(?:pedido|orden)\s+(?:ya\s+)?(?:confirmad[oa]|registrad[oa]|agendad[oa])\b`,
       String.raw`\b(?:pedido|orden)\s+(?:ya\s+)?se\s+(?:confirm[oó]|registr[oó]|agend[oó])(?![a-záéíóúüñ0-9_])`,
       String.raw`\b(?:ya\s+)?se\s+(?:confirm[oó]|registr[oó]|agend[oó])\s+(?:tu|su|el|la)\s+(?:pedido|orden)\b`,
       String.raw`\bya\s+(?:confirm[eé]|confirmamos|registr[eé]|registramos|agend[eé]|agendamos|dej[eé]|dejamos)\s+(?:tu|su|el|la)\s+(?:pedido|orden)\b`,
+      String.raw`\b(?:te\s+(?:lo|la)|lo|la)\s+(?:enviamos|mandamos|despachamos|preparamos)\s+(?:de\s+inmediato|enseguida|en\s+seguida|ahora\s+mismo|ya\s+mismo)\b`,
+      String.raw`\b(?:ya\s+)?(?:estamos\s+preparando|empezamos\s+a\s+preparar|comenzamos\s+a\s+preparar)\s+(?:tu|su|el|la)\s+(?:pedido|orden)\b`,
     ].join('|'),
     'i'
   )
@@ -109,6 +112,29 @@ export function replyClaimsOrderPlaced(text: string): boolean {
       !conditionalOrOfferRe.test(s) &&
       claimRe.test(s)
   )
+}
+
+/**
+ * Detecta si el razonamiento interno (`reasoning`) del modelo indica explícitamente que marcó
+ * el pedido como confirmado / lo pasó a cocina (útil para disparar el reintento correctivo
+ * cuando el modelo olvida incluir el bloque `preorder` completo).
+ */
+export function reasoningClaimsOrderConfirmed(reasoning?: string | null): boolean {
+  const text = String(reasoning || '').trim()
+  if (!text) return false
+  const negOrPendingRe =
+    /\b(?:a[uú]n\s+no|todav[ií]a\s+no|no\s+confirm[oó]|sin\s+confirmar|falta\s+(?:confirmar|conocer|saber|el\s+m[eé]todo|la\s+direcci[oó]n|ubicaci[oó]n)|pedir\s+(?:la\s+)?confirmaci[oó]n|solicitar\s+(?:la\s+)?confirmaci[oó]n|antes\s+de\s+(?:pasar|enviar|confirmar)|customerConfirmed\s*(?:como\s+|:\s*|es\s+|=\s*)?false)\b/i
+  if (negOrPendingRe.test(text)) return false
+
+  const confirmedReasoningRe = new RegExp(
+    [
+      String.raw`\b(?:marc(?:o|amos|a|ando)|se\s+marca|pongo|ponemos)\s+(?:el\s+pedido\s+como\s+confirmado|la\s+orden\s+como\s+confirmada|customerConfirmed\s*(?:como\s+|:\s*|en\s+|=\s*)?true)\b`,
+      String.raw`\b(?:se\s+pasa|pasamos|paso|enviamos|env[ií]o)\s+(?:el\s+pedido|la\s+orden)\s+a\s+(?:la\s+)?cocina\b`,
+      String.raw`\b(?:confirm(?:o|amos)\s+el\s+pedido\s+y\s+(?:lo\s+)?(?:pasamos|enviamos)|pedido\s+(?:queda|qued[oó])\s+confirmado)\b`,
+    ].join('|'),
+    'i'
+  )
+  return confirmedReasoningRe.test(text)
 }
 
 const NO_REPLY_TAG_REGEX_G =

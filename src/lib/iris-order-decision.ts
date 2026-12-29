@@ -70,6 +70,38 @@ export function isAffirmativeReply(rawText: unknown): boolean {
   return tokens.every((t) => STRONG_AFFIRMATIVES.has(t) || AFFIRMATIVE_FILLERS.has(t))
 }
 
+const PAYMENT_METHOD_FILLERS = new Set([
+  'en', 'por', 'con', 'pago', 'pagar', 'pagaria', 'pago', 'de', 'el', 'la', 'favor', 'porfa',
+  'porfavor', 'gracias', 'si', 'sip', 'ok', 'oki', 'dale', 'listo', 'perfecto', 'claro', 'vale',
+  'sera', 'seria', 'va', 'voy', 'a', 'lo', 'hago', 'hacer', 'nomas', 'nomás',
+])
+
+/**
+ * Detecta si el cliente respondió con un método de pago corto (ej. "Efectivo", "En efectivo por favor").
+ * Devuelve `'cash'` | `'transfer'` | `null`.
+ */
+export function extractPaymentMethodConfirmation(rawText: unknown): 'cash' | 'transfer' | null {
+  const original = String(rawText ?? '').trim()
+  if (!original || original.length > 60) return null
+  if (/\?|¿/.test(original)) return null
+  const normalized = normalizeForMatch(original)
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!normalized || /\d/.test(normalized)) return null
+  const tokens = normalized.split(' ').filter(Boolean)
+  if (tokens.length === 0 || tokens.length > 6) return null
+  if (tokens.some((t) => NEGATING_TOKENS.has(t))) return null
+
+  const hasCash = tokens.some((t) => t === 'efectivo' || t === 'cash')
+  const hasTransfer = tokens.some((t) => t === 'transferencia' || t === 'transf')
+  if (hasCash === hasTransfer) return null
+
+  const allowed = new Set([...PAYMENT_METHOD_FILLERS, 'efectivo', 'cash', 'transferencia', 'transf'])
+  if (!tokens.every((t) => allowed.has(t))) return null
+  return hasCash ? 'cash' : 'transfer'
+}
+
 /** ¿El texto (de la tienda) está pidiendo confirmación del pedido / preguntando si falta algo? */
 export function textAsksForConfirmation(rawText: unknown): boolean {
   const original = String(rawText ?? '')
@@ -78,6 +110,20 @@ export function textAsksForConfirmation(rawText: unknown): boolean {
   return /(?:confirm(?:as|amos|ar|o)|pasar(?:lo|la)?\s+a\s+cocina|enviar(?:lo|la)?\s+a\s+cocina|esta\s+todo\s+(?:bien|correcto)|todo\s+correcto|deseas\s+agregar|algo\s+mas|algun\s+cambio)/i.test(
     normalized
   )
+}
+
+/** ¿El texto (de la tienda) pregunta el método de pago explícitamente para confirmar/pasar a cocina? */
+export function textAsksForPaymentToConfirm(rawText: unknown): boolean {
+  const original = String(rawText ?? '')
+  if (!/\?/.test(original)) return false
+  const normalized = normalizeForMatch(original)
+  const asksPayment = /(?:efectivo|transferencia|como\s+deseas\s+(?:pagar|cancelar)|metodo\s+de\s+pago|forma\s+de\s+pago)/i.test(
+    normalized
+  )
+  const asksToPlace = /(?:pasar(?:lo|la)?\s+a\s+cocina|enviar(?:lo|la)?\s+a\s+cocina|confirm(?:as|amos|ar|o))/i.test(
+    normalized
+  )
+  return asksPayment && asksToPlace
 }
 
 /**
@@ -153,7 +199,11 @@ export function decideDeterministicConfirmation<T extends PreorderLike>(
   if (input.draft && (input.draft as PreorderLike).targetOrderId) {
     return { confirmed: false, reason: 'edicion_de_orden_existente' }
   }
-  if (!isAffirmativeReply(input.customerTurnText)) {
+  const paymentReply = extractPaymentMethodConfirmation(input.customerTurnText)
+  const isCashPaymentConfirmation =
+    paymentReply === 'cash' && textAsksForPaymentToConfirm(input.lastAssistantText)
+
+  if (!isAffirmativeReply(input.customerTurnText) && !isCashPaymentConfirmation) {
     return { confirmed: false, reason: 'cliente_no_afirmo' }
   }
   if (!textAsksForConfirmation(input.lastAssistantText)) {
@@ -163,20 +213,42 @@ export function decideDeterministicConfirmation<T extends PreorderLike>(
     return { confirmed: false, reason: 'la_respuesta_vuelve_a_preguntar' }
   }
 
+  const withInferredCash = (candidate: T | null | undefined): T | null | undefined => {
+    if (!candidate || !isCashPaymentConfirmation || candidate.paymentMethod) return candidate
+    return { ...candidate, paymentMethod: 'cash' }
+  }
+
+  const draftCandidate = withInferredCash(input.draft)
+  const existingCandidate = withInferredCash(input.existing)
+
   const draftIsRelevant = Boolean(
-    input.draft && Array.isArray(input.draft.items) && input.draft.items.length > 0
+    draftCandidate && Array.isArray(draftCandidate.items) && draftCandidate.items.length > 0
   )
   const maxAge = input.maxExistingAgeMs ?? 2 * 60 * 60 * 1000
   const existingIsRecent =
-    Boolean(input.existing) &&
-    Number(input.existing?.updatedAtMillis || 0) > 0 &&
-    input.nowMillis - Number(input.existing?.updatedAtMillis || 0) < maxAge
+    Boolean(existingCandidate) &&
+    Number(existingCandidate?.updatedAtMillis || 0) > 0 &&
+    input.nowMillis - Number(existingCandidate?.updatedAtMillis || 0) < maxAge
 
-  if (draftIsRelevant && isPreorderReadyForOrder(input.draft, { pickupAllowed: input.pickupAllowed })) {
-    return { confirmed: true, preorder: input.draft as T, source: 'draft', reason: 'afirmacion_con_borrador_completo' }
+  if (draftIsRelevant && isPreorderReadyForOrder(draftCandidate, { pickupAllowed: input.pickupAllowed })) {
+    return {
+      confirmed: true,
+      preorder: draftCandidate as T,
+      source: 'draft',
+      reason: isCashPaymentConfirmation
+        ? 'pago_efectivo_con_borrador_completo'
+        : 'afirmacion_con_borrador_completo',
+    }
   }
-  if (existingIsRecent && isPreorderReadyForOrder(input.existing, { pickupAllowed: input.pickupAllowed })) {
-    return { confirmed: true, preorder: input.existing as T, source: 'existing', reason: 'afirmacion_con_borrador_previo_completo' }
+  if (existingIsRecent && isPreorderReadyForOrder(existingCandidate, { pickupAllowed: input.pickupAllowed })) {
+    return {
+      confirmed: true,
+      preorder: existingCandidate as T,
+      source: 'existing',
+      reason: isCashPaymentConfirmation
+        ? 'pago_efectivo_con_borrador_previo_completo'
+        : 'afirmacion_con_borrador_previo_completo',
+    }
   }
   return { confirmed: false, reason: 'borrador_incompleto' }
 }
