@@ -323,7 +323,7 @@ export default function AdminStorePage({ params }: { params: Promise<{ businessI
       businessId,
       (data) => {
         if (!data) {
-          router.push('/admin')
+          router.push('/admin/stores')
           return
         }
         const withOpen = { ...data, isOpen: isStoreOpen(data) }
@@ -359,7 +359,7 @@ export default function AdminStorePage({ params }: { params: Promise<{ businessI
   const loadBusiness = async () => {
     try {
       const data = await getBusiness(businessId, true)
-      if (!data) { router.push('/admin'); return }
+      if (!data) { router.push('/admin/stores'); return }
       const withOpen = { ...data, isOpen: isStoreOpen(data) }
       setBusiness(withOpen)
       setEdited(withOpen)
@@ -776,7 +776,7 @@ export default function AdminStorePage({ params }: { params: Promise<{ businessI
       <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
         <div className="flex items-center gap-2.5 min-w-0">
           <button
-            onClick={() => router.push('/admin')}
+            onClick={() => router.push('/admin/stores')}
             className="w-8 h-8 flex items-center justify-center bg-white border border-[#E8E1D3] rounded-xl text-[#6E655D] hover:text-[#1F1A17] hover:bg-[#F9F5E9] transition-all active:scale-95 shrink-0"
             title="Volver a lista de tiendas"
           >

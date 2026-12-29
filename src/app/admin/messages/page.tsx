@@ -2,7 +2,7 @@
 
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import dynamic from 'next/dynamic'
-import { useRouter, useSearchParams } from 'next/navigation'
+import { usePathname, useRouter, useSearchParams } from 'next/navigation'
 import { onAuthStateChanged, signInWithPopup, type User } from 'firebase/auth'
 import {
   collection,
@@ -144,6 +144,7 @@ export default function AdminMessagesPage() {
 }
 
 function AdminWhatsAppHubContent() {
+  const pathname = usePathname()
   const router = useRouter()
   const searchParams = useSearchParams()
   const initialTab: PanelTab = searchParams?.get('tab') === 'iris' ? 'iris' : 'messages'
@@ -194,7 +195,8 @@ function AdminWhatsAppHubContent() {
   const handleSelectTab = (next: PanelTab) => {
     setPanelTab(next)
     setShowSettingsMenu(false)
-    router.replace(next === 'iris' ? '/admin/messages?tab=iris' : '/admin/messages', { scroll: false })
+    const basePath = pathname === '/admin/messages' ? '/admin/messages' : '/admin'
+    router.replace(next === 'iris' ? `${basePath}?tab=iris` : basePath, { scroll: false })
   }
 
   // 1. Sesión de Google (necesaria para las reglas de Firestore del buzón)
@@ -638,9 +640,9 @@ function AdminWhatsAppHubContent() {
         </div>
       )}
       {panelTab === 'messages' ? (
-        <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[minmax(300px,360px)_minmax(0,1fr)] bg-white rounded-2xl border border-gray-200/80 shadow-xs overflow-hidden">
+        <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[minmax(300px,360px)_minmax(0,1fr)] bg-white overflow-hidden">
           <div
-            className={`min-h-0 min-w-0 flex-col lg:flex border-r border-gray-200 ${
+            className={`min-h-0 min-w-0 flex-col lg:flex lg:border-r lg:border-gray-200 ${
               activeChat ? 'hidden' : 'flex'
             }`}
           >
@@ -648,7 +650,7 @@ function AdminWhatsAppHubContent() {
               isOpen={true}
               asPage={true}
               embedded={true}
-              showActiveTab={true}
+              unifiedList={true}
               showCloseButton={false}
               headerAction={settingsControl}
               businessId={ADMIN_INBOX_ID}

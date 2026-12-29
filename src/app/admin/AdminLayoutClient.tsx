@@ -128,7 +128,8 @@ function AdminLayoutContent({
   const [adminWaStatus, setAdminWaStatus] = useState<BaileysStatus>('disconnected')
   const [adminWaPhone, setAdminWaPhone] = useState<string | null>(null)
   const isCoverageZonesPage = pathname === '/admin/coverage-zones'
-  const isMessagesPage = pathname === '/admin/messages' && searchParams?.get('tab') !== 'iris'
+  const isWaHubRoute = pathname === '/admin' || pathname === '/admin/messages' || pathname === '/admin/ai-agent'
+  const isMessagesPage = (pathname === '/admin' || pathname === '/admin/messages') && searchParams?.get('tab') !== 'iris'
   const isFullHeightPage = isCoverageZonesPage || isMessagesPage
 
   useEffect(() => {
@@ -173,11 +174,11 @@ function AdminLayoutContent({
   }, [isAuthenticated])
 
   const navLinks = [
-    { href: '/admin', label: 'Negocios', icon: 'bi-shop' },
+    { href: '/admin', label: 'WhatsApp e Iris', icon: 'bi-whatsapp', isWaHub: true },
+    { href: '/admin/stores', label: 'Negocios', icon: 'bi-shop' },
     { href: '/admin/shared-products', label: 'Productos Compartidos', icon: 'bi-share-fill' },
     { href: '/admin/restaurant-scanner', label: 'Escáner de Restaurantes', icon: 'bi-compass-fill' },
     { href: '/admin/dashboard', label: 'Estadísticas', icon: 'bi-bar-chart-fill' },
-    { href: '/admin/messages', label: 'WhatsApp e Iris', icon: 'bi-whatsapp', isWaHub: true },
     { href: '/admin/deliveries', label: 'Deliveries', icon: 'bi-scooter' },
     { href: '/admin/credits', label: 'Gestión de Saldo', icon: 'bi-wallet2' },
     { href: '/admin/clients', label: 'Clientes por Referencia', icon: 'bi-people-fill' },
@@ -191,7 +192,6 @@ function AdminLayoutContent({
   const secondaryLinks = [
     { href: '/admin/shared-products', label: 'Productos Compartidos', desc: 'Compartir productos entre tiendas', icon: 'bi-share-fill' },
     { href: '/admin/restaurant-scanner', label: 'Escáner de Restaurantes', desc: 'Explorar restaurantes cercanos en el mapa', icon: 'bi-compass-fill' },
-    { href: '/admin/messages', label: 'WhatsApp e Iris', desc: 'WA Admin, buzón de mensajes e Iris IA', icon: 'bi-whatsapp' },
     { href: '/admin/credits', label: 'Gestión de Saldo', desc: 'Billetera y comisiones', icon: 'bi-wallet2' },
     { href: '/admin/clients', label: 'Clientes por Referencia', desc: 'Directorio y contactos', icon: 'bi-people-fill' },
     { href: '/admin/confirmations', label: 'Confirmaciones WhatsApp', desc: 'Orígenes y mensajes', icon: 'bi-check-all' },
@@ -310,53 +310,6 @@ function AdminLayoutContent({
 
   return (
     <div className={`${isFullHeightPage ? 'h-[100dvh] overflow-hidden' : 'min-h-screen md:h-screen md:overflow-hidden'} bg-gray-50 flex flex-col md:flex-row`}>
-      {/* Barra Superior Móvil */}
-      <header className="md:hidden bg-white/95 backdrop-blur-md border-b border-gray-200/80 px-4 py-3 flex items-center justify-between sticky top-0 z-40 shadow-sm">
-        <div className="flex items-center gap-2.5">
-          <div className="w-8 h-8 bg-gradient-to-tr from-blue-600 to-cyan-500 rounded-xl flex items-center justify-center shadow-sm">
-            <i className="bi bi-rocket-takeoff-fill text-sm text-white"></i>
-          </div>
-          <div>
-            <h1 className="text-base font-black text-gray-900 tracking-tight leading-none">fuddi.shop</h1>
-            <span className="text-[9px] font-bold text-blue-600 uppercase tracking-wider">Panel Admin</span>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-1.5">
-          <Link
-            href="/admin/messages"
-            className="h-9 px-2.5 flex items-center gap-1.5 bg-green-50 hover:bg-green-100 text-green-700 border border-green-200 rounded-xl text-xs font-bold transition-colors"
-            title="Panel de WhatsApp Admin, Mensajes e Iris"
-          >
-            <span
-              className={`w-2 h-2 rounded-full ${
-                adminWaStatus === 'connected'
-                  ? 'bg-green-500'
-                  : adminWaStatus === 'qr' || adminWaStatus === 'connecting'
-                    ? 'bg-amber-400 animate-pulse'
-                    : 'bg-gray-300'
-              }`}
-            ></span>
-            <i className="bi bi-whatsapp text-sm"></i>
-            <span>WA e Iris</span>
-          </Link>
-          <button
-            onClick={() => setIsMoreMenuOpen(true)}
-            className="w-9 h-9 flex items-center justify-center text-gray-600 active:bg-gray-100 rounded-xl transition-colors"
-            title="Más opciones"
-          >
-            <i className="bi bi-grid-fill text-lg"></i>
-          </button>
-          <button
-            onClick={handleLogout}
-            className="w-9 h-9 flex items-center justify-center text-red-500 hover:text-red-600 active:bg-red-50 rounded-xl transition-colors"
-            title="Cerrar sesión"
-          >
-            <i className="bi bi-box-arrow-right text-lg"></i>
-          </button>
-        </div>
-      </header>
-
       {/* Sidebar Overlay (Móvil) */}
       {isSidebarOpen && (
         <div
@@ -396,10 +349,10 @@ function AdminLayoutContent({
             {navLinks.map((link) => {
               const currentPath = pathname ?? ''
               const currentTab = searchParams?.get('tab')
-              const isActive = link.href === '/admin'
-                ? currentPath === '/admin'
-                : link.isWaHub
-                  ? currentPath === '/admin/messages' || currentPath === '/admin/ai-agent'
+              const isActive = link.isWaHub
+                ? currentPath === '/admin' || currentPath === '/admin/messages' || currentPath === '/admin/ai-agent'
+                : link.href === '/admin/stores'
+                  ? currentPath === '/admin/stores' || currentPath.startsWith('/admin/stores/')
                   : link.href.includes('?')
                     ? `${currentPath}?tab=${currentTab || ''}` === link.href
                     : currentPath === link.href && !currentTab
@@ -459,8 +412,8 @@ function AdminLayoutContent({
       </aside>
 
       {/* Main Content */}
-      <main className={`flex-1 min-w-0 ${isCoverageZonesPage ? 'min-h-0 overflow-hidden bg-gray-900 pb-28 md:pb-0' : isMessagesPage ? 'min-h-0 overflow-hidden bg-gray-50 pb-20 md:pb-0' : 'overflow-y-auto bg-gray-50 pb-28 md:pb-8'}`}>
-        <div className={isCoverageZonesPage ? 'w-full h-full' : isMessagesPage ? 'w-full h-full min-h-0 p-3 md:p-5' : 'max-w-7xl mx-auto p-3.5 md:p-8'}>
+      <main className={`flex-1 min-w-0 ${isCoverageZonesPage ? 'min-h-0 overflow-hidden bg-gray-900 pb-28 md:pb-0' : isMessagesPage ? 'min-h-0 overflow-hidden bg-white pb-[72px] md:pb-0' : 'overflow-y-auto bg-gray-50 pb-28 md:pb-8'}`}>
+        <div className={isCoverageZonesPage || isMessagesPage ? 'w-full h-full min-h-0' : 'max-w-7xl mx-auto p-3.5 md:p-8'}>
           {children}
         </div>
       </main>
@@ -531,17 +484,17 @@ function AdminLayoutContent({
       )}
 
       {/* Barra de Navegación Inferior (Móvil) */}
-      <nav className="fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-gray-200/80 px-2 py-2 flex items-center justify-around md:hidden shadow-[0_-4px_20px_rgba(0,0,0,0.06)] pb-[max(8px,env(safe-area-inset-bottom))]">
+      <nav className="fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-gray-200/80 px-1.5 py-1.5 flex items-center justify-around md:hidden shadow-[0_-4px_20px_rgba(0,0,0,0.06)] pb-[max(8px,env(safe-area-inset-bottom))]">
         <Link
-          href="/admin"
-          className={`flex flex-col items-center justify-center py-1 px-3 rounded-2xl transition-all active:scale-90 ${
-            pathname === '/admin'
+          href="/admin/stores"
+          className={`flex flex-col items-center justify-center py-1 px-2 rounded-2xl transition-all active:scale-90 ${
+            pathname === '/admin/stores' || pathname?.startsWith('/admin/stores/')
               ? 'text-blue-600 font-black'
               : 'text-gray-400 hover:text-gray-600 font-medium'
           }`}
         >
           <div className={`w-9 h-9 rounded-xl flex items-center justify-center text-lg transition-all ${
-            pathname === '/admin' ? 'bg-blue-50 text-blue-600 scale-105' : ''
+            pathname === '/admin/stores' || pathname?.startsWith('/admin/stores/') ? 'bg-blue-50 text-blue-600 scale-105' : ''
           }`}>
             <i className="bi bi-shop"></i>
           </div>
@@ -550,7 +503,7 @@ function AdminLayoutContent({
 
         <Link
           href="/admin/dashboard"
-          className={`flex flex-col items-center justify-center py-1 px-3 rounded-2xl transition-all active:scale-90 ${
+          className={`flex flex-col items-center justify-center py-1 px-2 rounded-2xl transition-all active:scale-90 ${
             pathname === '/admin/dashboard'
               ? 'text-blue-600 font-black'
               : 'text-gray-400 hover:text-gray-600 font-medium'
@@ -565,8 +518,35 @@ function AdminLayoutContent({
         </Link>
 
         <Link
+          href="/admin"
+          className={`flex flex-col items-center justify-center py-1 px-2 rounded-2xl transition-all active:scale-90 ${
+            isWaHubRoute
+              ? 'text-emerald-600 font-black'
+              : 'text-gray-500 hover:text-emerald-600 font-medium'
+          }`}
+        >
+          <div className={`relative w-10 h-10 rounded-2xl flex items-center justify-center text-xl transition-all ${
+            isWaHubRoute
+              ? 'bg-emerald-600 text-white shadow-md shadow-emerald-600/25 scale-105'
+              : 'bg-emerald-50 text-emerald-600'
+          }`}>
+            <i className="bi bi-whatsapp"></i>
+            <span
+              className={`absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-white ${
+                adminWaStatus === 'connected'
+                  ? 'bg-green-500'
+                  : adminWaStatus === 'qr' || adminWaStatus === 'connecting'
+                    ? 'bg-amber-400 animate-pulse'
+                    : 'bg-gray-300'
+              }`}
+            ></span>
+          </div>
+          <span className="text-[10px] mt-0.5 tracking-tight">WhatsApp</span>
+        </Link>
+
+        <Link
           href="/admin/deliveries"
-          className={`flex flex-col items-center justify-center py-1 px-3 rounded-2xl transition-all active:scale-90 ${
+          className={`flex flex-col items-center justify-center py-1 px-2 rounded-2xl transition-all active:scale-90 ${
             pathname === '/admin/deliveries'
               ? 'text-blue-600 font-black'
               : 'text-gray-400 hover:text-gray-600 font-medium'
@@ -582,7 +562,7 @@ function AdminLayoutContent({
 
         <button
           onClick={() => setIsMoreMenuOpen(true)}
-          className={`flex flex-col items-center justify-center py-1 px-3 rounded-2xl transition-all active:scale-90 ${
+          className={`flex flex-col items-center justify-center py-1 px-2 rounded-2xl transition-all active:scale-90 ${
             isMoreMenuOpen || isSecondaryActive
               ? 'text-blue-600 font-black'
               : 'text-gray-400 hover:text-gray-600 font-medium'
