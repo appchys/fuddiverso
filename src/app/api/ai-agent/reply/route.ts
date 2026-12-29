@@ -163,9 +163,9 @@ export async function POST(req: NextRequest) {
         if (serverHistory.length > 0) {
           chatHistory = mergeClientAndServerChatHistory(serverHistory, clientChatHistory)
         }
-        if (!customerName) {
-          customerName = String(data.fuddiClientName || data.effectiveName || data.displayName || '').trim()
-        }
+        // Usar exclusivamente el nombre verificado de Fuddi (fuddiClientName); nunca el nick de WhatsApp
+        const verifiedFuddiName = String(data.fuddiClientName || '').trim()
+        customerName = verifiedFuddiName || (data.isRegisteredClient ? customerName : '')
         if (!customerPhone) {
           customerPhone = String(data.phone || data.rawPhone || '').trim()
         }
@@ -216,7 +216,7 @@ export async function POST(req: NextRequest) {
         channel,
         reply: result.reply || '',
         preorderState: result.preorderState,
-        customerName: result.createdClient?.nombres || customerName,
+        customerName: result.createdClient?.nombres || (customerName || undefined),
         customerPhone: result.createdClient?.celular || customerPhone,
         customerClientId: result.createdClient?.id || customerClientId,
       })
@@ -238,7 +238,9 @@ export async function POST(req: NextRequest) {
           ? {
               fuddiClientId: result.createdClient.id,
               fuddiClientName: result.createdClient.nombres,
+              displayName: result.createdClient.nombres,
               effectiveName: result.createdClient.nombres,
+              isRegisteredClient: true,
               isUnregistered: false,
             }
           : {}),

@@ -635,6 +635,7 @@ export async function processIncomingInstagramWebhook(body: any): Promise<{ proc
           // Si ya respondió un mensaje automático fijo (ej. Bienvenida), omitir la IA en este mensaje para ahorrar cuota
           if (sentStatic) return
 
+          const verifiedIgClientName = String(existing?.fuddiClientName || '').trim() || undefined
           const aiResult = await evaluateAndGenerateAutoAiReply({
             businessId,
             channel: 'instagram',
@@ -642,7 +643,7 @@ export async function processIncomingInstagramWebhook(body: any): Promise<{ proc
             existingDocData: existing,
             chatHistory: effectiveHistory,
             incomingText: effectiveIncomingText,
-            customerName: effectiveName,
+            customerName: verifiedIgClientName,
             receiptValidationNote,
           }).catch(() => null)
 
@@ -653,7 +654,7 @@ export async function processIncomingInstagramWebhook(body: any): Promise<{ proc
             channel: 'instagram',
             reply: aiResult.reply,
             preorderState: aiResult.preorderState,
-            customerName: aiResult.createdClient?.nombres || effectiveName,
+            customerName: aiResult.createdClient?.nombres || verifiedIgClientName,
             customerPhone:
               aiResult.createdClient?.celular ||
               String(existing?.phone || existing?.rawPhone || '').trim() ||
@@ -712,7 +713,9 @@ export async function processIncomingInstagramWebhook(body: any): Promise<{ proc
                     ? {
                         fuddiClientId: aiResult.createdClient.id,
                         fuddiClientName: aiResult.createdClient.nombres,
+                        displayName: aiResult.createdClient.nombres,
                         effectiveName: aiResult.createdClient.nombres,
+                        isRegisteredClient: true,
                         isUnregistered: false,
                       }
                     : {}),

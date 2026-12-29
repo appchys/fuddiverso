@@ -1454,7 +1454,7 @@ async function useFirestoreAuthState(businessId: string): Promise<{
   }
 }
 
-const MANAGER_VERSION = 42
+const MANAGER_VERSION = 43
 const FALLBACK_WA_WEB_VERSION: [number, number, number] = [2, 3000, 1056616254]
 const WA_VERSION_CACHE_TTL_MS = 30 * 60 * 1000
 
@@ -3847,6 +3847,7 @@ class WhatsAppBaileysManager {
 
       // Esperar unos segundos (debounce) para agrupar varios mensajes cortos consecutivos del cliente
       // antes de leer el historial completo y responder una sola vez con todo el contexto.
+      // Solo pasar nombre verificado de Fuddi (nunca el pushName/nick de WhatsApp).
       this.scheduleAiAutoReplyWithDebounce({
         session,
         docRef,
@@ -3856,7 +3857,7 @@ class WhatsAppBaileysManager {
         fallbackExisting: existing || {},
         fallbackHistory: nextHistory,
         fallbackIncomingText: effectiveIncomingText,
-        customerName: fuddiClientName || effectiveName,
+        customerName: fuddiClientName || undefined,
         customerClientId: fuddiClientId,
         receiptValidationNote,
       })
@@ -3914,7 +3915,7 @@ class WhatsAppBaileysManager {
     fallbackExisting: Record<string, any>
     fallbackHistory: any[]
     fallbackIncomingText: string
-    customerName: string
+    customerName?: string
     customerClientId?: string
     receiptValidationNote?: string
   }) {
@@ -4174,7 +4175,7 @@ class WhatsAppBaileysManager {
           history,
           combinedIncomingText,
           generation,
-          String(data.displayName || data.effectiveName || '').trim() || undefined,
+          String(data.fuddiClientName || '').trim() || undefined,
           String(data.fuddiClientId || '').trim() || undefined,
           undefined,
           true
@@ -4613,12 +4614,31 @@ class WhatsAppBaileysManager {
         isPostPauseFollowUp,
       })
 
+      const verifiedCustomerName =
+        aiResult?.createdClient?.nombres ||
+        String(effectiveDocData?.fuddiClientName || customerName || '').trim() ||
+        undefined
+      const verifiedCustomerClientId =
+        aiResult?.createdClient?.id ||
+        String(effectiveDocData?.fuddiClientId || customerClientId || '').trim() ||
+        undefined
+      const createdClientConvFields = aiResult?.createdClient
+        ? {
+            fuddiClientId: aiResult.createdClient.id,
+            fuddiClientName: aiResult.createdClient.nombres,
+            displayName: aiResult.createdClient.nombres,
+            effectiveName: aiResult.createdClient.nombres,
+            isRegisteredClient: true,
+            isUnregistered: false,
+          }
+        : {}
+
       if (!aiResult?.ok || !aiResult.reply) {
         // Si en auditoría post-pausa Iris decidió no escribir ([NO_REPLY]) pero generó/completó
         // una preorden lista para guardar o corregir en silencio, sincronizar la orden en Firestore.
         if (isPostPauseFollowUp && aiResult?.error === 'post_pause_no_reply' && aiResult.preorderState === null) {
           await docRef
-            .set({ preorderState: null, aiOrderIssue: null }, { merge: true })
+            .set({ ...createdClientConvFields, preorderState: null, aiOrderIssue: null }, { merge: true })
             .catch(() => {})
         } else if (isPostPauseFollowUp && aiResult?.error === 'post_pause_no_reply' && aiResult.preorderState) {
           const silentOrderRes = await createOrderFromAiPreorderDetailed({
@@ -4626,21 +4646,22 @@ class WhatsAppBaileysManager {
             conversationId: docId,
             channel: 'whatsapp',
             preorderState: aiResult.preorderState,
-            customerName: aiResult.createdClient?.nombres || customerName,
+            customerName: verifiedCustomerName,
             customerPhone: aiResult.createdClient?.celular || normPhone,
-            customerClientId: aiResult.createdClient?.id || customerClientId,
+            customerClientId: verifiedCustomerClientId,
           }).catch((err) => {
             console.warn('[Baileys AI] No se pudo sincronizar orden silenciosa post-pausa:', err)
             return null
           })
           if (silentOrderRes?.orderId) {
             await docRef
-              .set({ preorderState: null, aiOrderIssue: null }, { merge: true })
+              .set({ ...createdClientConvFields, preorderState: null, aiOrderIssue: null }, { merge: true })
               .catch(() => {})
           } else if (isBlockingAiOrderSkip(silentOrderRes)) {
             await docRef
               .set(
                 {
+                  ...createdClientConvFields,
                   preorderState: aiResult.preorderState,
                   aiOrderIssue: {
                     reason: silentOrderRes!.reason,
@@ -4653,7 +4674,7 @@ class WhatsAppBaileysManager {
               .catch(() => {})
           } else {
             await docRef
-              .set({ preorderState: aiResult.preorderState }, { merge: true })
+              .set({ ...createdClientConvFields, preorderState: aiResult.preorderState }, { merge: true })
               .catch(() => {})
           }
         }
@@ -4712,9 +4733,9 @@ class WhatsAppBaileysManager {
         channel: 'whatsapp',
         reply: aiResult.reply,
         preorderState: aiResult.preorderState,
-        customerName: aiResult.createdClient?.nombres || customerName,
+        customerName: verifiedCustomerName,
         customerPhone: aiResult.createdClient?.celular || normPhone,
-        customerClientId: aiResult.createdClient?.id || customerClientId,
+        customerClientId: verifiedCustomerClientId,
       })
 
       const sanitizedOutgoingReply = sanitizeOutgoingAiReply(settled.reply)
@@ -4766,14 +4787,7 @@ class WhatsAppBaileysManager {
               aiPausedUntilMillis: null,
               aiLastRepliedAtMillis: Date.now(),
               aiLastProvider: aiResult.provider || null,
-              ...(aiResult.createdClient
-                ? {
-                    fuddiClientId: aiResult.createdClient.id,
-                    fuddiClientName: aiResult.createdClient.nombres,
-                    effectiveName: aiResult.createdClient.nombres,
-                    isUnregistered: false,
-                  }
-                : {}),
+              ...createdClientConvFields,
               ...settled.conversationUpdates,
             },
             { merge: true }

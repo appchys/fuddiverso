@@ -20,7 +20,15 @@ import {
   applyPreorderGuards,
   decideDeterministicConfirmation,
   extractPaymentMethodConfirmation,
+  extractPlainLocationText,
+  hasDescriptiveLocationReference,
   isAffirmativeReply,
+  isPreorderReadyForOrder,
+  mergePreorderWithExistingSession,
+  type PreorderLike,
+  replyAsksForCustomerName,
+  replyAsksForLocationReference,
+  sanitizeVerifiedCustomerName,
   splitTrailingTurn,
   textAsksForConfirmation,
   textAsksForPaymentToConfirm,
@@ -407,4 +415,177 @@ test('Regresión Ámbar Arteaga: detecta "pedido confirmado", razonamiento de co
     nowMillis: now,
   })
   assert.equal(transferDecision.confirmed, false)
+})
+
+test('Regresión Valentina (+593 95 929 0786): "Si lo deseo", preservación de items y exigencia de nombre + referencia real', () => {
+  assert.equal(isAffirmativeReply('Si lo deseo'), true)
+  assert.equal(isAffirmativeReply('Oki, está bien'), true)
+  assert.equal(isAffirmativeReply('De una, sí'), true)
+
+  const now = Date.now()
+  const existingPreorder: PreorderLike = {
+    items: [{ productId: 'RJdtOLmoYvLORpmzJysL', name: 'Wantancitos BBQ - 20 wantancitos', quantity: 1 }],
+    timingType: 'immediate',
+    deliveryType: 'delivery',
+    customLocationInput: 'https://www.google.com/maps?q=-1.870821475982666,-79.98467254638672',
+    customLocationReference: 'Belén',
+    paymentMethod: 'cash',
+    updatedAtMillis: now - 15_000,
+  }
+
+  // En el turno de confirmación el modelo devolvió items=[] pero customerConfirmed=true:
+  // mergePreorderWithExistingSession debe conservar los 20 wantancitos del borrador previo.
+  const merged = mergePreorderWithExistingSession<PreorderLike>({
+    draft: {
+      items: [],
+      deliveryType: 'delivery',
+      customLocationInput: 'https://www.google.com/maps?q=-1.870821475982666,-79.98467254638672',
+      paymentMethod: 'cash',
+      customerConfirmed: true,
+    },
+    existing: existingPreorder,
+    sessionGpsLatLong: '-1.870821475982666,-79.98467254638672',
+    hasActiveOrder: false,
+    nowMillis: now,
+  })
+  assert.ok(merged)
+  assert.equal(merged.items?.length, 1)
+  assert.equal(merged.customLocationReference, 'Belén')
+
+  const zoneNames = ['Belén - Yolita - Álamos', 'Daule cabecera cantonal']
+  // "Belén" solo es el nombre del sector/zona, NO una referencia descriptiva de domicilio
+  assert.equal(
+    hasDescriptiveLocationReference({
+      customLocationInput: merged.customLocationInput,
+      customLocationReference: merged.customLocationReference,
+      zoneNames,
+    }),
+    false
+  )
+
+  // Además, como es cliente nueva sin nombre real, NO está lista para crear orden ni confirmar determinísticamente
+  assert.equal(
+    isPreorderReadyForOrder(merged, {
+      pickupAllowed: false,
+      requiresCustomerName: true,
+      zoneNames,
+    }),
+    false
+  )
+  const blockedDecision = decideDeterministicConfirmation({
+    draft: merged,
+    existing: existingPreorder,
+    customerTurnText: 'Si lo deseo',
+    lastAssistantText: '¿Me confirmas tu pedido para pasarlo a cocina de inmediato?',
+    replyText: '¡Listo! Tu pedido ya pasó a cocina.',
+    replyClaimsPlaced: true,
+    pickupAllowed: false,
+    requiresCustomerName: true,
+    zoneNames,
+    hasActiveOrder: false,
+    nowMillis: now,
+  })
+  assert.equal(blockedDecision.confirmed, false)
+  assert.equal(blockedDecision.reason, 'falta_nombre_cliente')
+
+  // Cuando Valentina da su nombre real y la referencia detallada de cómo llegar:
+  const verifiedName = sanitizeVerifiedCustomerName('Valentina Briones', {
+    chatCustomerTexts: ['Hola buenas tardes', 'Wantancitos', '20 unidades', 'Belén', 'Valentina Briones'],
+    unverifiedProfileName: '🥰✨.',
+  })
+  assert.equal(verifiedName, 'Valentina Briones')
+  assert.equal(
+    hasDescriptiveLocationReference({
+      customLocationInput: merged.customLocationInput,
+      customLocationReference:
+        'Belén - venga por la entrada de la San Francisco en la tercera cuadra vira a la derecha',
+      zoneNames,
+    }),
+    true
+  )
+})
+
+test('Regresión Junior (+593 99 078 6678) y Alex: bloqueo de nick de WhatsApp y solo GPS sin referencia', () => {
+  // 1) Nicks con emojis o abreviaturas ("🥰✨.", "❤️‍🩹🧠", "Jr") nunca se aceptan como nombre real
+  assert.equal(sanitizeVerifiedCustomerName('🥰✨.'), undefined)
+  assert.equal(sanitizeVerifiedCustomerName('❤️‍🩹🧠'), undefined)
+  assert.equal(sanitizeVerifiedCustomerName('Jr', { chatCustomerTexts: ['Efectivo', 'Listo'] }), undefined)
+
+  // 2) Incluso si el nick de WhatsApp parece un nombre real ("Alex Jiménez"), si el cliente NUNCA lo escribió
+  //    en sus mensajes del chat, se rechaza para obligar a pedirle su nombre real.
+  assert.equal(
+    sanitizeVerifiedCustomerName('Alex Jiménez', {
+      chatCustomerTexts: ['Buenas tardes', '30 wantancitos', 'Edificio blanco', 'Efectivo cancelo'],
+      unverifiedProfileName: 'Alex Jiménez',
+    }),
+    undefined
+  )
+
+  // 3) Cuando Junior realmente escribe su nombre ("Junior criollo"), se valida y normaliza capitalización
+  assert.equal(
+    sanitizeVerifiedCustomerName('Junior criollo', {
+      chatCustomerTexts: ['Efectivo', 'Junior criollo', 'acá por el canchon del juan Bautista'],
+      unverifiedProfileName: 'Jr',
+    }),
+    'Junior Criollo'
+  )
+
+  // 4) Un mensaje crudo de pin GPS de WhatsApp sin referencia NO cuenta como referencia descriptiva
+  const rawWaPin = '📍 Ubicación enviada: https://www.google.com/maps?q=-1.8689823,-79.9793405'
+  assert.equal(extractPlainLocationText(rawWaPin), '')
+  assert.equal(
+    hasDescriptiveLocationReference({
+      customLocationInput: rawWaPin,
+      customLocationReference: '',
+      zoneNames: ['Daule cabecera cantonal'],
+    }),
+    false
+  )
+
+  // 5) Al enviar después texto de referencia ("Por el canchón, calle Bolívar"), mergePreorder conserva TANTO el link GPS COMO la referencia
+  const mergedJunior = mergePreorderWithExistingSession<PreorderLike>({
+    draft: {
+      items: [{ productId: 'RJdtOLmoYvLORpmzJysL', quantity: 1 }],
+      timingType: 'immediate',
+      deliveryType: 'delivery',
+      customLocationInput: 'Por el canchón del Juan Bautista, calle Bolívar',
+      paymentMethod: 'cash',
+    },
+    existing: {
+      items: [{ productId: 'RJdtOLmoYvLORpmzJysL', quantity: 1 }],
+      timingType: 'immediate',
+      deliveryType: 'delivery',
+      customLocationInput: 'https://www.google.com/maps?q=-1.8689823,-79.9793405',
+      paymentMethod: 'cash',
+      updatedAtMillis: Date.now() - 20_000,
+    },
+    sessionGpsLatLong: '-1.8689823,-79.9793405',
+    hasActiveOrder: false,
+    nowMillis: Date.now(),
+  })
+  assert.ok(mergedJunior)
+  assert.equal(mergedJunior.customLocationInput, 'https://www.google.com/maps?q=-1.8689823,-79.9793405')
+  assert.match(String(mergedJunior.customLocationReference), /canchon|canchón/i)
+  assert.equal(
+    hasDescriptiveLocationReference({
+      customLocationInput: mergedJunior.customLocationInput,
+      customLocationReference: mergedJunior.customLocationReference,
+      zoneNames: ['Daule cabecera cantonal'],
+    }),
+    true
+  )
+
+  // Excepciones de lugares públicos auto-suficientes siguen funcionando sin GPS extra
+  assert.equal(hasDescriptiveLocationReference({ customLocationReference: 'Estadio Los Daulis' }), true)
+  assert.equal(hasDescriptiveLocationReference({ customLocationReference: 'Municipio' }), true)
+
+  // Detectores de solicitud de nombre y referencia en respuestas del asistente
+  assert.equal(replyAsksForCustomerName('¿Me ayudas con tu nombre para registrar tu pedido?'), true)
+  assert.equal(replyAsksForCustomerName('¿A nombre de quién registramos la orden?'), true)
+  assert.equal(replyAsksForCustomerName('¿Cómo deseas cancelar?'), false)
+  assert.equal(
+    replyAsksForLocationReference('¿Me compartes una referencia de tu domicilio (color de casa)?'),
+    true
+  )
+  assert.equal(replyAsksForLocationReference('El valor de envío es de $1,25.'), false)
 })

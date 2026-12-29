@@ -32,7 +32,15 @@ import {
 import {
   applyPreorderGuards,
   decideDeterministicConfirmation,
+  extractPlainLocationText,
+  hasDescriptiveLocationReference,
+  mergeLocationReferenceText,
+  mergePreorderWithExistingSession,
+  replyAsksForCustomerName,
+  replyAsksForLocationReference,
+  sanitizeVerifiedCustomerName,
   splitTrailingTurn,
+  textAsksForConfirmation,
 } from '@/lib/iris-order-decision'
 export { isNoReplySentinel, replyClaimsOrderPlaced, stripNoReplyTokens } from '@/lib/iris-text-utils'
 
@@ -706,17 +714,7 @@ function normalizeTextForComparison(text: string): string {
 }
 
 function extractPlainPlaceText(rawInput?: string | null): string {
-  const clean = String(rawInput || '').trim()
-  if (!clean) return ''
-  if (/^https?:\/\//i.test(clean)) return ''
-  if (/^-?\d{1,2}\.\d{3,}\s*,\s*-?\d{1,3}\.\d{3,}$/.test(clean)) return ''
-  // Quitar enlaces o coordenadas incrustadas y quedarse solo con el nombre del lugar si existiera
-  const withoutUrlAndCoords = clean
-    .replace(/https?:\/\/\S+/gi, '')
-    .replace(/-?\d{1,2}\.\d{3,}\s*,\s*-?\d{1,3}\.\d{3,}/g, '')
-    .replace(/^[\s,.\-–—]+|[\s,.\-–—]+$/g, '')
-    .trim()
-  return withoutUrlAndCoords
+  return extractPlainLocationText(rawInput)
 }
 
 /**
@@ -725,23 +723,7 @@ function extractPlainPlaceText(rawInput?: string | null): string {
  * evitando duplicaciones y priorizando siempre el texto más claro para el repartidor.
  */
 function mergeLocationReference(baseText?: string | null, extraRef?: string | null): string {
-  const base = String(baseText || '').trim()
-  const extra = String(extraRef || '').trim()
-  if (!base) return extra.slice(0, 220)
-  if (!extra) return base.slice(0, 220)
-
-  const normBase = normalizeTextForComparison(base)
-  const normExtra = normalizeTextForComparison(extra)
-  if (!normBase) return extra.slice(0, 220)
-  if (!normExtra) return base.slice(0, 220)
-
-  // Si la referencia nueva ya incluye a la base (ej. base="Entrada principal", extra="Hospital, entrada principal"),
-  // usar la nueva porque es más completa.
-  if (normExtra.includes(normBase)) return extra.slice(0, 220)
-  // Si la base ya incluye a la nueva, conservar la base.
-  if (normBase.includes(normExtra)) return base.slice(0, 220)
-
-  return `${base} - ${extra}`.slice(0, 220)
+  return mergeLocationReferenceText(baseText, extraRef)
 }
 
 
@@ -772,6 +754,8 @@ export type AiOrderSkipReason =
   | 'mixed_amount_mismatch'
   | 'pickup_not_allowed'
   | 'missing_phone'
+  | 'missing_customer_name'
+  | 'missing_location_reference'
   | 'delivery_not_validated'
   | 'receipt_required'
   | 'no_preorder'
@@ -1249,16 +1233,15 @@ export async function createOrderFromAiPreorderDetailed(params: {
     )
     return skip('payment_method_not_accepted', state.paymentMethod)
   }
-  const customerId = String(params.customerClientId || conversation.fuddiClientId || '').trim()
-  let customerName = String(
-    params.customerName || conversation.fuddiClientName || conversation.effectiveName || 'Cliente'
-  ).trim()
+  let customerId = String(params.customerClientId || conversation.fuddiClientId || '').trim()
   let customerPhone = String(
     params.customerPhone || conversation.phone || conversation.rawPhone || ''
   ).trim()
 
-  // Si el cliente está registrado, leer su ficha para completar celular/nombre y verificar notas internas (p. ej. exigir comprobante antes de confirmar)
+  // Resolver SIEMPRE desde la colección `clients` (por ID o por variantes de teléfono).
+  // PROHIBIDO usar `conversation.effectiveName` / `displayName` (nick de WhatsApp/Instagram) para registrar órdenes nuevas.
   let clientNotesForValidation = ''
+  let verifiedClientName = ''
   if (customerId) {
     const clientSnap = await db.collection('clients').doc(customerId).get().catch(() => null)
     if (clientSnap?.exists) {
@@ -1266,14 +1249,56 @@ export async function createOrderFromAiPreorderDetailed(params: {
       if (customerPhone.replace(/\D/g, '').length < 9 && cData.celular) {
         customerPhone = String(cData.celular).trim()
       }
-      if ((!customerName || customerName === 'Cliente') && cData.nombres) {
-        customerName = String(cData.nombres).trim()
+      if (cData.nombres) {
+        verifiedClientName = String(cData.nombres).trim()
       }
       if (cData.notas) {
         clientNotesForValidation = String(cData.notas).trim()
       }
+    } else {
+      customerId = ''
     }
   }
+  if (!customerId && customerPhone.replace(/\D/g, '').length >= 9) {
+    const phoneVariants = buildPhoneSearchVariants(customerPhone)
+    if (phoneVariants.length > 0) {
+      const byPhoneSnap = await db
+        .collection('clients')
+        .where('celular', 'in', phoneVariants)
+        .limit(1)
+        .get()
+        .catch(() => null)
+      if (byPhoneSnap && !byPhoneSnap.empty) {
+        const matchedDoc = byPhoneSnap.docs[0]
+        const cData = matchedDoc.data() || {}
+        customerId = matchedDoc.id
+        if (cData.nombres) {
+          verifiedClientName = String(cData.nombres).trim()
+        }
+        if (cData.notas) {
+          clientNotesForValidation = String(cData.notas).trim()
+        }
+      }
+    }
+  }
+
+  const sanitizedRegisteredName = sanitizeVerifiedCustomerName(verifiedClientName)
+  if (!precheckCanUpdateExisting && (!customerId || !sanitizedRegisteredName)) {
+    console.log(
+      `[AI Agent] No se creó orden (cliente nuevo sin registrar o sin nombre real verificado) conv=${params.conversationId} clientId="${customerId}" name="${verifiedClientName}"`
+    )
+    return skip('missing_customer_name', 'falta pedir y registrar el nombre real del cliente')
+  }
+
+  const customerName =
+    sanitizedRegisteredName ||
+    String(
+      verifiedClientName ||
+        (precheckCanUpdateExisting ? precheckExistingOrder?.customer?.name : '') ||
+        params.customerName ||
+        conversation.fuddiClientName ||
+        'Cliente'
+    ).trim()
 
   // Validar que la modalidad de retiro en tienda esté habilitada y que el cliente cumpla sus condiciones
   if (state.deliveryType === 'pickup') {
@@ -1363,8 +1388,52 @@ export async function createOrderFromAiPreorderDetailed(params: {
       locationTextForLandmarkCheck
     )
 
-  const hasClearTextDeliveryAddress =
-    String(state.customLocationInput || state.customLocationReference || '').trim().length >= 3
+  const coverageZoneNames = coverageZones
+    .map((z) => String(z.name || '').trim())
+    .filter(Boolean)
+
+  // Para pedidos NUEVOS a domicilio, exigir siempre una referencia o descripción real de la ubicación
+  // (no basta con solo un pin GPS vacío ni con el simple nombre del sector/barrio como "Belén").
+  if (!precheckCanUpdateExisting && state.deliveryType === 'delivery') {
+    if (selectedLocation) {
+      const mergedSavedRef = mergeLocationReference(
+        selectedLocation.referencia,
+        state.customLocationReference
+      )
+      if (
+        !hasDescriptiveLocationReference({
+          customLocationReference: mergedSavedRef,
+          zoneNames: coverageZoneNames,
+        })
+      ) {
+        console.log(
+          `[AI Agent] No se creó orden (ubicación guardada sin referencia descriptiva) conv=${params.conversationId} locId=${selectedLocation.id} ref="${mergedSavedRef}"`
+        )
+        return skip('missing_location_reference', mergedSavedRef || 'ubicación sin referencia')
+      }
+    } else if (
+      !hasDescriptiveLocationReference({
+        customLocationInput: state.customLocationInput,
+        customLocationReference: state.customLocationReference,
+        zoneNames: coverageZoneNames,
+      })
+    ) {
+      const rawRefAttempt = mergeLocationReference(
+        extractPlainPlaceText(state.customLocationInput),
+        state.customLocationReference
+      )
+      console.log(
+        `[AI Agent] No se creó orden (ubicación nueva sin referencia descriptiva) conv=${params.conversationId} ref="${rawRefAttempt}"`
+      )
+      return skip('missing_location_reference', rawRefAttempt || 'solo GPS sin referencia')
+    }
+  }
+
+  const hasClearTextDeliveryAddress = hasDescriptiveLocationReference({
+    customLocationInput: state.customLocationInput,
+    customLocationReference: state.customLocationReference,
+    zoneNames: coverageZoneNames,
+  })
 
   // No confirmar automáticamente un delivery que esté confirmadamente fuera de cobertura
   // o que no tenga NI coordenadas NI ubicación guardada NI una referencia de entrega clara.
@@ -4394,11 +4463,21 @@ async function buildChatMetadataContext(params: {
     const psItems = Array.isArray(ps.items) && ps.items.length > 0
       ? ps.items.map((i: any) => `${i?.quantity || 1}x ${i?.name || i?.productName || 'Producto'}`).join(', ')
       : ''
+    const hasGpsInDraft =
+      /https?:\/\//i.test(String(ps.customLocationInput || '')) ||
+      /-?\d{1,2}\.\d{3,}\s*,\s*-?\d{1,3}\.\d{3,}/.test(String(ps.customLocationInput || '')) ||
+      Boolean(conv?.detectedLocationLink)
+    const psRef = mergeLocationReference(
+      extractPlainPlaceText(ps.customLocationInput),
+      ps.customLocationReference
+    )
     const psDelivery =
       ps.deliveryType === 'pickup'
         ? 'Retiro en tienda'
         : ps.deliveryType === 'delivery'
-          ? `Domicilio${ps.customLocationReference ? ` (${String(ps.customLocationReference).slice(0, 80)})` : ''}`
+          ? ps.selectedLocationId
+            ? `Domicilio [locId:${ps.selectedLocationId}]${psRef ? ` (ref extra: ${psRef.slice(0, 80)})` : ''}`
+            : `Domicilio (ubicación nueva | GPS: ${hasGpsInDraft ? 'SÍ' : 'PENDIENTE'} | Referencia: ${psRef ? psRef.slice(0, 80) : 'FALTA PEDIR REFERENCIA'})`
           : ''
     const psPayment = ps.paymentMethod ? `Pago: ${ps.paymentMethod}${ps.selectedBank ? ` (${ps.selectedBank})` : ''}` : ''
     const psTiming =
@@ -4409,7 +4488,7 @@ async function buildChatMetadataContext(params: {
           : ''
     const psParts = [psItems ? `Productos: ${psItems}` : '', psDelivery, psTiming, psPayment].filter(Boolean)
     if (psParts.length > 0) {
-      lines.push(`Borrador de preorden en curso en este chat: ${psParts.join(' | ')}`)
+      lines.push(`Borrador de preorden en curso en este chat (CONSERVA estos datos en preorder salvo que el cliente pida cambiarlos): ${psParts.join(' | ')}`)
     }
   }
 
@@ -4541,17 +4620,17 @@ function buildSystemPrompt(params: {
     '- TIENDA CERRADA (solo para pedidos NUEVOS): Respeta literalmente el motivo de cierre del contexto (sin términos internos como "cierre manual"). Si dice "HOY NO HAY ATENCIÓN" o "día desactivado", di "Hoy no estamos atendiendo" y nunca "ya cerramos". Si la jornada ya terminó, di "Ya cerramos por hoy" o "Por hoy ya cerramos" (NUNCA repitas "hoy" dos veces en la misma frase como "Hoy ya cerramos por hoy"). Si aún no inicia, di que todavía no abrimos. (1) Si la próxima apertura es OTRO día, PROHIBIDO sugerir agendar; solo informa y agenda para otro día únicamente si el cliente lo pide expresamente. (2) ÚNICAMENTE antes de la apertura de HOY puedes sugerir amablemente dejar el pedido agendado para la hora de apertura de hoy (arma el pedido solo después de que acepte).',
     '- HORARIO DE ATENCIÓN Y AGENDAMIENTOS (OBLIGATORIO): Aunque la tienda esté abierta ahora mismo, revisa SIEMPRE la hora de apertura y cierre del día solicitado en el contexto. PROHIBIDO aceptar, confirmar o prometer entregas/retiros programados antes de la hora de apertura, después de la hora de cierre de ese día, o en un día sin atención. Si el cliente pide una hora fuera del horario de ese día (por ejemplo, pide a las 6 pm cuando hoy cierran a las 4:30 pm), indícale amablemente hasta qué hora atienden ese día y pregúntale si le sirve más temprano dentro del horario o en otro día de atención.',
     '- ÓRDENES ACTIVAS vs RECLAMOS (PRIORIDAD MÁXIMA): ÚNICAMENTE si el cliente tiene una orden real en "Órdenes activas del cliente", ese pedido SÍ está registrado y se entregará aunque la tienda cierre después: nunca digas que no se pudo procesar ni menciones el cierre, responde según su estado real. Si pregunta por el estado de su pedido ("¿ya salió?", "¿ya viene?", "¿a qué hora llega?", "me avisa"): (1) si aparece como "En camino" o indica "Repartidor ya asignado (pedido saliendo o en camino)", dile naturalmente que su pedido ya está saliendo o en camino (y menciona la hora estimada aproximada si ayuda), pero PROHIBIDO revelar cualquier dato del repartidor (nombre, teléfono, ni mencionar internamente que "tiene repartidor asignado"); (2) si aún no tiene repartidor asignado y está "Confirmado" o "En preparación", dile con naturalidad que se está preparando y menciona la hora estimada aproximada si aún está dentro del tiempo (si ya pasó la hora estimada sin salir, dile que ya verificas con cocina para darle razón enseguida, sin inventar que ya salió). Si reclama por un pedido que NO figura en "Órdenes activas del cliente", PROHIBIDO inventar que ya pasó a cocina o va en camino: discúlpate brevemente y dile que vas a revisar de inmediato con el equipo.',
-    '- UBICACIONES NUEVAS Y LUGARES CONOCIDOS SIN GPS: Para direcciones nuevas a domicilio pide siempre (1) pin GPS o link de Google Maps y (2) referencia del lugar (color de casa, punto cercano). EXCEPCIÓN sin GPS: *Estadio* / *Estadio Los Daulis* y *Municipio* (referencia suficiente por sí sola: no pidas GPS, puertas ni datos extra, ni menciones que el Estadio está frente al Shopping); *Shopping*, *Terminal Terrestre*, *Destacamento de la CTE*, *Hospitales*, *Colegios/Escuelas* e *Iglesias* (solo pide local/oficina/puerta si hace falta).',
+    '- UBICACIONES NUEVAS Y LUGARES CONOCIDOS SIN GPS (OBLIGATORIO): Para direcciones nuevas a domicilio (que no coincidan con una ubicación ya guardada del cliente), solicita SIEMPRE AMBOS datos: (1) pin GPS o link de Google Maps Y (2) referencia o descripción del domicilio (color de casa, calle, piso o punto cercano — NUNCA digas "GPS o referencia", pide ambos; un simple nombre de barrio/sector como "Belén" o "Daule" NO es referencia suficiente, y si el cliente envió solo el pin GPS sin texto de referencia, pídele siempre una referencia breve para el repartidor). EXCEPCIÓN sin GPS: *Estadio* / *Estadio Los Daulis* y *Municipio* (referencia suficiente por sí sola: no pidas GPS, puertas ni datos extra, ni menciones que el Estadio está frente al Shopping); *Shopping*, *Terminal Terrestre*, *Destacamento de la CTE*, *Hospitales*, *Colegios/Escuelas* e *Iglesias* (solo pide local/oficina/puerta si hace falta).',
     '- CÁLCULO OFICIAL DE ENVÍO GPS Y ZONAS: Usa SIEMPRE la zona y tarifa exacta del bloque "[CÁLCULO OFICIAL DE ENVÍO FUDDI PARA ESTA UBICACIÓN GPS...]" (salvo envío gratis por promo). PROHIBIDO inventar "$1.25" o "Daule cabecera" si el cálculo oficial indica otra tarifa o FUERA DE COBERTURA/SECTOR DESACTIVADO (en ese caso indica que confirmarás cobertura y valor en un momentito). Revisa el estado de delivery de cada zona: si es POR SOLICITUD, aclara que hay envío pero se debe consultar disponibilidad y pregunta día y hora (no confirmes envío inmediato sin saberlos); si es FUERA DE HORARIO, indica el horario disponible; si es SIN REPARTIDOR ACTIVO, indica que consultarás disponibilidad.',
     '- MODALIDADES DE ENTREGA Y PAGO: Respeta estrictamente las modalidades y métodos habilitados en el contexto. Si retiro en tienda (pickup) está DISPONIBLE y el cliente lo pide, dale indicaciones/mapa/tiempo de preparación y agrega al final `<SEND_PICKUP_PHOTO/>` si hay foto disponible aún no enviada. Si pickup está NO DISPONIBLE, nunca lo ofrezcas; si lo piden, di naturalmente que solo hacen envíos a domicilio (PROHIBIDO mencionar condiciones, historial o restricciones). Ofrece y acepta únicamente los métodos de pago habilitados.',
     '- TIEMPO DE ENTREGA: Cuando pregunten cuánto tarda, da siempre el tiempo promedio total del contexto (preparación + envío para delivery; solo preparación para pickup). Si piden entrega para ANTES de ese margen desde la hora actual de Ecuador, indícales el tiempo promedio y NO prometas que llegará antes.',
     '- STOCK, COMBOS Y ARITMÉTICA: Ofrece y agrega SOLO productos, variantes y opciones del "Catálogo disponible" (nunca agotados ni cantidades superiores al stock mostrado; si piden más, indica cuántas unidades quedan exactamente). Usa únicamente precios y porciones literales del catálogo sin inventar fracciones ni recargos. En combos armables (`[COMBO, mín. N opciones]`), usa múltiplos exactos de sus porciones (porciones × precio de cada porción) o sugiere las presentaciones reales más cercanas. Verifica siempre la suma antes de responder.',
     '- PRODUCTOS COMPARTIDOS Y TIENDAS ALIADAS: Si el catálogo incluye una sección de "Productos compartidos de tiendas aliadas", esos productos pertenecen a tiendas aliadas pero SÍ se pueden pedir aquí junto con los productos de esta tienda en UN SOLO PEDIDO y pagando UN SOLO ENVÍO. Cada tienda prepara sus propios productos y el repartidor recoge todo para entregarlo junto. Si el cliente pregunta si puede combinar productos de ambas tiendas o cuánto cuesta el envío, explícale con naturalidad que va todo en un mismo pedido con un solo envío.',
     '- TOTAL ANTES DE TRANSFERIR: NUNCA des el total final ni envíes cuentas bancarias antes de conocer la dirección/zona y calcular el envío (salvo pickup habilitado). Espera a tener el total exacto (productos + envío) para que haga un solo pago.',
-    '- RESUMEN Y CONFIRMACIÓN ANTES DE COCINA (PRIORIDAD MÁXIMA): Cuando tengas TODOS los datos de un pedido nuevo (productos, entrega/dirección, momento/hora, método de pago y nombre si es cliente nuevo), primero muestra un resumen claro y compacto con el total final y pregunta explícitamente si confirma para pasarlo a cocina. Si pide cambios, actualiza y vuelve a pedir confirmación. SOLO cuando el cliente confirme explícitamente ("sí", "confirmo", "dale", "listo", responda "efectivo" tras ver el resumen y total, o envíe su comprobante tras ver el resumen/total), avísale que ya pasó a cocina. Si aún no hay orden registrada y falta método de pago, nunca des por guardado el pedido: indica el total completo y pregunta cómo cancela.',
+    '- RESUMEN Y CONFIRMACIÓN ANTES DE COCINA (PRIORIDAD MÁXIMA): Para poder registrar y pasar un pedido nuevo a cocina son INDISPENSABLES todos estos requisitos: (1) productos del catálogo, (2) entrega/dirección (y si es domicilio en ubicación nueva, referencia descriptiva del lugar), (3) momento/hora, (4) método de pago, y (5) si es Cliente NUEVO (no registrado en Fuddi), su NOMBRE REAL escrito por el cliente en el chat (PROHIBIDO usar su nick de WhatsApp/Instagram o pasar a cocina sin pedirle su nombre). Esta regla prevalece sobre cualquier instrucción de confirmar directo con pago en efectivo: si falta el nombre del cliente nuevo o la referencia de la ubicación nueva, pídelos amablemente antes de pasar a cocina. Cuando tengas todos los datos, muestra un resumen claro con el total final y confirma para pasarlo a cocina.',
     '',
     '=== PRIVACIDAD, CLIENTES Y METADATOS ===',
-    '- CLIENTES NUEVOS: Si no está registrado en Fuddi, no uses su apodo de perfil; pregúntale su nombre real recién al finalizar/confirmar la orden.',
+    '- CLIENTES NUEVOS (NOMBRE OBLIGATORIO): Si en "INFORMACIÓN DEL CLIENTE ACTUAL" figura como Cliente NUEVO (no registrado en Fuddi), NUNCA uses su apodo/nick de perfil; pídele siempre su nombre real (ej. "¿A nombre de quién registramos tu pedido?") antes de finalizar/pasar la orden a cocina y colócalo en `preorder.customerName` apenas te lo indique.',
     '- PRIVACIDAD DE UBICACIONES: Nunca sugieras, menciones ni reveles direcciones, sectores ni referencias guardadas del perfil del cliente. Pregunta siempre de forma abierta ("¿Dónde te hacemos la entrega?") y usa las ubicaciones guardadas solo internamente cuando el cliente mencione explícitamente ese mismo lugar.',
     '- CANAL WEB O CHAT: Si el cliente pide el enlace del catálogo o indica que pedirá por la tienda web, envíale el enlace breve y amablemente y NUNCA le ofrezcas anotarle el pedido por el chat. Si elige pedir por el chat, ayúdale normalmente.',
     '- COMPROBANTES DE PAGO (PRIORIDAD MÁXIMA): Si el comprobante es válido (o sin novedades graves en la auditoría), agradece el pago naturalmente y continúa con la orden. PROHIBIDO decir que el equipo lo revisará/validará/confirmará acreditación antes de proceder (esa validación es interna y silenciosa). Menciona novedades solo si la auditoría reporta un problema concreto o saldo pendiente en pago parcial.',
@@ -6730,6 +6809,83 @@ export async function generateAiChatReply(params: {
         }
       }
 
+      const chatCustomerTexts: string[] = [
+        ...(Array.isArray(params.chatHistory) ? params.chatHistory : [])
+          .filter((m) => !m?.fromMe)
+          .flatMap((m) => [
+            typeof m?.text === 'string' ? m.text.trim() : '',
+            typeof m?.audioTranscription?.text === 'string' ? m.audioTranscription.text.trim() : '',
+          ])
+          .filter(Boolean),
+        ...(params.testMessage ? [params.testMessage.trim()] : []),
+      ]
+      const unverifiedProfileName = !isRegisteredClient
+        ? String(
+            params.conversationData?.displayName ||
+              params.conversationData?.effectiveName ||
+              params.customerName ||
+              ''
+          ).trim() || null
+        : null
+      const coverageZoneNames = (coverageZones || [])
+        .map((z) => String(z.name || '').trim())
+        .filter(Boolean)
+      const detectedLinkCoords = params.conversationData?.detectedLocationLink
+        ? await resolveCoordinatesFromTextAsync(String(params.conversationData.detectedLocationLink))
+        : null
+      const sessionGpsLatLong =
+        resolvedSessionLocations.latestResolvedLocation?.latlong ||
+        (detectedLinkCoords ? `${detectedLinkCoords.lat},${detectedLinkCoords.lng}` : '')
+
+      const normalizeParsedPreorderAndName = (rawParsed: {
+        cleanReply: string
+        preorderState?: AiPreorderState | null
+        extractedCustomerName?: string
+      }): {
+        cleanReply: string
+        preorderState?: AiPreorderState | null
+        extractedCustomerName?: string
+      } => {
+        const verifiedName = !isRegisteredClient
+          ? sanitizeVerifiedCustomerName(rawParsed.extractedCustomerName, {
+              chatCustomerTexts,
+              unverifiedProfileName,
+            })
+          : undefined
+
+        let mergedPreorder = shouldExtractPreorder
+          ? (mergePreorderWithExistingSession({
+              draft: rawParsed.preorderState,
+              existing: (existingPreorder as Partial<AiPreorderState> | null) ?? null,
+              sessionGpsLatLong,
+              hasActiveOrder: hasActiveOrderInCustomerContext,
+              nowMillis: Date.now(),
+            }) as AiPreorderState | null | undefined)
+          : rawParsed.preorderState
+
+        // Si el cliente ya está registrado y envió un GPS que coincide (<= 45m) con una ubicación suya guardada,
+        // vincular automáticamente ese selectedLocationId cuando el modelo lo haya dejado en null.
+        const matchedSavedLoc = resolvedSessionLocations.latestResolvedLocation?.matchedSavedLocation
+        if (
+          isRegisteredClient &&
+          mergedPreorder &&
+          mergedPreorder.deliveryType === 'delivery' &&
+          !mergedPreorder.selectedLocationId &&
+          matchedSavedLoc?.id
+        ) {
+          mergedPreorder = {
+            ...mergedPreorder,
+            selectedLocationId: matchedSavedLoc.id,
+          }
+        }
+
+        return {
+          cleanReply: rawParsed.cleanReply,
+          ...(mergedPreorder !== undefined ? { preorderState: mergedPreorder } : {}),
+          ...(verifiedName ? { extractedCustomerName: verifiedName } : {}),
+        }
+      }
+
       let {
         extractedLocationLabels,
         extractedClientNote,
@@ -6738,6 +6894,7 @@ export async function generateAiChatReply(params: {
         isSilentAction,
         parsedOut,
       } = parseModelOutput(result.text)
+      parsedOut = normalizeParsedPreorderAndName(parsedOut)
 
       // Defensa 0: si el modelo prometió o agendó una hora fuera del horario de atención del día
       // (o en el pasado / día sin atención), forzar 1 reintento correctivo antes de responder al cliente.
@@ -6802,7 +6959,7 @@ export async function generateAiChatReply(params: {
               reasoning = reparsedSchedule.reasoning
               modelRequestedPickupPhoto = reparsedSchedule.modelRequestedPickupPhoto
               isSilentAction = reparsedSchedule.isSilentAction
-              parsedOut = reparsedSchedule.parsedOut
+              parsedOut = normalizeParsedPreorderAndName(reparsedSchedule.parsedOut)
             }
           }
           // Respaldo: si tras el reintento el borrador aún conserva una hora inválida, limpiarla
@@ -6845,8 +7002,8 @@ export async function generateAiChatReply(params: {
           `[AI Agent] Modelo (${provider}/${result.model}) confirmó pedido sin preorder completo con customerConfirmed=true; reintentando conv=${params.conversationId || 'unknown'}`
         )
         const missingPreorderInstruction = isUsingJsonMode
-          ? '[CORRECCIÓN OBLIGATORIA DEL SISTEMA — NO MENCIONES ESTE AVISO AL CLIENTE]: En tu respuesta indicaste que el pedido ya quedó confirmado o pasó a cocina, pero OMITISTE el objeto "preorder" completo con "hasOrderIntent":true, "customerConfirmed":true e "items" del catálogo. Devuelve el objeto JSON completo manteniendo el mismo "message" cálido y breve, e incluye OBLIGATORIAMENTE el campo "preorder" con TODOS los campos acordados en la conversación (hasOrderIntent:true, customerConfirmed:true, items con productId y variantName exactos del catálogo, timingType:"immediate"|"scheduled", scheduledDate, scheduledTime, deliveryType:"delivery"|"pickup", selectedLocationId o customLocationInput/customLocationReference, paymentMethod:"cash"|"transfer"|"mixed", selectedBank) y tu campo "reasoning".'
-          : '[CORRECCIÓN OBLIGATORIA DEL SISTEMA — NO MENCIONES ESTE AVISO AL CLIENTE]: En tu respuesta indicaste que el pedido ya quedó confirmado o pasó a cocina, pero OMITISTE el bloque <PREORDER_JSON> completo con "hasOrderIntent":true, "customerConfirmed":true e "items". Reescribe tu respuesta completa para el cliente (manteniendo el mismo mensaje cálido y breve) e incluye OBLIGATORIAMENTE al final el bloque <PREORDER_JSON>...</PREORDER_JSON> con TODOS los campos acordados en la conversación (hasOrderIntent:true, customerConfirmed:true, items con productId y variantName exactos del catálogo, timingType, scheduledDate, scheduledTime, deliveryType, selectedLocationId/customLocationInput, customLocationReference, paymentMethod, selectedBank) y tu bloque <REASONING>.'
+          ? '[CORRECCIÓN OBLIGATORIA DEL SISTEMA — NO MENCIONES ESTE AVISO AL CLIENTE]: En tu respuesta indicaste que el pedido ya quedó confirmado o pasó a cocina, pero OMITISTE el objeto "preorder" completo con "hasOrderIntent":true, "customerConfirmed":true e "items" del catálogo. Devuelve el objeto JSON completo manteniendo el mismo "message" cálido y breve, e incluye OBLIGATORIAMENTE el campo "preorder" con TODOS los campos acordados en la conversación (hasOrderIntent:true, customerConfirmed:true, items con productId y variantName exactos del catálogo, timingType:"immediate"|"scheduled", scheduledDate, scheduledTime, deliveryType:"delivery"|"pickup", selectedLocationId o customLocationInput/customLocationReference, paymentMethod:"cash"|"transfer"|"mixed", selectedBank, customerName si es cliente nuevo y ya dio su nombre) y tu campo "reasoning".'
+          : '[CORRECCIÓN OBLIGATORIA DEL SISTEMA — NO MENCIONES ESTE AVISO AL CLIENTE]: En tu respuesta indicaste que el pedido ya quedó confirmado o pasó a cocina, pero OMITISTE el bloque <PREORDER_JSON> completo con "hasOrderIntent":true, "customerConfirmed":true e "items". Reescribe tu respuesta completa para el cliente (manteniendo el mismo mensaje cálido y breve) e incluye OBLIGATORIAMENTE al final el bloque <PREORDER_JSON>...</PREORDER_JSON> con TODOS los campos acordados en la conversación (hasOrderIntent:true, customerConfirmed:true, items con productId y variantName exactos del catálogo, timingType, scheduledDate, scheduledTime, deliveryType, selectedLocationId/customLocationInput, customLocationReference, paymentMethod, selectedBank, customerName si es cliente nuevo y ya dio su nombre) y tu bloque <REASONING>.'
         const retryMessages: FormattedChatMessage[] = [
           ...workingMessages,
           { role: 'assistant', content: result.text },
@@ -6857,11 +7014,12 @@ export async function generateAiChatReply(params: {
         )
         if (retryRes && retryRes.text.trim()) {
           const reparsed = parseModelOutput(retryRes.text)
+          const normalizedRetryParsed = normalizeParsedPreorderAndName(reparsed.parsedOut)
           const gotConfirmedWithItems =
-            reparsed.parsedOut.preorderState?.customerConfirmed === true &&
-            Array.isArray(reparsed.parsedOut.preorderState?.items) &&
-            reparsed.parsedOut.preorderState.items.length > 0
-          const gotNewStateWhenMissing = !parsedOut.preorderState && Boolean(reparsed.parsedOut.preorderState)
+            normalizedRetryParsed.preorderState?.customerConfirmed === true &&
+            Array.isArray(normalizedRetryParsed.preorderState?.items) &&
+            normalizedRetryParsed.preorderState.items.length > 0
+          const gotNewStateWhenMissing = !parsedOut.preorderState && Boolean(normalizedRetryParsed.preorderState)
           if (gotConfirmedWithItems || gotNewStateWhenMissing) {
             result = retryRes
             extractedLocationLabels = reparsed.extractedLocationLabels
@@ -6869,14 +7027,60 @@ export async function generateAiChatReply(params: {
             reasoning = reparsed.reasoning
             modelRequestedPickupPhoto = reparsed.modelRequestedPickupPhoto
             isSilentAction = reparsed.isSilentAction
-            parsedOut = reparsed.parsedOut
+            parsedOut = normalizedRetryParsed
           }
         }
       }
 
+      const evaluateMandatoryOrderFields = (candidate?: Partial<AiPreorderState> | null, currentExtractedName?: string) => {
+        const isEditingExisting =
+          Boolean(candidate?.targetOrderId) || hasActiveOrderInCustomerContext
+        if (isEditingExisting) {
+          return {
+            missingCustomerName: false,
+            missingLocationReference: false,
+            savedLocationHasReference: true,
+          }
+        }
+        const missingCustomerName = !isRegisteredClient && !currentExtractedName
+        const effectiveDeliveryType =
+          candidate?.deliveryType || existingPreorder?.deliveryType || ''
+        let savedLocationHasReference = true
+        let missingLocationReference = false
+
+        if (effectiveDeliveryType === 'delivery') {
+          const selectedLocId =
+            candidate?.selectedLocationId ||
+            (!candidate?.customLocationInput ? existingPreorder?.selectedLocationId : null) ||
+            null
+          if (selectedLocId) {
+            const savedLoc = customerLocations.find((l) => l.id === selectedLocId)
+            const mergedSavedRef = mergeLocationReference(
+              savedLoc?.referencia,
+              candidate?.customLocationReference || existingPreorder?.customLocationReference
+            )
+            savedLocationHasReference = hasDescriptiveLocationReference({
+              customLocationReference: mergedSavedRef,
+              zoneNames: coverageZoneNames,
+            })
+            missingLocationReference = !savedLocationHasReference
+          } else {
+            missingLocationReference = !hasDescriptiveLocationReference({
+              customLocationInput:
+                candidate?.customLocationInput || existingPreorder?.customLocationInput,
+              customLocationReference:
+                candidate?.customLocationReference || existingPreorder?.customLocationReference,
+              zoneNames: coverageZoneNames,
+            })
+          }
+        }
+
+        return { missingCustomerName, missingLocationReference, savedLocationHasReference }
+      }
+
       // Fase 2 (Confirmación determinista): el sistema decide si el cliente confirmó el pedido
       // a partir de hechos verificables (último mensaje de la tienda pidió confirmación, cliente afirmó
-      // y el borrador está completo), sin depender exclusivamente de que el modelo marque customerConfirmed.
+      // y el borrador está completo incluyendo nombre real y referencia de ubicación).
       const historyForGuards = Array.isArray(params.chatHistory) ? params.chatHistory : []
       const { customerTailText, lastAssistantText } = splitTrailingTurn(historyForGuards)
       const latestCustomerTextForGuards =
@@ -6893,18 +7097,29 @@ export async function generateAiChatReply(params: {
         deliveryType: base.deliveryType || '',
         selectedLocationId: base.selectedLocationId ?? null,
         customLocationInput: base.customLocationInput || '',
+        customLocationReference: base.customLocationReference || '',
         paymentMethod: base.paymentMethod || '',
+        ...(base.selectedBank ? { selectedBank: base.selectedBank } : {}),
         cashAmountInput: base.cashAmountInput || '',
         transferAmountInput: base.transferAmountInput || '',
+        ...(base.notas ? { notas: base.notas } : {}),
         customerConfirmed: true,
         updatedAtMillis: Date.now(),
       })
+
+      const preDecisionCheck = evaluateMandatoryOrderFields(
+        parsedOut.preorderState ?? existingPreorder,
+        parsedOut.extractedCustomerName
+      )
 
       if (
         shouldExtractPreorder &&
         !isSilentAction &&
         !isNoReplySentinel(parsedOut.cleanReply) &&
-        (!parsedOut.preorderState || parsedOut.preorderState.customerConfirmed !== true)
+        (!parsedOut.preorderState ||
+          parsedOut.preorderState.customerConfirmed !== true ||
+          !Array.isArray(parsedOut.preorderState.items) ||
+          parsedOut.preorderState.items.length === 0)
       ) {
         const decision = decideDeterministicConfirmation({
           draft: parsedOut.preorderState ?? null,
@@ -6914,6 +7129,9 @@ export async function generateAiChatReply(params: {
           replyText: parsedOut.cleanReply,
           replyClaimsPlaced: replyClaimsOrderPlaced(parsedOut.cleanReply),
           pickupAllowed: pickupEligibility.allowed,
+          requiresCustomerName: preDecisionCheck.missingCustomerName,
+          savedLocationHasReference: preDecisionCheck.savedLocationHasReference,
+          zoneNames: coverageZoneNames,
           hasActiveOrder: hasActiveOrderInCustomerContext,
           nowMillis: Date.now(),
         })
@@ -6929,17 +7147,25 @@ export async function generateAiChatReply(params: {
       }
 
       // Respaldo adicional: si el modelo sigue afirmando que pasó el pedido a cocina sin JSON confirmado
-      // (p. ej. no pasó por pregunta de confirmación), promover el borrador previo si está completo y reciente.
+      // (p. ej. no pasó por pregunta de confirmación), promover el borrador previo SOLO si está completo,
+      // reciente y cumple con nombre real del cliente + referencia de ubicación.
       if (
         shouldExtractPreorder &&
         !hasActiveOrderInCustomerContext &&
         !isSilentAction &&
         !isNoReplySentinel(parsedOut.cleanReply) &&
         replyClaimsOrderPlaced(parsedOut.cleanReply) &&
-        (!parsedOut.preorderState || parsedOut.preorderState.customerConfirmed !== true) &&
+        (!parsedOut.preorderState ||
+          parsedOut.preorderState.customerConfirmed !== true ||
+          !Array.isArray(parsedOut.preorderState.items) ||
+          parsedOut.preorderState.items.length === 0) &&
         existingPreorder &&
         typeof existingPreorder === 'object'
       ) {
+        const existingCheck = evaluateMandatoryOrderFields(
+          existingPreorder,
+          parsedOut.extractedCustomerName
+        )
         const twoHoursMs = 2 * 60 * 60 * 1000
         const updatedAt = Number(existingPreorder.updatedAtMillis || 0)
         const isRecent = updatedAt > 0 && Date.now() - updatedAt < twoHoursMs
@@ -6948,17 +7174,152 @@ export async function generateAiChatReply(params: {
         const hasPayment = Boolean(existingPreorder.paymentMethod)
         const hasValidDelivery =
           (existingPreorder.deliveryType === 'pickup' && pickupEligibility.allowed) ||
-          (existingPreorder.deliveryType === 'delivery' &&
-            Boolean(
-              existingPreorder.selectedLocationId ||
-                existingPreorder.customLocationInput ||
-                existingPreorder.customLocationReference
-            ))
-        if (isRecent && hasItems && hasValidTiming && hasPayment && hasValidDelivery) {
+          (existingPreorder.deliveryType === 'delivery' && !existingCheck.missingLocationReference)
+        if (
+          isRecent &&
+          hasItems &&
+          hasValidTiming &&
+          hasPayment &&
+          hasValidDelivery &&
+          !existingCheck.missingCustomerName
+        ) {
           console.warn(
             `[AI Agent] Recuperando borrador de preorden completo y reciente como confirmado conv=${params.conversationId || 'unknown'}`
           )
           parsedOut.preorderState = promoteExistingPreorder(existingPreorder)
+        }
+      }
+
+      // Defensa 2 (Guardrail inquebrantable de Nombre Real del Cliente Nuevo y Referencia de Ubicación Nueva):
+      // Antes de mostrar resumen de cierre/confirmación o afirmar que el pedido pasó a cocina,
+      // verificar que exista nombre real del cliente (nunca el nick de WhatsApp) y referencia descriptiva
+      // si la ubicación de domicilio es nueva. Si faltan, pedir el dato al cliente sin pausar la IA.
+      if (
+        shouldExtractPreorder &&
+        !isSilentAction &&
+        !isNoReplySentinel(parsedOut.cleanReply) &&
+        !hasActiveOrderInCustomerContext
+      ) {
+        const mandatoryCheck = evaluateMandatoryOrderFields(
+          parsedOut.preorderState,
+          parsedOut.extractedCustomerName
+        )
+        const hasMissingMandatory =
+          mandatoryCheck.missingCustomerName || mandatoryCheck.missingLocationReference
+        const draftClaimsPlaced = replyClaimsOrderPlaced(parsedOut.cleanReply)
+        const draftAsksConfirmation = textAsksForConfirmation(parsedOut.cleanReply)
+        const isClosingOrConfirmingOrder =
+          parsedOut.preorderState?.customerConfirmed === true ||
+          draftClaimsPlaced ||
+          reasoningClaimsOrderConfirmed(reasoning) ||
+          draftAsksConfirmation
+
+        if (hasMissingMandatory && isClosingOrConfirmingOrder) {
+          if (parsedOut.preorderState && parsedOut.preorderState.customerConfirmed === true) {
+            parsedOut.preorderState = { ...parsedOut.preorderState, customerConfirmed: false }
+          }
+
+          const alreadyAskingAllMissing =
+            !draftClaimsPlaced &&
+            (!mandatoryCheck.missingCustomerName || replyAsksForCustomerName(parsedOut.cleanReply)) &&
+            (!mandatoryCheck.missingLocationReference || replyAsksForLocationReference(parsedOut.cleanReply))
+
+          if (!alreadyAskingAllMissing) {
+            const missingRequirementsList: string[] = []
+            if (mandatoryCheck.missingCustomerName) {
+              missingRequirementsList.push(
+                'el NOMBRE REAL del cliente (es un cliente NUEVO aún no registrado en Fuddi; PROHIBIDO usar su nick de perfil o pasar a cocina sin preguntarle a nombre de quién registramos su pedido)'
+              )
+            }
+            if (mandatoryCheck.missingLocationReference) {
+              missingRequirementsList.push(
+                'una REFERENCIA o descripción de la ubicación de entrega (ej. color de casa, calle o punto cercano; un pin GPS solo o el simple nombre del sector/barrio como "Belén" NO basta para el repartidor)'
+              )
+            }
+            const formatHint = isUsingJsonMode
+              ? 'Devuelve el objeto JSON completo (con "action":"reply", "message", "preorder" conservando todos los items/dirección/pago ya acordados con "customerConfirmed":false, y "reasoning")'
+              : 'Reescribe tu respuesta completa para el cliente (incluyendo <PREORDER_JSON> conservando todos los items/dirección/pago con "customerConfirmed":false y <REASONING>)'
+            const mandatoryCorrection = `[CORRECCIÓN OBLIGATORIA DEL SISTEMA — NO MENCIONES ESTE AVISO AL CLIENTE]: En tu borrador intentaste confirmar o cerrar el pedido, pero TODAVÍA FALTA pedirle al cliente: ${missingRequirementsList.join(
+              ' y '
+            )}. PROHIBIDO decir que el pedido ya pasó a cocina o ya quedó confirmado mientras falten esos datos. ${formatHint} pidiendo de forma natural, breve y amable lo que falta (puedes conservar el resumen/total si ya lo calculaste) para poder registrar su orden.`
+
+            console.warn(
+              `[AI Agent] Corrigiendo borrador por datos obligatorios faltantes (missingName=${mandatoryCheck.missingCustomerName}, missingRef=${mandatoryCheck.missingLocationReference}) conv=${params.conversationId || 'unknown'}`
+            )
+            const mandatoryRetryMessages: FormattedChatMessage[] = [
+              ...workingMessages,
+              { role: 'assistant', content: result.text },
+              { role: 'user', mandatoryCorrection } as any,
+            ].map((m) =>
+              (m as any).mandatoryCorrection
+                ? { role: 'user' as const, content: (m as any).mandatoryCorrection }
+                : m
+            )
+            const mandatoryRetryRes = await invokeProviderCompletion(
+              provider,
+              apiKey,
+              mandatoryRetryMessages
+            ).catch(() => null)
+            if (mandatoryRetryRes && mandatoryRetryRes.text.trim()) {
+              const reparsedMandatory = parseModelOutput(mandatoryRetryRes.text)
+              if (
+                !reparsedMandatory.isSilentAction &&
+                reparsedMandatory.parsedOut.cleanReply.trim() &&
+                !isNoReplySentinel(reparsedMandatory.parsedOut.cleanReply)
+              ) {
+                result = mandatoryRetryRes
+                extractedLocationLabels = reparsedMandatory.extractedLocationLabels
+                extractedClientNote = reparsedMandatory.extractedClientNote
+                reasoning = reparsedMandatory.reasoning
+                modelRequestedPickupPhoto = reparsedMandatory.modelRequestedPickupPhoto
+                isSilentAction = reparsedMandatory.isSilentAction
+                parsedOut = normalizeParsedPreorderAndName(reparsedMandatory.parsedOut)
+              }
+            }
+
+            // Respaldo determinista final: si tras el reintento aún falta nombre o referencia,
+            // jamás permitir customerConfirmed=true ni afirmar falsamente que ya pasó a cocina.
+            const postMandatoryCheck = evaluateMandatoryOrderFields(
+              parsedOut.preorderState,
+              parsedOut.extractedCustomerName
+            )
+            if (postMandatoryCheck.missingCustomerName || postMandatoryCheck.missingLocationReference) {
+              if (parsedOut.preorderState) {
+                parsedOut.preorderState = {
+                  ...parsedOut.preorderState,
+                  customerConfirmed: false,
+                }
+              }
+              const postClaimsPlaced = replyClaimsOrderPlaced(parsedOut.cleanReply)
+              const postAsksName =
+                !postMandatoryCheck.missingCustomerName ||
+                replyAsksForCustomerName(parsedOut.cleanReply)
+              const postAsksRef =
+                !postMandatoryCheck.missingLocationReference ||
+                replyAsksForLocationReference(parsedOut.cleanReply)
+
+              if (postClaimsPlaced) {
+                if (postMandatoryCheck.missingCustomerName && postMandatoryCheck.missingLocationReference) {
+                  parsedOut.cleanReply =
+                    '¡Casi listo! Antes de pasar tu pedido a cocina, ¿me ayudas por favor con tu nombre y una referencia de tu domicilio (color de casa, calle o punto cercano) para el repartidor? 😊'
+                } else if (postMandatoryCheck.missingCustomerName) {
+                  parsedOut.cleanReply =
+                    '¡Casi listo! Antes de pasar tu pedido a cocina, ¿me ayudas por favor con tu nombre para registrar tu orden? 😊'
+                } else {
+                  parsedOut.cleanReply =
+                    '¡Casi listo! Antes de pasar tu pedido a cocina, ¿me ayudas por favor con una referencia de tu ubicación (color de casa, calle o punto cercano) para que el repartidor llegue sin problema? 😊'
+                }
+              } else if (!postAsksName || !postAsksRef) {
+                const extraPrompt =
+                  !postAsksName && !postAsksRef
+                    ? '¿Me ayudas también con tu nombre y una referencia de tu domicilio (color de casa o punto cercano) para registrarlo?'
+                    : !postAsksName
+                      ? '¿Me ayudas también con tu nombre para registrar tu pedido?'
+                      : '¿Me ayudas también con una referencia de tu ubicación (color de casa o punto cercano) para el repartidor?'
+                parsedOut.cleanReply = `${parsedOut.cleanReply.trim()}\n\n${extraPrompt}`
+              }
+            }
+          }
         }
       }
 
@@ -7219,19 +7580,30 @@ export async function generateAiChatReply(params: {
         } else if (
           db &&
           !parsedOut.preorderState.selectedLocationId &&
-          parsedOut.preorderState.customLocationInput &&
+          (parsedOut.preorderState.customLocationInput ||
+            parsedOut.preorderState.customLocationReference ||
+            sessionGpsLatLong) &&
           effectiveClientId
         ) {
-          // Ubicación nueva: extraer coordenadas (incluyendo enlaces cortos de Google Maps) y guardar en colección ubicaciones con referencias y fotos
-          const resolvedNewLocCoords = await resolveCoordinatesFromTextAsync(
-            parsedOut.preorderState.customLocationInput
-          )
+          // Ubicación nueva: extraer coordenadas (de customLocationInput o del pin GPS enviado en la sesión)
+          // y guardar en colección ubicaciones únicamente cuando tenga una referencia descriptiva real.
+          const resolvedNewLocCoords = parsedOut.preorderState.customLocationInput
+            ? await resolveCoordinatesFromTextAsync(parsedOut.preorderState.customLocationInput)
+            : null
           const extractedLatLong = resolvedNewLocCoords
             ? `${resolvedNewLocCoords.lat},${resolvedNewLocCoords.lng}`
-            : ''
-          const cleanRefText = String(parsedOut.preorderState.customLocationReference || '').trim()
+            : sessionGpsLatLong || ''
+          const cleanRefText = mergeLocationReference(
+            extractPlainPlaceText(parsedOut.preorderState.customLocationInput),
+            parsedOut.preorderState.customLocationReference
+          )
+          const hasValidRefToSave = hasDescriptiveLocationReference({
+            customLocationReference: cleanRefText,
+            zoneNames: coverageZoneNames,
+          })
 
-          if (extractedLatLong && cleanRefText) {
+          if (extractedLatLong && cleanRefText && hasValidRefToSave) {
+            parsedOut.preorderState.customLocationReference = cleanRefText
             try {
               const deliveryInfo = resolveDeliveryFeeForLocation(
                 extractedLatLong,
@@ -7306,11 +7678,14 @@ export async function generateAiChatReply(params: {
                 if (!String(existingData.latlong || '').trim() && extractedLatLong) {
                   locUpdate.latlong = extractedLatLong
                 }
+                const prevRefStr = String(existingData.referencia || '').trim()
+                const enrichedRef = mergeLocationReference(prevRefStr, cleanRefText)
                 if (
-                  cleanRefText.length > String(existingData.referencia || '').trim().length &&
-                  !String(existingData.referencia || '').trim()
+                  enrichedRef &&
+                  normalizeTextForComparison(enrichedRef) !== normalizeTextForComparison(prevRefStr)
                 ) {
-                  locUpdate.referencia = cleanRefText
+                  locUpdate.referencia = enrichedRef
+                  parsedOut.preorderState.customLocationReference = enrichedRef
                 }
                 if ((!existingData.sector || existingData.sector === 'Sin especificar') && sector !== 'Sin especificar') {
                   locUpdate.sector = sector
@@ -7351,11 +7726,12 @@ export async function generateAiChatReply(params: {
         }
       }
 
-      // Sincronizar nombre real del cliente, locationId y fotos de referencia con la orden ya creada
-      // (p. ej. cuando el cliente da su nombre completo o envía foto después de crearse la orden)
+      // Sincronizar nombre real del cliente, referencia enriquecida, locationId y fotos con la orden ya creada
+      // (p. ej. cuando el cliente da su nombre completo, envía referencia extra o foto después de crearse la orden)
       if (
         createdClient ||
         parsedOut.preorderState?.selectedLocationId ||
+        Boolean(parsedOut.preorderState?.customLocationReference?.trim()) ||
         latestLocationPhotoUrls.length > 0
       ) {
         try {
@@ -7399,6 +7775,23 @@ export async function generateAiChatReply(params: {
                     ) {
                       orderSyncUpdates['delivery.locationId'] =
                         parsedOut.preorderState.selectedLocationId
+                    }
+                    const incomingExtraRef = String(
+                      parsedOut.preorderState?.customLocationReference || ''
+                    ).trim()
+                    if (incomingExtraRef) {
+                      const prevOrderRef = String(orderData.delivery?.references || '').trim()
+                      const mergedOrderRef = mergeLocationReference(prevOrderRef, incomingExtraRef)
+                      if (
+                        mergedOrderRef &&
+                        normalizeTextForComparison(mergedOrderRef) !==
+                          normalizeTextForComparison(prevOrderRef)
+                      ) {
+                        orderSyncUpdates['delivery.references'] = mergedOrderRef
+                        if (orderData.delivery?.selectedLocation) {
+                          orderSyncUpdates['delivery.selectedLocation.referencia'] = mergedOrderRef
+                        }
+                      }
                     }
                     if (latestLocationPhotoUrls.length > 0) {
                       const prevOrderPhotos: string[] = Array.isArray(orderData.delivery?.photos)
