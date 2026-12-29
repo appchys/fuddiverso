@@ -38,7 +38,7 @@ import { formatPrice } from '@/lib/price-utils'
 import { calculateETASimple } from '@/lib/eta-utils'
 import StarRating from '@/components/StarRating'
 import { GOOGLE_MAPS_API_KEY } from '@/components/GoogleMap'
-import { sendOrderToStoreFromClient } from '@/components/WhatsAppUtils'
+import { sendOrderToStoreFromClient, sendWhatsAppToDelivery } from '@/components/WhatsAppUtils'
 import dynamic from 'next/dynamic'
 
 const DeliveryStatusModal = dynamic(
@@ -387,11 +387,20 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
         email: dData.email || ''
       } : null
 
+      const previousDeliveryId = order?.delivery?.assignedDelivery || ''
+      const isDifferentDelivery = !deliveryId || previousDeliveryId !== deliveryId
+
       const orderRef = doc(db, 'orders', targetOrderId)
       await updateDoc(orderRef, {
         'delivery.assignedDelivery': deliveryId || null,
         'delivery.assignedDeliveryData': deliveryPayload,
         'delivery.acceptanceStatus': 'pending',
+        ...(isDifferentDelivery
+          ? {
+              'delivery.whatsappNotifiedAt': null,
+              'delivery.whatsappNotifiedDeliveryId': null
+            }
+          : {}),
         updatedAt: serverTimestamp()
       })
       setDeliveryPerson(dData)
@@ -3023,11 +3032,16 @@ export default function OrderSidebar({ isOpen, onClose, orderId, initialOrder, o
           isOpen={isDeliveryModalOpen}
           onClose={() => setIsDeliveryModalOpen(false)}
           order={order}
+          business={business}
           deliveryAgent={(deliveryPerson || order?.delivery?.assignedDeliveryData) as any || undefined}
           availableDeliveries={availableDeliveries}
           canChangeDelivery={true}
           onDeliveryAssign={handleDeliveryAssign}
-          onWhatsApp={() => {}}
+          onWhatsApp={() => {
+            if (order) {
+              void sendWhatsAppToDelivery(order, availableDeliveries, business)
+            }
+          }}
         />
       )}
       {/* Modal de Gestión de Pago */}

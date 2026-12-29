@@ -377,6 +377,8 @@ export interface DeliveryInfo {
   acceptanceStatus?: 'pending' | 'accepted' | 'rejected' // Estado de aceptación por parte del delivery
   rejectedBy?: string[] // Lista de IDs de repartidores que han rechazado este pedido
   rejectionReason?: string // Motivo del rechazo
+  whatsappNotifiedAt?: any // Timestamp/Date de la última vez que se envió el mensaje al delivery
+  whatsappNotifiedDeliveryId?: string | null // ID del delivery al que se le envió el mensaje
 }
 
 export interface AssignedDeliveryData {

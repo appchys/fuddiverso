@@ -3,7 +3,38 @@
 import React, { useState, useEffect } from 'react'
 import { Order, Delivery, Business } from '@/types'
 import { buildDeliveryWhatsAppMessage } from '@/components/WhatsAppUtils'
-import { auth } from '@/lib/firebase'
+import { auth, db } from '@/lib/firebase'
+import { doc, serverTimestamp, updateDoc } from 'firebase/firestore'
+
+function toEpochMillis(raw: any): number | null {
+    if (!raw) return null
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw
+    if (raw instanceof Date) return Number.isFinite(raw.getTime()) ? raw.getTime() : null
+    if (typeof raw?.toDate === 'function') {
+        const d = raw.toDate()
+        return d instanceof Date && Number.isFinite(d.getTime()) ? d.getTime() : null
+    }
+    if (typeof raw?.seconds === 'number') return raw.seconds * 1000
+    if (typeof raw?._seconds === 'number') return raw._seconds * 1000
+    if (typeof raw === 'string') {
+        const parsed = Date.parse(raw)
+        return Number.isFinite(parsed) ? parsed : null
+    }
+    return null
+}
+
+function formatTimeHHmm(ms: number | null): string | null {
+    if (!ms) return null
+    try {
+        return new Date(ms).toLocaleTimeString('es-EC', {
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false
+        })
+    } catch {
+        return null
+    }
+}
 
 export interface DeliveryStatusModalProps {
     isOpen: boolean
@@ -14,6 +45,7 @@ export interface DeliveryStatusModalProps {
     canChangeDelivery: boolean
     onDeliveryAssign: (id: string, deliveryId: string) => void | Promise<void>
     onWhatsApp: () => void
+    onMarkMessageSent?: (orderId: string, deliveryId: string) => void | Promise<void>
     business?: Business | null
     deliveryServiceType?: 'self' | 'fuddi'
     defaultDeliveryId?: string
@@ -30,6 +62,7 @@ export function DeliveryStatusModal({
     canChangeDelivery,
     onDeliveryAssign,
     onWhatsApp,
+    onMarkMessageSent,
     business,
     deliveryServiceType,
     defaultDeliveryId,
@@ -44,25 +77,78 @@ export function DeliveryStatusModal({
     const [isSendingDirect, setIsSendingDirect] = useState(false)
     const [directSendSuccess, setDirectSendSuccess] = useState(false)
     const [directSendError, setDirectSendError] = useState<string | null>(null)
+    const [pendingResendAction, setPendingResendAction] = useState<'direct' | 'whatsapp' | null>(null)
+    const [localNotified, setLocalNotified] = useState<{ orderId: string; deliveryId: string; at: number } | null>(null)
 
     useEffect(() => {
         if (!isOpen) {
             setDirectSendSuccess(false)
             setDirectSendError(null)
             setIsSendingDirect(false)
+            setPendingResendAction(null)
         }
     }, [isOpen, order?.id])
 
     useEffect(() => {
         setDirectSendSuccess(false)
         setDirectSendError(null)
+        setPendingResendAction(null)
     }, [order?.delivery?.assignedDelivery])
 
     if (!isOpen || !order) return null
 
     const status = order.delivery?.acceptanceStatus
-    const isUnassigned = !order.delivery?.assignedDelivery
+    const assignedDeliveryId =
+        order.delivery?.assignedDelivery || (order.delivery as any)?.selectedDelivery || ''
+    const isUnassigned = !assignedDeliveryId
     const isFuddiConfigured = (deliveryServiceType ?? 'fuddi') === 'fuddi'
+
+    const assignedDeliveryObj =
+        deliveryAgent || availableDeliveries.find(d => d.id === assignedDeliveryId)
+    const assignedDisplayName =
+        assignedDeliveryObj?.nombres ||
+        order.delivery?.assignedDeliveryData?.nombres ||
+        'el repartidor'
+
+    const orderNotifiedAtMs = toEpochMillis(order.delivery?.whatsappNotifiedAt)
+    const orderNotifiedDeliveryId = String(order.delivery?.whatsappNotifiedDeliveryId || '')
+    const matchesOrderNotified = Boolean(
+        !isUnassigned &&
+        orderNotifiedAtMs &&
+        (!orderNotifiedDeliveryId || orderNotifiedDeliveryId === assignedDeliveryId)
+    )
+    const matchesLocalNotified = Boolean(
+        !isUnassigned &&
+        localNotified &&
+        localNotified.orderId === order.id &&
+        localNotified.deliveryId === assignedDeliveryId
+    )
+    const effectiveNotifiedAtMs = matchesLocalNotified
+        ? localNotified!.at
+        : matchesOrderNotified
+            ? orderNotifiedAtMs
+            : null
+    const isMessageAlreadySent = Boolean(effectiveNotifiedAtMs)
+    const notifiedTimeFormatted = formatTimeHHmm(effectiveNotifiedAtMs)
+
+    const markMessageAsSent = async () => {
+        if (!order || !assignedDeliveryId) return
+        const nowMs = Date.now()
+        setLocalNotified({ orderId: order.id, deliveryId: assignedDeliveryId, at: nowMs })
+        try {
+            if (onMarkMessageSent) {
+                await onMarkMessageSent(order.id, assignedDeliveryId)
+            } else {
+                await updateDoc(doc(db, 'orders', order.id), {
+                    'delivery.whatsappNotifiedAt': serverTimestamp(),
+                    'delivery.whatsappNotifiedDeliveryId': assignedDeliveryId,
+                    updatedAt: serverTimestamp()
+                })
+            }
+        } catch (err) {
+            console.error('Error registrando envío de mensaje al delivery:', err)
+        }
+    }
 
     const defaultDelivery = availableDeliveries.find(d => d.id === defaultDeliveryId)
     const isAssignedToDefault = Boolean(
@@ -102,7 +188,12 @@ export function DeliveryStatusModal({
         }
     }
 
-    const handleSendDirectWhatsApp = async () => {
+    const executeOpenWhatsApp = async () => {
+        onWhatsApp()
+        await markMessageAsSent()
+    }
+
+    const executeSendDirectWhatsApp = async () => {
         if (!order || isSendingDirect) return
         const targetBusinessId = business?.id || order.businessId
         if (!targetBusinessId) {
@@ -110,13 +201,9 @@ export function DeliveryStatusModal({
             return
         }
 
-        const assignedDeliveryId =
-            order.delivery?.assignedDelivery || (order.delivery as any)?.selectedDelivery
-        const assignedDelivery =
-            deliveryAgent || availableDeliveries.find(d => d.id === assignedDeliveryId)
         const targetPhone =
             order.delivery?.type === 'delivery'
-                ? assignedDelivery?.celular
+                ? (assignedDeliveryObj?.celular || order.delivery?.assignedDeliveryData?.celular)
                 : business?.phone
 
         if (!targetPhone) {
@@ -152,6 +239,7 @@ export function DeliveryStatusModal({
                 throw new Error(data?.error || 'No se pudo enviar el mensaje por WhatsApp.')
             }
 
+            await markMessageAsSent()
             setDirectSendSuccess(true)
             setTimeout(() => {
                 setDirectSendSuccess(false)
@@ -161,6 +249,23 @@ export function DeliveryStatusModal({
             setDirectSendError(e?.message || 'Error al enviar el mensaje.')
         } finally {
             setIsSendingDirect(false)
+        }
+    }
+
+    const handleSendDirectClick = () => {
+        if (isSendingDirect) return
+        if (isMessageAlreadySent) {
+            setPendingResendAction('direct')
+        } else {
+            void executeSendDirectWhatsApp()
+        }
+    }
+
+    const handleOpenWhatsAppClick = () => {
+        if (isMessageAlreadySent) {
+            setPendingResendAction('whatsapp')
+        } else {
+            void executeOpenWhatsApp()
         }
     }
 
@@ -344,8 +449,32 @@ export function DeliveryStatusModal({
                         )}
 
                         {/* 4. Enviar directo + Abrir WhatsApp + Copiar mensaje (si está asignado) */}
-                        {order.delivery?.assignedDelivery && (
-                            <div className="space-y-1.5">
+                        {!isUnassigned && (
+                            <div className="space-y-2">
+                                {/* Indicador de estado de envío del mensaje */}
+                                <div
+                                    className={`flex items-center gap-2 px-3 py-2 rounded-xl border text-[11px] ${
+                                        isMessageAlreadySent
+                                            ? 'bg-emerald-50 border-emerald-200 text-emerald-800 font-bold'
+                                            : 'bg-gray-50 border-gray-200 text-gray-600 font-semibold'
+                                    }`}
+                                >
+                                    {isMessageAlreadySent ? (
+                                        <>
+                                            <i className="bi bi-check-circle-fill text-emerald-600 text-xs shrink-0"></i>
+                                            <span>
+                                                Mensaje enviado al repartidor
+                                                {notifiedTimeFormatted ? ` • ${notifiedTimeFormatted}` : ''}
+                                            </span>
+                                        </>
+                                    ) : (
+                                        <>
+                                            <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0" />
+                                            <span>Mensaje aún no enviado al repartidor</span>
+                                        </>
+                                    )}
+                                </div>
+
                                 <div className="flex items-center gap-2">
                                     <button
                                         type="button"
@@ -362,7 +491,7 @@ export function DeliveryStatusModal({
                                     </button>
                                     <button
                                         type="button"
-                                        onClick={onWhatsApp}
+                                        onClick={handleOpenWhatsAppClick}
                                         style={{ WebkitUserSelect: 'none', WebkitTouchCallout: 'none' }}
                                         className="flex-1 flex items-center justify-center gap-1.5 py-2.5 px-3 bg-green-50 hover:bg-green-100 active:scale-98 text-green-700 border border-green-200 rounded-xl font-bold text-xs transition-all whitespace-nowrap select-none touch-manipulation"
                                         title="Abrir WhatsApp con el mensaje listo"
@@ -373,7 +502,7 @@ export function DeliveryStatusModal({
                                     <button
                                         type="button"
                                         disabled={isSendingDirect}
-                                        onClick={handleSendDirectWhatsApp}
+                                        onClick={handleSendDirectClick}
                                         style={{ WebkitUserSelect: 'none', WebkitTouchCallout: 'none' }}
                                         className={`flex-1 flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl font-bold text-xs transition-all shadow-xs active:scale-98 disabled:opacity-70 select-none touch-manipulation ${
                                             directSendSuccess
@@ -394,7 +523,9 @@ export function DeliveryStatusModal({
                                                 ? 'Enviando...'
                                                 : directSendSuccess
                                                   ? 'Enviado'
-                                                  : 'Enviar'}
+                                                  : isMessageAlreadySent
+                                                    ? 'Reenviar'
+                                                    : 'Enviar'}
                                         </span>
                                     </button>
                                 </div>
@@ -408,6 +539,55 @@ export function DeliveryStatusModal({
                     </div>
                 </div>
             </div>
+
+            {/* Confirmación de reenvío si el mensaje ya fue enviado */}
+            {pendingResendAction && (
+                <div
+                    className="fixed inset-0 z-[10000] flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs"
+                    onMouseDown={(e) => {
+                        e.stopPropagation()
+                        setPendingResendAction(null)
+                    }}
+                >
+                    <div
+                        className="bg-white rounded-2xl w-full max-w-xs p-5 shadow-2xl border border-gray-100 animate-in fade-in zoom-in duration-150"
+                        onMouseDown={(e) => e.stopPropagation()}
+                    >
+                        <h4 className="text-sm font-black text-gray-900 tracking-tight">
+                            ¿Volver a enviar mensaje?
+                        </h4>
+                        <p className="text-xs font-medium text-gray-600 leading-relaxed mt-2">
+                            Ya se envió el mensaje de este pedido a{' '}
+                            <span className="font-bold text-gray-900">{assignedDisplayName}</span>.
+                            {' '}¿Deseas volver a enviarlo?
+                        </p>
+                        <div className="flex items-center justify-end gap-2 mt-4">
+                            <button
+                                type="button"
+                                onClick={() => setPendingResendAction(null)}
+                                className="px-3.5 py-2 text-xs font-bold text-gray-600 hover:bg-gray-100 rounded-full transition-colors"
+                            >
+                                Cancelar
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    const action = pendingResendAction
+                                    setPendingResendAction(null)
+                                    if (action === 'whatsapp') {
+                                        void executeOpenWhatsApp()
+                                    } else {
+                                        void executeSendDirectWhatsApp()
+                                    }
+                                }}
+                                className="px-4 py-2 text-xs font-bold text-white bg-[#C11640] hover:bg-[#A31135] rounded-full transition-colors shadow-xs"
+                            >
+                                Sí, volver a enviar
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
         </div>
     )
 }

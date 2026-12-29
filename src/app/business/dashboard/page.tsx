@@ -2557,6 +2557,14 @@ export default function TodayOrdersPage() {
             }
 
             const orderRef = doc(db, 'orders', orderId)
+            const currentOrder =
+                orders.find(o => o.id === orderId) ||
+                historicalOrders.find(o => o.id === orderId) ||
+                allUpcomingOrders.find(o => o.id === orderId) ||
+                (selectedOrderForStatusModal?.id === orderId ? selectedOrderForStatusModal : undefined)
+            const previousDeliveryId = currentOrder?.delivery?.assignedDelivery || ''
+            const isDifferentDelivery = !deliveryId || previousDeliveryId !== deliveryId
+
             const applyDeliveryUpdate = (order: Order) => order.id === orderId
                 ? {
                     ...order,
@@ -2564,7 +2572,10 @@ export default function TodayOrdersPage() {
                         ...order.delivery,
                         assignedDelivery: deliveryId || undefined,
                         assignedDeliveryData: deliveryPayload,
-                        acceptanceStatus: 'pending' as const
+                        acceptanceStatus: 'pending' as const,
+                        ...(isDifferentDelivery
+                            ? { whatsappNotifiedAt: null, whatsappNotifiedDeliveryId: null }
+                            : {})
                     }
                 }
                 : order
@@ -2577,12 +2588,46 @@ export default function TodayOrdersPage() {
             await commitWrite(updateDoc(orderRef, {
                 'delivery.assignedDelivery': deliveryId || null,
                 'delivery.assignedDeliveryData': deliveryPayload,
-                'delivery.acceptanceStatus': 'pending'
+                'delivery.acceptanceStatus': 'pending',
+                ...(isDifferentDelivery
+                    ? {
+                        'delivery.whatsappNotifiedAt': null,
+                        'delivery.whatsappNotifiedDeliveryId': null
+                    }
+                    : {})
             }), { label: `handleDeliveryAssignment:${orderId}` })
         } catch (error) {
             console.error("Error assigning delivery:", error)
         }
-    }, [availableDeliveries, patchOrderEverywhere])
+    }, [availableDeliveries, orders, historicalOrders, allUpcomingOrders, selectedOrderForStatusModal])
+
+    const handleMarkDeliveryNotified = useCallback(async (orderId: string, deliveryId: string) => {
+        const nowDate = new Date()
+        const applyNotifiedUpdate = (order: Order) => order.id === orderId
+            ? {
+                ...order,
+                delivery: {
+                    ...order.delivery,
+                    whatsappNotifiedAt: nowDate,
+                    whatsappNotifiedDeliveryId: deliveryId
+                }
+            }
+            : order
+        setOrders(prev => prev.map(applyNotifiedUpdate))
+        setHistoricalOrders(prev => prev.map(applyNotifiedUpdate))
+        setAllUpcomingOrders(prev => prev.map(applyNotifiedUpdate))
+        setSelectedOrderForStatusModal(prev => prev?.id === orderId ? applyNotifiedUpdate(prev) : prev)
+
+        try {
+            const { commitWrite } = await import('@/lib/offlineWrite')
+            await commitWrite(updateDoc(doc(db, 'orders', orderId), {
+                'delivery.whatsappNotifiedAt': nowDate,
+                'delivery.whatsappNotifiedDeliveryId': deliveryId
+            }), { label: `handleMarkDeliveryNotified:${orderId}` })
+        } catch (error) {
+            console.error('Error registrando notificación al delivery:', error)
+        }
+    }, [])
 
     const handleAutoAssignFuddi = async (orderToAssign: Order) => {
         try {
@@ -4302,10 +4347,10 @@ export default function TodayOrdersPage() {
                         business={business}
                         onUpdateDefaultDelivery={handleUpdateDefaultDelivery}
                         onAutoAssignFuddi={handleAutoAssignFuddi}
+                        onMarkMessageSent={handleMarkDeliveryNotified}
                         onWhatsApp={() => {
                             if (selectedOrderForStatusModal) {
                                 handleSendWhatsAppToDelivery(selectedOrderForStatusModal)
-                                setDeliveryStatusModalOpen(false)
                             }
                         }}
                     />
