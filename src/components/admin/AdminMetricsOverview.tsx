@@ -17,7 +17,7 @@ import {
   ResponsiveContainer,
 } from 'recharts'
 
-type DatePreset = 'today' | '7d' | '14d' | '30d' | '90d' | 'month' | 'custom'
+type DatePreset = 'today' | 'yesterday' | '7d' | '14d' | '30d' | '90d' | 'month' | 'custom'
 
 interface SourceBreakdownItem {
   source: VisitSource
@@ -102,6 +102,11 @@ function getRangeForPreset(preset: Exclude<DatePreset, 'custom'>): { start: stri
   if (preset === 'today') {
     return { start: end, end }
   }
+  if (preset === 'yesterday') {
+    startDt.setDate(startDt.getDate() - 1)
+    const y = getLocalDateStr(startDt)
+    return { start: y, end: y }
+  }
   if (preset === '7d') {
     startDt.setDate(startDt.getDate() - 6)
     return { start: getLocalDateStr(startDt), end }
@@ -123,18 +128,17 @@ function getRangeForPreset(preset: Exclude<DatePreset, 'custom'>): { start: stri
   return { start: getLocalDateStr(monthStart), end }
 }
 
-const PRESETS: Array<{ id: Exclude<DatePreset, 'custom'>; label: string }> = [
+const PRESETS: Array<{ id: DatePreset; label: string }> = [
   { id: 'today', label: 'Hoy' },
+  { id: 'yesterday', label: 'Ayer' },
   { id: '7d', label: '7d' },
-  { id: '14d', label: '14d' },
   { id: '30d', label: '30 días' },
-  { id: '90d', label: '90d' },
-  { id: 'month', label: 'Este mes' },
+  { id: 'custom', label: 'Personalizado' },
 ]
 
 export default function AdminMetricsOverview() {
-  const [activePreset, setActivePreset] = useState<DatePreset>('30d')
-  const [dateRange, setDateRange] = useState(() => getRangeForPreset('30d'))
+  const [activePreset, setActivePreset] = useState<DatePreset>('today')
+  const [dateRange, setDateRange] = useState(() => getRangeForPreset('today'))
   const [data, setData] = useState<DashboardMetricsResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
@@ -202,9 +206,11 @@ export default function AdminMetricsOverview() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dateRange.start, dateRange.end])
 
-  const handlePresetClick = (preset: Exclude<DatePreset, 'custom'>) => {
+  const handlePresetClick = (preset: DatePreset) => {
     setActivePreset(preset)
-    setDateRange(getRangeForPreset(preset))
+    if (preset !== 'custom') {
+      setDateRange(getRangeForPreset(preset))
+    }
   }
 
   const selectedStore = useMemo(() => {
@@ -342,43 +348,34 @@ export default function AdminMetricsOverview() {
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
-          <div className="flex items-center gap-1.5 bg-[#F9F5E9] border border-[#E8E1D3] rounded-xl px-2.5 py-1">
-            <i className="bi bi-calendar3 text-xs text-[#6E655D]" />
-            <input
-              type="date"
-              value={dateRange.start}
-              max={dateRange.end}
-              onChange={(e) => {
-                if (!e.target.value) return
-                setActivePreset('custom')
-                setDateRange((prev) => ({ ...prev, start: e.target.value }))
-              }}
-              className="bg-transparent text-xs font-semibold text-[#1F1A17] focus:outline-none cursor-pointer"
-            />
-            <span className="text-[11px] text-[#6E655D]">→</span>
-            <input
-              type="date"
-              value={dateRange.end}
-              min={dateRange.start}
-              onChange={(e) => {
-                if (!e.target.value) return
-                setActivePreset('custom')
-                setDateRange((prev) => ({ ...prev, end: e.target.value }))
-              }}
-              className="bg-transparent text-xs font-semibold text-[#1F1A17] focus:outline-none cursor-pointer"
-            />
-          </div>
-
-          <button
-            type="button"
-            disabled={refreshing}
-            onClick={() => void fetchMetrics(dateRange.start, dateRange.end, true)}
-            title="Actualizar métricas"
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-[#E8E1D3] hover:bg-[#F2ECE0] text-xs font-semibold text-[#1F1A17] transition-colors disabled:opacity-60"
-          >
-            <i className={`bi bi-arrow-clockwise ${refreshing ? 'animate-spin' : ''}`} />
-            <span className="hidden sm:inline">{refreshing ? 'Actualizando' : 'Actualizar'}</span>
-          </button>
+          {activePreset === 'custom' && (
+            <div className="flex items-center gap-1.5 bg-[#F9F5E9] border border-[#E8E1D3] rounded-xl px-2.5 py-1">
+              <i className="bi bi-calendar3 text-xs text-[#6E655D]" />
+              <input
+                type="date"
+                value={dateRange.start}
+                max={dateRange.end}
+                onChange={(e) => {
+                  if (!e.target.value) return
+                  setActivePreset('custom')
+                  setDateRange((prev) => ({ ...prev, start: e.target.value }))
+                }}
+                className="bg-transparent text-xs font-semibold text-[#1F1A17] focus:outline-none cursor-pointer"
+              />
+              <span className="text-[11px] text-[#6E655D]">→</span>
+              <input
+                type="date"
+                value={dateRange.end}
+                min={dateRange.start}
+                onChange={(e) => {
+                  if (!e.target.value) return
+                  setActivePreset('custom')
+                  setDateRange((prev) => ({ ...prev, end: e.target.value }))
+                }}
+                className="bg-transparent text-xs font-semibold text-[#1F1A17] focus:outline-none cursor-pointer"
+              />
+            </div>
+          )}
         </div>
       </div>
 

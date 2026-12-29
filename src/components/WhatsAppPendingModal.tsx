@@ -125,6 +125,7 @@ interface WhatsAppPendingModalProps {
   embedded?: boolean
   flushEmbedded?: boolean
   showActiveTab?: boolean
+  unifiedList?: boolean
   showCloseButton?: boolean
   headerAction?: React.ReactNode
   businessId?: string
@@ -248,6 +249,7 @@ export default function WhatsAppPendingModal({
   embedded = false,
   flushEmbedded = false,
   showActiveTab = false,
+  unifiedList = false,
   showCloseButton = true,
   headerAction,
   businessId,
@@ -263,7 +265,7 @@ export default function WhatsAppPendingModal({
   onRemoveConversation,
   onInspectOrder,
 }: WhatsAppPendingModalProps) {
-  const persistKey = `${businessId || 'default'}:${embedded ? 'embedded' : 'page'}:${showActiveTab ? 'withActive' : 'archOnly'}`
+  const persistKey = `${businessId || 'default'}:${embedded ? 'embedded' : 'page'}:${unifiedList ? 'unified' : showActiveTab ? 'withActive' : 'archOnly'}`
   const initialPersisted = persistedWhatsAppListStateByKey.get(persistKey)
   const [activeSection, setActiveSection] = useState<'active' | 'archived'>(
     initialPersisted?.activeSection && (showActiveTab || initialPersisted.activeSection === 'archived')
@@ -631,13 +633,15 @@ export default function WhatsAppPendingModal({
 
     for (const c of conversations) {
       const activityTs = getConversationActivityMillis(c)
-      const isFromToday = activityTs >= startOfTodayMillis
-      const keepInActive = isFromToday || hasPendingPreorder(c)
-      if (activeSection === 'active') {
-        if (c.status === 'closed' || !keepInActive) continue
-      } else {
-        // Historial: mensajes de días anteriores (sin preorden pendiente) o conversaciones archivadas manualmente
-        if (keepInActive && c.status !== 'closed') continue
+      if (!unifiedList) {
+        const isFromToday = activityTs >= startOfTodayMillis
+        const keepInActive = isFromToday || hasPendingPreorder(c)
+        if (activeSection === 'active') {
+          if (c.status === 'closed' || !keepInActive) continue
+        } else {
+          // Historial: mensajes de días anteriores (sin preorden pendiente) o conversaciones archivadas manualmente
+          if (keepInActive && c.status !== 'closed') continue
+        }
       }
       if (q) {
         const title = cleanConversationTitle(c).toLowerCase()
@@ -655,7 +659,7 @@ export default function WhatsAppPendingModal({
       })
     }
 
-    if (activeSection !== 'active') {
+    if (!unifiedList && activeSection !== 'active') {
       for (const session of historyCheckouts) {
         const activityTs = getCheckoutActivityMillis(session)
         const isFromToday = activityTs >= startOfTodayMillis
@@ -681,7 +685,7 @@ export default function WhatsAppPendingModal({
 
     items.sort((a, b) => b.sortAt - a.sortAt)
     return items
-  }, [conversations, historyCheckouts, searchQuery, activeSection, startOfTodayMillis])
+  }, [conversations, historyCheckouts, searchQuery, activeSection, startOfTodayMillis, unifiedList])
 
   useLayoutEffect(() => {
     if (!isOpen) return
@@ -752,9 +756,9 @@ export default function WhatsAppPendingModal({
                 <i className={`bi ${embedded ? 'bi-x-lg' : 'bi-arrow-left'} text-base`}></i>
               </button>
             )}
-            <i className={`bi ${showActiveTab ? 'bi-chat-dots' : 'bi-clock-history'} text-slate-700 text-base shrink-0`}></i>
+            <i className={`bi ${unifiedList || showActiveTab ? 'bi-chat-dots' : 'bi-clock-history'} text-slate-700 text-base shrink-0`}></i>
             <h2 className="text-sm sm:text-base font-black text-gray-900 tracking-tight truncate">
-              {showActiveTab ? 'Conversaciones' : embedded ? 'Historial' : 'Historial de mensajes'}
+              {unifiedList || showActiveTab ? 'Conversaciones' : embedded ? 'Historial' : 'Historial de mensajes'}
             </h2>
             {unifiedHistoryItems.length > 0 && (
               <span className="shrink-0 bg-slate-200 text-slate-700 text-xs font-black px-2 py-0.5 rounded-full">
@@ -763,9 +767,9 @@ export default function WhatsAppPendingModal({
             )}
           </div>
 
-          {(showActiveTab || headerAction) && (
+          {((showActiveTab && !unifiedList) || headerAction) && (
             <div className="flex items-center gap-1.5 shrink-0">
-              {showActiveTab && (
+              {showActiveTab && !unifiedList && (
                 <div className="relative">
                   <select
                     aria-label="Filtrar conversaciones"
@@ -825,21 +829,25 @@ export default function WhatsAppPendingModal({
           {unifiedHistoryItems.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-16 px-4 text-center bg-white">
                 <div className="w-12 h-12 rounded-2xl bg-slate-100 text-slate-500 flex items-center justify-center mb-3">
-                  <i className={`bi ${activeSection === 'active' ? 'bi-chat-dots' : 'bi-archive'} text-xl`}></i>
+                  <i className={`bi ${unifiedList || activeSection === 'active' ? 'bi-chat-dots' : 'bi-archive'} text-xl`}></i>
                 </div>
                 <p className="text-sm font-black text-gray-900 tracking-tight mb-1">
                   {searchQuery
                     ? 'Sin resultados'
-                    : activeSection === 'active'
-                      ? 'No hay mensajes de hoy'
-                      : 'No hay mensajes de otros días'}
+                    : unifiedList
+                      ? 'No hay conversaciones'
+                      : activeSection === 'active'
+                        ? 'No hay mensajes de hoy'
+                        : 'No hay mensajes de otros días'}
                 </p>
                 <p className="text-xs font-medium text-gray-500 max-w-xs leading-relaxed">
                   {searchQuery
                     ? 'Intenta con otro nombre, número o palabra clave.'
-                    : activeSection === 'active'
-                      ? 'Cuando lleguen mensajes hoy aparecerán aquí.'
-                      : 'Aquí aparecerán las conversaciones de días anteriores o las que archives.'}
+                    : unifiedList
+                      ? 'Cuando lleguen mensajes aparecerán aquí.'
+                      : activeSection === 'active'
+                        ? 'Cuando lleguen mensajes hoy aparecerán aquí.'
+                        : 'Aquí aparecerán las conversaciones de días anteriores o las que archives.'}
                 </p>
               </div>
             ) : (
@@ -1235,7 +1243,7 @@ export default function WhatsAppPendingModal({
                         </div>
 
                         <div className="shrink-0 flex items-center gap-1.5">
-                          {activeSection === 'active' ? (
+                          {unifiedList || activeSection === 'active' ? (
                             aiChannelActive &&
                             !isFuddiOfficialChat({
                               phone: conv.phone,
