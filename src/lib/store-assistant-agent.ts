@@ -46,6 +46,14 @@ import {
   type SuperAdminWriteAction,
 } from '@/lib/superadmin-tools'
 import {
+  MEMORY_ACTION_TYPES,
+  buildAdminMemoryPromptBlock,
+  executeMemoryWriteActions,
+  loadRecentConversation,
+  persistConversationMessages,
+  searchPastConversations,
+} from '@/lib/admin-assistant-memory'
+import {
   TimingStatsAccumulator,
   formatMinutesLabel,
   formatPeriodTimingLine,
@@ -4801,16 +4809,26 @@ interface StoreChatMemory {
   messages: Array<{ role: 'user' | 'assistant'; content: string; imageUrls?: string[]; at: number }>
   recentImages: Array<{ url: string; summary: string; isProductPhoto: boolean; at: number }>
   lastReplyAt: number
+  /** Máximo de mensajes en la ventana de contexto (super-admin y tiendas usan una ventana mayor) */
+  limit?: number
+  /** TTL personalizado en RAM para chats con memoria persistente */
+  ttlMs?: number
+  /** Si ya se intentó rehidratar el historial persistente desde Firestore */
+  hydrated?: boolean
 }
 
 const storeChatMemoryByPhone = new Map<string, StoreChatMemory>()
 const MEMORY_TTL_MS = 2 * 60 * 60 * 1000
 const MAX_MEMORY_MESSAGES = 10
 const MAX_TRACKED_CHATS = 200
+const PERSISTENT_MEMORY_TTL_MS = 3 * 24 * 60 * 60 * 1000
+const SUPERADMIN_MAX_MEMORY_MESSAGES = 24
+const STORE_MAX_MEMORY_MESSAGES = 18
 
 function getRecentMemory(phoneKey: string): StoreChatMemory {
   const existing = storeChatMemoryByPhone.get(phoneKey)
   const now = Date.now()
+  const isSuper = SUPERADMIN_PHONE_KEYS.has(phoneKey)
   if (!existing) {
     if (storeChatMemoryByPhone.size >= MAX_TRACKED_CHATS) {
       let oldestKey: string | null = null
@@ -4824,11 +4842,18 @@ function getRecentMemory(phoneKey: string): StoreChatMemory {
       }
       if (oldestKey) storeChatMemoryByPhone.delete(oldestKey)
     }
-    const fresh: StoreChatMemory = { messages: [], recentImages: [], lastReplyAt: 0 }
+    const fresh: StoreChatMemory = {
+      messages: [],
+      recentImages: [],
+      lastReplyAt: 0,
+      limit: isSuper ? SUPERADMIN_MAX_MEMORY_MESSAGES : MAX_MEMORY_MESSAGES,
+      ttlMs: isSuper ? PERSISTENT_MEMORY_TTL_MS : MEMORY_TTL_MS,
+    }
     storeChatMemoryByPhone.set(phoneKey, fresh)
     return fresh
   }
-  existing.messages = existing.messages.filter((m) => now - m.at < MEMORY_TTL_MS)
+  const ttl = existing.ttlMs || (isSuper ? PERSISTENT_MEMORY_TTL_MS : MEMORY_TTL_MS)
+  existing.messages = existing.messages.filter((m) => now - m.at < ttl)
   existing.recentImages = (existing.recentImages || []).filter((img) => now - img.at < MEMORY_TTL_MS)
   return existing
 }
@@ -4867,8 +4892,13 @@ export function recordAdminAssistantOutgoingMessage(
     content: cleanText.slice(0, 1800),
     at: Date.now(),
   })
-  if (memory.messages.length > MAX_MEMORY_MESSAGES) {
-    memory.messages = memory.messages.slice(-MAX_MEMORY_MESSAGES)
+  if (memory.messages.length > (memory.limit || MAX_MEMORY_MESSAGES)) {
+    memory.messages = memory.messages.slice(-(memory.limit || MAX_MEMORY_MESSAGES))
+  }
+  if (SUPERADMIN_PHONE_KEYS.has(key)) {
+    void persistConversationMessages(key, [
+      { role: 'assistant', content: cleanText.slice(0, 1800), source: 'system_notification' },
+    ])
   }
 }
 
@@ -4997,6 +5027,21 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
         ? 'admin'
         : 'customer'
 
+  // Super-admin y tiendas: ampliar ventana y rehidratar historial persistente desde Firestore (sobrevive reinicios)
+  if (senderType !== 'customer') {
+    const targetLimit = isSuperAdmin ? SUPERADMIN_MAX_MEMORY_MESSAGES : STORE_MAX_MEMORY_MESSAGES
+    memory.limit = targetLimit
+    memory.ttlMs = PERSISTENT_MEMORY_TTL_MS
+    if (!memory.hydrated) {
+      memory.hydrated = true
+      if (memory.messages.length === 0) {
+        const stored = await loadRecentConversation(phoneKey, targetLimit)
+        const cutoff = Date.now() - PERSISTENT_MEMORY_TTL_MS
+        memory.messages = stored.filter((m) => m.at >= cutoff)
+      }
+    }
+  }
+
   const now = new Date()
   const ecParts = toEcuadorDateParts(now)
   const dayName = DAY_NAMES_ES[ecParts.dayOfWeek]
@@ -5011,8 +5056,12 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
       const nowMs = Date.now()
       memory.messages.push({ role: 'user', content: rawIncomingText, at: nowMs })
       memory.messages.push({ role: 'assistant', content: insightsCmd.reply, at: nowMs })
-      if (memory.messages.length > MAX_MEMORY_MESSAGES) {
-        memory.messages = memory.messages.slice(-MAX_MEMORY_MESSAGES)
+      void persistConversationMessages(phoneKey, [
+        { role: 'user', content: rawIncomingText },
+        { role: 'assistant', content: insightsCmd.reply },
+      ])
+      if (memory.messages.length > (memory.limit || MAX_MEMORY_MESSAGES)) {
+        memory.messages = memory.messages.slice(-(memory.limit || MAX_MEMORY_MESSAGES))
       }
       memory.lastReplyAt = nowMs
       return { handled: true, senderType, reply: insightsCmd.reply, matchedBusinesses: [] }
@@ -5053,10 +5102,14 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
       const nowMs = Date.now()
       memory.messages.push({ role: 'user', content: incomingText, at: nowMs })
       memory.messages.push({ role: 'assistant', content: reply, at: nowMs })
-      if (memory.messages.length > MAX_MEMORY_MESSAGES) {
-        memory.messages = memory.messages.slice(-MAX_MEMORY_MESSAGES)
+      if (memory.messages.length > (memory.limit || MAX_MEMORY_MESSAGES)) {
+        memory.messages = memory.messages.slice(-(memory.limit || MAX_MEMORY_MESSAGES))
       }
       memory.lastReplyAt = nowMs
+      void persistConversationMessages(phoneKey, [
+        { role: 'user', content: incomingText },
+        { role: 'assistant', content: reply },
+      ])
       return { handled: true, senderType, reply, matchedBusinesses: [] }
     }
     // Si escribe otra cosa, se descarta la confirmación pendiente y se atiende el nuevo mensaje
@@ -5135,8 +5188,8 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
       at: nowMs,
     })
     memory.messages.push({ role: 'assistant', content: reply, at: nowMs })
-    if (memory.messages.length > MAX_MEMORY_MESSAGES) {
-      memory.messages = memory.messages.slice(-MAX_MEMORY_MESSAGES)
+    if (memory.messages.length > (memory.limit || MAX_MEMORY_MESSAGES)) {
+      memory.messages = memory.messages.slice(-(memory.limit || MAX_MEMORY_MESSAGES))
     }
     memory.lastReplyAt = nowMs
 
@@ -5346,6 +5399,11 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     '- Si el pedido, producto o tienda es ambiguo (ej. tiene varias tiendas y no especifica cuál entrenar), pregunta primero para confirmar y NO emitas <FUDDI_ACTIONS> todavía.',
     '- En tu mensaje visible para WhatsApp, confirma de forma clara y amable lo que hiciste (sin mostrar IDs internos ni el JSON).',
     isSuperAdmin ? buildSuperAdminToolsPrompt(16) : '',
+    await buildAdminMemoryPromptBlock(phoneKey, isSuperAdmin ? 90 : 16, {
+      role: isSuperAdmin ? 'superadmin' : 'store',
+      storeNames: targetBusinesses.map((b) => b.name),
+      senderName: params.senderName,
+    }).catch(() => ''),
     config.customInstructions ? `\nINSTRUCCIONES ADICIONALES DEL ADMINISTRADOR:\n${config.customInstructions}` : '',
     '',
     'DATOS REALES EN TIEMPO REAL:',
@@ -5378,18 +5436,55 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
   })
   let parsed = completion.ok && completion.text ? extractActionsFromReply(completion.text) : null
 
-  for (let iter = 0; isSuperAdmin && parsed && iter < 3; iter++) {
-    const reads = parsed.actions.filter((a: any) => SUPERADMIN_READ_TYPES.has(a?.type))
+  // Memoria persistente (super-admin y tiendas): guardar/olvidar recuerdos sin confirmación, deduplicado entre iteraciones
+  const processedMemoryOps = new Set<string>()
+  let memoryOpsCount = 0
+  const memoryLogScope = isSuperAdmin
+    ? 'super-admin'
+    : targetBusinesses.map((b) => b.name).join(', ') || phoneKey
+  const runMemoryWrites = async (list: any[]) => {
+    const pending = list.filter((a: any) => {
+      if (a?.type !== 'save_memory' && a?.type !== 'forget_memory') return false
+      const sig = JSON.stringify(a)
+      if (processedMemoryOps.has(sig)) return false
+      processedMemoryOps.add(sig)
+      return true
+    })
+    if (pending.length === 0) return
+    memoryOpsCount += pending.length
+    const results = await executeMemoryWriteActions(phoneKey, pending)
+    console.log(`[Store Assistant] Memoria (${memoryLogScope}):`, results.join(' | '))
+  }
+
+  const maxReadIters = isSuperAdmin ? 3 : 2
+  const searchUserLabel = isSuperAdmin
+    ? 'Super-admin'
+    : params.senderName || targetBusinesses[0]?.name || 'Tienda'
+
+  for (let iter = 0; parsed && iter < maxReadIters; iter++) {
+    await runMemoryWrites(parsed.actions)
+    const reads = parsed.actions.filter(
+      (a: any) =>
+        a?.type === 'search_conversations' ||
+        (isSuperAdmin && SUPERADMIN_READ_TYPES.has(a?.type))
+    )
     if (reads.length === 0) break
     const readResults: string[] = []
-    for (const r of reads.slice(0, 5)) {
-      const out = await executeSuperAdminRead(r as unknown as SuperAdminReadAction)
+    for (const r of reads.slice(0, isSuperAdmin ? 5 : 2)) {
+      const out =
+        (r as any).type === 'search_conversations'
+          ? await searchPastConversations(phoneKey, String((r as any).query || ''), {
+              days: Number((r as any).days) || undefined,
+              limit: Number((r as any).limit) || undefined,
+              userLabel: searchUserLabel,
+            }).catch((err) => `ERROR: ${String(err?.message || err)}`)
+          : await executeSuperAdminRead(r as unknown as SuperAdminReadAction)
       readResults.push(`▶ ${JSON.stringify(r)}\n${out}`)
     }
     conversationMessages.push({ role: 'assistant', content: completion.text || '(consultando datos)' })
     conversationMessages.push({
       role: 'user',
-      content: `[RESULTADO_HERRAMIENTAS]\n${readResults.join('\n\n')}\n\nCon estos datos reales, responde ahora al super-admin (o haz otra consulta si de verdad la necesitas). Si hubo ERROR, explícale por qué.`,
+      content: `[RESULTADO_HERRAMIENTAS]\n${readResults.join('\n\n')}\n\nCon estos datos reales, responde ahora al ${isSuperAdmin ? 'super-admin' : 'usuario'} (o haz otra consulta si de verdad la necesitas). Si hubo ERROR, explícale por qué.`,
     })
     completion = await runTextCompletionWithProviders({
       provider: config.provider,
@@ -5411,9 +5506,13 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     }
   }
 
+  await runMemoryWrites(parsed.actions)
   let { cleanReply } = parsed
   let actions = parsed.actions.filter(
-    (a: any) => !SUPERADMIN_READ_TYPES.has(a?.type) && !SUPERADMIN_WRITE_TYPES.has(a?.type)
+    (a: any) =>
+      !SUPERADMIN_READ_TYPES.has(a?.type) &&
+      !SUPERADMIN_WRITE_TYPES.has(a?.type) &&
+      !MEMORY_ACTION_TYPES.has(a?.type)
   )
   let superWrites = isSuperAdmin
     ? (parsed.actions.filter((a: any) => SUPERADMIN_WRITE_TYPES.has(a?.type)) as unknown as SuperAdminWriteAction[])
@@ -5424,6 +5523,7 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
   if (
     actions.length === 0 &&
     superWrites.length === 0 &&
+    memoryOpsCount === 0 &&
     (parsed.hadParseError || replyClaimsStoreActionExecuted(cleanReply))
   ) {
     console.warn(
@@ -5445,8 +5545,12 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     })
     if (retryCompletion.ok && retryCompletion.text) {
       const reparsed = extractActionsFromReply(retryCompletion.text)
+      await runMemoryWrites(reparsed.actions)
       const retryActions = reparsed.actions.filter(
-        (a: any) => !SUPERADMIN_READ_TYPES.has(a?.type) && !SUPERADMIN_WRITE_TYPES.has(a?.type)
+        (a: any) =>
+          !SUPERADMIN_READ_TYPES.has(a?.type) &&
+          !SUPERADMIN_WRITE_TYPES.has(a?.type) &&
+          !MEMORY_ACTION_TYPES.has(a?.type)
       )
       const retrySuperWrites = isSuperAdmin
         ? (reparsed.actions.filter((a: any) => SUPERADMIN_WRITE_TYPES.has(a?.type)) as unknown as SuperAdminWriteAction[])
@@ -5468,6 +5572,7 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
   if (
     actions.length === 0 &&
     superWrites.length === 0 &&
+    memoryOpsCount === 0 &&
     replyClaimsStoreActionExecuted(finalReply)
   ) {
     console.warn(
@@ -5535,7 +5640,7 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
   const sanitizeVisibleReply = (text: string): string =>
     text
       // Eliminar etiquetas internas [ID:...], [PROD:...], [DELIVERY:...], [BIZ:...], [RULE:...], [GRULE:...], [LOG:...]
-      .replace(/\s*\[(?:ID|ORDER|PROD|DELIVERY|BIZ|RULE|GRULE|LOG):[^\]]+\]\s*/gi, ' ')
+      .replace(/\s*\[(?:ID|ORDER|PROD|DELIVERY|BIZ|RULE|GRULE|LOG|MEM):[^\]]+\]\s*/gi, ' ')
       // Eliminar referencias entre paréntesis a IDs de pedido/orden, ej: (ID: abc123...) o (#abc123...)
       .replace(/\s*\(\s*(?:ID|Id|id|Orden|Pedido)?\s*[:#]?\s*[A-Za-z0-9_-]{6,}\s*\)/g, '')
       // Eliminar prefijos tipo "ID: 0BuG2nDMnTrK134nZz1v" o "#0BuG2nDMnTrK134nZz1v" (IDs largos alfanuméricos de Firestore)
@@ -5555,10 +5660,27 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     at: nowMs,
   })
   memory.messages.push({ role: 'assistant', content: reply, at: nowMs })
-  if (memory.messages.length > MAX_MEMORY_MESSAGES) {
-    memory.messages = memory.messages.slice(-MAX_MEMORY_MESSAGES)
+  if (memory.messages.length > (memory.limit || MAX_MEMORY_MESSAGES)) {
+    memory.messages = memory.messages.slice(-(memory.limit || MAX_MEMORY_MESSAGES))
   }
   memory.lastReplyAt = nowMs
+  void persistConversationMessages(
+    phoneKey,
+    [
+      { role: 'user', content: incomingText },
+      { role: 'assistant', content: reply },
+    ],
+    {
+      role: isSuperAdmin ? 'superadmin' : 'store',
+      senderName: params.senderName,
+      ...(isSuperAdmin
+        ? {}
+        : {
+            businessIds: targetBusinesses.map((b) => b.id),
+            businessNames: targetBusinesses.map((b) => b.name),
+          }),
+    }
+  )
 
   return {
     handled: true,

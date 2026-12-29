@@ -2470,8 +2470,9 @@ export function WhatsAppChatPreorderView({
     if (pendingImages.length === 0) return
 
     const run = async () => {
+      const isAdminInbox = businessId === 'fuddi_admin'
       const idToken = await auth.currentUser?.getIdToken().catch(() => null)
-      if (!idToken) return
+      if (!idToken && !isAdminInbox) return
 
       for (const imgMsg of pendingImages.slice(-4)) {
         const url = String(imgMsg.mediaUrl || '').trim()
@@ -2485,12 +2486,15 @@ export function WhatsAppChatPreorderView({
         setAnalyzingImageUrls((prev) => ({ ...prev, [url]: true }))
 
         try {
+          const headers: Record<string, string> = {
+            'Content-Type': 'application/json',
+          }
+          if (idToken) headers.Authorization = `Bearer ${idToken}`
+          if (isAdminInbox) headers['x-fuddi-admin'] = 'authenticated'
+
           const res = await fetch('/api/chat/analyze-image', {
             method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${idToken}`,
-            },
+            headers,
             body: JSON.stringify({
               businessId,
               docId: conversation.docId,

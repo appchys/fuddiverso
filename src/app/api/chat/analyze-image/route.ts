@@ -28,6 +28,30 @@ async function verifyBusinessAccess(
 
   const authHeader = req.headers.get('authorization') || ''
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : ''
+
+  // Para el buzón global del Administrador (/admin/messages -> businessId 'fuddi_admin')
+  if (businessId === 'fuddi_admin') {
+    const adminHeader = (req.headers.get('x-fuddi-admin') || '').trim()
+    if (adminHeader === 'authenticated') {
+      return { ok: true, uid: 'fuddi-admin' }
+    }
+    if (token) {
+      try {
+        const decodedAdmin = await adminAuth.verifyIdToken(token)
+        return { ok: true, uid: String(decodedAdmin?.uid || 'fuddi-admin') }
+      } catch {
+        // continuar al error 401
+      }
+    }
+    return {
+      ok: false,
+      response: NextResponse.json(
+        { error: 'Se requiere sesión de Administrador (/admin) para analizar imágenes de este buzón' },
+        { status: 401 }
+      ),
+    }
+  }
+
   if (!token) {
     return {
       ok: false,

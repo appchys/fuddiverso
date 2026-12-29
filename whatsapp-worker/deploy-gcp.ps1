@@ -29,6 +29,7 @@ Copy-Item (Join-Path $RootDir "src\lib\ai-agent-insights.ts") (Join-Path $Bundle
 Copy-Item (Join-Path $RootDir "src\lib\visit-source.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\ai-agent-trainer.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\store-assistant-agent.ts") (Join-Path $BundleDir "src\lib")
+Copy-Item (Join-Path $RootDir "src\lib\admin-assistant-memory.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\superadmin-tools.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\scheduled-whatsapp-messages.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\ai-receipt-validator.ts") (Join-Path $BundleDir "src\lib")
