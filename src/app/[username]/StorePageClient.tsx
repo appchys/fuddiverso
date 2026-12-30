@@ -1064,6 +1064,18 @@ export default function StorePageClient({
           storeStats={wrappedStoreData}
           user={effectiveWrappedUser}
           onRequestLogin={() => setIsUserSidebarOpen(true)}
+          onInlineLoginSuccess={(loggedClient) => {
+            const rawPhone = (loggedClient.celular || '').trim()
+            if (rawPhone) {
+              setClientPhone(rawPhone)
+            } else {
+              try {
+                setClientPhone(localStorage.getItem('loginPhone'))
+              } catch {
+                // ignorar
+              }
+            }
+          }}
           isLoginSidebarOpen={isUserSidebarOpen}
           entrySource={wrappedEntrySource}
         />

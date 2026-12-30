@@ -28,6 +28,7 @@ import type {
   WrappedEntrySource,
   WrappedSlideKind,
 } from '@/lib/store-wrapped'
+import WrappedInlineAuthStep from './WrappedInlineAuthStep'
 
 interface StoreWrappedModalProps {
   isOpen: boolean
@@ -35,9 +36,22 @@ interface StoreWrappedModalProps {
   business: Business
   storeStats: StoreWrappedGeneralStats
   user: FirestoreClient | null
-  onRequestLogin: () => void
+  onRequestLogin?: () => void
+  onInlineLoginSuccess?: (client: FirestoreClient) => void
   isLoginSidebarOpen?: boolean
   entrySource?: WrappedEntrySource
+}
+
+function hasStoredClientSession(): boolean {
+  if (typeof window === 'undefined') return false
+  try {
+    if (localStorage.getItem('fuddi_shop_user')) return true
+    if (localStorage.getItem('clientData')) return true
+    const phone = localStorage.getItem('loginPhone')
+    return Boolean(phone && phone.trim())
+  } catch {
+    return false
+  }
 }
 
 const SLIDE_DURATION_MS = 6500
@@ -325,9 +339,19 @@ export default function StoreWrappedModal({
   storeStats,
   user,
   onRequestLogin,
+  onInlineLoginSuccess,
   isLoginSidebarOpen = false,
   entrySource = 'banner',
 }: StoreWrappedModalProps) {
+  const [inlineAuthUser, setInlineAuthUser] = useState<FirestoreClient | null>(null)
+  const activeUser = user || inlineAuthUser
+
+  const [showInlineAuth, setShowInlineAuth] = useState<boolean>(() =>
+    Boolean(isOpen && !user && !hasStoredClientSession())
+  )
+  const [inlineAuthSubStep, setInlineAuthSubStep] = useState(false)
+  const authOriginRef = useRef<'initial_gate' | 'guest_slide'>('initial_gate')
+
   const [activeIndex, setActiveIndex] = useState(0)
   const [isPaused, setIsPaused] = useState(false)
   const [isHolding, setIsHolding] = useState(false)
@@ -341,9 +365,17 @@ export default function StoreWrappedModal({
   const [savingPoster, setSavingPoster] = useState(false)
 
   const additionalPhonesKey = useMemo(
-    () => (Array.isArray(user?.additionalPhones) ? user!.additionalPhones.join(',') : ''),
-    [user?.additionalPhones]
+    () => (Array.isArray(activeUser?.additionalPhones) ? activeUser!.additionalPhones.join(',') : ''),
+    [activeUser?.additionalPhones]
   )
+
+  // Si el usuario ya está autenticado (o se hidrató sesión), cerrar el gate inline
+  useEffect(() => {
+    if (activeUser && showInlineAuth) {
+      setShowInlineAuth(false)
+      setInlineAuthSubStep(false)
+    }
+  }, [activeUser, showInlineAuth])
 
   const touchStartXRef = useRef<number | null>(null)
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -364,26 +396,28 @@ export default function StoreWrappedModal({
   const lastSentFingerprintRef = useRef<string>('')
   const lastSentAtRef = useRef<number>(0)
   const trackDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const wasLoggedInRef = useRef<boolean>(Boolean(user?.id || user?.celular))
+  const wasLoggedInRef = useRef<boolean>(Boolean(activeUser?.id || activeUser?.celular))
   const businessRef = useRef(business)
   businessRef.current = business
   const storeStatsRef = useRef(storeStats)
   storeStatsRef.current = storeStats
   const entrySourceRef = useRef<WrappedEntrySource>(entrySource)
   entrySourceRef.current = entrySource
-  const userRef = useRef(user)
-  userRef.current = user
+  const userRef = useRef(activeUser)
+  userRef.current = activeUser
   const personalRef = useRef(personal)
   personalRef.current = personal
   const personalLoadingRef = useRef(personalLoading)
   personalLoadingRef.current = personalLoading
+  const showInlineAuthRef = useRef(showInlineAuth)
+  showInlineAuthRef.current = showInlineAuth
 
   const firstName = useMemo(() => {
-    const raw = personal?.clientFirstName || user?.nombres || ''
+    const raw = personal?.clientFirstName || activeUser?.nombres || ''
     const trimmed = raw.trim()
     if (!trimmed) return null
     return trimmed.split(/\s+/)[0] || null
-  }, [personal?.clientFirstName, user?.nombres])
+  }, [personal?.clientFirstName, activeUser?.nombres])
 
   // Bloqueo de scroll de fondo
   useEffect(() => {
@@ -398,7 +432,7 @@ export default function StoreWrappedModal({
   // Cargar datos personales cuando el usuario está logueado o inicia sesión
   useEffect(() => {
     if (!isOpen || !business?.id) return
-    if (!user?.id && !user?.celular) {
+    if (!activeUser?.id && !activeUser?.celular) {
       setPersonal(null)
       setPersonalError(false)
       setPersonalLoading(false)
@@ -406,7 +440,7 @@ export default function StoreWrappedModal({
       return
     }
 
-    const fetchKey = `${business.id}_${user.id || ''}_${user.celular || ''}_${additionalPhonesKey}`
+    const fetchKey = `${business.id}_${activeUser.id || ''}_${activeUser.celular || ''}_${additionalPhonesKey}`
     if (lastFetchedUserKeyRef.current === fetchKey) return
 
     let cancelled = false
@@ -420,9 +454,9 @@ export default function StoreWrappedModal({
       signal: controller.signal,
       body: JSON.stringify({
         businessId: business.id,
-        clientId: user.id || undefined,
-        phone: user.celular || undefined,
-        additionalPhones: user.additionalPhones,
+        clientId: activeUser.id || undefined,
+        phone: activeUser.celular || undefined,
+        additionalPhones: activeUser.additionalPhones,
       }),
     })
       .then(async (res) => {
@@ -454,20 +488,20 @@ export default function StoreWrappedModal({
       cancelled = true
       controller.abort()
     }
-  }, [isOpen, business.id, user?.id, user?.celular, additionalPhonesKey, retryNonce])
+  }, [isOpen, business.id, activeUser?.id, activeUser?.celular, additionalPhonesKey, retryNonce])
 
   const slides: WrappedSlideKind[] = useMemo(() => {
     const list: WrappedSlideKind[] = ['cover', 'community_number', 'top_item', 'rhythm']
-    if (user && personal && personal.ordersCount > 0) {
+    if (activeUser && personal && personal.ordersCount > 0) {
       list.push('personal_summary', 'personal_favorite')
-    } else if (!user) {
+    } else if (!activeUser) {
       list.push('guest_cta')
     } else {
       list.push('empty_personal')
     }
     list.push('poster')
     return list
-  }, [user, personal])
+  }, [activeUser, personal])
 
   const currentSlide = slides[Math.min(activeIndex, slides.length - 1)] || 'cover'
   const totalSlides = slides.length
@@ -486,10 +520,24 @@ export default function StoreWrappedModal({
     const p = personalRef.current
     const biz = businessRef.current
     const stats = storeStatsRef.current
-    const visited = Array.from(visitedSlidesRef.current)
-    const maxIdx = Math.max(0, maxSlideIndexRef.current)
-    const maxKey = maxSlideKeyRef.current
-    const completed = visited.indexOf('poster') !== -1
+    const isInitialLoginGate = Boolean(
+      showInlineAuthRef.current &&
+        authOriginRef.current === 'initial_gate' &&
+        !u?.id &&
+        !u?.celular
+    )
+    const visited = isInitialLoginGate
+      ? (['guest_cta'] as WrappedSlideKind[])
+      : Array.from(visitedSlidesRef.current)
+    const maxIdx = isInitialLoginGate ? 0 : Math.max(0, maxSlideIndexRef.current)
+    const maxKey: WrappedSlideKind = isInitialLoginGate ? 'guest_cta' : maxSlideKeyRef.current
+    const slideKeyNow: WrappedSlideKind = isInitialLoginGate
+      ? 'guest_cta'
+      : currentSlideRef.current
+    const currentIdxNow = isInitialLoginGate
+      ? 0
+      : Math.min(activeIndexRef.current, totalSlidesRef.current - 1)
+    const completed = !isInitialLoginGate && visited.indexOf('poster') !== -1
     const durationMs = openedAtRef.current > 0 ? Math.max(0, Date.now() - openedAtRef.current) : 0
     const isLoggedIn = Boolean(u?.id || u?.celular)
     const hasPersonalData = Boolean(p && p.ordersCount > 0)
@@ -509,8 +557,8 @@ export default function StoreWrappedModal({
       phone: u?.celular || null,
       hasPersonalData,
       personalOrdersCount,
-      currentSlideKey: currentSlideRef.current,
-      currentSlideIndex: Math.min(activeIndexRef.current, totalSlidesRef.current - 1),
+      currentSlideKey: slideKeyNow,
+      currentSlideIndex: currentIdxNow,
       maxSlideIndex: maxIdx,
       maxSlideKey: maxKey,
       totalSlides: totalSlidesRef.current,
@@ -665,21 +713,27 @@ export default function StoreWrappedModal({
       maxSlideKeyRef.current = currentSlide
     }
 
-    const nowLoggedIn = Boolean(user?.id || user?.celular)
+    const nowLoggedIn = Boolean(activeUser?.id || activeUser?.celular)
     const justLoggedIn = !wasLoggedInRef.current && nowLoggedIn
     wasLoggedInRef.current = nowLoggedIn
+
+    if (showInlineAuth && authOriginRef.current === 'initial_gate' && !nowLoggedIn) {
+      scheduleTrack(lastSentFingerprintRef.current === '')
+      return
+    }
 
     const shouldFlushNow =
       justLoggedIn || currentSlide === 'poster' || lastSentFingerprintRef.current === ''
     scheduleTrack(shouldFlushNow)
   }, [
     isOpen,
+    showInlineAuth,
     activeIndex,
     totalSlides,
     currentSlide,
     personalLoading,
-    user?.id,
-    user?.celular,
+    activeUser?.id,
+    activeUser?.celular,
     personal?.ordersCount,
     scheduleTrack,
   ])
@@ -714,7 +768,7 @@ export default function StoreWrappedModal({
 
   // Auto-avance suave con requestAnimationFrame
   useEffect(() => {
-    if (!isOpen || isPaused || isHolding || isLoginSidebarOpen) return
+    if (!isOpen || isPaused || isHolding || isLoginSidebarOpen || showInlineAuth) return
     if (personalLoading && currentSlide === 'empty_personal') return
     if (activeIndex >= totalSlides - 1) {
       setProgress(1)
@@ -741,12 +795,18 @@ export default function StoreWrappedModal({
 
     rafId = requestAnimationFrame(tick)
     return () => cancelAnimationFrame(rafId)
-  }, [isOpen, isPaused, isHolding, isLoginSidebarOpen, personalLoading, currentSlide, activeIndex, totalSlides])
+  }, [isOpen, isPaused, isHolding, isLoginSidebarOpen, showInlineAuth, personalLoading, currentSlide, activeIndex, totalSlides])
 
-  // Navegación por teclado (pausada cuando UserSidebar está abierto encima)
+  // Navegación por teclado (pausada cuando UserSidebar o login inline están abiertos)
   useEffect(() => {
     if (!isOpen || isLoginSidebarOpen) return
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (showInlineAuth) {
+        if (e.key === 'Escape' && !inlineAuthSubStep) {
+          onClose()
+        }
+        return
+      }
       const target = e.target as HTMLElement | null
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return
       if (e.key === 'Escape') {
@@ -762,7 +822,7 @@ export default function StoreWrappedModal({
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [isOpen, isLoginSidebarOpen, onClose, goNext, goPrev])
+  }, [isOpen, isLoginSidebarOpen, showInlineAuth, inlineAuthSubStep, onClose, goNext, goPrev])
 
   // Números animados
   const showSignatureBig = Boolean(
@@ -863,6 +923,7 @@ export default function StoreWrappedModal({
   }, [savingPoster, business, storeStats, personal, firstName, showToast, sendTrackNow])
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (showInlineAuth) return
     if ((e.target as HTMLElement).closest('button, a')) return
     didHoldRef.current = false
     holdTimerRef.current = setTimeout(() => {
@@ -880,6 +941,7 @@ export default function StoreWrappedModal({
   }
 
   const handleTapZoneClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (showInlineAuth) return
     if (didHoldRef.current) {
       didHoldRef.current = false
       return
@@ -895,10 +957,12 @@ export default function StoreWrappedModal({
   }
 
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (showInlineAuth) return
     touchStartXRef.current = e.touches[0]?.clientX ?? null
   }
 
   const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (showInlineAuth) return
     if (touchStartXRef.current === null) return
     const endX = e.changedTouches[0]?.clientX ?? touchStartXRef.current
     const delta = endX - touchStartXRef.current
@@ -910,25 +974,27 @@ export default function StoreWrappedModal({
   }
 
   const isLightSlide =
+    showInlineAuth ||
     currentSlide === 'community_number' ||
     currentSlide === 'personal_favorite' ||
     currentSlide === 'guest_cta' ||
     currentSlide === 'empty_personal'
 
-  const slideBgClass =
-    currentSlide === 'cover'
-      ? 'bg-gradient-to-br from-[#C11640] via-[#A31135] to-[#6B0B24] text-white'
-      : currentSlide === 'community_number'
-      ? 'bg-[#F9F5E9] text-[#1F1A17]'
-      : currentSlide === 'top_item'
-      ? 'bg-gradient-to-br from-[#465945] via-[#374736] to-[#232F22] text-white'
-      : currentSlide === 'rhythm'
-      ? 'bg-gradient-to-br from-[#C96C0F] via-[#B85E0B] to-[#8F4308] text-white'
-      : currentSlide === 'personal_summary'
-      ? 'bg-gradient-to-br from-[#1F1A17] via-[#2C231D] to-[#4A1C24] text-white'
-      : currentSlide === 'poster'
-      ? 'bg-gradient-to-br from-[#C11640] via-[#9E1436] to-[#1F1A17] text-white'
-      : 'bg-[#F9F5E9] text-[#1F1A17]'
+  const slideBgClass = showInlineAuth
+    ? 'bg-white text-[#1F1A17]'
+    : currentSlide === 'cover'
+    ? 'bg-gradient-to-br from-[#C11640] via-[#A31135] to-[#6B0B24] text-white'
+    : currentSlide === 'community_number'
+    ? 'bg-[#F9F5E9] text-[#1F1A17]'
+    : currentSlide === 'top_item'
+    ? 'bg-gradient-to-br from-[#465945] via-[#374736] to-[#232F22] text-white'
+    : currentSlide === 'rhythm'
+    ? 'bg-gradient-to-br from-[#C96C0F] via-[#B85E0B] to-[#8F4308] text-white'
+    : currentSlide === 'personal_summary'
+    ? 'bg-gradient-to-br from-[#1F1A17] via-[#2C231D] to-[#4A1C24] text-white'
+    : currentSlide === 'poster'
+    ? 'bg-gradient-to-br from-[#C11640] via-[#9E1436] to-[#1F1A17] text-white'
+    : 'bg-[#F9F5E9] text-[#1F1A17]'
 
   if (!isOpen) return null
 
@@ -960,48 +1026,54 @@ export default function StoreWrappedModal({
         className={`relative w-full h-full sm:max-w-[420px] sm:h-[min(780px,92vh)] sm:rounded-[32px] overflow-hidden shadow-2xl select-none flex flex-col transition-colors duration-500 ${slideBgClass}`}
       >
         {/* Decoración cálida de fondo */}
-        <div
-          className="pointer-events-none absolute -top-20 -right-16 w-64 h-64 rounded-full bg-white/10 blur-3xl"
-          aria-hidden="true"
-        />
-        <div
-          className="pointer-events-none absolute -bottom-24 -left-16 w-72 h-72 rounded-full bg-[#D57713]/20 blur-3xl"
-          aria-hidden="true"
-        />
+        {!showInlineAuth && (
+          <>
+            <div
+              className="pointer-events-none absolute -top-20 -right-16 w-64 h-64 rounded-full bg-white/10 blur-3xl"
+              aria-hidden="true"
+            />
+            <div
+              className="pointer-events-none absolute -bottom-24 -left-16 w-72 h-72 rounded-full bg-[#D57713]/20 blur-3xl"
+              aria-hidden="true"
+            />
+          </>
+        )}
 
         {/* Cabecera + Barras de progreso */}
         <div className="relative z-20 px-4 pt-4 sm:pt-5 pb-2 space-y-3">
-          <div className="flex items-center gap-1.5">
-            {slides.map((kind, idx) => {
-              const fillPct =
-                idx < activeIndex ? 100 : idx === activeIndex ? Math.round(progress * 100) : 0
-              return (
-                <button
-                  key={`${kind}-${idx}`}
-                  type="button"
-                  aria-label={`Ir a historia ${idx + 1}`}
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    goToSlide(idx)
-                  }}
-                  className="!min-h-[16px] flex-1 py-1.5 flex items-center cursor-pointer"
-                >
-                  <div
-                    className={`w-full h-1 rounded-full overflow-hidden ${
-                      isLightSlide ? 'bg-[#1F1A17]/15' : 'bg-white/25'
-                    }`}
+          {!showInlineAuth && (
+            <div className="flex items-center gap-1.5">
+              {slides.map((kind, idx) => {
+                const fillPct =
+                  idx < activeIndex ? 100 : idx === activeIndex ? Math.round(progress * 100) : 0
+                return (
+                  <button
+                    key={`${kind}-${idx}`}
+                    type="button"
+                    aria-label={`Ir a historia ${idx + 1}`}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      goToSlide(idx)
+                    }}
+                    className="!min-h-[16px] flex-1 py-1.5 flex items-center cursor-pointer"
                   >
                     <div
-                      className={`h-full rounded-full transition-[width] duration-75 ${
-                        isLightSlide ? 'bg-[#C11640]' : 'bg-white'
+                      className={`w-full h-1 rounded-full overflow-hidden ${
+                        isLightSlide ? 'bg-[#1F1A17]/15' : 'bg-white/25'
                       }`}
-                      style={{ width: `${fillPct}%` }}
-                    />
-                  </div>
-                </button>
-              )
-            })}
-          </div>
+                    >
+                      <div
+                        className={`h-full rounded-full transition-[width] duration-75 ${
+                          isLightSlide ? 'bg-[#C11640]' : 'bg-white'
+                        }`}
+                        style={{ width: `${fillPct}%` }}
+                      />
+                    </div>
+                  </button>
+                )
+              })}
+            </div>
+          )}
 
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2.5 min-w-0">
@@ -1042,21 +1114,23 @@ export default function StoreWrappedModal({
             </div>
 
             <div className="flex items-center gap-1.5 flex-shrink-0">
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation()
-                  setIsPaused((prev) => !prev)
-                }}
-                aria-label={isPaused ? 'Reanudar' : 'Pausar'}
-                className={`w-8 h-8 !min-h-[34px] rounded-full flex items-center justify-center transition-colors ${
-                  isLightSlide
-                    ? 'bg-white border border-[#E8E1D3] text-[#1F1A17] hover:bg-[#F2ECE0]'
-                    : 'bg-white/15 text-white hover:bg-white/25'
-                }`}
-              >
-                {isPaused ? <Play size={14} /> : <Pause size={14} />}
-              </button>
+              {!showInlineAuth && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    setIsPaused((prev) => !prev)
+                  }}
+                  aria-label={isPaused ? 'Reanudar' : 'Pausar'}
+                  className={`w-8 h-8 !min-h-[34px] rounded-full flex items-center justify-center transition-colors ${
+                    isLightSlide
+                      ? 'bg-white border border-[#E8E1D3] text-[#1F1A17] hover:bg-[#F2ECE0]'
+                      : 'bg-white/15 text-white hover:bg-white/25'
+                  }`}
+                >
+                  {isPaused ? <Play size={14} /> : <Pause size={14} />}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={(e) => {
@@ -1076,14 +1150,43 @@ export default function StoreWrappedModal({
           </div>
         </div>
 
-        {/* Contenido animado de la Story */}
+        {/* Contenido: Login inline o Historia animada */}
+        {showInlineAuth ? (
+          <div className="relative z-10 flex-1 overflow-y-auto px-6 pb-8 pt-2 flex flex-col justify-center">
+            <WrappedInlineAuthStep
+              business={business}
+              year={storeStats.year}
+              guestActionLabel={
+                authOriginRef.current === 'guest_slide'
+                  ? 'Volver al Wrapped'
+                  : 'Continuar sin iniciar sesión'
+              }
+              onSubStepChange={setInlineAuthSubStep}
+              onContinueAsGuest={() => {
+                setShowInlineAuth(false)
+                setInlineAuthSubStep(false)
+              }}
+              onAuthSuccess={(loggedClient) => {
+                setInlineAuthUser(loggedClient)
+                onInlineLoginSuccess?.(loggedClient)
+                setShowInlineAuth(false)
+                setInlineAuthSubStep(false)
+                if (authOriginRef.current === 'initial_gate') {
+                  setActiveIndex(0)
+                  progressRef.current = 0
+                  setProgress(0)
+                }
+              }}
+            />
+          </div>
+        ) : (
         <div
           onClick={handleTapZoneClick}
           className="relative z-10 flex-1 px-6 pb-8 pt-2 flex flex-col justify-center cursor-pointer"
         >
           <AnimatePresence mode="wait">
             <motion.div
-              key={`${currentSlide}-${user?.id || user?.celular || 'guest'}`}
+              key={`${currentSlide}-${activeUser?.id || activeUser?.celular || 'guest'}`}
               initial={{ opacity: 0, y: 18, scale: 0.98 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: -14, scale: 0.98 }}
@@ -1589,7 +1692,8 @@ export default function StoreWrappedModal({
                       e.stopPropagation()
                       loginClickedRef.current = true
                       sendTrackNow(false, false)
-                      onRequestLogin()
+                      authOriginRef.current = 'guest_slide'
+                      setShowInlineAuth(true)
                     }}
                     className="w-full max-w-xs mx-auto py-3.5 px-6 rounded-full bg-[#C11640] hover:bg-[#A31135] text-white font-extrabold text-sm shadow-[0_8px_20px_rgba(193,22,64,0.25)] transition-all active:scale-[0.98]"
                   >
@@ -1815,6 +1919,7 @@ export default function StoreWrappedModal({
             </motion.div>
           </AnimatePresence>
         </div>
+        )}
       </div>
     </div>
   )

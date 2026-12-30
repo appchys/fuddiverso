@@ -232,6 +232,7 @@ export async function POST(req: NextRequest) {
     } else if (incomingMaxIdx === existingMaxIdx) {
       if (
         !existingMaxKey ||
+        (existingMaxKey === 'guest_cta' && maxSlideKey === 'cover') ||
         ((existingMaxKey === 'empty_personal' || existingMaxKey === 'guest_cta') &&
           maxSlideKey === 'personal_summary')
       ) {
