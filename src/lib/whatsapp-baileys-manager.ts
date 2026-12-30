@@ -1454,7 +1454,7 @@ async function useFirestoreAuthState(businessId: string): Promise<{
   }
 }
 
-const MANAGER_VERSION = 43
+const MANAGER_VERSION = 44
 const FALLBACK_WA_WEB_VERSION: [number, number, number] = [2, 3000, 1056616254]
 const WA_VERSION_CACHE_TTL_MS = 30 * 60 * 1000
 

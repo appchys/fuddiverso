@@ -38,6 +38,11 @@ import {
   MessageBatcher,
   // @ts-expect-error Node --experimental-strip-types requiere extensión explícita .ts
 } from '../message-batcher.ts'
+import {
+  parseWhatsAppCatalogOrderMessage,
+  resolveCatalogProductAndVariant,
+  // @ts-expect-error Node --experimental-strip-types requiere extensión explícita .ts
+} from '../product-smart-match.ts'
 
 test('Fase 1: esquema Gemini incluye action, message y preorder sin enums vacíos', () => {
   assert.equal(IRIS_GEMINI_RESPONSE_SCHEMA.type, 'OBJECT')
@@ -588,4 +593,183 @@ test('Regresión Junior (+593 99 078 6678) y Alex: bloqueo de nick de WhatsApp y
     true
   )
   assert.equal(replyAsksForLocationReference('El valor de envío es de $1,25.'), false)
+})
+
+test('Optimización catálogo: resolveCatalogProductAndVariant tolera typos/fonética y respeta seguridad numérica', () => {
+  const catalog = [
+    {
+      id: 'prod_wantan',
+      name: 'Wantancitos BBQ',
+      price: 4,
+      variants: [
+        { name: '15 wantancitos', price: 3.25 },
+        { name: '20 wantancitos', price: 4.0 },
+        { name: '30 wantancitos', price: 5.5 },
+      ],
+    },
+    {
+      id: 'prod_mini',
+      name: 'Mini Wantanes',
+      price: 2.5,
+      variants: [
+        { name: '5 unidades', price: 1.5 },
+        { name: '12 unidades', price: 2.5 },
+      ],
+    },
+  ]
+
+  // Typo/fonética: "20 wantanes" debe resolver a Wantancitos BBQ - 20 wantancitos
+  const m20 = resolveCatalogProductAndVariant(catalog, { name: '20 wantanes' })
+  assert.ok(m20.product)
+  assert.equal(m20.product.id, 'prod_wantan')
+  assert.equal(m20.variant?.name, '20 wantancitos')
+  assert.equal(m20.variant?.price, 4.0)
+
+  // Typo "mini wantanws 12" debe resolver a Mini Wantanes - 12 unidades
+  const mMini12 = resolveCatalogProductAndVariant(catalog, { name: 'mini wantanws 12' })
+  assert.ok(mMini12.product)
+  assert.equal(mMini12.product.id, 'prod_mini')
+  assert.equal(mMini12.variant?.name, '12 unidades')
+
+  // Seguridad numérica: "5 mini wantanes" NO debe confundirse con "15 wantancitos"
+  const mMini5 = resolveCatalogProductAndVariant(catalog, { name: '5 mini wantanes' })
+  assert.ok(mMini5.product)
+  assert.equal(mMini5.product.id, 'prod_mini')
+  assert.equal(mMini5.variant?.name, '5 unidades')
+
+  // Desambiguación por precio unitario (carrito nativo de WhatsApp)
+  const mByPrice = resolveCatalogProductAndVariant(catalog, {
+    name: 'Wantancitos BBQ',
+    unitPriceHint: 5.5,
+  })
+  assert.ok(mByPrice.product)
+  assert.equal(mByPrice.product.id, 'prod_wantan')
+  assert.equal(mByPrice.variant?.name, '30 wantancitos')
+})
+
+test('Optimización carrito nativo WhatsApp: parseWhatsAppCatalogOrderMessage y pre-siembra en mergePreorder', () => {
+  const waMsg = [
+    '🛒 Pedido del catálogo de WhatsApp',
+    '• 2x Wantancitos BBQ - 20 wantancitos ($4.00 c/u)',
+    '• 1x Salsa BBQ extra ($0.50)',
+    'Total: $8.50',
+  ].join('\n')
+
+  const parsed = parseWhatsAppCatalogOrderMessage(waMsg)
+  assert.equal(parsed.length, 2)
+  assert.equal(parsed[0].quantity, 2)
+  assert.equal(parsed[0].rawName, 'Wantancitos BBQ - 20 wantancitos')
+  assert.equal(parsed[0].unitPrice, 4.0)
+  assert.equal(parsed[1].quantity, 1)
+  assert.equal(parsed[1].unitPrice, 0.5)
+
+  // Si el modelo devuelve preorder=undefined en turno 1, seededItems preserva el carrito
+  const seeded = mergePreorderWithExistingSession<PreorderLike>({
+    draft: undefined,
+    existing: null,
+    seededItems: [{ productId: 'prod_wantan', name: 'Wantancitos BBQ - 20 wantancitos', quantity: 2 }],
+    preserveExistingOnUndefined: true,
+    hasActiveOrder: false,
+    nowMillis: Date.now(),
+  })
+  assert.ok(seeded)
+  assert.equal(seeded.items?.length, 1)
+  assert.equal((seeded.items?.[0] as any)?.productId, 'prod_wantan')
+
+  // Si ya existe borrador reciente y el modelo devuelve preorder=undefined, preserveExistingOnUndefined lo conserva
+  const existing = {
+    items: [{ productId: 'prod_wantan', name: 'Wantancitos BBQ - 20 wantancitos', quantity: 1 }],
+    timingType: 'immediate',
+    deliveryType: 'delivery',
+    customLocationReference: 'Casa verde frente al parque',
+    paymentMethod: 'cash',
+    updatedAtMillis: Date.now() - 10_000,
+  }
+  const preserved = mergePreorderWithExistingSession<PreorderLike>({
+    draft: undefined,
+    existing,
+    preserveExistingOnUndefined: true,
+    hasActiveOrder: false,
+    nowMillis: Date.now(),
+  })
+  assert.ok(preserved)
+  assert.equal(preserved.items?.length, 1)
+  assert.equal(preserved.customLocationReference, 'Casa verde frente al parque')
+})
+
+test('Optimización confirmación determinista: timingType vacío con tienda abierta y comprobante válido', () => {
+  const now = Date.now()
+  // Caso Jessica/Diana/Elisa: flash-lite dejó timingType="" en pedido inmediato con tienda abierta
+  const draftWithoutTiming: PreorderLike = {
+    items: [{ productId: 'prod_wantan', quantity: 1 }],
+    timingType: '',
+    deliveryType: 'delivery',
+    selectedLocationId: 'loc_123',
+    paymentMethod: 'cash',
+  }
+  assert.equal(
+    isPreorderReadyForOrder(draftWithoutTiming, {
+      pickupAllowed: true,
+      storeIsOpenNow: true,
+      savedLocationHasReference: true,
+    }),
+    true
+  )
+  assert.equal(
+    isPreorderReadyForOrder(draftWithoutTiming, {
+      pickupAllowed: true,
+      storeIsOpenNow: false,
+      savedLocationHasReference: true,
+    }),
+    false
+  )
+
+  // Confirmación determinista por comprobante de transferencia válido que cubre el total
+  const transferDraft: PreorderLike = {
+    items: [{ productId: 'prod_wantan', quantity: 1 }],
+    timingType: '',
+    deliveryType: 'delivery',
+    customLocationReference: 'Calle Bolívar y Sucre, casa crema',
+    paymentMethod: 'transfer',
+    updatedAtMillis: now - 15_000,
+  }
+  const receiptConfirmed = decideDeterministicConfirmation({
+    draft: transferDraft,
+    existing: null,
+    customerTurnText: '📷 Imagen enviada',
+    lastAssistantText: 'Aquí tienes nuestras cuentas para transferir $5.25',
+    replyText: '¡Recibí tu comprobante! Tu pedido ya pasó a cocina.',
+    replyClaimsPlaced: true,
+    pickupAllowed: true,
+    storeIsOpenNow: true,
+    hasValidReceiptCoveringTotal: true,
+    detectedReceiptBank: 'Banco Pichincha',
+    requiresCustomerName: false,
+    savedLocationHasReference: true,
+    hasActiveOrder: false,
+    nowMillis: now,
+  })
+  assert.equal(receiptConfirmed.confirmed, true)
+  assert.equal(receiptConfirmed.preorder?.timingType, 'immediate')
+  assert.equal(receiptConfirmed.preorder?.paymentMethod, 'transfer')
+  assert.equal(receiptConfirmed.preorder?.selectedBank, 'Banco Pichincha')
+
+  // Si falta el nombre real del cliente nuevo, NI SIQUIERA un comprobante válido debe auto-confirmar
+  const receiptBlockedByName = decideDeterministicConfirmation({
+    draft: transferDraft,
+    existing: null,
+    customerTurnText: '📷 Imagen enviada',
+    lastAssistantText: 'Aquí tienes nuestras cuentas para transferir $5.25',
+    replyText: '¡Recibí tu comprobante! Antes de pasarlo a cocina, ¿me ayudas con tu nombre?',
+    replyClaimsPlaced: false,
+    pickupAllowed: true,
+    storeIsOpenNow: true,
+    hasValidReceiptCoveringTotal: true,
+    detectedReceiptBank: 'Banco Pichincha',
+    requiresCustomerName: true,
+    savedLocationHasReference: true,
+    hasActiveOrder: false,
+    nowMillis: now,
+  })
+  assert.equal(receiptBlockedByName.confirmed, false)
 })

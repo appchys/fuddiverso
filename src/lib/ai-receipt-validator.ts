@@ -126,12 +126,27 @@ export interface AnalyzedChatImageResult {
   receiptValidation?: PaymentAiValidation
 }
 
+function buildReceiptGeminiThinkingConfig(model: string): Record<string, any> | undefined {
+  const m = String(model || '').toLowerCase()
+  if (!m || m.startsWith('gemma')) return undefined
+  if (m.startsWith('gemini-2.5')) return { thinkingBudget: 0 }
+  if (
+    m.includes('flash-lite') ||
+    m.startsWith('gemini-3-flash-preview') ||
+    m.startsWith('gemini-3.6-flash')
+  ) {
+    return { thinkingLevel: 'minimal' }
+  }
+  return { thinkingLevel: 'low' }
+}
+
 export async function analyzeChatImage(params: {
   businessId: string
   imageUrl: string
   expectedAmount?: number | null
   source?: 'whatsapp' | 'instagram' | 'checkout' | 'manual'
   excludeOrderId?: string
+  preloadedBizData?: Record<string, any> | null
 }): Promise<AnalyzedChatImageResult | null> {
   const apiKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_AI_API_KEY || '').trim()
   if (!apiKey) {
@@ -151,8 +166,8 @@ export async function analyzeChatImage(params: {
   }
 
   const db = ensureAdminDb()
-  let bizData: Record<string, any> = {}
-  if (db && params.businessId) {
+  let bizData: Record<string, any> = params.preloadedBizData || {}
+  if (!params.preloadedBizData && db && params.businessId) {
     const bizSnap = await db.collection('businesses').doc(params.businessId).get().catch(() => null)
     if (bizSnap?.exists) bizData = bizSnap.data() || {}
   }
@@ -226,6 +241,7 @@ export async function analyzeChatImage(params: {
     new Set(
       [
         (process.env.GEMINI_MODEL || '').trim(),
+        'gemini-3.5-flash-lite',
         'gemini-3-flash-preview',
         'gemini-3.1-flash-lite',
         'gemini-flash-latest',
@@ -240,39 +256,60 @@ export async function analyzeChatImage(params: {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
       model
     )}:generateContent?key=${encodeURIComponent(apiKey)}`
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 18_000)
-    try {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                { text: prompt },
-                { inline_data: { mime_type: img.mimeType, data: img.base64 } },
-              ],
-            },
-          ],
-          generationConfig: {
-            temperature: 0,
-            maxOutputTokens: 512,
-            responseMimeType: 'application/json',
-            thinkingConfig: { thinkingBudget: 0 },
-          },
-        }),
-        signal: controller.signal,
-      })
+    const thinkingConfig = buildReceiptGeminiThinkingConfig(model)
 
-      const data = await res.json().catch(() => ({}))
+    const sendReq = async (includeThinking: boolean) => {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 18_000)
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  { text: prompt },
+                  { inline_data: { mime_type: img.mimeType, data: img.base64 } },
+                ],
+              },
+            ],
+            generationConfig: {
+              temperature: 0,
+              maxOutputTokens: 512,
+              responseMimeType: 'application/json',
+              ...(includeThinking && thinkingConfig ? { thinkingConfig } : {}),
+            },
+          }),
+          signal: controller.signal,
+        })
+        const data = await res.json().catch(() => ({}))
+        return { res, data }
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+
+    try {
+      let { res, data } = await sendReq(true)
+      if (
+        !res.ok &&
+        res.status === 400 &&
+        thinkingConfig &&
+        /thinking/i.test(String(data?.error?.message || ''))
+      ) {
+        const retry = await sendReq(false)
+        res = retry.res
+        data = retry.data
+      }
+
       if (!res.ok) {
         const apiError = String(data?.error?.message || '').slice(0, 300)
         console.warn(
           `[AI Receipt Validator] Gemini ${model} respondió HTTP ${res.status}${apiError ? `: ${apiError}` : '.'}`
         )
-        if (res.status === 404 || res.status === 429 || res.status === 503) continue
+        if (res.status === 404 || res.status === 429 || res.status >= 500 || res.status === 400) continue
         break
       }
 
@@ -291,8 +328,6 @@ export async function analyzeChatImage(params: {
       break
     } catch (err) {
       console.warn(`[AI Receipt Validator] Error con ${model}:`, err)
-    } finally {
-      clearTimeout(timer)
     }
   }
 
@@ -581,7 +616,10 @@ export async function processChatImageReceiptForBusiness(params: {
     }
   }
 
-  // Determinar monto esperado desde la orden activa o desde la preorden del chat
+  const bizSnapForReceipt = await db.collection('businesses').doc(params.businessId).get().catch(() => null)
+  const preloadedBizData = bizSnapForReceipt?.exists ? bizSnapForReceipt.data() || {} : {}
+
+  // Determinar monto esperado desde la orden activa o desde la preorden del chat (incluyendo envío si es delivery)
   let expectedAmount: number | null = null
   if (matchedOrderDoc) {
     const o = matchedOrderDoc.data() || {}
@@ -599,7 +637,41 @@ export async function processChatImageReceiptForBusiness(params: {
         (acc: number, it: any) => acc + Number(it?.price || 0) * Number(it?.quantity || 1),
         0
       )
-      if (sub > 0) expectedAmount = sub
+      if (sub > 0) {
+        let estDeliveryFee = 0
+        const isDeliveryDraft =
+          ps.deliveryType === 'delivery' ||
+          (ps.deliveryType !== 'pickup' &&
+            Boolean(ps.selectedLocationId || ps.customLocationInput || convData?.detectedLocationLink))
+        if (isDeliveryDraft) {
+          const freePromo = preloadedBizData?.freeDeliveryCampaign
+          const qualifiesFree =
+            Boolean(freePromo?.enabled) &&
+            sub >= Math.max(0, Number(freePromo?.minOrderAmount || 0))
+          if (!qualifiesFree) {
+            estDeliveryFee = 1.25
+            if (ps.selectedLocationId) {
+              const locSnap = await db
+                .collection('ubicaciones')
+                .doc(String(ps.selectedLocationId))
+                .get()
+                .catch(() => null)
+              if (locSnap?.exists) {
+                const locData = locSnap.data() || {}
+                const rawTarifa = String(locData.tarifa ?? '').trim()
+                const isLegacyOne =
+                  !locData.latlong &&
+                  (rawTarifa === '1' || rawTarifa === '1.0' || rawTarifa === '1.00')
+                const parsedTarifa = rawTarifa ? Number(rawTarifa) : NaN
+                if (!isLegacyOne && Number.isFinite(parsedTarifa) && parsedTarifa >= 0) {
+                  estDeliveryFee = parsedTarifa
+                }
+              }
+            }
+          }
+        }
+        expectedAmount = roundMoney(sub + estDeliveryFee)
+      }
     }
   }
 
@@ -609,6 +681,7 @@ export async function processChatImageReceiptForBusiness(params: {
     expectedAmount,
     source: params.channel,
     excludeOrderId: matchedOrderDoc?.id,
+    preloadedBizData,
   })
 
   if (!analyzed) return null
@@ -772,10 +845,8 @@ export async function processChatImageReceiptForBusiness(params: {
       }
       const currentAccountBank = normalizeBankName(o.payment?.bankAccount?.bankName)
       if (!o.payment?.bankAccount || currentAccountBank !== resolvedBankName) {
-        const bizSnap = await db.collection('businesses').doc(params.businessId).get().catch(() => null)
-        const bizDataForBank = bizSnap?.exists ? bizSnap.data() || {} : null
         const matchedBankAccount = resolveMatchingBankAccount(
-          bizDataForBank,
+          preloadedBizData,
           resolvedBankName,
           validation.destinationAccount
         )

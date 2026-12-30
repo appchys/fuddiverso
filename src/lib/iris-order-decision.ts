@@ -162,6 +162,8 @@ export function splitTrailingTurn(history: TurnEntryLike[]): {
 
 export interface PreorderReadinessOptions {
   pickupAllowed: boolean
+  /** Si la tienda está abierta ahora, permite inferir timingType='immediate' cuando el modelo lo dejó vacío sin hora agendada */
+  storeIsOpenNow?: boolean | null
   /** true cuando el cliente es NUEVO (no registrado en Fuddi) y aún no ha dado su nombre real */
   requiresCustomerName?: boolean
   /** Si selectedLocationId está presente, indica si esa ubicación guardada ya tiene referencia */
@@ -400,12 +402,16 @@ export function replyAsksForLocationReference(rawText: unknown): boolean {
 export function mergePreorderWithExistingSession<T extends PreorderLike = PreorderLike>(params: {
   draft: T | null | undefined
   existing: PreorderLike | null | undefined
+  /** Ítems detectados determinísticamente en la sesión (ej. carrito nativo del catálogo de WhatsApp) */
+  seededItems?: unknown[]
+  /** Si el modelo devolvió `preorder: null` (draft=undefined) sin cancelar, conservar el borrador activo */
+  preserveExistingOnUndefined?: boolean
   sessionGpsLatLong?: string | null
   hasActiveOrder: boolean
   nowMillis: number
   maxExistingAgeMs?: number
 }): T | null | undefined {
-  const { draft, existing, sessionGpsLatLong, hasActiveOrder, nowMillis } = params
+  const { draft, existing, seededItems, sessionGpsLatLong, hasActiveOrder, nowMillis } = params
   // Cancelación explícita (`null`) debe limpiar el borrador
   if (draft === null) return null
 
@@ -417,8 +423,60 @@ export function mergePreorderWithExistingSession<T extends PreorderLike = Preord
       !hasActiveOrder &&
       (existingUpdatedAt <= 0 || nowMillis - existingUpdatedAt < maxAge)
   )
+  const hasSeededItems = !hasActiveOrder && Array.isArray(seededItems) && seededItems.length > 0
+  const cleanSessionGps = String(sessionGpsLatLong || '').replace(/\s+/g, '').trim()
 
   if (draft === undefined) {
+    if (canInheritFromExisting && existing && params.preserveExistingOnUndefined) {
+      const preserved: T = {
+        ...(existing as T),
+        customerConfirmed: false,
+      }
+      if (
+        hasSeededItems &&
+        (!Array.isArray(preserved.items) || preserved.items.length === 0)
+      ) {
+        preserved.items = [...(seededItems as unknown[])]
+      }
+      if (
+        cleanSessionGps &&
+        preserved.deliveryType === 'delivery' &&
+        !preserved.selectedLocationId
+      ) {
+        const rawPrevInput = String(preserved.customLocationInput || '').trim()
+        const prevHasCoords =
+          /https?:\/\//i.test(rawPrevInput) ||
+          /-?\d{1,2}\.\d{3,}\s*,\s*-?\d{1,3}\.\d{3,}/.test(rawPrevInput)
+        if (!prevHasCoords) {
+          const plainPrev = extractPlainLocationText(rawPrevInput)
+          if (plainPrev) {
+            preserved.customLocationReference = mergeLocationReferenceText(
+              plainPrev,
+              preserved.customLocationReference
+            )
+          }
+          preserved.customLocationInput = `https://www.google.com/maps?q=${cleanSessionGps}`
+        }
+      }
+      return preserved
+    }
+    if (hasSeededItems) {
+      return {
+        items: [...(seededItems as unknown[])],
+        timingType: '',
+        scheduledDate: '',
+        scheduledTime: '',
+        deliveryType: cleanSessionGps ? 'delivery' : '',
+        selectedLocationId: null,
+        customLocationInput: cleanSessionGps ? `https://www.google.com/maps?q=${cleanSessionGps}` : '',
+        customLocationReference: '',
+        paymentMethod: '',
+        cashAmountInput: '',
+        transferAmountInput: '',
+        customerConfirmed: false,
+        updatedAtMillis: nowMillis,
+      } as unknown as T
+    }
     return undefined
   }
 
@@ -495,6 +553,14 @@ export function mergePreorderWithExistingSession<T extends PreorderLike = Preord
     }
   }
 
+  if (
+    hasSeededItems &&
+    (!Array.isArray(merged.items) || merged.items.length === 0) &&
+    Number(merged.unresolvedItemsCount || 0) === 0
+  ) {
+    merged.items = [...(seededItems as unknown[])]
+  }
+
   // Si es delivery a ubicación nueva y hay coordenadas GPS en la sesión (o en el borrador previo),
   // evitar que el texto plano de referencia en customLocationInput sobrescriba el link/coordenadas GPS.
   if (merged.deliveryType === 'delivery' && !merged.selectedLocationId) {
@@ -511,7 +577,6 @@ export function mergePreorderWithExistingSession<T extends PreorderLike = Preord
       )
     }
 
-    const cleanSessionGps = String(sessionGpsLatLong || '').replace(/\s+/g, '').trim()
     if (!inputHasUrlOrCoords && cleanSessionGps) {
       merged.customLocationInput = `https://www.google.com/maps?q=${cleanSessionGps}`
     } else if (!inputHasUrlOrCoords && canInheritFromExisting && existing?.customLocationInput) {
@@ -536,9 +601,11 @@ export function isPreorderReadyForOrder(
   if (opts.requiresCustomerName) return false
   const hasItems = Array.isArray(preorder.items) && preorder.items.length > 0
   if (!hasItems) return false
-  if (!preorder.timingType) return false
-  if (preorder.timingType === 'scheduled' && (!preorder.scheduledDate || !preorder.scheduledTime)) {
-    // Si scheduledDate existe pero scheduledTime está definido en PreorderLike, exigirlo cuando venga vacío
+  const effectiveTimingType =
+    preorder.timingType ||
+    (!preorder.scheduledTime && opts.storeIsOpenNow === true ? 'immediate' : '')
+  if (!effectiveTimingType) return false
+  if (effectiveTimingType === 'scheduled' && (!preorder.scheduledDate || !preorder.scheduledTime)) {
     if (!preorder.scheduledDate) return false
     if (preorder.scheduledTime !== undefined && !String(preorder.scheduledTime || '').trim()) {
       return false
@@ -567,9 +634,13 @@ export interface ConfirmationDecisionInput<T extends PreorderLike> {
   replyText: string
   replyClaimsPlaced: boolean
   pickupAllowed: boolean
+  storeIsOpenNow?: boolean | null
   requiresCustomerName?: boolean
   savedLocationHasReference?: boolean
   zoneNames?: string[]
+  /** Comprobante válido recibido en este turno que cubre el total esperado del pedido */
+  hasValidReceiptCoveringTotal?: boolean
+  detectedReceiptBank?: string | null
   hasActiveOrder: boolean
   nowMillis: number
   maxExistingAgeMs?: number
@@ -596,24 +667,45 @@ export function decideDeterministicConfirmation<T extends PreorderLike>(
   const paymentReply = extractPaymentMethodConfirmation(input.customerTurnText)
   const isCashPaymentConfirmation =
     paymentReply === 'cash' && textAsksForPaymentToConfirm(input.lastAssistantText)
+  const isReceiptConfirmation = input.hasValidReceiptCoveringTotal === true
 
-  if (!isAffirmativeReply(input.customerTurnText) && !isCashPaymentConfirmation) {
-    return { confirmed: false, reason: 'cliente_no_afirmo' }
-  }
-  if (!textAsksForConfirmation(input.lastAssistantText)) {
-    return { confirmed: false, reason: 'tienda_no_pidio_confirmacion' }
+  if (!isReceiptConfirmation) {
+    if (!isAffirmativeReply(input.customerTurnText) && !isCashPaymentConfirmation) {
+      return { confirmed: false, reason: 'cliente_no_afirmo' }
+    }
+    if (!textAsksForConfirmation(input.lastAssistantText)) {
+      return { confirmed: false, reason: 'tienda_no_pidio_confirmacion' }
+    }
   }
   if (textAsksForConfirmation(input.replyText) && !input.replyClaimsPlaced) {
     return { confirmed: false, reason: 'la_respuesta_vuelve_a_preguntar' }
   }
 
-  const withInferredCash = (candidate: T | null | undefined): T | null | undefined => {
-    if (!candidate || !isCashPaymentConfirmation || candidate.paymentMethod) return candidate
-    return { ...candidate, paymentMethod: 'cash' }
+  const withInferredDefaults = (candidate: T | null | undefined): T | null | undefined => {
+    if (!candidate) return candidate
+    let next: T = { ...candidate }
+    if (isCashPaymentConfirmation && !next.paymentMethod) {
+      next = { ...next, paymentMethod: 'cash' }
+    } else if (isReceiptConfirmation) {
+      if (!next.paymentMethod) {
+        next = { ...next, paymentMethod: 'transfer' }
+      }
+      if (
+        (next.paymentMethod === 'transfer' || next.paymentMethod === 'mixed') &&
+        input.detectedReceiptBank &&
+        !next.selectedBank
+      ) {
+        next = { ...next, selectedBank: input.detectedReceiptBank }
+      }
+    }
+    if (!next.timingType && !next.scheduledTime && input.storeIsOpenNow === true) {
+      next = { ...next, timingType: 'immediate' }
+    }
+    return next
   }
 
-  const draftCandidate = withInferredCash(input.draft)
-  const existingCandidate = withInferredCash(input.existing)
+  const draftCandidate = withInferredDefaults(input.draft)
+  const existingCandidate = withInferredDefaults(input.existing)
 
   const draftIsRelevant = Boolean(
     draftCandidate && Array.isArray(draftCandidate.items) && draftCandidate.items.length > 0
@@ -626,6 +718,7 @@ export function decideDeterministicConfirmation<T extends PreorderLike>(
 
   const readinessOpts: PreorderReadinessOptions = {
     pickupAllowed: input.pickupAllowed,
+    storeIsOpenNow: input.storeIsOpenNow,
     requiresCustomerName: input.requiresCustomerName,
     savedLocationHasReference: input.savedLocationHasReference,
     zoneNames: input.zoneNames,
@@ -636,9 +729,11 @@ export function decideDeterministicConfirmation<T extends PreorderLike>(
       confirmed: true,
       preorder: draftCandidate as T,
       source: 'draft',
-      reason: isCashPaymentConfirmation
-        ? 'pago_efectivo_con_borrador_completo'
-        : 'afirmacion_con_borrador_completo',
+      reason: isReceiptConfirmation
+        ? 'comprobante_valido_con_borrador_completo'
+        : isCashPaymentConfirmation
+          ? 'pago_efectivo_con_borrador_completo'
+          : 'afirmacion_con_borrador_completo',
     }
   }
   if (existingIsRecent && isPreorderReadyForOrder(existingCandidate, readinessOpts)) {
@@ -646,9 +741,11 @@ export function decideDeterministicConfirmation<T extends PreorderLike>(
       confirmed: true,
       preorder: existingCandidate as T,
       source: 'existing',
-      reason: isCashPaymentConfirmation
-        ? 'pago_efectivo_con_borrador_previo_completo'
-        : 'afirmacion_con_borrador_previo_completo',
+      reason: isReceiptConfirmation
+        ? 'comprobante_valido_con_borrador_previo_completo'
+        : isCashPaymentConfirmation
+          ? 'pago_efectivo_con_borrador_previo_completo'
+          : 'afirmacion_con_borrador_previo_completo',
     }
   }
   if (input.requiresCustomerName) {

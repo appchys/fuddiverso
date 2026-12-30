@@ -135,21 +135,40 @@ export const IRIS_GEMINI_RESPONSE_SCHEMA: Record<string, any> = {
 }
 
 /**
- * Instrucción compacta que se agrega al system prompt cuando se usa salida JSON estructurada.
+ * Instrucción limpia y autocontenida para modo de salida JSON estructurada (`responseSchema`).
+ * Evita cualquier mención contradictoria a etiquetas XML legacy.
  */
-export function buildIrisStructuredOutputInstructions(): string {
-  return [
+export function buildIrisStructuredOutputInstructions(opts?: { extractPreorder?: boolean }): string {
+  const extractPreorder = opts?.extractPreorder !== false
+  const lines: string[] = [
     '',
     '=== FORMATO DE SALIDA JSON OBLIGATORIO (SISTEMA) ===',
-    '- Responde SIEMPRE con un único objeto JSON válido (sin texto fuera del JSON) con estos campos:',
-    '  • "action": "reply" para responder al cliente, "silent" cuando NO debas enviar mensaje (equivale a [NO_REPLY]), o "handoff" para derivar a un humano.',
-    '  • "message": texto final para el cliente (vacío "" si action="silent"). NUNCA incluyas etiquetas como <PREORDER_JSON>, <REASONING>, <NO_REPLY/> ni [NO_REPLY] dentro de "message".',
-    '  • "preorder": objeto con los datos del pedido (hasOrderIntent, cancelled, customerConfirmed, items, timingType ["immediate"|"scheduled"|null], scheduledDate, scheduledTime, deliveryType ["delivery"|"pickup"|null], selectedLocationId, customLocationInput, customLocationReference, paymentMethod ["cash"|"transfer"|"mixed"|null], selectedBank, cashAmount, transferAmount, customerName, notas, updateOrderId, isNewSeparateOrder) o null si no hay pedido. Usa null cuando un campo aún no se conozca.',
-    '  • "reasoning": explicación interna breve (1-2 frases) de tu decisión.',
-    '  • "clientNote": nota interna breve sobre el cliente o null.',
-    '  • "locationLabels": lista opcional [{ "locationId": "...", "label": "..." }] o null.',
-    '  • "sendPickupPhoto": true solo si corresponde enviar la foto de referencia para retiro en tienda.',
-  ].join('\n')
+    '- Responde SIEMPRE con un único objeto JSON válido (sin texto ni bloques fuera del JSON) con estos campos:',
+    '  • "action": "reply" para responder al cliente, "silent" cuando NO debas enviar ningún mensaje al cliente, o "handoff" solo si debes derivar a un humano.',
+    '  • "message": texto final para el cliente en WhatsApp/Instagram (vacío "" cuando action="silent"). NUNCA incluyas etiquetas XML, bloques JSON ni tokens internos dentro de "message".',
+    '  • "preorder": objeto con el estado ACTUAL COMPLETO del pedido cuando el cliente está armando, modificando, confirmando o cancelando un pedido; o null únicamente si es una charla/consulta sin pedido nuevo ni edición en curso.',
+    '  • "reasoning": explicación interna breve (1-2 frases) de qué entendiste, qué datos ya tenías y qué decidiste pedir o confirmar.',
+    '  • "clientNote": nota interna breve y accionable (máx 220 chars) sobre el cliente solo si detectaste un dato útil nuevo para futuras atenciones; si no, null.',
+    '  • "locationLabels": lista [{ "locationId": "ID_EXACTO_DEL_CLIENTE", "label": "Casa" }] solo cuando quede confirmado inequívocamente un alias ("mi casa", "mi trabajo") de una ubicación guardada sin etiqueta; si no, null.',
+    '  • "sendPickupPhoto": true únicamente cuando aceptes un retiro en tienda (o pidan indicaciones para retirar) y la foto de referencia del local esté disponible y aún no enviada.',
+  ]
+
+  if (extractPreorder) {
+    lines.push(
+      '',
+      'Reglas estrictas del objeto "preorder":',
+      '- PERSISTENCIA ENTRE TURNOS (CRÍTICO): Mientras haya un pedido nuevo en proceso en la conversación (desde que el cliente elige productos hasta que se confirma), incluye SIEMPRE el objeto "preorder" con `hasOrderIntent: true` y TODOS los datos acumulados hasta ese momento (items, deliveryType, ubicación, timingType, paymentMethod, customerName, notas). NUNCA devuelvas `"preorder": null` ni `"items": []` en turnos intermedios (como al calcular envío, responder cuánto demora, enviar cuentas bancarias o pedir confirmación) ni en el turno de confirmación.',
+      '- CONFIRMACIÓN ("customerConfirmed"): Mantén `customerConfirmed: false` mientras falten datos obligatorios (productos, entrega, referencia si la ubicación es nueva, método de pago o nombre real si es cliente nuevo) O en el mismo turno en que muestras el resumen final preguntando si confirma. Pon `customerConfirmed: true` ÚNICAMENTE cuando todos los datos obligatorios estén completos Y el cliente ya haya confirmado el resumen/total (afirmación explícita, pago en efectivo confirmado tras conocer el total, o envío de comprobante válido tras conocer el total).',
+      '- CLIENTE NUEVO ("customerName"): Si el cliente figura como NUEVO (no registrado en Fuddi) y escribió/dictó su nombre real en el chat, colócalo en `customerName` (jamás inventes un nombre ni uses apodos; si aún no lo ha dicho, usa null y pídeselo antes de confirmar).',
+      '- PRODUCTOS Y COMBOS ("items"): Usa siempre los `[id:...]` exactos del catálogo en `productId` y el nombre exacto de la variante en `variantName`. En combos armables por porciones (`[COMBO, mín. N opciones]`), agrega un elemento por cada opción elegida con `quantity` igual al número de porciones.',
+      '- UBICACIÓN Y NOTAS: Usa `selectedLocationId` solo con un `[locId:...]` real del cliente. Para ubicaciones nuevas usa `customLocationInput` (enlace/coordenadas GPS) y `customLocationReference` (lugar principal + referencia visual exacta para el repartidor, ej. "Belén, casa blanca a 2 cuadras de..."). NUNCA mezcles dedicatorias o instrucciones de cocina en la dirección; colócalas en `notas`.',
+      '- HORARIO AGENDADO: Cuando `timingType: "scheduled"`, usa `scheduledDate` ("YYYY-MM-DD" con la Fecha ISO de hoy o mañana del contexto) y `scheduledTime` en formato 24h ("HH:mm") dentro del horario de atención.',
+      '- PAGO Y MIXTO: En transferencia/mixto coloca el banco detectado o indicado en `selectedBank`. En `paymentMethod: "mixed"`, coloca montos exactos en `cashAmount` y `transferAmount` cuya suma cuadre con el total (productos + envío).',
+      '- MODIFICACIÓN DE ORDEN ACTIVA vs CONSULTAS: Si el cliente ya tiene una orden activa "(modificable)" y confirma un cambio real, coloca su `[orderId:...]` en `updateOrderId` con el estado final completo; usa `isNewSeparateOrder: true` solo si pide un segundo pedido aparte. Si ya tiene orden activa y solo saluda, agradece, envía comprobante o avisa de un pedido web sin pedir cambios, pon `"preorder": null`. Si cancela todo el pedido en borrador, devuelve `{"hasOrderIntent":true,"cancelled":true,"items":[]}`.'
+    )
+  }
+
+  return lines.join('\n')
 }
 
 /**

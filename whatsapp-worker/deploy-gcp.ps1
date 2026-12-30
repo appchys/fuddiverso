@@ -22,6 +22,7 @@ Copy-Item (Join-Path $RootDir "src\lib\ai-chat-agent.ts") (Join-Path $BundleDir 
 Copy-Item (Join-Path $RootDir "src\lib\iris-structured-output.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\iris-text-utils.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\iris-order-decision.ts") (Join-Path $BundleDir "src\lib")
+Copy-Item (Join-Path $RootDir "src\lib\product-smart-match.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\message-batcher.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\ai-pause-utils.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\ai-agent-logs.ts") (Join-Path $BundleDir "src\lib")
