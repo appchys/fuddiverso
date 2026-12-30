@@ -16,6 +16,7 @@ import {
   computeClientFanRank,
   extractPiecesFromItem,
   formatHourRangeLabel,
+  formatSpanishShortDate,
   getEcuadorDateParts,
   getFoodiePersona,
   getItemVariantString,
@@ -28,6 +29,47 @@ const SNAPSHOT_COLLECTION = 'storeWrappedSnapshots'
 const WRAPPED_SNAPSHOT_VERSION = 1
 const SNAPSHOT_TTL_MS = 30 * 60 * 1000 // 30 min
 const MIN_ORDERS_FOR_WRAPPED = 3
+const INVISIBLE_PHONE_CHARS_REGEX = /[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g
+const FIRESTORE_IN_QUERY_LIMIT = 30
+
+export function sanitizePhoneInput(raw: unknown): string {
+  return String(raw || '').replace(INVISIBLE_PHONE_CHARS_REGEX, '').trim()
+}
+
+export function buildPhoneQueryVariants(
+  normalizedPhones: string[],
+  rawPhones: string[] = []
+): string[] {
+  const variants = new Set<string>()
+  for (let i = 0; i < normalizedPhones.length; i++) {
+    const ph = sanitizePhoneInput(normalizedPhones[i])
+    if (!ph) continue
+    variants.add(ph)
+    if (/^09\d{8}$/.test(ph)) {
+      const noZero = ph.slice(1)
+      variants.add(`+593${noZero}`)
+      variants.add(`593${noZero}`)
+      variants.add(`${ph} `)
+      variants.add(`\u202A${ph}\u202C`)
+      variants.add(`\u202A+593${noZero}\u202C`)
+    }
+  }
+  for (let i = 0; i < rawPhones.length; i++) {
+    const rawStr = String(rawPhones[i] || '').trim()
+    if (rawStr) variants.add(rawStr)
+    const sanitized = sanitizePhoneInput(rawPhones[i])
+    if (sanitized) variants.add(sanitized)
+  }
+  return Array.from(variants)
+}
+
+function chunkArray<T>(items: T[], size: number): T[][] {
+  const chunks: T[][] = []
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size))
+  }
+  return chunks
+}
 
 export interface StoreWrappedInternalSnapshot {
   version: number
@@ -151,10 +193,10 @@ export async function computeStoreWrappedGeneral(
     typeof bizData.image === 'string' && bizData.image.trim() ? bizData.image.trim() : null
 
   const excludedPhones = new Set<string>()
-  const bizPhone = normalizeEcuadorianPhone(String(bizData.phone || ''))
+  const bizPhone = normalizeEcuadorianPhone(sanitizePhoneInput(bizData.phone))
   if (bizPhone) excludedPhones.add(bizPhone)
   deliveriesSnap.forEach((d) => {
-    const ph = normalizeEcuadorianPhone(String(d.data()?.celular || ''))
+    const ph = normalizeEcuadorianPhone(sanitizePhoneInput(d.data()?.celular))
     if (ph) excludedPhones.add(ph)
   })
 
@@ -196,7 +238,7 @@ export async function computeStoreWrappedGeneral(
     const cust = (data.customer && typeof data.customer === 'object'
       ? data.customer
       : {}) as Record<string, unknown>
-    const custPhone = normalizeEcuadorianPhone(String(cust.phone || ''))
+    const custPhone = normalizeEcuadorianPhone(sanitizePhoneInput(cust.phone))
     const custName = String(cust.name || '').trim()
     if (
       custPhone &&
@@ -413,10 +455,15 @@ export async function getClientStoreWrappedPersonalServer(params: {
   const adminDb = ensureAdminDb()
   if (!adminDb) return null
 
-  const phoneSet = new Set<string>()
+  const normalizedPhoneSet = new Set<string>()
+  const rawPhoneSet = new Set<string>()
   const addPhone = (raw?: string) => {
-    const np = normalizeEcuadorianPhone(String(raw || ''))
-    if (np && isValidRealClientPhone(np)) phoneSet.add(np)
+    const rawTrimmed = String(raw || '').trim()
+    if (rawTrimmed) rawPhoneSet.add(rawTrimmed)
+    const sanitized = sanitizePhoneInput(raw)
+    if (sanitized) rawPhoneSet.add(sanitized)
+    const np = normalizeEcuadorianPhone(sanitized)
+    if (np) normalizedPhoneSet.add(np)
   }
 
   addPhone(params.phone)
@@ -427,42 +474,70 @@ export async function getClientStoreWrappedPersonalServer(params: {
   }
 
   let clientFirstName: string | null = null
+  const mergeClientDocData = (cData: Record<string, unknown>) => {
+    if (!clientFirstName) {
+      const rawFullName = String(cData.nombres || '').trim()
+      if (rawFullName && !isExcludedClientName(rawFullName)) {
+        clientFirstName = rawFullName.split(/\s+/)[0] || null
+      }
+    }
+    addPhone(String(cData.celular || ''))
+    if (Array.isArray(cData.additionalPhones)) {
+      for (let i = 0; i < cData.additionalPhones.length; i++) {
+        addPhone(String(cData.additionalPhones[i] || ''))
+      }
+    }
+  }
+
   if (params.clientId) {
     try {
       const clientSnap = await adminDb.collection('clients').doc(params.clientId).get()
       if (clientSnap.exists) {
-        const cData = clientSnap.data() || {}
-        const rawFullName = String(cData.nombres || '').trim()
-        if (rawFullName && !isExcludedClientName(rawFullName)) {
-          clientFirstName = rawFullName.split(/\s+/)[0] || null
-        }
-        addPhone(String(cData.celular || ''))
-        if (Array.isArray(cData.additionalPhones)) {
-          for (let i = 0; i < cData.additionalPhones.length; i++) {
-            addPhone(String(cData.additionalPhones[i] || ''))
-          }
-        }
+        mergeClientDocData(clientSnap.data() || {})
       }
     } catch (err) {
-      console.warn('[store-wrapped-server] Error leyendo cliente:', err)
+      console.warn('[store-wrapped-server] Error leyendo cliente por ID:', err)
     }
   }
 
-  const phones = Array.from(phoneSet)
-  if (phones.length === 0) return null
+  const primaryNormalizedPhone = Array.from(normalizedPhoneSet)[0]
+  if (primaryNormalizedPhone) {
+    try {
+      const phoneMatchSnap = await adminDb
+        .collection('clients')
+        .where('celular', '==', primaryNormalizedPhone)
+        .limit(3)
+        .get()
+      phoneMatchSnap.forEach((docSnap) => {
+        mergeClientDocData(docSnap.data() || {})
+      })
+    } catch (err) {
+      console.warn('[store-wrapped-server] Error buscando cliente por celular:', err)
+    }
+  }
 
+  const normalizedPhones = Array.from(normalizedPhoneSet)
+  const rawPhones = Array.from(rawPhoneSet)
+  const phoneVariants = buildPhoneQueryVariants(normalizedPhones, rawPhones)
+  if (phoneVariants.length === 0) return null
+
+  const phoneChunks = chunkArray(phoneVariants, FIRESTORE_IN_QUERY_LIMIT)
   const { startTs, endTs } = getYearBoundsUtc(params.year)
   const [prodsSnap, ...orderSnaps] = await Promise.all([
     adminDb.collection('products').where('businessId', '==', params.businessId).get(),
-    ...phones.map((ph) =>
+    ...phoneChunks.map((chunk) =>
       adminDb
         .collection('orders')
-        .where('customer.phone', '==', ph)
+        .where('customer.phone', 'in', chunk)
         .where('createdAt', '>=', startTs)
         .where('createdAt', '<', endTs)
-        .select('businessId', 'status', 'items', 'createdAt')
+        .orderBy('createdAt', 'desc')
+        .select('businessId', 'status', 'items', 'createdAt', 'customer')
         .get()
-        .catch(() => null)
+        .catch((err) => {
+          console.error('[store-wrapped-server] Error consultando pedidos del cliente:', err)
+          throw err
+        })
     ),
   ])
 
@@ -472,9 +547,11 @@ export async function getClientStoreWrappedPersonalServer(params: {
   })
 
   const seenOrderIds = new Set<string>()
-  const signatureLabel = params.internalSnapshot.general.signaturePiece?.label || null
+  const storeSignatureLabel = params.internalSnapshot.general.signaturePiece?.label || null
+  const storeSignatureCount = params.internalSnapshot.general.signaturePiece?.count || 0
   const businessImage = params.internalSnapshot.general.businessImage
 
+  const personalPieceCounts = new Map<string, number>()
   const favCounts = new Map<
     string,
     { name: string; count: number; image: string | null; productId?: string }
@@ -485,12 +562,11 @@ export async function getClientStoreWrappedPersonalServer(params: {
 
   let ordersCount = 0
   let totalItems = 0
-  let signatureUnits = 0
   let freebiesEarned = 0
+  let earliestOrderMs = 0
 
   for (let sIdx = 0; sIdx < orderSnaps.length; sIdx++) {
     const snap = orderSnaps[sIdx]
-    if (!snap) continue
     snap.forEach((docSnap) => {
       if (seenOrderIds.has(docSnap.id)) return
       const data = docSnap.data() || {}
@@ -501,8 +577,22 @@ export async function getClientStoreWrappedPersonalServer(params: {
       seenOrderIds.add(docSnap.id)
       ordersCount += 1
 
+      if (!clientFirstName) {
+        const custObj =
+          data.customer && typeof data.customer === 'object'
+            ? (data.customer as Record<string, unknown>)
+            : null
+        const fallbackName = String(custObj?.name || '').trim()
+        if (fallbackName && !isExcludedClientName(fallbackName)) {
+          clientFirstName = fallbackName.split(/\s+/)[0] || null
+        }
+      }
+
       const createdMs = parseTimestampMs(data.createdAt)
       if (createdMs > 0) {
+        if (earliestOrderMs === 0 || createdMs < earliestOrderMs) {
+          earliestOrderMs = createdMs
+        }
         const parts = getEcuadorDateParts(createdMs)
         if (parts.monthIndex >= 0 && parts.monthIndex < 12) monthCounts[parts.monthIndex] += 1
         if (parts.dayOfWeek >= 0 && parts.dayOfWeek < 7) dayCounts[parts.dayOfWeek] += 1
@@ -521,12 +611,14 @@ export async function getClientStoreWrappedPersonalServer(params: {
         if (freebie) freebiesEarned += qty
 
         const prod = resolveCatalogProductForItem(item, prodById)
-        if (signatureLabel) {
-          const pieces = extractPiecesFromItem(item, prod)
-          for (let j = 0; j < pieces.length; j++) {
-            if (pieces[j].label === signatureLabel) {
-              signatureUnits += pieces[j].count
-            }
+        const pieces = extractPiecesFromItem(item, prod)
+        for (let j = 0; j < pieces.length; j++) {
+          const piece = pieces[j]
+          if (piece.label && piece.count > 0) {
+            personalPieceCounts.set(
+              piece.label,
+              (personalPieceCounts.get(piece.label) || 0) + piece.count
+            )
           }
         }
 
@@ -558,8 +650,34 @@ export async function getClientStoreWrappedPersonalServer(params: {
     })
   }
 
-  const favoriteItem =
-    Array.from(favCounts.values()).sort((a, b) => b.count - a.count)[0] || null
+  const sortedPersonalPieces: WrappedPieceStat[] = Array.from(personalPieceCounts.entries())
+    .map(([label, count]) => ({ label, count }))
+    .filter((p) => p.count > 0)
+    .sort((a, b) => b.count - a.count)
+
+  const signatureLabel = storeSignatureLabel || sortedPersonalPieces[0]?.label || null
+  const signatureUnits = signatureLabel ? personalPieceCounts.get(signatureLabel) || 0 : 0
+  const otherPieces = sortedPersonalPieces
+    .filter((p) => p.label !== signatureLabel)
+    .slice(0, 2)
+
+  let communitySharePercent: number | null = null
+  if (
+    signatureUnits > 0 &&
+    storeSignatureLabel &&
+    signatureLabel === storeSignatureLabel &&
+    storeSignatureCount > 0
+  ) {
+    const pct = Math.round((signatureUnits / storeSignatureCount) * 1000) / 10
+    if (pct >= 0.5) communitySharePercent = pct
+  }
+
+  const topItems = Array.from(favCounts.values())
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 3)
+  const favoriteItem = topItems[0] || null
+  const firstOrderDateLabel =
+    earliestOrderMs > 0 ? formatSpanishShortDate(earliestOrderMs) || null : null
   const bestMonthIdx = getBestKey(monthCounts)
   const bestDayIdx = getBestKey(dayCounts)
   const bestHourIdx = getBestKey(hourCounts)
@@ -576,6 +694,10 @@ export async function getClientStoreWrappedPersonalServer(params: {
     signatureUnits,
     signatureLabel,
     favoriteItem,
+    topItems,
+    otherPieces,
+    firstOrderDateLabel,
+    communitySharePercent,
     favoriteDay: bestDayIdx !== null ? SPANISH_DAYS[bestDayIdx] : null,
     busiestMonth: bestMonthIdx !== null ? SPANISH_MONTHS[bestMonthIdx] : null,
     foodiePersona: bestHourIdx !== null ? getFoodiePersona(bestHourIdx) : null,

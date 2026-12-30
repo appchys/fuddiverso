@@ -276,28 +276,40 @@ async function generateWrappedPosterBlob(params: {
     ctx.textAlign = 'center'
   }
 
-  const stat1Label = storeStats.topCombo ? 'Combo #1' : 'Favorito #1'
-  const stat1Value = storeStats.topCombo?.name || storeStats.topProduct?.name || `${storeStats.totalOrders} pedidos`
+  const hasPersonalStats = Boolean(personal && personal.ordersCount > 0)
+  const stat1Label = hasPersonalStats
+    ? 'Tu favorito #1'
+    : storeStats.topCombo
+    ? 'Combo #1'
+    : 'Favorito #1'
+  const stat1Value = hasPersonalStats
+    ? personal!.favoriteItem?.name ||
+      storeStats.topCombo?.name ||
+      storeStats.topProduct?.name ||
+      `${personal!.ordersCount} pedidos`
+    : storeStats.topCombo?.name || storeStats.topProduct?.name || `${storeStats.totalOrders} pedidos`
   drawStatBlock(stat1Label, stat1Value, 148, y, 784)
   y += 206
 
-  const stat2Label =
-    personal && personal.ordersCount > 0 && personal.signatureUnits > 0
-      ? `Tus ${personal.signatureLabel || 'unidades'}`
-      : 'Pedidos de la comunidad'
-  const stat2Value =
-    personal && personal.ordersCount > 0 && personal.signatureUnits > 0
-      ? `${personal.signatureUnits.toLocaleString('es-EC')} unidades`
-      : `${storeStats.totalOrders.toLocaleString('es-EC')} pedidos`
+  const stat2Label = hasPersonalStats
+    ? personal!.signatureUnits > 0 && personal!.signatureLabel
+      ? `Tus ${personal!.signatureLabel}`
+      : 'Tus platos'
+    : 'Pedidos de la comunidad'
+  const stat2Value = hasPersonalStats
+    ? personal!.signatureUnits > 0
+      ? `${personal!.signatureUnits.toLocaleString('es-EC')} unidades`
+      : `${personal!.totalItems.toLocaleString('es-EC')} platos`
+    : `${storeStats.totalOrders.toLocaleString('es-EC')} pedidos`
   drawStatBlock(stat2Label, stat2Value, 148, y, 376)
 
   const stat3Label =
-    personal && personal.ordersCount > 0 && personal.foodiePersona
+    hasPersonalStats && personal!.foodiePersona
       ? 'Tu perfil'
       : 'Mes récord'
   const stat3Value =
-    personal && personal.ordersCount > 0 && personal.foodiePersona
-      ? personal.foodiePersona.title
+    hasPersonalStats && personal!.foodiePersona
+      ? personal!.foodiePersona.title
       : storeStats.busiestMonth?.label || `${storeStats.year}`
   drawStatBlock(stat3Label, stat3Value, 556, y, 376)
 
@@ -330,8 +342,15 @@ export default function StoreWrappedModal({
 
   const [personal, setPersonal] = useState<StoreWrappedPersonalStats | null>(null)
   const [personalLoading, setPersonalLoading] = useState(false)
+  const [personalError, setPersonalError] = useState(false)
+  const [retryNonce, setRetryNonce] = useState(0)
   const [shareToast, setShareToast] = useState<string | null>(null)
   const [savingPoster, setSavingPoster] = useState(false)
+
+  const additionalPhonesKey = useMemo(
+    () => (Array.isArray(user?.additionalPhones) ? user!.additionalPhones.join(',') : ''),
+    [user?.additionalPhones]
+  )
 
   const touchStartXRef = useRef<number | null>(null)
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -361,16 +380,19 @@ export default function StoreWrappedModal({
     if (!isOpen || !business?.id) return
     if (!user?.id && !user?.celular) {
       setPersonal(null)
+      setPersonalError(false)
+      setPersonalLoading(false)
       lastFetchedUserKeyRef.current = null
       return
     }
 
-    const fetchKey = `${business.id}_${user.id || ''}_${user.celular || ''}`
+    const fetchKey = `${business.id}_${user.id || ''}_${user.celular || ''}_${additionalPhonesKey}`
     if (lastFetchedUserKeyRef.current === fetchKey) return
-    lastFetchedUserKeyRef.current = fetchKey
 
+    let cancelled = false
     const controller = new AbortController()
     setPersonalLoading(true)
+    setPersonalError(false)
 
     fetch('/api/store/wrapped', {
       method: 'POST',
@@ -378,32 +400,41 @@ export default function StoreWrappedModal({
       signal: controller.signal,
       body: JSON.stringify({
         businessId: business.id,
-        clientId: user.id,
-        phone: user.celular,
+        clientId: user.id || undefined,
+        phone: user.celular || undefined,
         additionalPhones: user.additionalPhones,
       }),
     })
       .then(async (res) => {
-        if (!res.ok) return null
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`)
+        }
         return res.json()
       })
       .then((payload) => {
+        if (cancelled) return
         if (payload?.ok && payload?.personal) {
+          lastFetchedUserKeyRef.current = fetchKey
           setPersonal(payload.personal as StoreWrappedPersonalStats)
+          setPersonalError(false)
+        } else {
+          setPersonalError(true)
         }
       })
       .catch((err) => {
-        if (err?.name !== 'AbortError') {
-          console.warn('Error cargando Wrapped personal:', err)
-          lastFetchedUserKeyRef.current = null
-        }
+        if (cancelled || err?.name === 'AbortError') return
+        console.warn('Error cargando Wrapped personal:', err)
+        setPersonalError(true)
       })
       .finally(() => {
-        setPersonalLoading(false)
+        if (!cancelled) setPersonalLoading(false)
       })
 
-    return () => controller.abort()
-  }, [isOpen, business.id, user?.id, user?.celular, user?.additionalPhones])
+    return () => {
+      cancelled = true
+      controller.abort()
+    }
+  }, [isOpen, business.id, user?.id, user?.celular, additionalPhonesKey, retryNonce])
 
   const slides: SlideKind[] = useMemo(() => {
     const list: SlideKind[] = ['cover', 'community_number', 'top_item', 'rhythm']
@@ -443,9 +474,16 @@ export default function StoreWrappedModal({
     }
   }, [activeIndex, goToSlide])
 
+  // Resetear progreso cuando cambia el tipo de slide (ej. de carga a personal_summary)
+  useEffect(() => {
+    progressRef.current = 0
+    setProgress(0)
+  }, [currentSlide])
+
   // Auto-avance suave con requestAnimationFrame
   useEffect(() => {
     if (!isOpen || isPaused || isHolding || isLoginSidebarOpen) return
+    if (personalLoading && currentSlide === 'empty_personal') return
     if (activeIndex >= totalSlides - 1) {
       setProgress(1)
       return
@@ -471,7 +509,7 @@ export default function StoreWrappedModal({
 
     rafId = requestAnimationFrame(tick)
     return () => cancelAnimationFrame(rafId)
-  }, [isOpen, isPaused, isHolding, isLoginSidebarOpen, activeIndex, totalSlides])
+  }, [isOpen, isPaused, isHolding, isLoginSidebarOpen, personalLoading, currentSlide, activeIndex, totalSlides])
 
   // Navegación por teclado (pausada cuando UserSidebar está abierto encima)
   useEffect(() => {
@@ -808,7 +846,7 @@ export default function StoreWrappedModal({
         >
           <AnimatePresence mode="wait">
             <motion.div
-              key={`${currentSlide}-${user?.id || 'guest'}`}
+              key={`${currentSlide}-${user?.id || user?.celular || 'guest'}`}
               initial={{ opacity: 0, y: 18, scale: 0.98 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: -14, scale: 0.98 }}
@@ -845,6 +883,20 @@ export default function StoreWrappedModal({
                       <span className="font-extrabold text-white">{business.name}</span>.
                     </p>
                   </div>
+
+                  {personal && personal.ordersCount > 0 && (
+                    <div className="inline-flex flex-wrap items-center justify-center gap-1.5 px-4 py-2 rounded-full bg-white/20 backdrop-blur-sm border border-white/30 text-xs font-extrabold text-white shadow-sm">
+                      <span>
+                        Tú aportaste {personal.ordersCount.toLocaleString('es-EC')}{' '}
+                        {personal.ordersCount === 1 ? 'pedido' : 'pedidos'} este año
+                      </span>
+                      {personal.fanRank && personal.fanRank <= 10 ? (
+                        <span className="text-[#F5C26B]">· Fan #{personal.fanRank}</span>
+                      ) : personal.topPercent ? (
+                        <span className="text-[#F5C26B]">· Top {personal.topPercent}%</span>
+                      ) : null}
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-2 gap-3 max-w-xs mx-auto pt-2">
                     <div className="rounded-2xl bg-white/15 backdrop-blur-sm border border-white/20 p-3.5">
@@ -918,6 +970,25 @@ export default function StoreWrappedModal({
                       <p className="text-base font-black text-[#1F1A17] mt-1">
                         {storeStats.topProduct.name}
                       </p>
+                    </div>
+                  )}
+
+                  {personal && personal.ordersCount > 0 && (
+                    <div className="bg-white rounded-3xl p-4 border border-[#E8E1D3] shadow-[0_6px_22px_rgba(38,30,22,0.06)] max-w-xs mx-auto flex flex-col items-center gap-1.5">
+                      <p className="text-xs sm:text-sm font-extrabold text-[#1F1A17] leading-snug">
+                        {personal.signatureUnits > 0 && personal.signatureLabel
+                          ? `¡Y tú solo(a) te comiste ${personal.signatureUnits.toLocaleString(
+                              'es-EC'
+                            )} ${personal.signatureLabel}!`
+                          : `¡Y ${personal.ordersCount.toLocaleString('es-EC')} de esos ${
+                              personal.ordersCount === 1 ? 'pedido fue tuyo' : 'pedidos fueron tuyos'
+                            }!`}
+                      </p>
+                      {personal.communitySharePercent !== null && (
+                        <span className="px-2.5 py-0.5 rounded-full bg-[#465945] text-white text-[10px] font-black tabular-nums">
+                          {personal.communitySharePercent.toLocaleString('es-EC')}% del total
+                        </span>
+                      )}
                     </div>
                   )}
                 </div>
@@ -996,6 +1067,25 @@ export default function StoreWrappedModal({
                       ))}
                     </div>
                   )}
+
+                  {personal?.favoriteItem && (() => {
+                    const featured = storeStats.topCombo || storeStats.topProduct
+                    const matchesStoreTop = Boolean(
+                      featured &&
+                        featured.name.trim().toLowerCase() ===
+                          personal.favoriteItem.name.trim().toLowerCase()
+                    )
+                    return (
+                      <div className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-white/15 border border-white/25 text-xs font-extrabold text-white max-w-xs">
+                        <Heart size={13} className="text-[#F5C26B] fill-[#F5C26B] flex-shrink-0" />
+                        <span className="truncate">
+                          {matchesStoreTop
+                            ? '¡También fue tu favorito #1!'
+                            : `Tu favorito personal: ${personal.favoriteItem.name}`}
+                        </span>
+                      </div>
+                    )
+                  })()}
                 </div>
               )}
 
@@ -1068,13 +1158,13 @@ export default function StoreWrappedModal({
               )}
 
               {currentSlide === 'personal_summary' && personal && (
-                <div className="text-center space-y-6">
+                <div className="text-center space-y-5">
                   <div className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#C11640] text-white text-[11px] font-black uppercase tracking-wider shadow-md">
                     <Heart size={13} className="fill-white" />
                     <span>Tu resumen</span>
                   </div>
 
-                  <div className="space-y-2">
+                  <div className="space-y-1.5">
                     <p className="text-base sm:text-lg font-bold text-white/85">
                       {firstName
                         ? `${firstName}, tú fuiste parte de esto`
@@ -1086,6 +1176,12 @@ export default function StoreWrappedModal({
                     <p className="text-xl font-black text-[#F5C26B]">
                       {personal.ordersCount === 1 ? 'pedido este año' : 'pedidos este año'}
                     </p>
+                    {personal.totalItems > 0 && (
+                      <p className="text-xs font-semibold text-white/75 tabular-nums">
+                        {personal.totalItems.toLocaleString('es-EC')}{' '}
+                        {personal.totalItems === 1 ? 'plato disfrutado' : 'platos disfrutados'}
+                      </p>
+                    )}
                   </div>
 
                   {personal.fanRank && personal.fanRank <= 10 ? (
@@ -1099,27 +1195,55 @@ export default function StoreWrappedModal({
                     <div className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-[#465945] text-white text-xs font-extrabold border border-white/15 shadow-lg">
                       <Award size={15} className="text-[#F5C26B]" />
                       <span>
-                        Top {personal.topPercent}% de fans de {business.name}
+                        Top {personal.topPercent}% de clientes de {business.name}
                       </span>
                     </div>
                   ) : null}
 
                   {personal.signatureUnits > 0 && personal.signatureLabel && (
-                    <div className="bg-white/10 backdrop-blur-sm border border-white/15 rounded-3xl p-4 max-w-xs mx-auto">
+                    <div className="bg-white/10 backdrop-blur-sm border border-white/15 rounded-3xl p-4 max-w-xs mx-auto space-y-2">
                       <p className="text-xs font-medium text-white/80">
                         Tú solo(a) te comiste
                       </p>
-                      <p className="text-2xl font-black text-white mt-1 tabular-nums">
+                      <p className="text-2xl font-black text-white leading-tight tabular-nums">
                         {animatedPersonalSignature.toLocaleString('es-EC')}{' '}
                         {personal.signatureLabel}
                       </p>
+                      {personal.otherPieces && personal.otherPieces.length > 0 && (
+                        <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1">
+                          {personal.otherPieces.map((piece) => (
+                            <span
+                              key={piece.label}
+                              className="px-2.5 py-1 rounded-full bg-white/12 border border-white/15 text-[10px] font-extrabold text-white/95 tabular-nums"
+                            >
+                              +{piece.count.toLocaleString('es-EC')} {piece.label}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </div>
+                  )}
+
+                  {personal.freebiesEarned > 0 && (
+                    <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-full bg-[#D57713] text-white text-xs font-extrabold shadow-md tabular-nums">
+                      <Gift size={14} />
+                      <span>
+                        Ganaste {personal.freebiesEarned.toLocaleString('es-EC')}{' '}
+                        {personal.freebiesEarned === 1 ? 'premio gratis' : 'premios gratis'}
+                      </span>
+                    </div>
+                  )}
+
+                  {personal.firstOrderDateLabel && (
+                    <p className="text-[11px] font-medium text-white/70">
+                      Tu primer antojo del año: {personal.firstOrderDateLabel}
+                    </p>
                   )}
                 </div>
               )}
 
               {currentSlide === 'personal_favorite' && personal && (
-                <div className="text-center space-y-5">
+                <div className="text-center space-y-4">
                   <div className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white border border-[#E8E1D3] text-[#C11640] text-[11px] font-black uppercase tracking-wider shadow-xs">
                     <Sparkles size={13} />
                     <span>Tu ADN Foodie</span>
@@ -1155,6 +1279,24 @@ export default function StoreWrappedModal({
                     </div>
                   )}
 
+                  {personal.topItems && personal.topItems.length > 1 && (
+                    <div className="space-y-1.5 max-w-xs mx-auto">
+                      {personal.topItems.slice(1, 3).map((item, idx) => (
+                        <div
+                          key={`${item.name}-${idx}`}
+                          className="flex items-center justify-between gap-2 px-3.5 py-2 rounded-2xl bg-white border border-[#E8E1D3] text-xs shadow-xs"
+                        >
+                          <span className="font-extrabold text-[#1F1A17] truncate">
+                            #{idx + 2} {item.name}
+                          </span>
+                          <span className="font-black text-[#C11640] tabular-nums flex-shrink-0">
+                            {item.count} {item.count === 1 ? 'vez' : 'veces'}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
                   {personal.foodiePersona && (
                     <div className="bg-white rounded-3xl p-4 border border-[#E8E1D3] shadow-[0_4px_20px_rgba(38,30,22,0.05)] max-w-xs mx-auto space-y-1.5">
                       <p className="text-[10px] font-bold uppercase tracking-wider text-[#D57713]">
@@ -1166,7 +1308,7 @@ export default function StoreWrappedModal({
                       <p className="text-xs font-medium text-[#6E655D]">
                         {personal.foodiePersona.subtitle}
                       </p>
-                      {(personal.favoriteDay || personal.busiestMonth) && (
+                      {(personal.favoriteDay || personal.busiestMonth || personal.totalItems > 0) && (
                         <div className="flex flex-wrap items-center justify-center gap-1.5 pt-2">
                           {personal.favoriteDay && (
                             <span className="px-2.5 py-1 rounded-full bg-[#F9F5E9] border border-[#E8E1D3] text-[10px] font-bold text-[#1F1A17]">
@@ -1176,6 +1318,11 @@ export default function StoreWrappedModal({
                           {personal.busiestMonth && (
                             <span className="px-2.5 py-1 rounded-full bg-[#F9F5E9] border border-[#E8E1D3] text-[10px] font-bold text-[#1F1A17]">
                               Mes top: {personal.busiestMonth}
+                            </span>
+                          )}
+                          {personal.totalItems > 0 && (
+                            <span className="px-2.5 py-1 rounded-full bg-[#F9F5E9] border border-[#E8E1D3] text-[10px] font-bold text-[#1F1A17] tabular-nums">
+                              {personal.totalItems} {personal.totalItems === 1 ? 'plato' : 'platos'}
                             </span>
                           )}
                         </div>
@@ -1221,6 +1368,33 @@ export default function StoreWrappedModal({
                         Calculando tu Wrapped en {business.name}...
                       </p>
                     </div>
+                  ) : personalError ? (
+                    <>
+                      <div className="w-16 h-16 rounded-3xl bg-white border border-[#E8E1D3] text-[#C11640] flex items-center justify-center mx-auto shadow-sm">
+                        <Sparkles size={28} />
+                      </div>
+                      <div className="space-y-2 max-w-xs mx-auto">
+                        <h3 className="text-2xl font-black tracking-tight leading-tight text-[#1F1A17]">
+                          ¡Ups! No pudimos leer tu resumen
+                        </h3>
+                        <p className="text-sm font-medium text-[#6E655D] leading-relaxed">
+                          No pudimos cargar tus datos personales en este momento. Intenta de nuevo en
+                          un segundo.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          lastFetchedUserKeyRef.current = null
+                          setPersonalError(false)
+                          setRetryNonce((prev) => prev + 1)
+                        }}
+                        className="w-full max-w-xs mx-auto py-3.5 px-6 rounded-full bg-[#C11640] hover:bg-[#A31135] text-white font-extrabold text-sm shadow-[0_8px_20px_rgba(193,22,64,0.25)] transition-all active:scale-[0.98]"
+                      >
+                        Reintentar
+                      </button>
+                    </>
                   ) : (
                     <>
                       <div className="w-16 h-16 rounded-3xl bg-white border border-[#E8E1D3] text-[#D57713] flex items-center justify-center mx-auto shadow-sm">
@@ -1314,25 +1488,49 @@ export default function StoreWrappedModal({
                     <div className="grid grid-cols-2 gap-2 text-left">
                       <div className="rounded-2xl bg-white border border-[#E8E1D3] p-3">
                         <p className="text-[9px] font-bold uppercase tracking-wider text-[#6E655D]">
-                          {storeStats.topCombo ? 'Combo #1' : 'Favorito #1'}
+                          {personal && personal.ordersCount > 0
+                            ? 'Tu favorito #1'
+                            : storeStats.topCombo
+                            ? 'Combo #1'
+                            : 'Favorito #1'}
                         </p>
                         <p className="text-xs font-black text-[#1F1A17] mt-0.5 line-clamp-2 leading-snug">
-                          {storeStats.topCombo?.name || storeStats.topProduct?.name || '—'}
+                          {personal && personal.ordersCount > 0
+                            ? personal.favoriteItem?.name ||
+                              storeStats.topCombo?.name ||
+                              storeStats.topProduct?.name ||
+                              '—'
+                            : storeStats.topCombo?.name || storeStats.topProduct?.name || '—'}
                         </p>
                       </div>
                       <div className="rounded-2xl bg-white border border-[#E8E1D3] p-3">
                         <p className="text-[9px] font-bold uppercase tracking-wider text-[#6E655D]">
-                          {personal && personal.ordersCount > 0 && personal.foodiePersona
-                            ? 'Tu perfil'
+                          {personal && personal.ordersCount > 0
+                            ? personal.signatureUnits > 0 && personal.signatureLabel
+                              ? `Tus ${personal.signatureLabel}`
+                              : 'Tus platos'
                             : 'Mes récord'}
                         </p>
-                        <p className="text-xs font-black text-[#1F1A17] mt-0.5 line-clamp-2 leading-snug">
-                          {personal && personal.ordersCount > 0 && personal.foodiePersona
-                            ? personal.foodiePersona.title
+                        <p className="text-xs font-black text-[#1F1A17] mt-0.5 line-clamp-2 leading-snug tabular-nums">
+                          {personal && personal.ordersCount > 0
+                            ? personal.signatureUnits > 0
+                              ? `${personal.signatureUnits.toLocaleString('es-EC')} unidades`
+                              : `${personal.totalItems.toLocaleString('es-EC')} platos`
                             : storeStats.busiestMonth?.label || '—'}
                         </p>
                       </div>
                     </div>
+
+                    {personal && personal.ordersCount > 0 && personal.foodiePersona && (
+                      <div className="rounded-2xl bg-white border border-[#E8E1D3] px-3 py-2 text-center">
+                        <p className="text-[9px] font-bold uppercase tracking-wider text-[#D57713]">
+                          Tu perfil
+                        </p>
+                        <p className="text-xs font-black text-[#1F1A17] leading-snug">
+                          {personal.foodiePersona.title}
+                        </p>
+                      </div>
+                    )}
 
                     <p className="text-center text-[11px] font-bold text-[#6E655D]">
                       fuddi.shop/{storeStats.businessUsername}

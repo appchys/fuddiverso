@@ -48,6 +48,10 @@ export interface StoreWrappedPersonalStats {
   signatureUnits: number
   signatureLabel: string | null
   favoriteItem: WrappedTopItem | null
+  topItems: WrappedTopItem[]
+  otherPieces: WrappedPieceStat[]
+  firstOrderDateLabel: string | null
+  communitySharePercent: number | null
   favoriteDay: string | null
   busiestMonth: string | null
   foodiePersona: WrappedFoodiePersona | null
@@ -135,6 +139,15 @@ export function getEcuadorDateParts(ms: number): {
     dayOfWeek: ec.getUTCDay(),
     hour: ec.getUTCHours(),
   }
+}
+
+export function formatSpanishShortDate(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return ''
+  const ec = new Date(ms + ECUADOR_OFFSET_MS)
+  const day = ec.getUTCDate()
+  const monthName = (SPANISH_MONTHS[ec.getUTCMonth()] || '').toLowerCase()
+  if (!day || !monthName) return ''
+  return `${day} de ${monthName}`
 }
 
 export function getItemVariantString(item: WrappedOrderItemInput): string {

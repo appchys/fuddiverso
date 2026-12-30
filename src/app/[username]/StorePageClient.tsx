@@ -38,7 +38,7 @@ import { detectVisitSource } from '@/lib/visit-source'
 import { isStoreOpen, getNextOpeningMessage } from '@/lib/store-utils'
 import { useAuth } from '@/contexts/AuthContext'
 import type { Business, Product } from '@/types'
-import type { BusinessRating } from '@/lib/database'
+import type { BusinessRating, FirestoreClient } from '@/lib/database'
 import type { StoreWrappedGeneralStats } from '@/lib/store-wrapped'
 import StoreHero from './_components/StoreHero'
 import StoreProductCard from './_components/StoreProductCard'
@@ -776,6 +776,37 @@ export default function StorePageClient({
     return `https://wa.me/${cleanNum}?text=${msg}`
   }, [business?.phone, business?.name])
 
+  const effectiveWrappedUser = useMemo<FirestoreClient | null>(() => {
+    if (user && (user.id || user.celular)) return user
+    if (!hasMounted) return null
+    try {
+      const legacyRaw = localStorage.getItem('clientData')
+      if (legacyRaw) {
+        const parsed = JSON.parse(legacyRaw) as Partial<FirestoreClient>
+        if (parsed && (parsed.id || parsed.celular)) {
+          return {
+            id: typeof parsed.id === 'string' ? parsed.id : '',
+            nombres: typeof parsed.nombres === 'string' ? parsed.nombres : '',
+            celular: typeof parsed.celular === 'string' ? parsed.celular : clientPhone || '',
+            additionalPhones: Array.isArray(parsed.additionalPhones)
+              ? parsed.additionalPhones
+              : undefined,
+          } as FirestoreClient
+        }
+      }
+    } catch {
+      // Ignorar errores de storage
+    }
+    if (clientPhone && clientPhone.trim()) {
+      return {
+        id: '',
+        nombres: '',
+        celular: clientPhone.trim(),
+      } as FirestoreClient
+    }
+    return null
+  }, [user, hasMounted, clientPhone])
+
   if (!business) {
     return <StoreNotFoundView />
   }
@@ -829,7 +860,7 @@ export default function StorePageClient({
         <div className="max-w-7xl mx-auto px-4 pt-4 sm:pt-6 pb-12 sm:pb-16">
           <StoreWrappedBanner
             business={business}
-            userName={user?.nombres || null}
+            userName={effectiveWrappedUser?.nombres || null}
             autoOpenOnReady={autoOpenWrapped}
             onOpenWrapped={(prefetched) => {
               setWrappedStoreData(prefetched)
@@ -1029,7 +1060,7 @@ export default function StorePageClient({
           onClose={() => setIsWrappedOpen(false)}
           business={business}
           storeStats={wrappedStoreData}
-          user={user}
+          user={effectiveWrappedUser}
           onRequestLogin={() => setIsUserSidebarOpen(true)}
           isLoginSidebarOpen={isUserSidebarOpen}
         />
