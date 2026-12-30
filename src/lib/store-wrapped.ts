@@ -306,6 +306,152 @@ export function cleanDisplayItemName(raw: string): string {
     .trim()
 }
 
+const WRAPPED_STOP_WORDS = new Set([
+  'de',
+  'del',
+  'la',
+  'el',
+  'los',
+  'las',
+  'y',
+  'con',
+  'en',
+  'para',
+  'por',
+  'clasico',
+  'clasica',
+  'clasicos',
+  'clasicas',
+  'variado',
+  'variada',
+  'variados',
+  'variadas',
+  'surtido',
+  'surtida',
+  'surtidos',
+  'surtidas',
+  'especial',
+  'especiales',
+  'premium',
+  'combo',
+  'mix',
+  'box',
+])
+
+function stripAccentsLower(raw: string): string {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/[áàâäã]/g, 'a')
+    .replace(/[éèêë]/g, 'e')
+    .replace(/[íìîï]/g, 'i')
+    .replace(/[óòôöõ]/g, 'o')
+    .replace(/[úùûü]/g, 'u')
+    .replace(/ñ/g, 'n')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function stemCandidates(token: string): string[] {
+  const out: string[] = [token]
+  if (token.length > 3 && /s$/.test(token)) {
+    out.push(token.slice(0, -1))
+  }
+  if (token.length > 4 && /(?:l|r|n|d|z|s)es$/.test(token)) {
+    out.push(token.slice(0, -2))
+  }
+  return out
+}
+
+function extractSignificantTokenGroups(text: string): string[][] {
+  const norm = stripAccentsLower(text).replace(/[^a-z0-9\s]/g, ' ')
+  const rawTokens = norm.split(/\s+/).filter(Boolean)
+  const groups: string[][] = []
+  for (let i = 0; i < rawTokens.length; i++) {
+    const tok = rawTokens[i]
+    if (/^\d+$/.test(tok)) continue
+    if (WRAPPED_STOP_WORDS.has(tok)) continue
+    groups.push(stemCandidates(tok))
+  }
+  return groups
+}
+
+function normalizeOptionListVariant(variant: string): string {
+  const match = variant.match(/^([a-zA-ZáéíóúÁÉÍÓÚñÑ\s]{2,24}):\s*(.+)$/)
+  if (!match) return variant
+  const prefix = match[1].trim()
+  if (/^combo$/i.test(prefix)) return variant
+  const rest = match[2].trim()
+  if (rest.indexOf(',') === -1) return variant
+  const parts = rest
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean)
+  if (parts.length < 2) return variant
+  const sorted = parts.slice().sort((a, b) =>
+    stripAccentsLower(a).localeCompare(stripAccentsLower(b))
+  )
+  return `${prefix}: ${sorted.join(', ')}`
+}
+
+export function normalizeWrappedItemKey(displayName: string): string {
+  return stripAccentsLower(cleanDisplayItemName(displayName))
+}
+
+export function formatWrappedItemName(
+  productName: string,
+  variantName?: string | null
+): string {
+  const cleanProd = cleanDisplayItemName(productName)
+  const rawCleanVar = cleanDisplayItemName(String(variantName || ''))
+  const cleanVar = rawCleanVar ? normalizeOptionListVariant(rawCleanVar) : ''
+
+  if (!cleanVar) return cleanProd
+  if (!cleanProd) return cleanVar
+
+  if (/^combo\s*:/i.test(cleanVar) && cleanVar.length > 48) {
+    return cleanProd
+  }
+
+  const normProd = stripAccentsLower(cleanProd)
+  const normVar = stripAccentsLower(cleanVar)
+
+  if (normVar === normProd) return cleanProd
+  if (normVar.indexOf(normProd) !== -1) return cleanVar
+  if (normProd.indexOf(normVar) !== -1) return cleanProd
+
+  const prodTokenGroups = extractSignificantTokenGroups(cleanProd)
+  const varStemsSet = new Set<string>()
+  const varTokenGroups = extractSignificantTokenGroups(cleanVar)
+  for (let i = 0; i < varTokenGroups.length; i++) {
+    for (let j = 0; j < varTokenGroups[i].length; j++) {
+      varStemsSet.add(varTokenGroups[i][j])
+    }
+  }
+
+  if (prodTokenGroups.length > 0) {
+    let matchedCount = 0
+    for (let i = 0; i < prodTokenGroups.length; i++) {
+      const candidates = prodTokenGroups[i]
+      let matched = false
+      for (let j = 0; j < candidates.length; j++) {
+        if (varStemsSet.has(candidates[j])) {
+          matched = true
+          break
+        }
+      }
+      if (matched) matchedCount += 1
+    }
+    if (matchedCount === prodTokenGroups.length) {
+      return cleanVar
+    }
+    if (cleanVar.indexOf('+') !== -1 && matchedCount >= 1) {
+      return cleanVar
+    }
+  }
+
+  return `${cleanProd} · ${cleanVar}`
+}
+
 export function normalizePieceLabel(raw: string, contextHint: string = ''): string {
   const combinedHint = `${raw || ''} ${contextHint || ''}`.toLowerCase()
   let s = String(raw || '')

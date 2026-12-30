@@ -17,16 +17,18 @@ import {
   extractPiecesFromItem,
   formatHourRangeLabel,
   formatSpanishShortDate,
+  formatWrappedItemName,
   getEcuadorDateParts,
   getFoodiePersona,
   getItemVariantString,
   getWrappedYear,
   isComboLikeItem,
   isFreebieItem,
+  normalizeWrappedItemKey,
 } from '@/lib/store-wrapped'
 
 const SNAPSHOT_COLLECTION = 'storeWrappedSnapshots'
-const WRAPPED_SNAPSHOT_VERSION = 1
+const WRAPPED_SNAPSHOT_VERSION = 2
 const SNAPSHOT_TTL_MS = 30 * 60 * 1000 // 30 min
 const MIN_ORDERS_FOR_WRAPPED = 3
 const INVISIBLE_PHONE_CHARS_REGEX = /[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g
@@ -139,14 +141,42 @@ function resolveCatalogProductForItem(
       found = p
     }
   })
-  return found
+  if (found) return found
+
+  const variantMatches: Product[] = []
+  prodById.forEach((p) => {
+    if (!Array.isArray(p.variants)) return
+    for (let i = 0; i < p.variants.length; i++) {
+      const vName = String(p.variants[i]?.name || '').trim().toLowerCase()
+      if (vName && vName === rawName) {
+        variantMatches.push(p)
+        break
+      }
+    }
+  })
+  return variantMatches.length === 1 ? variantMatches[0] : null
 }
 
 function resolveProductImage(
   item: WrappedOrderItemInput,
   prod: Product | null,
-  businessImage: string | null
+  businessImage: string | null,
+  variantStr: string = ''
 ): string | null {
+  const cleanVarLower = String(variantStr || '').trim().toLowerCase()
+  if (cleanVarLower && prod && Array.isArray(prod.variants)) {
+    for (let i = 0; i < prod.variants.length; i++) {
+      const v = prod.variants[i]
+      if (
+        typeof v?.name === 'string' &&
+        v.name.trim().toLowerCase() === cleanVarLower &&
+        typeof v.image === 'string' &&
+        v.image.trim()
+      ) {
+        return v.image.trim()
+      }
+    }
+  }
   if (prod?.image && typeof prod.image === 'string') return prod.image
   if (item.product?.image && typeof item.product.image === 'string') return item.product.image
   return businessImage
@@ -282,17 +312,18 @@ export async function computeStoreWrappedGeneral(
       const rawName = String(item.name || item.product?.name || '').trim()
       const displayProdName = cleanDisplayItemName(prod?.name || rawName)
       const variantStr = getItemVariantString(item)
-      const itemImage = resolveProductImage(item, prod, businessImage)
+      const itemDisplayName = formatWrappedItemName(displayProdName, variantStr)
+      const itemImage = resolveProductImage(item, prod, businessImage, variantStr)
 
-      if (displayProdName) {
-        const prodKey = displayProdName.toLowerCase()
+      if (itemDisplayName) {
+        const prodKey = normalizeWrappedItemKey(itemDisplayName)
         const existingProd = productCounts.get(prodKey)
         if (existingProd) {
           existingProd.count += qty
           if (!existingProd.image && itemImage) existingProd.image = itemImage
         } else {
           productCounts.set(prodKey, {
-            name: displayProdName,
+            name: itemDisplayName,
             count: qty,
             image: itemImage,
             productId: prod?.id || item.productId || item.id,
@@ -300,26 +331,19 @@ export async function computeStoreWrappedGeneral(
         }
       }
 
-      if (isComboLikeItem(item, prod)) {
-        const cleanVariant = cleanDisplayItemName(variantStr)
-        const comboDisplay =
-          cleanVariant.length >= 6 && /\+|\by\b|mix|combo/i.test(cleanVariant)
-            ? cleanVariant
-            : displayProdName
-        if (comboDisplay) {
-          const comboKey = comboDisplay.toLowerCase()
-          const existingCombo = comboCounts.get(comboKey)
-          if (existingCombo) {
-            existingCombo.count += qty
-            if (!existingCombo.image && itemImage) existingCombo.image = itemImage
-          } else {
-            comboCounts.set(comboKey, {
-              name: comboDisplay,
-              count: qty,
-              image: itemImage,
-              productId: prod?.id || item.productId || item.id,
-            })
-          }
+      if (isComboLikeItem(item, prod) && itemDisplayName) {
+        const comboKey = normalizeWrappedItemKey(itemDisplayName)
+        const existingCombo = comboCounts.get(comboKey)
+        if (existingCombo) {
+          existingCombo.count += qty
+          if (!existingCombo.image && itemImage) existingCombo.image = itemImage
+        } else {
+          comboCounts.set(comboKey, {
+            name: itemDisplayName,
+            count: qty,
+            image: itemImage,
+            productId: prod?.id || item.productId || item.id,
+          })
         }
       }
     }
@@ -435,7 +459,7 @@ export async function getStoreWrappedSnapshotServer(
 ): Promise<StoreWrappedInternalSnapshot | null> {
   const cachedFn = unstable_cache(
     async () => readOrComputeSnapshot(businessId, year),
-    ['store-wrapped-v1', businessId, String(year)],
+    ['store-wrapped-v2', businessId, String(year)],
     {
       revalidate: 300,
       tags: ['store-wrapped', `store-wrapped:${businessId}`],
@@ -625,14 +649,10 @@ export async function getClientStoreWrappedPersonalServer(params: {
         if (freebie) continue
         const rawName = String(item.name || item.product?.name || '').trim()
         const variantStr = getItemVariantString(item)
-        const favName = cleanDisplayItemName(
-          isComboLikeItem(item, prod) && variantStr.length >= 6 && /\+|\by\b|mix|combo/i.test(variantStr)
-            ? variantStr
-            : prod?.name || rawName
-        )
+        const favName = formatWrappedItemName(prod?.name || rawName, variantStr)
         if (favName) {
-          const key = favName.toLowerCase()
-          const img = resolveProductImage(item, prod, businessImage)
+          const key = normalizeWrappedItemKey(favName)
+          const img = resolveProductImage(item, prod, businessImage, variantStr)
           const existing = favCounts.get(key)
           if (existing) {
             existing.count += qty

@@ -28,7 +28,7 @@ export default function StoreWrappedBanner({
 
   useEffect(() => {
     if (!business?.id) return
-    const cacheKey = `fuddi_store_wrapped_v1_${business.id}_${year}`
+    const cacheKey = `fuddi_store_wrapped_v2_${business.id}_${year}`
 
     try {
       const raw = sessionStorage.getItem(cacheKey)
