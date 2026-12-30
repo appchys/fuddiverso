@@ -3,7 +3,7 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { doc, getDoc } from 'firebase/firestore'
 import { db } from '@/lib/firebase'
-import { forceLogoutClient, type ClientLocation } from '@/lib/database'
+import { forceLogoutClient, type ClientLocation, type ClientPhoneHistoryEntry } from '@/lib/database'
 import { ChatAvatar } from '@/components/ChatAvatar'
 
 export interface ChatClientInfoModalProps {
@@ -13,6 +13,9 @@ export interface ChatClientInfoModalProps {
   profilePictureUrl?: string | null
   channel?: 'whatsapp' | 'instagram'
   phone?: string
+  primaryPhone?: string
+  additionalPhones?: string[]
+  phoneHistory?: ClientPhoneHistoryEntry[]
   clientId?: string
   email?: string
   notes?: string
@@ -22,6 +25,7 @@ export interface ChatClientInfoModalProps {
   orders: any[]
   onInspectOrder?: (order: any) => void
   onStartRegisterClient?: () => void
+  onStartLinkExistingClient?: () => void
 }
 
 const ORDER_STATUS_META: Record<string, { label: string; badgeClass: string }> = {
@@ -93,6 +97,9 @@ export function ChatClientInfoModal({
   profilePictureUrl,
   channel = 'whatsapp',
   phone,
+  primaryPhone,
+  additionalPhones = [],
+  phoneHistory = [],
   clientId,
   email,
   notes,
@@ -102,11 +109,16 @@ export function ChatClientInfoModal({
   orders,
   onInspectOrder,
   onStartRegisterClient,
+  onStartLinkExistingClient,
 }: ChatClientInfoModalProps) {
   const [copiedPhone, setCopiedPhone] = useState(false)
+  const [copiedAltPhone, setCopiedAltPhone] = useState<string | null>(null)
   const [extraClientData, setExtraClientData] = useState<{
     email?: string
     notes?: string
+    celular?: string
+    additionalPhones?: string[]
+    phoneHistory?: ClientPhoneHistoryEntry[]
     registeredAt?: Date | null
     forceLogoutAt?: Date | null
   } | null>(null)
@@ -143,6 +155,13 @@ export function ChatClientInfoModal({
           setExtraClientData({
             email: typeof data.email === 'string' ? data.email.trim() : undefined,
             notes: typeof data.notas === 'string' ? data.notas.trim() : undefined,
+            celular: typeof data.celular === 'string' ? data.celular.trim() : undefined,
+            additionalPhones: Array.isArray(data.additionalPhones)
+              ? Array.from(new Set(data.additionalPhones.map((p: unknown) => String(p || '').trim()).filter(Boolean)))
+              : undefined,
+            phoneHistory: Array.isArray(data.phoneHistory)
+              ? data.phoneHistory.filter((item: any) => item && typeof item === 'object')
+              : undefined,
             registeredAt: parseTimestampToDate(data.fecha_de_registro || data.createdAt),
             forceLogoutAt: parseTimestampToDate(data.forceLogoutAt),
           })
@@ -159,6 +178,35 @@ export function ChatClientInfoModal({
   }, [isOpen, clientId])
 
   const formattedPhone = useMemo(() => formatEcuadorPhone(phone), [phone])
+  const effectivePrimaryPhone = useMemo(
+    () => formatEcuadorPhone(extraClientData?.celular || primaryPhone || phone),
+    [extraClientData?.celular, primaryPhone, phone]
+  )
+  const effectiveAdditionalPhones = useMemo(() => {
+    const rawList =
+      extraClientData?.additionalPhones && extraClientData.additionalPhones.length > 0
+        ? extraClientData.additionalPhones
+        : additionalPhones
+    const primaryNorm = formatEcuadorPhone(effectivePrimaryPhone)
+    return Array.from(
+      new Set(
+        (rawList || [])
+          .map((p) => formatEcuadorPhone(p))
+          .filter((p) => Boolean(p) && p !== primaryNorm)
+      )
+    )
+  }, [extraClientData?.additionalPhones, additionalPhones, effectivePrimaryPhone])
+  const effectivePhoneHistory = useMemo(() => {
+    const list =
+      extraClientData?.phoneHistory && extraClientData.phoneHistory.length > 0
+        ? extraClientData.phoneHistory
+        : phoneHistory
+    return [...(list || [])].sort((a, b) => {
+      const ta = parseTimestampToDate(a?.changedAt)?.getTime() || 0
+      const tb = parseTimestampToDate(b?.changedAt)?.getTime() || 0
+      return tb - ta
+    })
+  }, [extraClientData?.phoneHistory, phoneHistory])
   const effectiveEmail = (extraClientData?.email || email || '').trim()
   const effectiveNotes = (extraClientData?.notes || notes || '').trim()
   const registeredDateLabel = formatShortDate(extraClientData?.registeredAt || null)
@@ -340,6 +388,22 @@ export function ChatClientInfoModal({
                 </button>
               )}
             </div>
+            {onStartLinkExistingClient && (
+              <div className="mt-2.5">
+                <button
+                  type="button"
+                  style={{ minHeight: 0 }}
+                  onClick={() => {
+                    onClose()
+                    onStartLinkExistingClient()
+                  }}
+                  className="w-full h-9 px-3.5 rounded-full border border-[#E8E1D3] bg-white hover:bg-[#F9F5E9] text-[#465945] text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <i className="bi bi-link-45deg text-sm"></i>
+                  <span>{isRegistered ? 'Vincular / fusionar con otro cliente' : '¿Ya es cliente? Vincular número'}</span>
+                </button>
+              </div>
+            )}
             {/* Cerrar sesión remota en la web (clientes registrados) */}
             {(isRegistered || clientId) && (
               <div className="mt-3 pt-3 border-t border-slate-100 space-y-2">
@@ -447,6 +511,99 @@ export function ChatClientInfoModal({
                     {lbl}
                   </span>
                 ))}
+              </div>
+            </div>
+          )}
+
+          {/* Números vinculados (principal + adicionales) */}
+          {effectiveAdditionalPhones.length > 0 && (
+            <div className="rounded-2xl border border-[#E8E1D3] bg-white p-3.5 space-y-2">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-[#6E655D]">
+                Números vinculados
+              </p>
+              <div className="space-y-1.5">
+                {[
+                  ...(effectivePrimaryPhone ? [{ phone: effectivePrimaryPhone, isPrimary: true }] : []),
+                  ...effectiveAdditionalPhones.map((p) => ({ phone: p, isPrimary: false })),
+                ].map((item) => (
+                  <div
+                    key={`${item.isPrimary ? 'p' : 'a'}-${item.phone}`}
+                    className="flex items-center justify-between gap-2 py-1"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <i className="bi bi-telephone text-[#6E655D] text-xs shrink-0"></i>
+                      <span className="text-xs font-bold text-[#1F1A17] tabular-nums">{item.phone}</span>
+                      <span
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                          item.isPrimary
+                            ? 'bg-[#465945] text-white'
+                            : 'bg-[#F2ECE0] text-[#6E655D]'
+                        }`}
+                      >
+                        {item.isPrimary ? 'Principal' : 'Adicional'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        style={{ minHeight: 0, minWidth: 0 }}
+                        onClick={() => {
+                          navigator.clipboard?.writeText(item.phone).then(() => {
+                            setCopiedAltPhone(item.phone)
+                            setTimeout(() => setCopiedAltPhone(null), 1500)
+                          }).catch(() => {})
+                        }}
+                        className="w-7 h-7 p-0 rounded-lg border border-[#E8E1D3] hover:bg-[#F9F5E9] text-[#6E655D] inline-flex items-center justify-center cursor-pointer"
+                        title="Copiar número"
+                      >
+                        <i className={`bi ${copiedAltPhone === item.phone ? 'bi-check2 text-[#465945]' : 'bi-copy'} text-[11px]`}></i>
+                      </button>
+                      <a
+                        href={`tel:${item.phone}`}
+                        className="w-7 h-7 rounded-lg bg-[#465945] hover:bg-[#374736] text-white inline-flex items-center justify-center"
+                        title="Llamar"
+                      >
+                        <i className="bi bi-telephone-fill text-[10px]"></i>
+                      </a>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Historial de números */}
+          {effectivePhoneHistory.length > 0 && (
+            <div className="rounded-2xl border border-[#E8E1D3] bg-white p-3.5 space-y-2">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-[#6E655D]">
+                Historial de números
+              </p>
+              <div className="divide-y divide-[#E8E1D3]">
+                {effectivePhoneHistory.slice(0, 10).map((entry, idx) => {
+                  const actionLabel =
+                    entry.action === 'set_primary'
+                      ? 'Establecido como principal'
+                      : entry.action === 'merge_client'
+                        ? 'Registro fusionado'
+                        : 'Número adicional agregado'
+                  const dateLabel = formatShortDate(parseTimestampToDate(entry.changedAt))
+                  return (
+                    <div key={`${entry.changedAt || idx}-${entry.phone}`} className="py-2 first:pt-0 last:pb-0">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-[#1F1A17] tabular-nums">
+                          {formatEcuadorPhone(entry.phone)}
+                        </span>
+                        {dateLabel && (
+                          <span className="text-[10px] font-medium text-[#6E655D]">{dateLabel}</span>
+                        )}
+                      </div>
+                      <p className="text-[11px] font-medium text-[#6E655D] mt-0.5 leading-snug">
+                        {actionLabel}
+                        {entry.businessName ? ` · ${entry.businessName}` : ''}
+                      </p>
+                    </div>
+                  )
+                })}
               </div>
             </div>
           )}

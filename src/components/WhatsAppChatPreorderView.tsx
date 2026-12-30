@@ -6,9 +6,10 @@ import { collection, doc, getDoc, updateDoc, addDoc, deleteDoc, onSnapshot, quer
 import { auth, db } from '@/lib/firebase'
 import type { Business, OrderRecipient, Product } from '@/types'
 import type { PendingWhatsAppConversation } from '@/components/WhatsAppPendingModal'
-import { searchClientByPhone, getClientLocations, createClient, createClientLocation, createOrder, updateOrder, generateProductSlug, getDeliveryDetailsForLocation, type ClientLocation } from '@/lib/database'
+import { searchClientByPhone, getClientLocations, createClient, createClientLocation, createOrder, updateOrder, generateProductSlug, getDeliveryDetailsForLocation, type ClientLocation, type ClientPhoneHistoryEntry, type LinkPhoneToClientResult } from '@/lib/database'
 import { ClientLocationsModal } from '@/components/ClientLocationsModal'
 import { ChatClientInfoModal } from '@/components/ChatClientInfoModal'
+import { LinkExistingClientPanel } from '@/components/LinkExistingClientPanel'
 import { ChatAvatar } from '@/components/ChatAvatar'
 import { GOOGLE_MAPS_API_KEY } from '@/components/GoogleMap'
 import { getDistanceMeters, parseLatLong } from '@/lib/location-utils'
@@ -32,6 +33,9 @@ export interface ResolvedWhatsAppClientProfile {
   clientId?: string
   clientName?: string
   clientPhone?: string
+  primaryPhone?: string
+  additionalPhones?: string[]
+  phoneHistory?: ClientPhoneHistoryEntry[]
   clientEmail?: string
   clientNotes?: string
   isRegistered: boolean
@@ -808,6 +812,8 @@ export function WhatsAppChatPreorderView({
   const [showLocationsModal, setShowLocationsModal] = useState(false)
   const [openNewLocationFormInModal, setOpenNewLocationFormInModal] = useState(false)
   const [showClientInfoModal, setShowClientInfoModal] = useState(false)
+  const [linkClientPanelMode, setLinkClientPanelMode] = useState<'link_new' | 'merge_duplicate' | null>(null)
+  const [linkSuccessNotice, setLinkSuccessNotice] = useState<string | null>(null)
   const [editingRegisteredName, setEditingRegisteredName] = useState(false)
   const [registeredNameInput, setRegisteredNameInput] = useState('')
   const [savingRegisteredName, setSavingRegisteredName] = useState(false)
@@ -2788,19 +2794,23 @@ export function WhatsAppChatPreorderView({
     return ''
   }
 
-  // Resolver perfil del cliente si no vino precargado
+  // Resolver perfil del cliente si no vino precargado o si cambió el clientId vinculado
   useEffect(() => {
-    if (resolvedProfile) return
+    const existingClientId = extractClientIdString(conversation.fuddiClientId)
+    if (resolvedProfile && (!existingClientId || resolvedProfile.clientId === existingClientId)) return
     let cancelled = false
     const candidatePhone = (conversation.phone || conversation.rawPhone || '').trim()
-    const existingClientId = extractClientIdString(conversation.fuddiClientId)
-    if (!existingClientId && candidatePhone.replace(/\D/g, '').length < 9) return
+    const hasValidCandidatePhone = candidatePhone.replace(/\D/g, '').length >= 9
+    if (!existingClientId && !hasValidCandidatePhone) return
 
     ;(async () => {
       try {
         let clientId = existingClientId
         let clientName = (conversation.fuddiClientName || '').trim()
         let clientPhone = candidatePhone
+        let primaryPhone: string | undefined
+        let additionalPhones: string[] | undefined
+        let phoneHistory: ClientPhoneHistoryEntry[] | undefined
         let clientEmail = (conversation.fuddiClientEmail || '').trim()
         let clientNotes = (conversation.fuddiClientNotes || '').trim()
         let isRegistered = Boolean(conversation.isRegisteredClient && clientId)
@@ -2814,17 +2824,29 @@ export function WhatsAppChatPreorderView({
             const freshEmail = String(found.email || '').trim()
             const freshNotes = String(found.notas || '').trim()
             if (freshName) clientName = freshName
-            if (freshPhone) clientPhone = freshPhone
+            primaryPhone = freshPhone || undefined
+            additionalPhones = Array.isArray(found.additionalPhones)
+              ? found.additionalPhones.map((p: unknown) => String(p || '').trim()).filter(Boolean)
+              : undefined
+            phoneHistory = Array.isArray(found.phoneHistory)
+              ? found.phoneHistory.filter((h: any) => h && typeof h === 'object')
+              : undefined
+            // Preservar siempre el teléfono activo del chat si es válido (>= 9 dígitos)
+            if (!hasValidCandidatePhone && freshPhone) clientPhone = freshPhone
             clientEmail = freshEmail || clientEmail
             clientNotes = freshNotes || clientNotes
             isRegistered = true
           }
-        } else if (candidatePhone.replace(/\D/g, '').length >= 9) {
+        } else if (hasValidCandidatePhone) {
           const found = await searchClientByPhone(candidatePhone)
           if (found) {
             clientId = found.id
             clientName = (found.nombres || '').trim() || clientName
-            clientPhone = (found.celular || '').trim() || clientPhone
+            primaryPhone = (found.celular || '').trim() || undefined
+            additionalPhones = found.additionalPhones
+            phoneHistory = found.phoneHistory
+            // Preservar siempre el teléfono activo del chat si es válido (>= 9 dígitos)
+            if (!hasValidCandidatePhone && found.celular) clientPhone = found.celular.trim()
             clientEmail = (found.email || '').trim() || clientEmail
             clientNotes = (found.notas || '').trim() || clientNotes
             isRegistered = true
@@ -2849,6 +2871,9 @@ export function WhatsAppChatPreorderView({
             clientId: clientId || undefined,
             clientName: clientName || undefined,
             clientPhone: clientPhone || undefined,
+            primaryPhone,
+            additionalPhones,
+            phoneHistory,
             clientEmail: clientEmail || undefined,
             clientNotes: clientNotes || undefined,
             isRegistered,
@@ -2923,6 +2948,36 @@ export function WhatsAppChatPreorderView({
       .slice(0, 25)
       .map(entry => entry.product)
   }, [products, productSearch])
+
+  const handleClientPhoneLinked = (result: LinkPhoneToClientResult) => {
+    const activeChatPhone = (conversation.phone || conversation.rawPhone || result.linkedPhone).trim()
+    setResolvedProfile({
+      clientId: result.client.id,
+      clientName: result.client.nombres || undefined,
+      clientPhone: activeChatPhone || result.linkedPhone,
+      primaryPhone: result.client.celular || undefined,
+      additionalPhones: result.client.additionalPhones,
+      phoneHistory: result.client.phoneHistory,
+      clientEmail: result.client.email || undefined,
+      clientNotes: result.client.notas || undefined,
+      isRegistered: true,
+      locations: result.locations,
+    })
+    setLinkClientPanelMode(null)
+    if (result.locations.length > 0 && !selectedLocationId) {
+      const favorite = result.locations.find((l) => l.isFavorite)
+      const autoLoc = favorite || (result.locations.length === 1 ? result.locations[0] : null)
+      if (autoLoc) {
+        setSelectedLocationId(autoLoc.id)
+        setDeliveryType('delivery')
+      }
+    }
+    const locCount = result.locations.length
+    setLinkSuccessNotice(
+      `Número vinculado a ${result.client.nombres} · ${locCount} ${locCount === 1 ? 'ubicación cargada' : 'ubicaciones cargadas'}`
+    )
+    setTimeout(() => setLinkSuccessNotice(null), 5000)
+  }
 
   const handleSaveNewClient = async () => {
     const trimmedName = newClientName.trim()
@@ -3643,7 +3698,10 @@ export function WhatsAppChatPreorderView({
           if (found) {
             customerId = found.id || customerId
             customerName = (found.nombres || '').trim() || customerName
-            customerPhone = (found.celular || '').trim() || customerPhone
+            // Preservar siempre el teléfono activo del chat si es válido (>= 9 dígitos)
+            if (customerPhone.replace(/\D/g, '').length < 9 && found.celular) {
+              customerPhone = found.celular.trim()
+            }
             customerTelegramChatId = ((found as any).telegramChatId || '').trim()
             if (!capturedProfile?.isRegistered && isMountedRef.current) {
               const foundLocations = await getClientLocations(found.id).catch(() => capturedProfile?.locations || [])
@@ -3651,7 +3709,10 @@ export function WhatsAppChatPreorderView({
                 setResolvedProfile({
                   clientId: found.id,
                   clientName: (found.nombres || '').trim() || undefined,
-                  clientPhone: (found.celular || '').trim() || undefined,
+                  clientPhone: customerPhone || undefined,
+                  primaryPhone: (found.celular || '').trim() || undefined,
+                  additionalPhones: found.additionalPhones,
+                  phoneHistory: found.phoneHistory,
                   clientEmail: (found.email || '').trim() || undefined,
                   clientNotes: (found.notas || '').trim() || undefined,
                   isRegistered: true,
@@ -5891,7 +5952,29 @@ export function WhatsAppChatPreorderView({
                 </button>
               </div>
 
-              {isUnregisteredClient ? (
+              {linkSuccessNotice && (
+                <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-2.5 py-2 text-[11px] font-bold text-emerald-800 flex items-center gap-1.5">
+                  <i className="bi bi-check-circle-fill text-emerald-600 shrink-0"></i>
+                  <span className="leading-snug">{linkSuccessNotice}</span>
+                </div>
+              )}
+
+              {linkClientPanelMode ? (
+                <LinkExistingClientPanel
+                  newPhone={resolvedProfile?.clientPhone || conversation.phone || conversation.rawPhone || ''}
+                  businessId={businessId}
+                  conversationDocId={conversation.docId}
+                  activeOrderId={activeOrder?.id}
+                  excludeClientId={
+                    linkClientPanelMode === 'merge_duplicate'
+                      ? extractClientIdString(resolvedProfile?.clientId || conversation.fuddiClientId) || undefined
+                      : undefined
+                  }
+                  mode={linkClientPanelMode}
+                  onLinked={handleClientPhoneLinked}
+                  onCancel={() => setLinkClientPanelMode(null)}
+                />
+              ) : isUnregisteredClient ? (
                 <div className="space-y-2">
                   <div className="flex items-center justify-between gap-2 text-xs text-slate-600 bg-white border border-slate-200 rounded-lg px-2.5 py-1.5">
                     <span className="font-medium truncate">
@@ -5929,6 +6012,17 @@ export function WhatsAppChatPreorderView({
                       <span>Registrar</span>
                     </button>
                   </div>
+                  {(resolvedProfile?.clientPhone || conversation.phone || conversation.rawPhone) && (
+                    <button
+                      type="button"
+                      style={{ minHeight: 0 }}
+                      onClick={() => setLinkClientPanelMode('link_new')}
+                      className="w-full h-8 px-3 rounded-full border border-[#E8E1D3] bg-white hover:bg-[#F9F5E9] text-[#465945] text-[11px] font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                    >
+                      <i className="bi bi-link-45deg text-sm"></i>
+                      <span>¿Ya es cliente? Vincular número</span>
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="space-y-2">
@@ -6049,6 +6143,41 @@ export function WhatsAppChatPreorderView({
                         </span>
                       </div>
                     )}
+
+                    {/* Teléfonos adicionales / principal distinto */}
+                    {(() => {
+                      const activeNum = (resolvedProfile?.clientPhone || conversation.phone || conversation.rawPhone || '').replace(/\D/g, '')
+                      const primaryNum = (resolvedProfile?.primaryPhone || '').replace(/\D/g, '')
+                      const extraList = (resolvedProfile?.additionalPhones || []).filter(Boolean)
+                      const allUnique = Array.from(
+                        new Set([
+                          ...(resolvedProfile?.primaryPhone ? [resolvedProfile.primaryPhone] : []),
+                          ...extraList,
+                        ].filter(Boolean))
+                      )
+                      if (allUnique.length <= 1 && (!primaryNum || primaryNum === activeNum)) return null
+                      return (
+                        <div className="flex flex-wrap gap-1 pt-1 border-t border-slate-100">
+                          {allUnique.map((num) => {
+                            const isPrimary = Boolean(primaryNum && num.replace(/\D/g, '') === primaryNum)
+                            const isChatNum = Boolean(activeNum && num.replace(/\D/g, '').endsWith(activeNum.slice(-9)))
+                            return (
+                              <span
+                                key={num}
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold tabular-nums ${
+                                  isChatNum
+                                    ? 'bg-[#465945] text-white'
+                                    : 'bg-[#F9F5E9] text-[#6E655D] border border-[#E8E1D3]'
+                                }`}
+                              >
+                                {num}
+                                {isPrimary && <span className="opacity-80">· Principal</span>}
+                              </span>
+                            )
+                          })}
+                        </div>
+                      )
+                    })()}
                   </div>
 
                   <div className="grid grid-cols-3 gap-1.5 text-center">
@@ -6065,6 +6194,16 @@ export function WhatsAppChatPreorderView({
                       <p className="text-xs font-black text-gray-900">{localLabels.length}</p>
                     </div>
                   </div>
+
+                  <button
+                    type="button"
+                    style={{ minHeight: 0 }}
+                    onClick={() => setLinkClientPanelMode('merge_duplicate')}
+                    className="w-full h-8 px-3 rounded-full border border-[#E8E1D3] bg-white hover:bg-[#F9F5E9] text-[#465945] text-[11px] font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <i className="bi bi-link-45deg text-sm"></i>
+                    <span>¿Ya tenía otro registro? Vincular / fusionar</span>
+                  </button>
                 </div>
               )}
             </div>
@@ -7908,6 +8047,9 @@ export function WhatsAppChatPreorderView({
             : 'whatsapp'
         }
         phone={resolvedProfile?.clientPhone || conversation.phone || conversation.rawPhone}
+        primaryPhone={resolvedProfile?.primaryPhone}
+        additionalPhones={resolvedProfile?.additionalPhones}
+        phoneHistory={resolvedProfile?.phoneHistory}
         clientId={extractClientIdString(resolvedProfile?.clientId || conversation.fuddiClientId) || undefined}
         email={resolvedProfile?.clientEmail || conversation.fuddiClientEmail}
         notes={resolvedProfile?.clientNotes || conversation.fuddiClientNotes}
@@ -7924,6 +8066,10 @@ export function WhatsAppChatPreorderView({
               }
             : undefined
         }
+        onStartLinkExistingClient={() => {
+          setActiveTab('client')
+          setLinkClientPanelMode(isUnregisteredClient ? 'link_new' : 'merge_duplicate')
+        }}
       />
 
       <ClientLocationsModal

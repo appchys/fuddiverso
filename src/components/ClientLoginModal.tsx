@@ -2,7 +2,7 @@
 
 import { useState, useRef, useEffect } from 'react'
 import { searchClientByPhone, createClient, setClientPin, updateClient, clearClientPin, registerClientForgotPin } from '@/lib/database'
-import { normalizeEcuadorianPhone, validateEcuadorianPhone } from '@/lib/validation'
+import { normalizeEcuadorianPhone, validateEcuadorianPhone, formatEcuadorianPhone } from '@/lib/validation'
 import { useAuth } from '@/contexts/AuthContext'
 
 interface ClientLoginModalProps {
@@ -34,6 +34,8 @@ export default function ClientLoginModal({
   const [profileImage, setProfileImage] = useState<string | null>(null)
   const [showEditFields, setShowEditFields] = useState(false)
   const [phoneValidated, setPhoneValidated] = useState(false)
+  const [whatsappNotFound, setWhatsappNotFound] = useState(false)
+  const [phoneConfirmation, setPhoneConfirmation] = useState('')
   const fileInputRef = useRef<HTMLInputElement>(null)
   const modalRef = useRef<HTMLDivElement>(null)
 
@@ -81,6 +83,8 @@ export default function ClientLoginModal({
       setLoginPinLoading(false)
       setFoundClient(null)
       setPhoneValidated(false)
+      setWhatsappNotFound(false)
+      setPhoneConfirmation('')
       setShowEditFields(false)
       setProfileImage(null)
       // Limpiar timeout si existe
@@ -140,6 +144,13 @@ export default function ClientLoginModal({
 
   const handleRegisterSubmit = async () => {
     setRegisterError('')
+    const normalizedPhone = normalizeEcuadorianPhone(loginPhone)
+    if (!foundClient && whatsappNotFound) {
+      if (!phoneConfirmation.trim() || normalizeEcuadorianPhone(phoneConfirmation) !== normalizedPhone) {
+        setRegisterError('Confirma tu número de celular escribiéndolo nuevamente')
+        return
+      }
+    }
     if (!registerName.trim()) {
       setRegisterError('Ingresa tu nombre')
       return
@@ -156,7 +167,6 @@ export default function ClientLoginModal({
     setRegisterLoading(true)
     try {
       const pinHash = await hashPin(registerPin)
-      const normalizedPhone = normalizeEcuadorianPhone(loginPhone)
 
       let clientData: any
 
@@ -199,6 +209,8 @@ export default function ClientLoginModal({
     if (!validateEcuadorianPhone(normalized)) {
       setPhoneValidated(false)
       setFoundClient(null)
+      setWhatsappNotFound(false)
+      setPhoneConfirmation('')
       return
     }
 
@@ -207,14 +219,36 @@ export default function ClientLoginModal({
       setFoundClient(client)
       if (client && client.nombres) {
         setRegisterName(client.nombres)
+        setWhatsappNotFound(false)
+        setPhoneConfirmation('')
       } else {
         setRegisterName('')
+        setPhoneConfirmation('')
+        let notOnWhatsApp = false
+        try {
+          const res = await fetch('/api/client-auth/check-whatsapp', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ phone: normalized }),
+          })
+          if (res.ok) {
+            const data = await res.json().catch(() => null)
+            if (data?.checked === true && data?.exists === false) {
+              notOnWhatsApp = true
+            }
+          }
+        } catch {
+          // Fail-open
+        }
+        setWhatsappNotFound(notOnWhatsApp)
       }
       setPhoneValidated(true)
     } catch (error) {
       console.error('Error checking phone:', error)
       setPhoneValidated(false)
       setFoundClient(null)
+      setWhatsappNotFound(false)
+      setPhoneConfirmation('')
       setRegisterName('')
     }
   }
@@ -448,6 +482,38 @@ export default function ClientLoginModal({
             ) : (
               // Caso: Nuevo o existente sin PIN - mostrar nombre + PINs
               <div className="mt-3 space-y-3">
+                {!foundClient && whatsappNotFound && (
+                  <div className="space-y-2">
+                    <div className="rounded-lg bg-amber-50/95 border border-amber-200 px-3 py-2 text-xs font-medium text-amber-950 leading-relaxed">
+                      No encontramos WhatsApp activo en <span className="font-bold tabular-nums">{formatEcuadorianPhone(normalizeEcuadorianPhone(loginPhone))}</span>. Si hay un error, corrige el número o escríbelo de nuevo para confirmar.
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPhoneValidated(false)
+                          setWhatsappNotFound(false)
+                          setPhoneConfirmation('')
+                        }}
+                        className="ml-1.5 underline font-bold text-amber-900"
+                      >
+                        Corregir número
+                      </button>
+                    </div>
+                    <div>
+                      <label className="block text-sm font-medium text-white mb-1">Confirmar celular</label>
+                      <input
+                        type="tel"
+                        inputMode="numeric"
+                        autoComplete="off"
+                        value={phoneConfirmation}
+                        onPaste={(e) => e.preventDefault()}
+                        onChange={(e) => setPhoneConfirmation(e.target.value)}
+                        placeholder="Vuelve a escribir tu celular"
+                        maxLength={16}
+                        className="w-full px-3 py-2 border border-white/30 bg-white/10 text-white rounded-lg focus:outline-none focus:ring-2 focus:ring-white focus:border-transparent placeholder-white/70 tabular-nums"
+                      />
+                    </div>
+                  </div>
+                )}
                 <div>
                   <label className="block text-sm font-medium text-white mb-1">
                     {foundClient ? 'Nombres' : 'Tu nombre completo'}

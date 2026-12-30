@@ -190,6 +190,7 @@ export interface EvaluateCheckoutParams {
   unavailableCartItems: any[]
   customerData: { phone: string; name: string }
   phoneConfirmation: string
+  requirePhoneConfirmation?: boolean
   showNameField: boolean
   hasAuthenticatedUser: boolean
   hasClientFound: boolean
@@ -234,6 +235,7 @@ export function evaluateCheckout(params: EvaluateCheckoutParams): CheckoutEvalua
     unavailableCartItems,
     customerData,
     phoneConfirmation,
+    requirePhoneConfirmation = false,
     showNameField,
     hasAuthenticatedUser,
     hasClientFound,
@@ -279,7 +281,7 @@ export function evaluateCheckout(params: EvaluateCheckoutParams): CheckoutEvalua
     stepErrors[1].name = 'El nombre es requerido'
   }
 
-  const needsPhoneConfirmation = showNameField && !hasClientFound
+  const needsPhoneConfirmation = Boolean(showNameField && !hasClientFound && requirePhoneConfirmation)
   let phoneConfirmationOk = true
   if (needsPhoneConfirmation) {
     const normalizedConfirm = normalizeEcuadorianPhone(phoneConfirmation || '')

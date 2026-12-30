@@ -2,7 +2,7 @@
 
 import { useState, useRef, useEffect } from 'react'
 import { searchClientByPhone, createClient } from '@/lib/database'
-import { normalizeEcuadorianPhone, validateEcuadorianPhone } from '@/lib/validation'
+import { normalizeEcuadorianPhone, validateEcuadorianPhone, formatEcuadorianPhone } from '@/lib/validation'
 import { useAuth } from '@/contexts/AuthContext'
 
 interface SimplePhoneLoginModalProps {
@@ -23,6 +23,8 @@ export default function SimplePhoneLoginModal({
     const [loading, setLoading] = useState(false)
     const [step, setStep] = useState<'phone' | 'name'>('phone')
     const [foundClient, setFoundClient] = useState<any | null>(null)
+    const [whatsappNotFound, setWhatsappNotFound] = useState(false)
+    const [phoneConfirmation, setPhoneConfirmation] = useState('')
     const modalRef = useRef<HTMLDivElement>(null)
 
     // Resetear estados al abrir el modal
@@ -34,6 +36,8 @@ export default function SimplePhoneLoginModal({
             setLoading(false)
             setStep('phone')
             setFoundClient(null)
+            setWhatsappNotFound(false)
+            setPhoneConfirmation('')
         }
     }, [isOpen])
 
@@ -87,8 +91,26 @@ export default function SimplePhoneLoginModal({
                 onLoginSuccess(client)
                 onClose()
             } else {
-                // Cliente nuevo - pedir nombre
+                // Cliente nuevo - validar silenciosamente en WhatsApp (fail-open)
                 setFoundClient(null)
+                setPhoneConfirmation('')
+                let notOnWhatsApp = false
+                try {
+                    const res = await fetch('/api/client-auth/check-whatsapp', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ phone: normalizedPhone }),
+                    })
+                    if (res.ok) {
+                        const data = await res.json().catch(() => null)
+                        if (data?.checked === true && data?.exists === false) {
+                            notOnWhatsApp = true
+                        }
+                    }
+                } catch {
+                    // Fail-open
+                }
+                setWhatsappNotFound(notOnWhatsApp)
                 setStep('name')
             }
         } catch (error) {
@@ -107,9 +129,16 @@ export default function SimplePhoneLoginModal({
             return
         }
 
+        const normalizedPhone = normalizeEcuadorianPhone(phone)
+        if (whatsappNotFound) {
+            if (!phoneConfirmation.trim() || normalizeEcuadorianPhone(phoneConfirmation) !== normalizedPhone) {
+                setError('Confirma tu número de celular escribiéndolo nuevamente')
+                return
+            }
+        }
+
         setLoading(true)
         try {
-            const normalizedPhone = normalizeEcuadorianPhone(phone)
 
             // Crear nuevo cliente sin PIN
             const clientData = await createClient({
@@ -203,6 +232,29 @@ export default function SimplePhoneLoginModal({
                 ) : (
                     // Paso 2: Ingresar nombre (solo para nuevos usuarios)
                     <div className="space-y-4">
+                        {whatsappNotFound && (
+                            <div className="rounded-lg bg-amber-50/95 border border-amber-200 px-3 py-2.5 text-xs font-medium text-amber-950 leading-relaxed">
+                                No encontramos WhatsApp activo en <span className="font-bold tabular-nums">{formatEcuadorianPhone(normalizeEcuadorianPhone(phone))}</span>. Si te equivocaste en un dígito vuelve atrás para corregirlo, o escríbelo de nuevo para confirmar.
+                            </div>
+                        )}
+                        {whatsappNotFound && (
+                            <div>
+                                <label className="block text-sm font-medium text-white mb-2">
+                                    Confirmar celular
+                                </label>
+                                <input
+                                    type="tel"
+                                    inputMode="numeric"
+                                    autoComplete="off"
+                                    value={phoneConfirmation}
+                                    onPaste={(e) => e.preventDefault()}
+                                    onChange={(e) => setPhoneConfirmation(e.target.value)}
+                                    placeholder="Vuelve a escribir tu celular"
+                                    maxLength={16}
+                                    className="w-full px-4 py-3 border border-white/30 bg-white/10 text-white rounded-lg focus:outline-none focus:ring-2 focus:ring-white focus:border-transparent placeholder-white/50 tabular-nums"
+                                />
+                            </div>
+                        )}
                         <div>
                             <label className="block text-sm font-medium text-white mb-2">
                                 Tu nombre completo
@@ -214,7 +266,7 @@ export default function SimplePhoneLoginModal({
                                 placeholder="Ej: Juan Pérez"
                                 className="w-full px-4 py-3 border border-white/30 bg-white/10 text-white rounded-lg focus:outline-none focus:ring-2 focus:ring-white focus:border-transparent placeholder-white/50"
                                 onKeyPress={(e) => e.key === 'Enter' && handleNameSubmit()}
-                                autoFocus
+                                autoFocus={!whatsappNotFound}
                             />
                             {error && (
                                 <p className="text-yellow-300 text-sm mt-2">{error}</p>
@@ -223,14 +275,23 @@ export default function SimplePhoneLoginModal({
 
                         <div className="flex gap-3">
                             <button
-                                onClick={() => setStep('phone')}
+                                onClick={() => {
+                                    setStep('phone')
+                                    setWhatsappNotFound(false)
+                                    setPhoneConfirmation('')
+                                    setError('')
+                                }}
                                 className="flex-1 px-4 py-3 bg-white/20 text-white rounded-lg hover:bg-white/30 transition-colors"
                             >
                                 Atrás
                             </button>
                             <button
                                 onClick={handleNameSubmit}
-                                disabled={loading || !name.trim()}
+                                disabled={
+                                    loading ||
+                                    !name.trim() ||
+                                    (whatsappNotFound && (!phoneConfirmation.trim() || normalizeEcuadorianPhone(phoneConfirmation) !== normalizeEcuadorianPhone(phone)))
+                                }
                                 className="flex-1 px-4 py-3 bg-white text-[#ff6a8c] font-semibold rounded-lg hover:bg-gray-100 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                             >
                                 {loading ? (

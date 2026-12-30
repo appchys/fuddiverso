@@ -327,3 +327,101 @@ export async function createGoogleContact(contactData: { name: string; phone: st
     etag: data.etag
   }
 }
+
+/**
+ * Agrega un número de teléfono adicional a un contacto existente en Google Contacts.
+ * No lanza error fatal si el contacto no existe o no hay resourceName vinculado.
+ */
+export async function addPhoneToGoogleContact(params: {
+  resourceName?: string
+  name: string
+  phone: string
+  allPhones?: string[]
+  email?: string
+  notes?: string
+}): Promise<{ updated: boolean; resourceName?: string }> {
+  const resourceName = String(params.resourceName || '').trim()
+  if (!resourceName) {
+    console.warn('[addPhoneToGoogleContact] Cliente sin resourceName en Google Contacts:', params.name)
+    return { updated: false }
+  }
+
+  try {
+    const accessToken = await getValidAccessToken()
+    const getRes = await fetch(
+      `https://people.googleapis.com/v1/${resourceName}?personFields=phoneNumbers,names,emailAddresses,biographies`,
+      {
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+        },
+      }
+    )
+
+    if (!getRes.ok) {
+      console.warn(`[addPhoneToGoogleContact] No se pudo obtener contacto ${resourceName} (HTTP ${getRes.status})`)
+      return { updated: false }
+    }
+
+    const person = await getRes.json()
+    const etag = person?.etag
+    if (!etag) {
+      console.warn(`[addPhoneToGoogleContact] Contacto ${resourceName} sin etag`)
+      return { updated: false }
+    }
+
+    const existingPhones: Array<{ value?: string; type?: string }> = Array.isArray(person?.phoneNumbers)
+      ? person.phoneNumbers
+      : []
+
+    const normalizeComparable = (raw: string) => {
+      const digits = String(raw || '').replace(/\D/g, '')
+      return digits.length >= 9 ? digits.slice(-9) : digits
+    }
+
+    const seenKeys = new Set(existingPhones.map((p) => normalizeComparable(String(p?.value || ''))).filter(Boolean))
+    const phonesToEnsure = [params.phone, ...(Array.isArray(params.allPhones) ? params.allPhones : [])].filter(Boolean)
+
+    let addedAny = false
+    const nextPhoneNumbers = [...existingPhones]
+    for (const candidate of phonesToEnsure) {
+      const key = normalizeComparable(candidate)
+      if (!key || seenKeys.has(key)) continue
+      seenKeys.add(key)
+      nextPhoneNumbers.push({
+        value: normalizePhoneForGoogle(candidate),
+        type: 'mobile',
+      })
+      addedAny = true
+    }
+
+    if (!addedAny) {
+      return { updated: false, resourceName }
+    }
+
+    const patchRes = await fetch(
+      `https://people.googleapis.com/v1/${resourceName}:updateContact?updatePersonFields=phoneNumbers`,
+      {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          etag,
+          phoneNumbers: nextPhoneNumbers,
+        }),
+      }
+    )
+
+    if (!patchRes.ok) {
+      const errText = await patchRes.text().catch(() => '')
+      console.warn(`[addPhoneToGoogleContact] Error actualizando ${resourceName} (HTTP ${patchRes.status}): ${errText}`)
+      return { updated: false }
+    }
+
+    return { updated: true, resourceName }
+  } catch (err: any) {
+    console.warn('[addPhoneToGoogleContact] Error no fatal sincronizando teléfono adicional:', err?.message || err)
+    return { updated: false }
+  }
+}

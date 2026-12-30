@@ -3236,11 +3236,28 @@ export async function getAllClientsGlobal(): Promise<FirestoreClient[]> {
   }
 }
 
+// Entrada de auditoría para cambios y vinculaciones de teléfonos de un cliente
+export interface ClientPhoneHistoryEntry {
+  phone: string
+  action: 'add_additional' | 'set_primary' | 'merge_client'
+  previousPrimaryPhone?: string
+  mergedFromClientId?: string
+  mergedFromName?: string
+  businessId?: string
+  businessName?: string
+  actorUid?: string
+  actorEmail?: string
+  note?: string
+  changedAt: string // ISO string (no usar serverTimestamp() dentro de arrays en Firestore)
+}
+
 // Definir el tipo para el cliente desde Firestore
 export interface FirestoreClient {
   id: string;
   nombres: string;
   celular: string;
+  additionalPhones?: string[];
+  phoneHistory?: ClientPhoneHistoryEntry[];
   email?: string;
   fecha_de_registro?: string;
   createdAt?: any;
@@ -3259,6 +3276,53 @@ export interface FirestoreClient {
   notas?: string;
   sessionVersion?: number;
   forceLogoutAt?: any;
+}
+
+export interface LinkPhoneToClientParams {
+  targetClientId: string;
+  newPhone: string;
+  makePrimary?: boolean;
+  businessId?: string;
+  conversationDocId?: string;
+  activeOrderId?: string;
+  note?: string;
+}
+
+export interface LinkPhoneToClientResult {
+  client: FirestoreClient;
+  locations: ClientLocation[];
+  linkedPhone: string;
+  mergedDuplicateClientId: string | null;
+}
+
+function mapFirestoreClientDoc(id: string, data: Record<string, any>, fallbackPhone = ''): FirestoreClient {
+  const additionalPhones = Array.isArray(data.additionalPhones)
+    ? Array.from(
+        new Set(
+          data.additionalPhones
+            .map((p: unknown) => String(p || '').trim())
+            .filter(Boolean)
+        )
+      )
+    : [];
+  const phoneHistory = Array.isArray(data.phoneHistory)
+    ? data.phoneHistory.filter((item: any) => item && typeof item === 'object')
+    : [];
+  return {
+    id,
+    nombres: data.nombres || '',
+    celular: data.celular || fallbackPhone,
+    additionalPhones,
+    phoneHistory,
+    email: data.email || '',
+    photoURL: data.photoURL || '',
+    fecha_de_registro: data.fecha_de_registro || '',
+    pinHash: data.pinHash || null,
+    notas: data.notas || '',
+    telegramChatId: data.telegramChatId || undefined,
+    sessionVersion: typeof data.sessionVersion === 'number' ? data.sessionVersion : 0,
+    forceLogoutAt: data.forceLogoutAt
+  } as FirestoreClient;
 }
 
 export interface ClientLocation {
@@ -3317,19 +3381,7 @@ export async function getClientById(clientId: string): Promise<FirestoreClient |
     const docSnap = await getDoc(doc(db, 'clients', clientId))
     if (docSnap.exists()) {
       const data = docSnap.data()
-      return {
-        id: docSnap.id,
-        nombres: data.nombres || '',
-        celular: data.celular || '',
-        email: data.email || '',
-        photoURL: data.photoURL || '',
-        fecha_de_registro: data.fecha_de_registro || '',
-        pinHash: data.pinHash || null,
-        notas: data.notas || '',
-        telegramChatId: data.telegramChatId || undefined,
-        sessionVersion: typeof data.sessionVersion === 'number' ? data.sessionVersion : 0,
-        forceLogoutAt: data.forceLogoutAt
-      } as FirestoreClient
+      return mapFirestoreClientDoc(docSnap.id, data)
     }
     return null
   } catch (error) {
@@ -3505,40 +3557,44 @@ export async function searchClientByPhone(phone: string, bypassCache = false): P
     );
 
     // Timeout de 8s para evitar que conexiones lentas en móviles congelen indefinidamente
-    const fetchDocsWithTimeout = async () => {
+    const fetchDocsWithTimeout = async (targetQuery: ReturnType<typeof query>) => {
       let timer: any;
       const timeoutPromise = new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new Error('Timeout de conexión al buscar cliente')), 8000);
       });
       try {
-        return await Promise.race([getDocs(q), timeoutPromise]);
+        return await Promise.race([getDocs(targetQuery), timeoutPromise]);
       } finally {
         if (timer) clearTimeout(timer);
       }
     };
 
-    const querySnapshot = await fetchDocsWithTimeout();
+    let querySnapshot = await fetchDocsWithTimeout(q);
+
+    // Si no coincide con el celular principal, buscar en teléfonos adicionales
+    if (querySnapshot.empty) {
+      const additionalQuery = query(
+        collection(db, 'clients'),
+        where('additionalPhones', 'array-contains-any', variantsBatch),
+        limit(1)
+      );
+      querySnapshot = await fetchDocsWithTimeout(additionalQuery);
+    }
 
     if (!querySnapshot.empty) {
-      const doc = querySnapshot.docs[0];
-      const clientData = doc.data();
-      const client: FirestoreClient = {
-        id: doc.id,
-        nombres: clientData.nombres || '',
-        celular: clientData.celular || phone,
-        email: clientData.email || '',
-        photoURL: clientData.photoURL || '',
-        fecha_de_registro: clientData.fecha_de_registro || new Date().toISOString(),
-        pinHash: clientData.pinHash || null,
-        notas: clientData.notas || '',
-        telegramChatId: clientData.telegramChatId || undefined,
-        sessionVersion: typeof clientData.sessionVersion === 'number' ? clientData.sessionVersion : 0,
-        forceLogoutAt: clientData.forceLogoutAt
-      };
+      const matchedDoc = querySnapshot.docs[0];
+      const clientData = matchedDoc.data() as Record<string, any>;
+      const client = mapFirestoreClientDoc(matchedDoc.id, clientData, phone);
+      if (!client.fecha_de_registro) {
+        client.fecha_de_registro = new Date().toISOString();
+      }
       
       const now = Date.now()
       for (const variant of variantsBatch) {
         phoneClientCache.set(variant, { client, timestamp: now })
+      }
+      if (client.celular) {
+        phoneClientCache.set(client.celular.replace(/[\s\-\(\)]/g, ''), { client, timestamp: now })
       }
       return client;
     }
@@ -3739,10 +3795,12 @@ export async function forceLogoutClient(target: {
     const variants = normalizePhoneForSearch(cleanPhone).slice(0, 10);
     if (variants.length > 0) {
       try {
-        const snap = await getDocs(
-          query(collection(db, 'clients'), where('celular', 'in', variants))
-        );
-        snap.docs.forEach((d) => matchedIds.add(d.id));
+        const [primarySnap, additionalSnap] = await Promise.all([
+          getDocs(query(collection(db, 'clients'), where('celular', 'in', variants))),
+          getDocs(query(collection(db, 'clients'), where('additionalPhones', 'array-contains-any', variants)))
+        ]);
+        primarySnap.docs.forEach((d) => matchedIds.add(d.id));
+        additionalSnap.docs.forEach((d) => matchedIds.add(d.id));
       } catch (err) {
         console.warn('No se pudo buscar clientes por teléfono para forceLogout:', err);
       }
@@ -3771,6 +3829,46 @@ export async function forceLogoutClient(target: {
   }
 
   return { updatedIds, forceLogoutAt: new Date() };
+}
+
+/**
+ * Vincula un número adicional a un cliente existente (conservando historial de cambios),
+ * opcionalmente marcándolo como principal y fusionando automáticamente un duplicado si existía.
+ */
+export async function linkPhoneToExistingClient(
+  params: LinkPhoneToClientParams
+): Promise<LinkPhoneToClientResult> {
+  const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (idToken) {
+    headers.Authorization = `Bearer ${idToken}`;
+  }
+  if (params.businessId === 'fuddi_admin' && !idToken) {
+    headers['x-fuddi-admin'] = 'authenticated';
+  }
+
+  const res = await fetch('/api/clients/link-phone', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(params),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success || !data?.client) {
+    throw new Error(data?.error || 'No se pudo vincular el número al cliente.');
+  }
+
+  invalidatePhoneClientCache();
+  invalidateClientLocationsCache(data.client.id);
+
+  return {
+    client: data.client as FirestoreClient,
+    locations: Array.isArray(data.locations) ? (data.locations as ClientLocation[]) : [],
+    linkedPhone: String(data.linkedPhone || params.newPhone),
+    mergedDuplicateClientId: data.mergedDuplicateClientId ? String(data.mergedDuplicateClientId) : null,
+  };
 }
 
 /**
@@ -9496,32 +9594,52 @@ export async function expandUserCreditIdentifiers(
       const clientSnap = await getDoc(doc(db, 'clients', clientId))
       if (clientSnap.exists()) {
         const cData = clientSnap.data()
-        const cell = cData.celular || cData.phone
-        if (cell) {
-          const norm = normalizeEcuadorianPhone(cell)
+        const allClientPhones: unknown[] = [
+          cData.celular || cData.phone,
+          ...(Array.isArray(cData.additionalPhones) ? cData.additionalPhones : []),
+        ]
+        allClientPhones.forEach((rawPhone) => {
+          if (!rawPhone) return
+          const norm = normalizeEcuadorianPhone(String(rawPhone))
           if (norm && /^09\d{8}$/.test(norm)) {
             idSet.add(norm)
             phoneSet.add(norm)
             idSet.add(`593${norm.slice(1)}`)
             idSet.add(`+593${norm.slice(1)}`)
           }
-        }
+        })
       }
     } catch {
       // Ignorar si no es doc de clients
     }
   }
 
-  // Buscar otros documentos de cliente con el mismo celular para unificar posibles IDs
+  // Buscar otros documentos de cliente con el mismo celular (principal o adicional) para unificar posibles IDs
   if (phoneSet.size > 0) {
     try {
-      const phoneQueries = Array.from(phoneSet).map(phone =>
-        getDocs(query(collection(db, 'clients'), where('celular', '==', phone)))
-      )
+      const phones = Array.from(phoneSet)
+      const phoneQueries = phones.flatMap(phone => [
+        getDocs(query(collection(db, 'clients'), where('celular', '==', phone))),
+        getDocs(query(collection(db, 'clients'), where('additionalPhones', 'array-contains', phone)))
+      ])
       const clientSnaps = await Promise.all(phoneQueries)
       clientSnaps.forEach(snap => {
         snap.docs.forEach(d => {
           if (d.id) idSet.add(d.id)
+          const dData = d.data() || {}
+          const relatedPhones: unknown[] = [
+            dData.celular,
+            ...(Array.isArray(dData.additionalPhones) ? dData.additionalPhones : []),
+          ]
+          relatedPhones.forEach((rp) => {
+            if (!rp) return
+            const norm = normalizeEcuadorianPhone(String(rp))
+            if (norm && /^09\d{8}$/.test(norm)) {
+              idSet.add(norm)
+              idSet.add(`593${norm.slice(1)}`)
+              idSet.add(`+593${norm.slice(1)}`)
+            }
+          })
         })
       })
     } catch (e) {

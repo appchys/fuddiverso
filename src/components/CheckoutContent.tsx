@@ -3,7 +3,7 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import Link from 'next/link'
-import { validateEcuadorianPhone, normalizeEcuadorianPhone } from '@/lib/validation'
+import { validateEcuadorianPhone, normalizeEcuadorianPhone, formatEcuadorianPhone } from '@/lib/validation'
 import { formatPrice } from '@/lib/price-utils'
 import { getImmediateEstimatedMinutes as calculateImmediateEstimatedMinutes } from '@/lib/delivery-time-utils'
 import { buildCanonicalOrderTimingDates } from '@/lib/order-timing'
@@ -165,6 +165,9 @@ export function CheckoutContent({
 
   const [customerData, setCustomerData] = useState<CustomerData>({ name: '', phone: '' })
   const [phoneConfirmation, setPhoneConfirmation] = useState('')
+  const [whatsappCheckStatus, setWhatsappCheckStatus] = useState<
+    'idle' | 'checking' | 'found' | 'not_found' | 'unavailable'
+  >('idle')
   const searchRequestIdRef = useRef(0)
   const phoneDebounceTimerRef = useRef<NodeJS.Timeout | null>(null)
 
@@ -826,6 +829,7 @@ export function CheckoutContent({
         unavailableCartItems,
         customerData,
         phoneConfirmation,
+        requirePhoneConfirmation: whatsappCheckStatus === 'not_found',
         showNameField,
         hasAuthenticatedUser: Boolean(user),
         hasClientFound: Boolean(clientFound),
@@ -851,6 +855,7 @@ export function CheckoutContent({
       unavailableCartItems,
       customerData,
       phoneConfirmation,
+      whatsappCheckStatus,
       showNameField,
       user,
       clientFound,
@@ -900,6 +905,7 @@ export function CheckoutContent({
         setClientLocations([])
         setSelectedLocation(null)
         setPhoneConfirmation('')
+        setWhatsappCheckStatus('idle')
         setPhoneError('')
         setDeliveryData(prev => ({
           ...prev,
@@ -1224,6 +1230,41 @@ export function CheckoutContent({
     }
   }
 
+  // Validación silenciosa en WhatsApp (fail-open): solo exige confirmar si WhatsApp confirma que no existe
+  async function verifyPhoneOnWhatsAppSilently(normalizedPhone: string, searchId: number) {
+    setWhatsappCheckStatus('checking');
+    try {
+      const res = await fetch('/api/client-auth/check-whatsapp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          phone: normalizedPhone,
+          businessId: business?.id || '',
+        }),
+      });
+      if (searchId !== searchRequestIdRef.current) return;
+      if (!res.ok) {
+        setWhatsappCheckStatus('unavailable');
+        return;
+      }
+      const data = await res.json().catch(() => null);
+      if (searchId !== searchRequestIdRef.current) return;
+      if (data?.checked === true && data?.exists === true) {
+        setWhatsappCheckStatus('found');
+        setPhoneConfirmation('');
+      } else if (data?.checked === true && data?.exists === false) {
+        setWhatsappCheckStatus('not_found');
+        setPhoneConfirmation('');
+      } else {
+        setWhatsappCheckStatus('unavailable');
+      }
+    } catch {
+      if (searchId === searchRequestIdRef.current) {
+        setWhatsappCheckStatus('unavailable');
+      }
+    }
+  }
+
   // Función para buscar cliente por teléfono con protección contra condiciones de carrera y fallos
   async function handlePhoneSearch(phone: string, bypassCache = false) {
     if (!phone.trim()) {
@@ -1233,6 +1274,7 @@ export function CheckoutContent({
       setSelectedLocation(null);
       setPhoneError('');
       setPhoneConfirmation('');
+      setWhatsappCheckStatus('idle');
       return;
     }
 
@@ -1246,12 +1288,14 @@ export function CheckoutContent({
       setSelectedLocation(null);
       setPhoneError('');
       setPhoneConfirmation('');
+      setWhatsappCheckStatus('idle');
       return;
     }
 
     const currentSearchId = ++searchRequestIdRef.current;
     setClientSearching(true);
     setPhoneError('');
+    setWhatsappCheckStatus('idle');
 
     try {
       // Buscar con el número normalizado
@@ -1272,6 +1316,8 @@ export function CheckoutContent({
         }));
         setShowNameField(false);
         setPhoneError('');
+        setPhoneConfirmation('');
+        setWhatsappCheckStatus('idle');
 
         // Auto-login protegido del cliente (si falla el storage local, no rompe la sesión en memoria)
         try {
@@ -1293,10 +1339,10 @@ export function CheckoutContent({
         setClientLocations([]);
         setSelectedLocation(null);
       } else {
-        // Cliente no encontrado - permitir escribir nombre para registrarse
+        // Cliente no encontrado - permitir escribir nombre y validar silenciosamente en WhatsApp
         setClientFound(null);
         setShowNameField(true);
-        setPhoneConfirmation(normalizedPhone);
+        setPhoneConfirmation('');
         setPhoneError('');
         setCustomerData(prev => ({
           ...prev,
@@ -1305,6 +1351,7 @@ export function CheckoutContent({
         }));
         setClientLocations([]);
         setSelectedLocation(null);
+        void verifyPhoneOnWhatsAppSilently(normalizedPhone, currentSearchId);
       }
     } catch (error) {
       console.error('Error searching client:', error);
@@ -1315,7 +1362,8 @@ export function CheckoutContent({
       // NO bloquear la compra del cliente: permitirle ingresar su nombre
       setClientFound(null);
       setShowNameField(true);
-      setPhoneConfirmation(normalizedPhone);
+      setPhoneConfirmation('');
+      setWhatsappCheckStatus('unavailable');
       setPhoneError('No pudimos comprobar tus datos debido a la conexión. Puedes ingresar tu nombre para continuar, o reintentar la búsqueda.');
       setCustomerData(prev => ({
         ...prev,
@@ -1337,6 +1385,8 @@ export function CheckoutContent({
     }
 
     const normalized = normalizeEcuadorianPhone(rawPhone);
+    setPhoneConfirmation('');
+    setWhatsappCheckStatus('idle');
 
     // Si ya tiene los 10 dígitos ecuatorianos válidos, iniciar búsqueda con leve debounce
     if (validateEcuadorianPhone(normalized)) {
@@ -1361,6 +1411,19 @@ export function CheckoutContent({
     // Normalizar el número antes de crear el cliente
     const normalizedPhone = normalizeEcuadorianPhone(customerData.phone);
     setNameError('');
+
+    if (!clientFound && whatsappCheckStatus === 'not_found') {
+      const normalizedConfirm = normalizeEcuadorianPhone(phoneConfirmation);
+      if (!phoneConfirmation.trim() || normalizedConfirm !== normalizedPhone) {
+        setErrors(prev => ({
+          ...prev,
+          phoneConfirmation: !phoneConfirmation.trim()
+            ? 'Por favor confirma tu número de celular'
+            : 'Los números no coinciden'
+        }));
+        return null;
+      }
+    }
 
     try {
       if (clientFound && clientFound.id) {
@@ -2420,6 +2483,7 @@ export function CheckoutContent({
                             setSelectedLocation(null)
                             setPhoneError('')
                             setPhoneConfirmation('') // Limpiar confirmación
+                            setWhatsappCheckStatus('idle')
                           }}
                           className="px-4 py-2 text-sm font-medium text-red-600 hover:bg-red-50 rounded-xl transition-colors"
                           title="Cambiar número"
@@ -2446,7 +2510,12 @@ export function CheckoutContent({
                               onClick={() => {
                                 setPhoneError('');
                                 setShowNameField(true);
-                                setPhoneConfirmation(normalizeEcuadorianPhone(customerData.phone));
+                                setPhoneConfirmation('');
+                                const norm = normalizeEcuadorianPhone(customerData.phone);
+                                if (validateEcuadorianPhone(norm)) {
+                                  const searchId = ++searchRequestIdRef.current;
+                                  void verifyPhoneOnWhatsAppSilently(norm, searchId);
+                                }
                               }}
                               className="text-xs font-medium text-gray-600 hover:text-gray-900 underline transition-colors"
                             >
@@ -2465,70 +2534,111 @@ export function CheckoutContent({
                       </div>
                     )}
 
-                    {/* Cliente no encontrado - pedir nombre para registrar */}
-                    {!clientSearching && !clientFound && showNameField && customerData.phone.trim() && validateEcuadorianPhone(normalizeEcuadorianPhone(customerData.phone)) && (
-                      <div className="mt-4 pt-4 border-t border-gray-100 animate-fadeIn">
-                        <div className="bg-blue-50 border border-blue-200 rounded-lg p-3 mb-4">
-                          <p className="text-sm text-blue-800">
-                            <i className="bi bi-info-circle mr-2"></i>
-                            Número no registrado. Por favor ingresa tus datos para continuar.
-                          </p>
-                        </div>
+                    {/* Cliente no encontrado - pedir nombre (y confirmar número SOLO si no se encontró en WhatsApp) */}
+                    {!clientSearching && !clientFound && showNameField && customerData.phone.trim() && validateEcuadorianPhone(normalizeEcuadorianPhone(customerData.phone)) && (() => {
+                      const normalizedCurrentPhone = normalizeEcuadorianPhone(customerData.phone)
+                      const formattedCurrentPhone = formatEcuadorianPhone(normalizedCurrentPhone)
+                      const confirmMatches =
+                        Boolean(phoneConfirmation.trim()) &&
+                        normalizeEcuadorianPhone(phoneConfirmation) === normalizedCurrentPhone
+                      const requiresConfirm = whatsappCheckStatus === 'not_found'
 
-                        {/* Campo de confirmación de teléfono */}
-                        <label className="block text-sm font-medium text-gray-700 mb-2">Confirmar Celular *</label>
-                        <div className="relative mb-4">
-                          <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400">
-                            <i className="bi bi-phone-fill"></i>
-                          </span>
-                          <input
-                            type="tel"
-                            inputMode="numeric"
-                            pattern="[0-9]*"
-                            value={phoneConfirmation}
-                            onChange={(e) => setPhoneConfirmation(e.target.value)}
-                            className={`w-full pl-10 pr-12 py-3 bg-gray-50 border rounded-xl focus:outline-none focus:ring-2 transition-all ${phoneConfirmation.trim() && normalizeEcuadorianPhone(phoneConfirmation) === normalizeEcuadorianPhone(customerData.phone)
-                              ? 'border-green-300 ring-2 ring-green-100 focus:ring-green-900'
-                              : phoneConfirmation.trim() && normalizeEcuadorianPhone(phoneConfirmation) !== normalizeEcuadorianPhone(customerData.phone)
-                                ? 'border-red-300 ring-2 ring-red-100 focus:ring-red-900'
-                                : 'border-gray-200 focus:ring-gray-900'
-                              }`}
-                            placeholder="Vuelve a escribir tu celular"
-                            maxLength={16}
-                          />
-                          {/* Ícono de validación */}
-                          {phoneConfirmation.trim() && (
-                            <span className="absolute right-3 top-1/2 -translate-y-1/2">
-                              {normalizeEcuadorianPhone(phoneConfirmation) === normalizeEcuadorianPhone(customerData.phone) ? (
-                                <i className="bi bi-check-circle-fill text-green-500 text-xl"></i>
-                              ) : (
-                                <i className="bi bi-x-circle-fill text-red-500 text-xl"></i>
+                      return (
+                        <div className="mt-4 pt-4 border-t border-[#E8E1D3] animate-fadeIn">
+                          {requiresConfirm ? (
+                            <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 mb-4">
+                              <p className="text-xs font-medium text-amber-950 leading-relaxed">
+                                <i className="bi bi-exclamation-triangle-fill text-amber-600 mr-1.5"></i>
+                                No encontramos WhatsApp activo en <span className="font-bold tabular-nums">{formattedCurrentPhone}</span>. Revisa que no haya un dígito cambiado o intercambiado; si el número es correcto, vuélvelo a escribir abajo para confirmar.
+                              </p>
+                            </div>
+                          ) : (
+                            <div className="bg-[#F9F5E9] border border-[#E8E1D3] rounded-xl p-3 mb-4 flex items-center justify-between gap-2">
+                              <p className="text-xs font-medium text-[#1F1A17] leading-relaxed">
+                                <i className="bi bi-person-plus-fill text-[#465945] mr-1.5"></i>
+                                Número nuevo en Fuddi (<span className="font-bold tabular-nums">{formattedCurrentPhone}</span>). Ingresa tu nombre para continuar.
+                              </p>
+                              {whatsappCheckStatus === 'checking' && (
+                                <span className="text-[11px] font-medium text-[#6E655D] inline-flex items-center gap-1.5 shrink-0">
+                                  <span className="w-3 h-3 border-2 border-[#E8E1D3] border-t-[#465945] rounded-full animate-spin"></span>
+                                  Verificando...
+                                </span>
                               )}
-                            </span>
+                            </div>
                           )}
+
+                          {requiresConfirm && (
+                            <>
+                              <label className="block text-sm font-medium text-[#1F1A17] mb-2">Confirmar Celular *</label>
+                              <div className="relative mb-4">
+                                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-[#6E655D]">
+                                  <i className="bi bi-phone-fill"></i>
+                                </span>
+                                <input
+                                  type="tel"
+                                  inputMode="numeric"
+                                  pattern="[0-9]*"
+                                  autoComplete="off"
+                                  value={phoneConfirmation}
+                                  onPaste={(e) => e.preventDefault()}
+                                  onChange={(e) => {
+                                    setPhoneConfirmation(e.target.value)
+                                    if (errors.phoneConfirmation) {
+                                      setErrors(prev => ({ ...prev, phoneConfirmation: '' }))
+                                    }
+                                  }}
+                                  className={`w-full pl-10 pr-12 py-3 bg-white border rounded-xl focus:outline-none focus:ring-2 transition-all tabular-nums ${confirmMatches
+                                    ? 'border-emerald-400 ring-2 ring-emerald-100 focus:ring-emerald-600/30'
+                                    : phoneConfirmation.trim()
+                                      ? 'border-red-300 ring-2 ring-red-100 focus:ring-red-600/20'
+                                      : 'border-[#E8E1D3] focus:ring-[#C11640]/25 focus:border-[#C11640]'
+                                    }`}
+                                  placeholder="Vuelve a escribir tu celular"
+                                  maxLength={16}
+                                />
+                                {phoneConfirmation.trim() && (
+                                  <span className="absolute right-3 top-1/2 -translate-y-1/2">
+                                    {confirmMatches ? (
+                                      <i className="bi bi-check-circle-fill text-emerald-500 text-xl"></i>
+                                    ) : (
+                                      <i className="bi bi-x-circle-fill text-red-500 text-xl"></i>
+                                    )}
+                                  </span>
+                                )}
+                              </div>
+                              {(errors.phoneConfirmation || (phoneConfirmation.trim() && !confirmMatches)) && (
+                                <p className="text-red-600 text-xs font-medium mt-[-10px] mb-4 ml-1">
+                                  {errors.phoneConfirmation || 'Los números no coinciden'}
+                                </p>
+                              )}
+                            </>
+                          )}
+
+                          <label className="block text-sm font-medium text-[#1F1A17] mb-2">Nombre Completo *</label>
+                          <input
+                            type="text"
+                            required
+                            value={customerData.name}
+                            onChange={(e) => setCustomerData({ ...customerData, name: e.target.value })}
+                            className={`w-full px-4 py-3 bg-white border rounded-xl focus:outline-none focus:ring-2 focus:ring-[#C11640]/25 focus:border-[#C11640] transition-all ${errors.name || nameError ? 'border-red-300 ring-red-100' : 'border-[#E8E1D3]'}`}
+                            placeholder="Juan Pérez"
+                          />
+                          {(errors.name || nameError) && <p className="text-red-500 text-sm mt-1">{errors.name || nameError}</p>}
+
+                          <button
+                            onClick={handleCreateClient}
+                            disabled={
+                              !customerData.name.trim() ||
+                              whatsappCheckStatus === 'checking' ||
+                              (requiresConfirm && !confirmMatches)
+                            }
+                            className="w-full mt-3 px-6 py-3 bg-[#C11640] hover:bg-[#A31135] text-white rounded-full shadow-[0_8px_20px_rgba(193,22,64,0.22)] transition-colors disabled:bg-[#E8E1D3] disabled:text-[#6E655D] disabled:shadow-none disabled:cursor-not-allowed font-bold"
+                          >
+                            Continuar
+                          </button>
                         </div>
-                        {errors.phoneConfirmation && <p className="text-red-500 text-xs mt-[-8px] mb-4 ml-1">{errors.phoneConfirmation}</p>}
-
-                        <label className="block text-sm font-medium text-gray-700 mb-2">Nombre Completo *</label>
-                        <input
-                          type="text"
-                          required
-                          value={customerData.name}
-                          onChange={(e) => setCustomerData({ ...customerData, name: e.target.value })}
-                          className={`w-full px-4 py-3 bg-gray-50 border rounded-xl focus:outline-none focus:ring-2 focus:ring-gray-900 transition-all ${errors.name || nameError ? 'border-red-300 ring-red-100' : 'border-gray-200'}`}
-                          placeholder="Juan Pérez"
-                        />
-                        {(errors.name || nameError) && <p className="text-red-500 text-sm mt-1">{errors.name || nameError}</p>}
-
-                        <button
-                          onClick={handleCreateClient}
-                          disabled={!customerData.name.trim() || !phoneConfirmation.trim() || normalizeEcuadorianPhone(phoneConfirmation) !== normalizeEcuadorianPhone(customerData.phone)}
-                          className="w-full mt-3 px-4 py-3 bg-gray-900 text-white rounded-xl hover:bg-gray-800 transition-colors disabled:bg-gray-300 disabled:cursor-not-allowed font-medium"
-                        >
-                          Continuar
-                        </button>
-                      </div>
-                    )}
+                      )
+                    })()}
                   </div>
                 )}
               </div>

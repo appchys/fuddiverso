@@ -3,9 +3,10 @@
 import { useState, useEffect, useMemo, useCallback, useRef, memo } from 'react'
 import { Business, Product, ProductVariant, ProductOptionGroup } from '@/types'
 import { GoogleMap } from './GoogleMap'
-import { searchClientByPhone, createClient, getDeliveriesByStatus, createOrder, createProduct, getClientLocations, createClientLocation, updateLocation, deleteLocation, updateOrder, updateClient, registerOrderConsumption, getCoverageZones, isPointInPolygon, getDeliveryDetailsForLocation, getCoverageZoneForLocation, getOrdersByClient, getUserCreditsFlexible, useUserCreditsFlexible, getBranchesForBusiness } from '@/lib/database'
+import { searchClientByPhone, createClient, getDeliveriesByStatus, createOrder, createProduct, getClientLocations, createClientLocation, updateLocation, deleteLocation, updateOrder, updateClient, registerOrderConsumption, getCoverageZones, isPointInPolygon, getDeliveryDetailsForLocation, getCoverageZoneForLocation, getOrdersByClient, getUserCreditsFlexible, useUserCreditsFlexible, getBranchesForBusiness, type ClientPhoneHistoryEntry, type LinkPhoneToClientResult } from '@/lib/database'
 import { getOfflineQueue } from '@/lib/offline-queue'
 import { searchClients } from '@/lib/client-search'
+import { LinkExistingClientPanel } from './LinkExistingClientPanel'
 import { getProductPublicPrice, getPriceMetadata, getManualOrderStorePrice } from '@/lib/price-utils'
 import { formatComboVariantSelection } from '@/lib/combo-utils'
 import { GOOGLE_MAPS_API_KEY } from './GoogleMap'
@@ -88,6 +89,8 @@ interface Client {
   id: string
   celular: string
   nombres: string
+  additionalPhones?: string[]
+  phoneHistory?: ClientPhoneHistoryEntry[]
   fecha_de_registro?: string
   notas?: string
   [key: string]: any
@@ -236,6 +239,8 @@ export default function ManualOrderSidebar({
   const [searchTimeout, setSearchTimeout] = useState<NodeJS.Timeout | null>(null)
   const [availableDeliveries, setAvailableDeliveries] = useState<any[]>([])
   const [showCreateClient, setShowCreateClient] = useState(false)
+  const [linkClientPanelMode, setLinkClientPanelMode] = useState<'link_new' | 'merge_duplicate' | null>(null)
+  const [selectedClientPhones, setSelectedClientPhones] = useState<string[]>([])
   const [showEditClient, setShowEditClient] = useState(false)
   const [editingClient, setEditingClient] = useState<Client | null>(null)
   const [creatingClient, setCreatingClient] = useState(false)
@@ -1253,11 +1258,13 @@ export default function ManualOrderSidebar({
       if (requestId !== phoneSearchRequestIdRef.current) return
 
       if (client) {
-        handleSelectClient(client)
+        handleSelectClient(client, normalizedPhone)
         setShowCreateClient(false)
+        setLinkClientPanelMode(null)
       } else {
         setClientFound(false)
         setShowCreateClient(true)
+        setSelectedClientPhones([])
       }
     } catch (error) {
       if (requestId !== phoneSearchRequestIdRef.current) return
@@ -1413,12 +1420,24 @@ export default function ManualOrderSidebar({
   }
 
   // Manejar selección de cliente: respuesta visual instantánea (0 ms) + ubicaciones en segundo plano
-  const handleSelectClient = (selectedClient: Client) => {
+  const handleSelectClient = (selectedClient: Client, preferredPhone?: string) => {
     setClientFound(true)
     setShowSearchResults(false)
+    setLinkClientPanelMode(null)
     
-    // Normalizar el teléfono del cliente seleccionado
-    const normalizedPhone = normalizePhone(selectedClient.celular)
+    // Preservar el teléfono buscado (ej. número adicional) cuando se encontró por teléfono
+    const normalizedPhone = normalizePhone(preferredPhone || selectedClient.celular)
+    const uniquePhones = Array.from(
+      new Set(
+        [
+          normalizePhone(selectedClient.celular),
+          ...(Array.isArray(selectedClient.additionalPhones)
+            ? selectedClient.additionalPhones.map((p) => normalizePhone(p))
+            : []),
+        ].filter(Boolean)
+      )
+    )
+    setSelectedClientPhones(uniquePhones)
     
     // 1. Asignar de inmediato los datos del cliente en la UI
     setManualOrderData(prev => ({
@@ -1432,6 +1451,35 @@ export default function ManualOrderSidebar({
 
     // 2. Cargar ubicaciones en segundo plano sin congelar la interacción del cliente
     void loadClientLocations(selectedClient.id)
+  }
+
+  const handleManualOrderPhoneLinked = (result: LinkPhoneToClientResult) => {
+    const linkedNorm = normalizePhone(result.linkedPhone)
+    const uniquePhones = Array.from(
+      new Set(
+        [
+          normalizePhone(result.client.celular),
+          ...(Array.isArray(result.client.additionalPhones)
+            ? result.client.additionalPhones.map((p) => normalizePhone(p))
+            : []),
+          linkedNorm,
+        ].filter(Boolean)
+      )
+    )
+    setLinkClientPanelMode(null)
+    setClientFound(true)
+    setShowCreateClient(false)
+    setSelectedClientPhones(uniquePhones)
+    setManualOrderData(prev => ({
+      ...prev,
+      customerId: result.client.id,
+      customerPhone: linkedNorm,
+      customerName: result.client.nombres,
+      customerTelegramChatId: result.client.telegramChatId || '',
+      customerNotes: result.client.notas || '',
+    }))
+    void loadClientLocations(result.client.id, true)
+    displayToast(`Número vinculado a ${result.client.nombres} y ubicaciones cargadas`)
   }
 
   // Función para recargar ubicaciones del cliente
@@ -3965,16 +4013,37 @@ export default function ManualOrderSidebar({
                     )}
 
                     {!isTableSelected && showCreateClient && manualOrderData.customerPhone.length >= 9 && (
-                      <div className="mt-2 p-3 bg-yellow-50 border border-yellow-200 rounded-md">
-                        <p className="text-sm text-yellow-800 mb-2">Cliente no encontrado. Llene el nombre para crearlo.</p>
-                        <button
-                          onClick={handleCreateClient}
-                          disabled={creatingClient || !manualOrderData.customerName}
-                          className="w-full bg-blue-600 text-white px-3 py-2 rounded-md text-sm hover:bg-blue-700 disabled:opacity-50"
-                          type="button"
-                        >
-                          {creatingClient ? 'Creando...' : 'Crear Cliente'}
-                        </button>
+                      <div className="mt-2 space-y-2">
+                        {linkClientPanelMode === 'link_new' ? (
+                          <LinkExistingClientPanel
+                            newPhone={manualOrderData.customerPhone}
+                            businessId={effectiveBusinessId}
+                            activeOrderId={mode === 'edit' ? editOrder?.id : undefined}
+                            mode="link_new"
+                            onLinked={handleManualOrderPhoneLinked}
+                            onCancel={() => setLinkClientPanelMode(null)}
+                          />
+                        ) : (
+                          <div className="p-3 bg-yellow-50 border border-yellow-200 rounded-md space-y-2">
+                            <p className="text-sm text-yellow-800">Cliente no encontrado. Llene el nombre para crearlo.</p>
+                            <button
+                              onClick={handleCreateClient}
+                              disabled={creatingClient || !manualOrderData.customerName}
+                              className="w-full bg-blue-600 text-white px-3 py-2 rounded-md text-sm hover:bg-blue-700 disabled:opacity-50"
+                              type="button"
+                            >
+                              {creatingClient ? 'Creando...' : 'Crear Cliente'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setLinkClientPanelMode('link_new')}
+                              className="w-full px-3 py-2 rounded-full border border-[#E8E1D3] bg-white hover:bg-[#F9F5E9] text-[#465945] text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                            >
+                              <i className="bi bi-link-45deg text-sm"></i>
+                              <span>¿Ya es cliente? Vincular este número</span>
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
                   </>
@@ -4024,6 +4093,17 @@ export default function ManualOrderSidebar({
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation()
+                          setLinkClientPanelMode((prev) => (prev === 'merge_duplicate' ? null : 'merge_duplicate'))
+                        }}
+                        className="p-1.5 text-gray-400 hover:text-[#465945] hover:bg-[#F9F5E9] rounded-lg transition-colors flex items-center justify-center"
+                        title="Vincular / fusionar con otro registro"
+                      >
+                        <i className="bi bi-link-45deg text-base"></i>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
                           handleEditClient()
                         }}
                         className="p-1.5 text-gray-400 hover:text-gray-600 hover:bg-gray-100 rounded-lg transition-colors flex items-center justify-center"
@@ -4037,6 +4117,8 @@ export default function ManualOrderSidebar({
                           e.stopPropagation()
                           setClientFound(false)
                           setShowCreateClient(false)
+                          setLinkClientPanelMode(null)
+                          setSelectedClientPhones([])
                           setTableNumber(0)
                           setManualOrderData(prev => ({
                             ...prev,
@@ -4055,6 +4137,40 @@ export default function ManualOrderSidebar({
                       </button>
                     </div>
                   </div>
+                  {selectedClientPhones.length > 1 && (
+                    <div className="flex flex-wrap gap-1.5 mt-2 pt-2 border-t border-gray-200">
+                      {selectedClientPhones.map((num) => {
+                        const isActivePhone = normalizePhone(manualOrderData.customerPhone) === normalizePhone(num)
+                        return (
+                          <button
+                            key={num}
+                            type="button"
+                            onClick={() => setManualOrderData(prev => ({ ...prev, customerPhone: normalizePhone(num) }))}
+                            className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold tabular-nums transition-colors cursor-pointer ${
+                              isActivePhone
+                                ? 'bg-[#465945] text-white border border-[#465945]'
+                                : 'bg-white text-[#1F1A17] border border-[#E8E1D3] hover:bg-[#F9F5E9]'
+                            }`}
+                          >
+                            {num}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )}
+                  {linkClientPanelMode === 'merge_duplicate' && manualOrderData.customerPhone && (
+                    <div className="mt-2.5">
+                      <LinkExistingClientPanel
+                        newPhone={manualOrderData.customerPhone}
+                        businessId={effectiveBusinessId}
+                        activeOrderId={mode === 'edit' ? editOrder?.id : undefined}
+                        excludeClientId={manualOrderData.customerId || undefined}
+                        mode="merge_duplicate"
+                        onLinked={handleManualOrderPhoneLinked}
+                        onCancel={() => setLinkClientPanelMode(null)}
+                      />
+                    </div>
+                  )}
                 </div>
               )
             })()}

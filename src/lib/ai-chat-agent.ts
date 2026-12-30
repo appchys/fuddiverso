@@ -1281,12 +1281,20 @@ export async function createOrderFromAiPreorderDetailed(params: {
   if (!customerId && customerPhone.replace(/\D/g, '').length >= 9) {
     const phoneVariants = buildPhoneSearchVariants(customerPhone)
     if (phoneVariants.length > 0) {
-      const byPhoneSnap = await db
+      let byPhoneSnap = await db
         .collection('clients')
         .where('celular', 'in', phoneVariants)
         .limit(1)
         .get()
         .catch(() => null)
+      if (!byPhoneSnap || byPhoneSnap.empty) {
+        byPhoneSnap = await db
+          .collection('clients')
+          .where('additionalPhones', 'array-contains-any', phoneVariants)
+          .limit(1)
+          .get()
+          .catch(() => null)
+      }
       if (byPhoneSnap && !byPhoneSnap.empty) {
         const matchedDoc = byPhoneSnap.docs[0]
         const cData = matchedDoc.data() || {}
@@ -3934,11 +3942,18 @@ async function buildCustomerContext(params: {
       if (!clientData && cleanPhone) {
         const variants = buildPhoneSearchVariants(cleanPhone)
         if (variants.length > 0) {
-          const qSnap = await db
+          let qSnap = await db
             .collection('clients')
             .where('celular', 'in', variants)
             .limit(1)
             .get()
+          if (qSnap.empty) {
+            qSnap = await db
+              .collection('clients')
+              .where('additionalPhones', 'array-contains-any', variants)
+              .limit(1)
+              .get()
+          }
           if (!qSnap.empty) {
             const docSnap = qSnap.docs[0]
             clientId = docSnap.id
@@ -7646,11 +7661,18 @@ export async function generateAiChatReply(params: {
             const variants = buildPhoneSearchVariants(normalizedPhone)
             let existingDoc: FirebaseFirestore.QueryDocumentSnapshot | null = null
             if (variants.length > 0) {
-              const existingSnap = await db
+              let existingSnap = await db
                 .collection('clients')
                 .where('celular', 'in', variants)
                 .limit(1)
                 .get()
+              if (existingSnap.empty) {
+                existingSnap = await db
+                  .collection('clients')
+                  .where('additionalPhones', 'array-contains-any', variants)
+                  .limit(1)
+                  .get()
+              }
               if (!existingSnap.empty) {
                 existingDoc = existingSnap.docs[0]
               }

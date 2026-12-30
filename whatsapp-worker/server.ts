@@ -262,6 +262,15 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 200, result)
         }
 
+        if (action === 'check-whatsapp') {
+          const phone = String(body?.phone || '').trim()
+          if (!phone) {
+            return sendJson(res, 400, { error: 'phone es requerido' })
+          }
+          const result = await manager.checkPhoneOnWhatsApp(phone, businessId)
+          return sendJson(res, 200, result)
+        }
+
         if (action === 'refresh-profile-pic') {
           const docId = String(body?.docId || '').trim()
           const phone = String(body?.phone || '').trim() || undefined

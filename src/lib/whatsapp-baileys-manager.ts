@@ -1512,6 +1512,8 @@ class WhatsAppBaileysManager {
   private sessions = new Map<string, ManagedSession>()
   private lidToPhoneCache = new Map<string, string>()
   private phoneToLidCache = new Map<string, string>()
+  private waPhoneExistsCache = new Map<string, { exists: boolean; jid: string | null; checkedAt: number }>()
+  private waCheckTimestamps: number[] = []
   private processedAdminMsgIds = new Set<string>()
   private adminDebounceBuffers = new Map<
     string,
@@ -2738,6 +2740,23 @@ class WhatsAppBaileysManager {
           .get()
         if (!snap.empty) {
           const doc = snap.docs[0]
+          const d = doc.data() || {}
+          return {
+            id: doc.id,
+            nombres: String(d.nombres || '').trim(),
+            email: String(d.email || '').trim(),
+            notas: String(d.notas || '').trim(),
+          }
+        }
+      }
+      if (candidates.length > 0) {
+        const addSnap = await db
+          .collection('clients')
+          .where('additionalPhones', 'array-contains-any', candidates.slice(0, 10))
+          .limit(1)
+          .get()
+        if (!addSnap.empty) {
+          const doc = addSnap.docs[0]
           const d = doc.data() || {}
           return {
             id: doc.id,
@@ -4835,6 +4854,136 @@ class WhatsAppBaileysManager {
       if (session.aiInFlightPromises.get(docId) === runPromise) {
         session.aiInFlightPromises.delete(docId)
       }
+    }
+  }
+
+  /**
+   * Verifica silenciosamente si un número tiene WhatsApp activo usando `socket.onWhatsApp(jid)`.
+   * No envía mensajes ni revela errores fatales (fail-open).
+   */
+  public async checkPhoneOnWhatsApp(
+    phone: string,
+    preferredBusinessId?: string
+  ): Promise<{
+    ok: boolean
+    checked: boolean
+    exists: boolean | null
+    jid?: string | null
+    cached?: boolean
+    error?: string
+  }> {
+    const jid = ecuadorPhoneToJid(String(phone || '').trim(), null)
+    if (!jid || !jid.endsWith('@s.whatsapp.net')) {
+      return { ok: false, checked: false, exists: null, error: 'Número inválido' }
+    }
+
+    const now = Date.now()
+    const cached = this.waPhoneExistsCache.get(jid)
+    if (cached && now - cached.checkedAt < 15 * 60_000) {
+      return {
+        ok: true,
+        checked: true,
+        exists: cached.exists,
+        jid: cached.jid,
+        cached: true,
+      }
+    }
+
+    // Rate-limit suave global: máx. 60 consultas no cacheadas por minuto
+    this.waCheckTimestamps = this.waCheckTimestamps.filter((ts) => now - ts < 60_000)
+    if (this.waCheckTimestamps.length >= 60) {
+      return { ok: false, checked: false, exists: null, error: 'Rate limit temporal' }
+    }
+
+    let socket: WASocket | null = null
+    const cleanPref = String(preferredBusinessId || '').trim()
+    if (cleanPref) {
+      const prefSession = this.sessions.get(cleanPref)
+      if (prefSession?.state.status === 'connected' && prefSession.socket) {
+        socket = prefSession.socket
+      }
+    }
+    if (!socket) {
+      const adminSession = this.sessions.get(ADMIN_WHATSAPP_SESSION_ID)
+      if (adminSession?.state.status === 'connected' && adminSession.socket) {
+        socket = adminSession.socket
+      }
+    }
+    if (!socket) {
+      for (const s of this.sessions.values()) {
+        if (s.state.status === 'connected' && s.socket) {
+          socket = s.socket
+          break
+        }
+      }
+    }
+    if (!socket) {
+      try {
+        const { hasExistingCreds } = await useFirestoreAuthState(ADMIN_WHATSAPP_SESSION_ID)
+        if (hasExistingCreds) {
+          await this.connect(ADMIN_WHATSAPP_SESSION_ID, { waitMs: 4500 })
+          const adminSession = this.sessions.get(ADMIN_WHATSAPP_SESSION_ID)
+          if (adminSession?.state.status === 'connected' && adminSession.socket) {
+            socket = adminSession.socket
+          }
+        }
+      } catch {
+        // fail-open
+      }
+    }
+
+    if (!socket) {
+      return { ok: false, checked: false, exists: null, error: 'WhatsApp no conectado' }
+    }
+
+    this.waCheckTimestamps.push(now)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const results = await Promise.race([
+        socket.onWhatsApp(jid),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Timeout consultando WhatsApp')), 5000)
+        }),
+      ])
+      const first = Array.isArray(results) ? results[0] : undefined
+      const exists = Boolean(first?.exists)
+      const resolvedJid = first?.jid || null
+
+      if (this.waPhoneExistsCache.size >= 2000) {
+        const cutoff = Date.now() - 15 * 60_000
+        for (const [key, entry] of this.waPhoneExistsCache.entries()) {
+          if (entry.checkedAt < cutoff) {
+            this.waPhoneExistsCache.delete(key)
+          }
+        }
+        if (this.waPhoneExistsCache.size >= 2000) {
+          const oldestKey = this.waPhoneExistsCache.keys().next().value
+          if (oldestKey) this.waPhoneExistsCache.delete(oldestKey)
+        }
+      }
+
+      this.waPhoneExistsCache.set(jid, {
+        exists,
+        jid: resolvedJid,
+        checkedAt: Date.now(),
+      })
+
+      return {
+        ok: true,
+        checked: true,
+        exists,
+        jid: resolvedJid,
+      }
+    } catch (err: any) {
+      console.warn('[Baileys] Error verificando número en onWhatsApp:', err?.message || err)
+      return {
+        ok: false,
+        checked: false,
+        exists: null,
+        error: err?.message || 'Error verificando en WhatsApp',
+      }
+    } finally {
+      if (timer) clearTimeout(timer)
     }
   }
 
