@@ -4790,6 +4790,8 @@ export async function createCoverageGroup(groupData: Omit<CoverageGroup, 'id' | 
     });
 
     const docRef = await addDoc(collection(db, 'coverageGroups'), cleanedData);
+    cachedCoverageGroups = null;
+    cachedCoverageGroupsTime = 0;
     return docRef.id;
   } catch (error) {
     console.error('Error creating coverage group:', error);
@@ -4805,6 +4807,8 @@ export async function updateCoverageGroup(groupId: string, updates: Partial<Cove
     });
 
     await updateDoc(doc(db, 'coverageGroups', groupId), cleanedUpdates);
+    cachedCoverageGroups = null;
+    cachedCoverageGroupsTime = 0;
   } catch (error) {
     console.error('Error updating coverage group:', error);
     throw error;
@@ -4814,6 +4818,8 @@ export async function updateCoverageGroup(groupId: string, updates: Partial<Cove
 export async function deleteCoverageGroup(groupId: string): Promise<void> {
   try {
     await deleteDoc(doc(db, 'coverageGroups', groupId));
+    cachedCoverageGroups = null;
+    cachedCoverageGroupsTime = 0;
   } catch (error) {
     console.error('Error deleting coverage group:', error);
     throw error;

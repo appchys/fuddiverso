@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useCallback, useMemo } from 'react'
 import { GoogleMap, useJsApiLoader, Polygon, Marker } from '@react-google-maps/api'
-import { getCoverageZones, createCoverageZone, updateCoverageZone, deleteCoverageZone, getAllDeliveries, getCoverageGroups, createCoverageGroup } from '@/lib/database'
+import { getCoverageZones, createCoverageZone, updateCoverageZone, deleteCoverageZone, getAllDeliveries, getCoverageGroups, createCoverageGroup, updateCoverageGroup, deleteCoverageGroup } from '@/lib/database'
 import { CoverageZone, Delivery, CoverageGroup } from '@/types'
 import { isDeliveryAvailable, isDeliveryOnRequest, evaluateZoneDeliveryStatus } from '@/lib/store-utils'
 
@@ -42,8 +42,20 @@ export default function CoverageZonesPage() {
   })
 
   // New states for the restructured layout
+  const [activeView, setActiveView] = useState<'zones' | 'groups'>('zones')
+  const [searchQuery, setSearchQuery] = useState('')
   const [sidebarOpen, setSidebarOpen] = useState(true)
   const [modalOpen, setModalOpen] = useState(false)
+
+  // Group modal state
+  const [groupModalOpen, setGroupModalOpen] = useState(false)
+  const [editingGroup, setEditingGroup] = useState<CoverageGroup | null>(null)
+  const [groupFormData, setGroupFormData] = useState({
+    name: '',
+    description: '',
+    isActive: true
+  })
+  const [isGroupModalSaving, setIsGroupModalSaving] = useState(false)
 
   // Inline group creation state
   const [isCreatingGroup, setIsCreatingGroup] = useState(false)
@@ -67,32 +79,42 @@ export default function CoverageZonesPage() {
   }
 
   const groupedZones = useMemo(() => {
-    const groups: Record<string, { id: string; name: string; zones: CoverageZone[] }> = {}
+    const groups: Record<string, { id: string; name: string; isActive?: boolean; groupObj?: CoverageGroup; zones: CoverageZone[] }> = {}
 
     // Inicializar con grupos existentes
     coverageGroups.forEach(g => {
-      groups[g.id] = { id: g.id, name: g.name, zones: [] }
+      groups[g.id] = { id: g.id, name: g.name, isActive: g.isActive, groupObj: g, zones: [] }
     })
 
     // Grupo para zonas sin grupo
     const unassignedId = 'unassigned'
-    groups[unassignedId] = { id: unassignedId, name: 'Zonas Globales', zones: [] }
+    groups[unassignedId] = { id: unassignedId, name: 'Zonas Globales', isActive: true, zones: [] }
+
+    const query = searchQuery.trim().toLowerCase()
 
     // Asignar zonas
     zones.forEach(z => {
-      const gid = z.groupId || unassignedId
-      if (groups[gid]) {
-        groups[gid].zones.push(z)
-      } else {
-        groups[unassignedId].zones.push(z)
+      const gid = z.groupId && groups[z.groupId] ? z.groupId : unassignedId
+      const targetGroup = groups[gid]
+      if (query) {
+        const matchesZone = z.name.toLowerCase().includes(query)
+        const matchesGroup = targetGroup.name.toLowerCase().includes(query)
+        if (!matchesZone && !matchesGroup) return
       }
+      targetGroup.zones.push(z)
     })
 
     // Filtrar grupos vacíos (excepto si son el de "unassigned" y tienen zonas)
     return Object.values(groups).filter(g => g.zones.length > 0)
-  }, [zones, coverageGroups])
+  }, [zones, coverageGroups, searchQuery])
 
   useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search)
+      if (params.get('view') === 'groups') {
+        setActiveView('groups')
+      }
+    }
     loadZones()
     loadDeliveries()
     loadGroups()
@@ -246,7 +268,7 @@ export default function CoverageZonesPage() {
     setIsGroupSaving(true)
     try {
       const groupId = await createCoverageGroup({
-        name: newGroupName,
+        name: newGroupName.trim(),
         isActive: true
       })
       await loadGroups()
@@ -259,6 +281,73 @@ export default function CoverageZonesPage() {
       showNotification('Error al crear el grupo', 'error')
     } finally {
       setIsGroupSaving(false)
+    }
+  }
+
+  const openGroupModal = (group: CoverageGroup | null = null) => {
+    if (group) {
+      setEditingGroup(group)
+      setGroupFormData({
+        name: group.name,
+        description: group.description || '',
+        isActive: group.isActive
+      })
+    } else {
+      setEditingGroup(null)
+      setGroupFormData({
+        name: '',
+        description: '',
+        isActive: true
+      })
+    }
+    setGroupModalOpen(true)
+  }
+
+  const handleSaveGroupModal = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!groupFormData.name.trim()) {
+      showNotification('El nombre del grupo es requerido', 'error')
+      return
+    }
+    setIsGroupModalSaving(true)
+    try {
+      const payload = {
+        name: groupFormData.name.trim(),
+        description: groupFormData.description.trim(),
+        isActive: groupFormData.isActive
+      }
+      if (editingGroup) {
+        await updateCoverageGroup(editingGroup.id, payload)
+        showNotification('Grupo actualizado correctamente', 'success')
+      } else {
+        await createCoverageGroup(payload)
+        showNotification('Grupo creado correctamente', 'success')
+      }
+      await loadGroups()
+      setGroupModalOpen(false)
+      setEditingGroup(null)
+    } catch (error) {
+      console.error('Error saving group:', error)
+      showNotification('Error al guardar el grupo', 'error')
+    } finally {
+      setIsGroupModalSaving(false)
+    }
+  }
+
+  const handleDeleteGroup = async (group: CoverageGroup) => {
+    const zoneCount = zones.filter(z => z.groupId === group.id).length
+    const message = zoneCount > 0
+      ? `¿Estás seguro de eliminar el grupo "${group.name}"? Tiene ${zoneCount} zona${zoneCount !== 1 ? 's' : ''} asignada${zoneCount !== 1 ? 's' : ''}, que pasarán a mostrarse en "Zonas Globales".`
+      : `¿Estás seguro de que deseas eliminar el grupo "${group.name}"?`
+    if (!window.confirm(message)) return
+
+    try {
+      await deleteCoverageGroup(group.id)
+      await loadGroups()
+      showNotification('Grupo eliminado correctamente', 'success')
+    } catch (error) {
+      console.error('Error deleting group:', error)
+      showNotification('Error al eliminar el grupo', 'error')
     }
   }
 
@@ -424,24 +513,74 @@ export default function CoverageZonesPage() {
   return (
     <div className="h-full min-h-0 w-full flex flex-col bg-gray-900 overflow-hidden">
       {/* Header */}
-      <header className="h-16 bg-gray-800 border-b border-gray-700 flex items-center justify-between px-4 shrink-0 z-20">
+      <header className="min-h-16 py-2 bg-gray-800 border-b border-gray-700 flex flex-wrap items-center justify-between gap-3 px-4 shrink-0 z-20">
         <div className="flex items-center gap-3">
-          <button
-            onClick={() => setSidebarOpen(!sidebarOpen)}
-            className="p-2 hover:bg-gray-700 rounded-lg transition-colors text-gray-300"
-            title={sidebarOpen ? 'Ocultar panel' : 'Mostrar panel'}
-          >
-            <i className={`bi ${sidebarOpen ? 'bi-layout-sidebar-inset' : 'bi-layout-sidebar'} text-xl`}></i>
-          </button>
+          {activeView === 'zones' && (
+            <button
+              onClick={() => setSidebarOpen(!sidebarOpen)}
+              className="p-2 hover:bg-gray-700 rounded-lg transition-colors text-gray-300"
+              title={sidebarOpen ? 'Ocultar panel' : 'Mostrar panel'}
+            >
+              <i className={`bi ${sidebarOpen ? 'bi-layout-sidebar-inset' : 'bi-layout-sidebar'} text-xl`}></i>
+            </button>
+          )}
           <div>
             <h1 className="text-lg font-semibold text-white">Zonas de Cobertura</h1>
-            <p className="text-xs text-gray-400">{zones.length} zona{zones.length !== 1 ? 's' : ''} configurada{zones.length !== 1 ? 's' : ''}</p>
+            <p className="text-xs text-gray-400">
+              {zones.length} zona{zones.length !== 1 ? 's' : ''} · {coverageGroups.length} grupo{coverageGroups.length !== 1 ? 's' : ''}
+            </p>
           </div>
         </div>
+
+        {/* View switcher */}
+        <div className="flex items-center gap-1 p-1 bg-gray-900/70 border border-gray-700 rounded-lg">
+          <button
+            type="button"
+            onClick={() => setActiveView('zones')}
+            className={`px-3 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+              activeView === 'zones'
+                ? 'bg-red-500 text-white shadow-sm'
+                : 'text-gray-400 hover:text-white hover:bg-gray-800'
+            }`}
+          >
+            <i className="bi bi-geo-alt-fill"></i>
+            Mapa y Zonas
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveView('groups')}
+            className={`px-3 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+              activeView === 'groups'
+                ? 'bg-red-500 text-white shadow-sm'
+                : 'text-gray-400 hover:text-white hover:bg-gray-800'
+            }`}
+          >
+            <i className="bi bi-tags-fill"></i>
+            Grupos
+            <span className={`px-1.5 py-0.5 rounded-full text-[10px] leading-none ${
+              activeView === 'groups' ? 'bg-white/20 text-white' : 'bg-gray-700 text-gray-300'
+            }`}>
+              {coverageGroups.length}
+            </span>
+          </button>
+        </div>
+
         <div className="flex items-center gap-2">
           <button
-            onClick={startCreating}
-            className="bg-red-500 text-white px-4 py-2 rounded-lg hover:bg-red-600 flex items-center gap-2 transition-colors"
+            type="button"
+            onClick={() => openGroupModal(null)}
+            className="bg-gray-700 text-gray-100 border border-gray-600 px-3.5 py-2 rounded-lg hover:bg-gray-600 flex items-center gap-2 text-sm font-medium transition-colors"
+          >
+            <i className="bi bi-tags-fill"></i>
+            Nuevo Grupo
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveView('zones')
+              startCreating()
+            }}
+            className="bg-red-500 text-white px-4 py-2 rounded-lg hover:bg-red-600 flex items-center gap-2 text-sm font-medium transition-colors"
           >
             <i className="bi bi-plus-circle"></i>
             Nueva Zona
@@ -449,8 +588,8 @@ export default function CoverageZonesPage() {
         </div>
       </header>
 
-      {/* Main content */}
-      <div className="flex flex-1 overflow-hidden relative">
+      {/* Main content: Mapa y Zonas (kept mounted to preserve Google Maps instance) */}
+      <div className={activeView === 'zones' ? 'flex flex-1 overflow-hidden relative' : 'hidden'}>
         {/* Sidebar */}
         <aside
           className={`${sidebarOpen ? 'w-80' : 'w-0'} bg-gray-800 border-r border-gray-700 transition-all duration-300 overflow-hidden shrink-0 z-10`}
@@ -462,9 +601,21 @@ export default function CoverageZonesPage() {
                 <i className="bi bi-search absolute left-3 top-1/2 -translate-y-1/2 text-gray-500"></i>
                 <input
                   type="text"
-                  placeholder="Buscar zona..."
-                  className="w-full pl-10 pr-4 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-red-500"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Buscar zona o grupo..."
+                  className="w-full pl-10 pr-8 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-red-500"
                 />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-white"
+                    title="Limpiar búsqueda"
+                  >
+                    <i className="bi bi-x-lg text-xs"></i>
+                  </button>
+                )}
               </div>
             </div>
 
@@ -484,6 +635,11 @@ export default function CoverageZonesPage() {
                     + Crear zona
                   </button>
                 </div>
+              ) : groupedZones.length === 0 ? (
+                <div className="text-center py-12 px-4">
+                  <i className="bi bi-search text-2xl text-gray-500 mb-2 block"></i>
+                  <p className="text-sm text-gray-400">Sin resultados para "{searchQuery}"</p>
+                </div>
               ) : (
                 <div className="p-2 space-y-4">
                   {groupedZones.map((group) => {
@@ -492,20 +648,39 @@ export default function CoverageZonesPage() {
                     return (
                       <div key={group.id} className="space-y-1">
                         {/* Group Header */}
-                        <button
-                          onClick={() => toggleGroup(group.id)}
-                          className="w-full flex items-center justify-between px-2 py-1.5 hover:bg-gray-700/30 rounded-lg transition-colors group/header"
-                        >
-                          <div className="flex items-center gap-2">
-                            <i className={`bi bi-chevron-${isCollapsed ? 'right' : 'down'} text-[10px] text-gray-500`}></i>
-                            <span className="text-[10px] font-black text-gray-400 uppercase tracking-widest">
+                        <div className="w-full flex items-center justify-between px-2 py-1.5 hover:bg-gray-700/30 rounded-lg transition-colors group/header">
+                          <button
+                            type="button"
+                            onClick={() => toggleGroup(group.id)}
+                            className="flex items-center gap-2 min-w-0 flex-1 text-left"
+                          >
+                            <i className={`bi bi-chevron-${isCollapsed ? 'right' : 'down'} text-[10px] text-gray-500 shrink-0`}></i>
+                            <span className="text-[10px] font-black text-gray-400 uppercase tracking-widest truncate">
                               {group.name}
                             </span>
-                            <span className="text-[9px] bg-gray-700 text-gray-400 px-1.5 py-0.5 rounded-full">
+                            <span className="text-[9px] bg-gray-700 text-gray-400 px-1.5 py-0.5 rounded-full shrink-0">
                               {group.zones.length}
                             </span>
-                          </div>
-                        </button>
+                            {group.groupObj && !group.isActive && (
+                              <span className="text-[9px] bg-gray-700/80 text-amber-400 border border-amber-500/30 px-1.5 py-0.5 rounded-full shrink-0 uppercase font-bold">
+                                Inactivo
+                              </span>
+                            )}
+                          </button>
+                          {group.groupObj && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                openGroupModal(group.groupObj!)
+                              }}
+                              className="opacity-0 group-hover/header:opacity-100 p-1 text-gray-400 hover:text-white rounded transition-all shrink-0"
+                              title={`Editar grupo ${group.name}`}
+                            >
+                              <i className="bi bi-pencil text-[11px]"></i>
+                            </button>
+                          )}
+                        </div>
 
                         {/* Group Zones List */}
                         {!isCollapsed && (
@@ -830,6 +1005,209 @@ export default function CoverageZonesPage() {
           )}
         </div>
       </div >
+
+      {/* Main content: Grupos de Cobertura */}
+      {activeView === 'groups' && (
+        <div className="flex-1 overflow-y-auto bg-gray-900 p-6">
+          <div className="max-w-6xl mx-auto">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
+              <div>
+                <h2 className="text-xl font-bold text-white tracking-tight">Grupos de Cobertura</h2>
+                <p className="text-sm text-gray-400">Gestiona las ciudades o regiones principales que agrupan tus zonas.</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => openGroupModal(null)}
+                className="bg-red-500 hover:bg-red-600 text-white px-4 py-2 rounded-lg text-sm font-medium transition-colors flex items-center gap-2 self-start sm:self-auto"
+              >
+                <i className="bi bi-plus-lg"></i>
+                Nuevo Grupo
+              </button>
+            </div>
+
+            {coverageGroups.length === 0 ? (
+              <div className="py-20 text-center bg-gray-800/50 rounded-2xl border border-dashed border-gray-700">
+                <div className="w-16 h-16 mx-auto mb-4 rounded-full bg-gray-800 flex items-center justify-center">
+                  <i className="bi bi-tags-fill text-3xl text-gray-500"></i>
+                </div>
+                <p className="text-gray-300 font-semibold">No hay grupos creados aún</p>
+                <p className="text-sm text-gray-500 mt-1 mb-5">Crea un grupo (ciudad o región) para organizar tus zonas de cobertura.</p>
+                <button
+                  type="button"
+                  onClick={() => openGroupModal(null)}
+                  className="bg-red-500 hover:bg-red-600 text-white px-5 py-2.5 rounded-lg text-sm font-medium transition-colors inline-flex items-center gap-2"
+                >
+                  <i className="bi bi-plus-lg"></i>
+                  Crear primer grupo
+                </button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {coverageGroups.map((group) => {
+                  const zoneCount = zones.filter(z => z.groupId === group.id).length
+                  return (
+                    <div
+                      key={group.id}
+                      className="bg-gray-800 border border-gray-700 rounded-xl p-5 hover:border-gray-600 transition-colors flex flex-col justify-between gap-4"
+                    >
+                      <div>
+                        <div className="flex items-start justify-between gap-3 mb-3">
+                          <div className={`w-11 h-11 rounded-xl flex items-center justify-center text-lg shrink-0 ${
+                            group.isActive ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30' : 'bg-gray-700 text-gray-400 border border-gray-600'
+                          }`}>
+                            <i className="bi bi-tags-fill"></i>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => openGroupModal(group)}
+                              className="w-9 h-9 rounded-lg bg-gray-700/70 text-gray-300 hover:bg-blue-500/20 hover:text-blue-300 transition-colors flex items-center justify-center"
+                              title="Editar grupo"
+                            >
+                              <i className="bi bi-pencil text-sm"></i>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteGroup(group)}
+                              className="w-9 h-9 rounded-lg bg-gray-700/70 text-gray-300 hover:bg-red-500/20 hover:text-red-300 transition-colors flex items-center justify-center"
+                              title="Eliminar grupo"
+                            >
+                              <i className="bi bi-trash text-sm"></i>
+                            </button>
+                          </div>
+                        </div>
+
+                        <h3 className="text-lg font-bold text-white tracking-tight">{group.name}</h3>
+                        <p className="text-sm text-gray-400 mt-1 line-clamp-2 min-h-[2.5rem]">
+                          {group.description || 'Sin descripción'}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 pt-3 border-t border-gray-700/80">
+                        <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider ${
+                          group.isActive
+                            ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                            : 'bg-gray-700 text-gray-400 border border-gray-600'
+                        }`}>
+                          {group.isActive ? 'Activo' : 'Inactivo'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSearchQuery(group.name)
+                            setActiveView('zones')
+                          }}
+                          className="text-xs font-medium text-gray-300 hover:text-white flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-gray-700/50 hover:bg-gray-700 transition-colors"
+                          title="Ver zonas de este grupo en el mapa"
+                        >
+                          <i className="bi bi-geo-alt-fill text-red-400"></i>
+                          {zoneCount} zona{zoneCount !== 1 ? 's' : ''}
+                        </button>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Modal for creating/editing coverage groups */}
+      {groupModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveGroupModal}
+            className="bg-gray-800 border border-gray-700 rounded-2xl w-full max-w-md shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-200"
+          >
+            <div className="p-5 border-b border-gray-700 flex items-center justify-between">
+              <h3 className="text-lg font-semibold text-white">
+                {editingGroup ? 'Editar Grupo' : 'Nuevo Grupo'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setGroupModalOpen(false)
+                  setEditingGroup(null)
+                }}
+                className="p-1.5 hover:bg-gray-700 rounded-lg transition-colors text-gray-400 hover:text-white"
+              >
+                <i className="bi bi-x-lg"></i>
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div>
+                <label className="block text-sm font-medium text-gray-300 mb-1.5">
+                  Nombre del Grupo (Ciudad) *
+                </label>
+                <input
+                  type="text"
+                  required
+                  autoFocus
+                  value={groupFormData.name}
+                  onChange={(e) => setGroupFormData({ ...groupFormData, name: e.target.value })}
+                  placeholder="Ej: Quito, Samborondón..."
+                  className="w-full px-3.5 py-2.5 bg-gray-700 border border-gray-600 rounded-lg text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-red-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-sm font-medium text-gray-300 mb-1.5">
+                  Descripción
+                </label>
+                <textarea
+                  value={groupFormData.description}
+                  onChange={(e) => setGroupFormData({ ...groupFormData, description: e.target.value })}
+                  placeholder="Opcional..."
+                  rows={3}
+                  className="w-full px-3.5 py-2.5 bg-gray-700 border border-gray-600 rounded-lg text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-red-500 resize-none"
+                />
+              </div>
+
+              <div className="flex items-center justify-between pt-2">
+                <span className="text-sm font-medium text-gray-300">Estatus activo</span>
+                <button
+                  type="button"
+                  onClick={() => setGroupFormData({ ...groupFormData, isActive: !groupFormData.isActive })}
+                  className={`relative w-12 h-6 rounded-full transition-colors ${
+                    groupFormData.isActive ? 'bg-emerald-500' : 'bg-gray-600'
+                  }`}
+                >
+                  <span
+                    className={`absolute top-1 left-1 w-4 h-4 bg-white rounded-full transition-transform ${
+                      groupFormData.isActive ? 'translate-x-6' : ''
+                    }`}
+                  ></span>
+                </button>
+              </div>
+            </div>
+
+            <div className="p-4 border-t border-gray-700 flex gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setGroupModalOpen(false)
+                  setEditingGroup(null)
+                }}
+                className="flex-1 px-4 py-2 text-gray-300 border border-gray-600 rounded-lg hover:bg-gray-700 transition-colors text-sm font-medium"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={isGroupModalSaving || !groupFormData.name.trim()}
+                className="flex-1 px-4 py-2 bg-red-500 text-white rounded-lg hover:bg-red-600 disabled:bg-gray-600 disabled:cursor-not-allowed transition-colors text-sm font-medium flex items-center justify-center gap-2"
+              >
+                {isGroupModalSaving && (
+                  <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin"></div>
+                )}
+                {editingGroup ? 'Guardar Cambios' : 'Crear Grupo'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* Modal for creating/editing zones */}
       {

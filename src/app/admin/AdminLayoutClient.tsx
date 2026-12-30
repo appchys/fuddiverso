@@ -187,7 +187,6 @@ function AdminLayoutContent({
     { href: '/admin/credits', label: 'Gestión de Saldo', icon: 'bi-wallet2' },
     { href: '/admin/clients', label: 'Clientes por Referencia', icon: 'bi-people-fill' },
     { href: '/admin/confirmations', label: 'Origen Confirmaciones', icon: 'bi-check-all' },
-    { href: '/admin/coverage-groups', label: 'Grupos de Cobertura', icon: 'bi-tags-fill' },
     { href: '/admin/coverage-zones', label: 'Zonas de Cobertura', icon: 'bi-geo-alt-fill' },
     { href: '/admin/logs', label: 'Logs del Sistema', icon: 'bi-journal-text' },
   ]
@@ -199,8 +198,7 @@ function AdminLayoutContent({
     { href: '/admin/credits', label: 'Gestión de Saldo', desc: 'Billetera y comisiones', icon: 'bi-wallet2' },
     { href: '/admin/clients', label: 'Clientes por Referencia', desc: 'Directorio y contactos', icon: 'bi-people-fill' },
     { href: '/admin/confirmations', label: 'Confirmaciones WhatsApp', desc: 'Orígenes y mensajes', icon: 'bi-check-all' },
-    { href: '/admin/coverage-groups', label: 'Grupos de Cobertura', desc: 'Ciudades y zonas agrupadas', icon: 'bi-tags-fill' },
-    { href: '/admin/coverage-zones', label: 'Zonas de Cobertura', desc: 'Polígonos y tarifas por zona', icon: 'bi-geo-alt-fill' },
+    { href: '/admin/coverage-zones', label: 'Zonas de Cobertura', desc: 'Grupos, polígonos y tarifas por zona', icon: 'bi-geo-alt-fill' },
     { href: '/admin/logs', label: 'Logs del Sistema', desc: 'Registro de eventos técnicos', icon: 'bi-journal-text' },
   ]
 
