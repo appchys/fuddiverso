@@ -1,42 +1,31 @@
 import type { Metadata } from 'next'
-import { getBusinessByUsername, getProduct, getProductBySlug } from '@/lib/database'
-import { buildBusinessMetadata, buildProductMetadata } from '@/lib/seo-metadata'
+import { buildBusinessMetadata } from '@/lib/seo-metadata'
 import {
-  getPreProfileBySlugServer,
-  getSuggestedFuddiProductsServer,
-} from '@/lib/pre-profiles-server'
+  getPreProfilePageDataServer,
+  getStorePageDataServer,
+} from '@/lib/store-server'
 import PreProfilePublicView from '@/components/PreProfilePublicView'
 import StorePageClient from './StorePageClient'
+import StoreNotFoundView from './_components/StoreNotFoundView'
+
+export const revalidate = 30
 
 type Props = {
   params: Promise<{ username: string }>
-  searchParams: Promise<{ open?: string | string[] }>
 }
 
-export async function generateMetadata({ params, searchParams }: Props): Promise<Metadata> {
+export async function generateMetadata({ params }: Props): Promise<Metadata> {
   try {
-    const [{ username }, resolvedSearchParams] = await Promise.all([params, searchParams])
-    const openParam = resolvedSearchParams?.open
-    const openSlug = Array.isArray(openParam) ? openParam[0] : openParam
-
-    const business = await getBusinessByUsername(username)
-
-    if (openSlug) {
-      let product = await getProductBySlug(openSlug)
-      if (!product) {
-        product = await getProduct(openSlug)
-      }
-      if (product) {
-        return buildProductMetadata({ username, product, business })
-      }
-    }
+    const { username } = await params
+    const { business } = await getStorePageDataServer(username)
 
     if (business) {
       return buildBusinessMetadata(business)
     }
 
-    const preProfile = await getPreProfileBySlugServer(username)
-    if (preProfile) {
+    const preProfileData = await getPreProfilePageDataServer(username)
+    if (preProfileData?.profile) {
+      const preProfile = preProfileData.profile
       const description =
         preProfile.description ||
         [preProfile.category, preProfile.sector, preProfile.address]
@@ -52,7 +41,9 @@ export async function generateMetadata({ params, searchParams }: Props): Promise
           description,
           url: `https://fuddi.shop/${preProfile.slug}`,
           siteName: 'Fuddi',
-          images: preProfile.image ? [{ url: preProfile.image, alt: preProfile.name }] : undefined,
+          images: preProfile.image
+            ? [{ url: preProfile.image, alt: preProfile.name }]
+            : undefined,
         },
       }
     }
@@ -70,20 +61,28 @@ export async function generateMetadata({ params, searchParams }: Props): Promise
 
 export default async function BusinessPage({ params }: Props) {
   const { username } = await params
-  const business = await getBusinessByUsername(username)
+  const { business, products, branches, otherBusinesses } =
+    await getStorePageDataServer(username)
 
   if (!business) {
-    const preProfile = await getPreProfileBySlugServer(username)
-    if (preProfile) {
-      const suggestedProducts = await getSuggestedFuddiProductsServer(8)
+    const preProfileData = await getPreProfilePageDataServer(username)
+    if (preProfileData?.profile) {
       return (
         <PreProfilePublicView
-          profile={preProfile}
-          suggestedProducts={suggestedProducts}
+          profile={preProfileData.profile}
+          suggestedProducts={preProfileData.suggestedProducts}
         />
       )
     }
+    return <StoreNotFoundView />
   }
 
-  return <StorePageClient />
+  return (
+    <StorePageClient
+      initialBusiness={business}
+      initialProducts={products}
+      initialBranches={branches}
+      initialOtherBusinesses={otherBusinesses}
+    />
+  )
 }

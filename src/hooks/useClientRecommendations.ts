@@ -1,7 +1,6 @@
 'use client'
 
 import { useState, useCallback, useEffect, useRef } from 'react'
-import { getUserReferrals, getAllUserCredits } from '@/lib/database'
 
 export interface WalletBalance {
   referralCredits: number
@@ -62,6 +61,7 @@ function setSessionCache(data: ClientRecommendationsData) {
 async function fetchRecommendationsFromFirestore(user: any): Promise<ClientRecommendationsData | null> {
   if (!user?.id) return null
 
+  const { getUserReferrals, getAllUserCredits } = await import('@/lib/database')
   const hasPhone = Boolean(user.celular && user.celular !== user.id)
 
   const [referralsById, referralsByPhone, creditsById, creditsByPhone] = await Promise.all([

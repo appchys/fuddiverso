@@ -1,14 +1,7 @@
 'use client'
 
 import { createContext, useContext, useState, useEffect, useRef, useCallback, ReactNode } from 'react'
-import { doc, onSnapshot } from 'firebase/firestore'
-import { db } from '@/lib/firebase'
-import {
-  FirestoreClient,
-  getClientById,
-  invalidatePhoneClientCache,
-  searchClientByPhone,
-} from '@/lib/database'
+import type { FirestoreClient } from '@/lib/database'
 
 interface AuthContextType {
   user: FirestoreClient | null
@@ -54,7 +47,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   currentUserRef.current = user
 
   const triggerForcedLogout = useCallback((phone?: string) => {
-    invalidatePhoneClientCache(phone)
+    void import('@/lib/database')
+      .then((m) => m.invalidatePhoneClientCache(phone))
+      .catch(() => {})
     clearClientLocalStorage()
     acceptedSessionVersionRef.current = 0
     setUser(null)
@@ -64,7 +59,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     )
   }, [])
 
-  // Cargar usuario persistido al montar
+  // Cargar usuario persistido al montar (sin cargar Firebase para visitantes invitados)
   useEffect(() => {
     let cancelled = false
 
@@ -80,6 +75,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           // Si el registro guardado no tenía `id`, intentar resolverlo por celular
           if (!localUser.id && localUser.celular) {
             setUser({ ...localUser, sessionVersion: localVersion })
+            const { searchClientByPhone } = await import('@/lib/database')
+            if (cancelled) return
             const resolved = await searchClientByPhone(localUser.celular, true)
             if (cancelled) return
             if (resolved) {
@@ -111,6 +108,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             const legacyVersion =
               typeof legacy.sessionVersion === 'number' ? legacy.sessionVersion : 0
             if (legacy.id) {
+              const { getClientById } = await import('@/lib/database')
+              if (cancelled) return
               const fresh = await getClientById(legacy.id)
               if (cancelled) return
               if (!fresh || (typeof fresh.sessionVersion === 'number' ? fresh.sessionVersion : 0) > legacyVersion) {
@@ -133,80 +132,93 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [triggerForcedLogout])
 
-  // Suscripción en tiempo real al documento del cliente en Firestore:
-  // sincroniza datos de perfil y aplica cierres de sesión remotos al instante.
+  // Suscripción en tiempo real al documento del cliente en Firestore (carga diferida solo si hay sesión activa)
   useEffect(() => {
     const activeUserId = user?.id
     if (!activeUserId) return
 
-    const clientRef = doc(db, 'clients', activeUserId)
-    const unsubscribe = onSnapshot(
-      clientRef,
-      (snap) => {
-        const activeUser = currentUserRef.current
-        if (!activeUser || activeUser.id !== activeUserId) return
+    let cancelled = false
+    let unsubscribe: (() => void) | null = null
 
-        if (!snap.exists()) {
-          // Solo cerrar sesión si el servidor confirmó que el documento ya no existe
-          if (!snap.metadata.fromCache) {
-            triggerForcedLogout(activeUser.celular)
+    void Promise.all([
+      import('firebase/firestore'),
+      import('@/lib/firebase-firestore'),
+    ])
+      .then(([{ doc, onSnapshot }, { db }]) => {
+        if (cancelled) return
+        const clientRef = doc(db, 'clients', activeUserId)
+        unsubscribe = onSnapshot(
+          clientRef,
+          (snap) => {
+            const activeUser = currentUserRef.current
+            if (!activeUser || activeUser.id !== activeUserId) return
+
+            if (!snap.exists()) {
+              // Solo cerrar sesión si el servidor confirmó que el documento ya no existe
+              if (!snap.metadata.fromCache) {
+                triggerForcedLogout(activeUser.celular)
+              }
+              return
+            }
+
+            const data = snap.data() || {}
+            const remoteVersion =
+              typeof data.sessionVersion === 'number' ? data.sessionVersion : 0
+            const localVersion = acceptedSessionVersionRef.current
+
+            if (remoteVersion > localVersion) {
+              triggerForcedLogout(activeUser.celular || data.celular)
+              return
+            }
+
+            const nextUser: FirestoreClient = {
+              ...activeUser,
+              id: snap.id,
+              nombres: data.nombres ?? activeUser.nombres ?? '',
+              celular: data.celular ?? activeUser.celular ?? '',
+              email: data.email ?? activeUser.email ?? '',
+              photoURL: data.photoURL ?? activeUser.photoURL ?? '',
+              fecha_de_registro: data.fecha_de_registro ?? activeUser.fecha_de_registro ?? '',
+              pinHash: data.pinHash !== undefined ? data.pinHash : activeUser.pinHash ?? null,
+              notas: data.notas ?? activeUser.notas ?? '',
+              telegramChatId: data.telegramChatId ?? activeUser.telegramChatId,
+              googleEmail: data.googleEmail ?? activeUser.googleEmail,
+              googleUid: data.googleUid ?? activeUser.googleUid,
+              sessionVersion: localVersion,
+            }
+
+            const hasChanged =
+              nextUser.nombres !== activeUser.nombres ||
+              nextUser.celular !== activeUser.celular ||
+              nextUser.email !== activeUser.email ||
+              nextUser.photoURL !== activeUser.photoURL ||
+              nextUser.pinHash !== activeUser.pinHash ||
+              nextUser.notas !== activeUser.notas ||
+              nextUser.telegramChatId !== activeUser.telegramChatId ||
+              nextUser.googleEmail !== activeUser.googleEmail ||
+              nextUser.googleUid !== activeUser.googleUid
+
+            if (hasChanged) {
+              setUser(nextUser)
+              try {
+                localStorage.setItem('fuddi_shop_user', JSON.stringify(nextUser))
+              } catch {
+                // Ignorar errores de storage
+              }
+            }
+          },
+          (error) => {
+            console.warn('Error observando sesión de cliente en Firestore:', error)
           }
-          return
-        }
-
-        const data = snap.data() || {}
-        const remoteVersion =
-          typeof data.sessionVersion === 'number' ? data.sessionVersion : 0
-        const localVersion = acceptedSessionVersionRef.current
-
-        if (remoteVersion > localVersion) {
-          triggerForcedLogout(activeUser.celular || data.celular)
-          return
-        }
-
-        const nextUser: FirestoreClient = {
-          ...activeUser,
-          id: snap.id,
-          nombres: data.nombres ?? activeUser.nombres ?? '',
-          celular: data.celular ?? activeUser.celular ?? '',
-          email: data.email ?? activeUser.email ?? '',
-          photoURL: data.photoURL ?? activeUser.photoURL ?? '',
-          fecha_de_registro: data.fecha_de_registro ?? activeUser.fecha_de_registro ?? '',
-          pinHash: data.pinHash !== undefined ? data.pinHash : activeUser.pinHash ?? null,
-          notas: data.notas ?? activeUser.notas ?? '',
-          telegramChatId: data.telegramChatId ?? activeUser.telegramChatId,
-          googleEmail: data.googleEmail ?? activeUser.googleEmail,
-          googleUid: data.googleUid ?? activeUser.googleUid,
-          sessionVersion: localVersion,
-        }
-
-        const hasChanged =
-          nextUser.nombres !== activeUser.nombres ||
-          nextUser.celular !== activeUser.celular ||
-          nextUser.email !== activeUser.email ||
-          nextUser.photoURL !== activeUser.photoURL ||
-          nextUser.pinHash !== activeUser.pinHash ||
-          nextUser.notas !== activeUser.notas ||
-          nextUser.telegramChatId !== activeUser.telegramChatId ||
-          nextUser.googleEmail !== activeUser.googleEmail ||
-          nextUser.googleUid !== activeUser.googleUid
-
-        if (hasChanged) {
-          setUser(nextUser)
-          try {
-            localStorage.setItem('fuddi_shop_user', JSON.stringify(nextUser))
-          } catch {
-            // Ignorar errores de storage
-          }
-        }
-      },
-      (error) => {
-        console.warn('Error observando sesión de cliente en Firestore:', error)
-      }
-    )
+        )
+      })
+      .catch((error) => {
+        console.warn('Error cargando SDK de Firestore para sesión:', error)
+      })
 
     return () => {
-      unsubscribe()
+      cancelled = true
+      if (unsubscribe) unsubscribe()
     }
   }, [user?.id, triggerForcedLogout])
 
@@ -268,4 +280,3 @@ export function useAuth() {
   }
   return context
 }
-

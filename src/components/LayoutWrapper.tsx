@@ -53,19 +53,11 @@ export default function LayoutWrapper({
     document.addEventListener('touchstart', preventZoom, { passive: false })
     document.addEventListener('gesturestart', preventGesture)
 
-    // Attempt to hide mobile browser address bar on load (solo en rutas públicas con scroll normal)
-    const timer = !isFullViewportRoute
-      ? setTimeout(() => {
-          window.scrollTo(0, 1)
-        }, 800)
-      : null
-
     return () => {
       document.removeEventListener('touchstart', preventZoom)
       document.removeEventListener('gesturestart', preventGesture)
-      if (timer) clearTimeout(timer)
     }
-  }, [isFullViewportRoute])
+  }, [])
 
   return (
     <>

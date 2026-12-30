@@ -4,7 +4,6 @@ import { useAuth } from '@/contexts/AuthContext'
 import Link from 'next/link'
 import { useState, useEffect, useRef } from 'react'
 import { useRouter, usePathname } from 'next/navigation'
-import { getAllBusinesses, markClientNotificationAsRead } from '@/lib/database'
 import { ArrowLeft, X, Bell, CircleDollarSign } from 'lucide-react'
 import dynamic from 'next/dynamic'
 
@@ -144,7 +143,7 @@ export default function Header({ initialShowLoginModal = false }: HeaderProps) {
     if (user?.id) {
       setLoadingNotifications(true)
       const fetchNotifications = async () => {
-        const { db } = await import('@/lib/firebase')
+        const { db } = await import('@/lib/firebase-firestore')
         const { collection, query, where, onSnapshot } = await import('firebase/firestore')
         
         const ids = Array.from(new Set([user.id, user.celular].filter(Boolean))).slice(0, 10)
@@ -211,6 +210,7 @@ export default function Header({ initialShowLoginModal = false }: HeaderProps) {
 
     const loadCategories = async () => {
       try {
+        const { getAllBusinesses } = await import('@/lib/database')
         const businesses = await getAllBusinesses()
         const uniqueCategories = new Set<string>()
         businesses.forEach(business => {
@@ -420,6 +420,7 @@ export default function Header({ initialShowLoginModal = false }: HeaderProps) {
                               // Marcar todas como leídas
                               try {
                                 const unread = notifications.filter(n => !n.read)
+                                const { markClientNotificationAsRead } = await import('@/lib/database')
                                 await Promise.all(unread.map(n => markClientNotificationAsRead(n.id)))
                                 setNotifications(prev => prev.map(n => ({ ...n, read: true })))
                                 setUnreadNotifications(0)
@@ -450,6 +451,7 @@ export default function Header({ initialShowLoginModal = false }: HeaderProps) {
                               key={notification.id}
                               onClick={async () => {
                                 if (notification.id && !notification.read) {
+                                  const { markClientNotificationAsRead } = await import('@/lib/database')
                                   await markClientNotificationAsRead(notification.id)
                                   setNotifications(prev => prev.map(n => n.id === notification.id ? { ...n, read: true } : n))
                                   setUnreadNotifications(prev => Math.max(0, prev - 1))
@@ -559,6 +561,7 @@ export default function Header({ initialShowLoginModal = false }: HeaderProps) {
           unreadCount={unreadNotifications}
           onNotificationClick={async (notification: any) => {
             if (notification.id && !notification.read) {
+              const { markClientNotificationAsRead } = await import('@/lib/database')
               await markClientNotificationAsRead(notification.id)
               setNotifications(prev => prev.map(n => n.id === notification.id ? { ...n, read: true } : n))
               setUnreadNotifications(prev => Math.max(0, prev - 1))

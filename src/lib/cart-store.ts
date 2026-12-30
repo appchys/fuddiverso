@@ -6,7 +6,6 @@ import {
 } from '@/lib/price-utils'
 import { formatComboVariantSelection } from '@/lib/combo-utils'
 import { normalizeEcuadorianPhone } from '@/lib/validation'
-import { unredeemQRCodePrize } from '@/lib/database'
 
 const CARTS_STORAGE_KEY = 'carts'
 const CARTS_META_STORAGE_KEY = 'carts_meta'
@@ -598,9 +597,11 @@ export function unredeemRemovedQrPrize(
   if (!qrCodeId || !businessId) return
   const clientPhone = resolveClientPhoneFromStorage(phoneOverride)
   if (!clientPhone) return
-  void unredeemQRCodePrize(clientPhone, businessId, qrCodeId).catch((err) => {
-    console.error('Error unredeeming QR prize:', err)
-  })
+  void import('@/lib/database')
+    .then(({ unredeemQRCodePrize }) => unredeemQRCodePrize(clientPhone, businessId, qrCodeId))
+    .catch((err) => {
+      console.error('Error unredeeming QR prize:', err)
+    })
 }
 
 export function getCartTotal(items: CartItem[]): number {

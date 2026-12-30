@@ -5,11 +5,15 @@ import { usePathname, useRouter } from 'next/navigation'
 import { useEffect, useState, useCallback } from 'react'
 import { useAuth } from '@/contexts/AuthContext'
 import { Flame, Clock, CheckCircle2, PackageCheck, Bike, AlertCircle, XCircle, ArrowRight, Edit3, Info, Store, Orbit } from 'lucide-react'
-import { getOrdersByClient, getBusiness } from '@/lib/database'
-import OrderSidebar from '@/components/OrderSidebar'
-import { ClientRecommendationsSidebar } from '@/components/UserSidebar'
-import ReferralModal from '@/components/ReferralModal'
+import dynamic from 'next/dynamic'
 import { useClientRecommendations } from '@/hooks/useClientRecommendations'
+
+const OrderSidebar = dynamic(() => import('@/components/OrderSidebar'), { ssr: false })
+const ClientRecommendationsSidebar = dynamic(
+  () => import('@/components/UserSidebar').then((m) => m.ClientRecommendationsSidebar),
+  { ssr: false }
+)
+const ReferralModal = dynamic(() => import('@/components/ReferralModal'), { ssr: false })
 
 function getPaymentBadgeConfig(paymentStatus?: string, hasReceipt?: boolean) {
   switch (paymentStatus) {
@@ -167,6 +171,7 @@ export default function BottomNavigation() {
       setLoadingOrders(true)
       const fetchOrders = async () => {
         try {
+          const { getOrdersByClient, getBusiness } = await import('@/lib/database')
           const orders = await getOrdersByClient(user.celular)
           const active = orders.filter((o: any) =>
             !['delivered', 'cancelled', 'borrador'].includes(o.status)
@@ -678,27 +683,31 @@ export default function BottomNavigation() {
       </div>
 
       {/* Sidebar de Recomendaciones */}
-      <ClientRecommendationsSidebar
-        isOpen={showRecommendationsSidebar}
-        onClose={() => setShowRecommendationsSidebar(false)}
-        referrals={clientReferrals}
-        referralStats={referralStats}
-        walletBalance={walletBalance}
-        loading={loadingRecommendations}
-        formatDate={formatNotificationDate}
-        onReferralClick={handleReferralClick}
-        onRefresh={refreshRecommendations}
-        isRefreshing={isRefreshingRecommendations}
-      />
+      {showRecommendationsSidebar && (
+        <ClientRecommendationsSidebar
+          isOpen={showRecommendationsSidebar}
+          onClose={() => setShowRecommendationsSidebar(false)}
+          referrals={clientReferrals}
+          referralStats={referralStats}
+          walletBalance={walletBalance}
+          loading={loadingRecommendations}
+          formatDate={formatNotificationDate}
+          onReferralClick={handleReferralClick}
+          onRefresh={refreshRecommendations}
+          isRefreshing={isRefreshingRecommendations}
+        />
+      )}
 
       {/* Modal de Detalle de Referido */}
-      <ReferralModal
-        isOpen={referralModalOpen}
-        onClose={() => setReferralModalOpen(false)}
-        product={selectedReferralProduct}
-        referralLink={selectedReferralLink}
-        businessName={selectedReferralBusinessName}
-      />
+      {referralModalOpen && (
+        <ReferralModal
+          isOpen={referralModalOpen}
+          onClose={() => setReferralModalOpen(false)}
+          product={selectedReferralProduct}
+          referralLink={selectedReferralLink}
+          businessName={selectedReferralBusinessName}
+        />
+      )}
 
       {/* Sidebar de Detalles de Orden */}
       {isOrderSidebarOpen && selectedOrderId && (

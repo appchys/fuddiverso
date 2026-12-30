@@ -695,6 +695,17 @@ export function getCachedProductsByBusiness(businessId: string): Product[] | nul
   return null
 }
 
+function triggerStoreRevalidation(params: { businessId?: string; username?: string }) {
+  if (typeof window === 'undefined') return
+  if (!params.businessId && !params.username) return
+  void fetch('/api/revalidate/store', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+    keepalive: true,
+  }).catch(() => {})
+}
+
 export function invalidateProductsCache(businessId?: string) {
   if (businessId) {
     productsByBusinessCache.delete(businessId)
@@ -703,6 +714,7 @@ export function invalidateProductsCache(businessId?: string) {
         sessionStorage.removeItem(`fuddi_prods_${businessId}`)
       } catch { /* ignore */ }
     }
+    triggerStoreRevalidation({ businessId })
   } else {
     productsByBusinessCache.clear()
     if (typeof window !== 'undefined') {
@@ -844,6 +856,7 @@ export async function updateBusiness(businessId: string, data: Partial<Business>
     console.log('📤 Final update data for Firebase:', updateData)
     await commitWrite(updateDoc(docRef, updateData), { label: `updateBusiness:${businessId}` })
     invalidateBusinessCache(businessId)
+    triggerStoreRevalidation({ businessId, username: typeof data.username === 'string' ? data.username : undefined })
     console.log('✅ Firebase updateDoc completed successfully')
   } catch (error) {
     console.error('❌ Error updating business:', error)

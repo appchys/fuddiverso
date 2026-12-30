@@ -1,57 +1,16 @@
-import type { Metadata } from 'next'
-import { cache } from 'react'
-import { getBusinessByUsername, getProductsByBusiness } from '@/lib/database'
-import { buildBusinessMetadata } from '@/lib/seo-metadata'
-import type { Product } from '@/types'
-
-const getBusinessByUsernameCached = cache(getBusinessByUsername)
+import { getStorePageDataServer } from '@/lib/store-server'
 
 type Props = {
   params: Promise<{ username: string }>
-}
-
-export async function generateMetadata({ params }: Props): Promise<Metadata> {
-  try {
-    const { username } = await params
-    const business = await getBusinessByUsernameCached(username)
-    
-    if (!business) {
-      return {
-        title: 'Restaurante no encontrado',
-        description: 'El restaurante que buscas no está disponible.',
-        robots: { index: false, follow: true },
-      }
-    }
-
-    return buildBusinessMetadata(business)
-  } catch (error) {
-    console.error('Error generating metadata for business:', error)
-    return {
-      title: 'Error al cargar el restaurante',
-      description: 'Hubo un error al cargar la información del restaurante.',
-      robots: { index: false, follow: false },
-    }
-  }
-}
-
-export default async function BusinessLayout({
-  children,
-  params,
-}: Props & {
   children: React.ReactNode
-}) {
+}
+
+export default async function BusinessLayout({ children, params }: Props) {
   const { username } = await params
-  const business = await getBusinessByUsernameCached(username)
+  const { business, products } = await getStorePageDataServer(username)
 
   if (!business || business.isActive === false || business.isHidden) {
     return children
-  }
-
-  let products: Product[] = []
-  try {
-    products = await getProductsByBusiness(business.id)
-  } catch (error) {
-    console.error('Error loading public menu for restaurant page:', error)
   }
 
   const availableProducts = products
@@ -62,15 +21,29 @@ export default async function BusinessLayout({
     )
     .slice(0, 20)
 
-  const businessUrl = `https://fuddi.shop/${encodeURIComponent(username)}`
+  const businessUrl = `https://fuddi.shop/${encodeURIComponent(business.username || username)}`
   const jsonLd = {
     '@context': 'https://schema.org',
     '@type': 'Restaurant',
     name: business.name,
     url: businessUrl,
+    currenciesAccepted: 'USD',
     ...(business.description?.trim() ? { description: business.description.trim() } : {}),
     ...(business.image ? { image: business.image } : {}),
+    ...(business.phone ? { telephone: business.phone } : {}),
     ...(business.categories?.length ? { servesCuisine: business.categories } : {}),
+    menu: businessUrl,
+    potentialAction: {
+      '@type': 'OrderAction',
+      target: {
+        '@type': 'EntryPoint',
+        urlTemplate: businessUrl,
+        actionPlatform: [
+          'http://schema.org/DesktopWebPlatform',
+          'http://schema.org/MobileWebPlatform',
+        ],
+      },
+    },
     ...(availableProducts.length > 0
       ? {
           hasMenu: {
