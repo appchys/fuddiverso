@@ -4,6 +4,10 @@ import { URL } from 'node:url'
 import { getWhatsAppBaileysManager } from '@/lib/whatsapp-baileys-manager'
 import { processDueScheduledWhatsAppMessages } from '@/lib/scheduled-whatsapp-messages'
 import { runPeriodicAiInsightsTick } from '@/lib/ai-agent-insights'
+import {
+  runOpeningMenuCheckTick,
+  sendOpeningMenuCheckToBusiness,
+} from '@/lib/store-auto-messages'
 
 const PORT = Number(process.env.PORT || 3005)
 const HOST = process.env.HOST || '127.0.0.1'
@@ -215,6 +219,29 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 200, result)
         }
 
+        if (action === 'send-opening-menu-check') {
+          const targetBusinessId = String(body?.targetBusinessId || '').trim()
+          if (!targetBusinessId) {
+            return sendJson(res, 400, { error: 'targetBusinessId es requerido' })
+          }
+          const trigger =
+            body?.trigger === 'test' || body?.trigger === 'auto' ? body.trigger : 'manual'
+          const testPhone = String(body?.testPhone || '').trim() || undefined
+          const result = await sendOpeningMenuCheckToBusiness({
+            businessId: targetBusinessId,
+            trigger,
+            testPhone,
+            force: Boolean(body?.force),
+          })
+          return sendJson(res, 200, result)
+        }
+
+        if (action === 'run-opening-menu-tick') {
+          const forceAllToday = Boolean(body?.forceAllToday)
+          const result = await runOpeningMenuCheckTick({ forceAllToday })
+          return sendJson(res, 200, { ok: true, ...result })
+        }
+
         if (action === 'publish-status') {
           const text = String(body?.text || '').trim()
           const url = String(body?.url || '').trim() || undefined
@@ -274,12 +301,21 @@ server.listen(PORT, HOST, async () => {
   setTimeout(() => {
     void processDueScheduledWhatsAppMessages()
   }, 15_000).unref()
+  // Revisar mensajes automáticos de apertura/menú a tiendas destacadas poco después de iniciar
+  setTimeout(() => {
+    void runOpeningMenuCheckTick()
+  }, 25_000).unref()
 })
 
 // Despachador de mensajes programados de WhatsApp cada 30 segundos
 const scheduledDispatcher = setInterval(() => {
   void processDueScheduledWhatsAppMessages()
 }, 30_000)
+
+// Despachador de mensajes automáticos de apertura y resumen de platos a tiendas destacadas (cada 2 minutos)
+const openingMenuDispatcher = setInterval(() => {
+  void runOpeningMenuCheckTick()
+}, 2 * 60_000)
 
 // Auditoría post-cierre de conversaciones sin venta y Resumen Diario de Iris (cada 5 minutos)
 const aiInsightsScheduler = setInterval(() => {
@@ -298,6 +334,7 @@ const watchdog = setInterval(() => {
     )
     clearInterval(watchdog)
     clearInterval(scheduledDispatcher)
+    clearInterval(openingMenuDispatcher)
     clearInterval(aiInsightsScheduler)
     try {
       manager.shutdownForUpgrade()
@@ -315,6 +352,8 @@ function shutdown(signal: string) {
   console.log(`[Baileys Worker] Recibido ${signal}, cerrando limpiamente...`)
   clearInterval(watchdog)
   clearInterval(scheduledDispatcher)
+  clearInterval(openingMenuDispatcher)
+  clearInterval(aiInsightsScheduler)
   try {
     manager.shutdownForUpgrade()
   } catch {

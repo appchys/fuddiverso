@@ -48,7 +48,7 @@ function isPhoneLikeName(raw?: string | null): boolean {
   return /^[\d\s+\-().]+$/.test(trimmed)
 }
 
-type PanelTab = 'messages' | 'iris'
+type PanelTab = 'messages' | 'iris' | 'auto-messages'
 
 type ActiveChat = {
   docId: string
@@ -147,7 +147,13 @@ function AdminWhatsAppHubContent() {
   const pathname = usePathname()
   const router = useRouter()
   const searchParams = useSearchParams()
-  const initialTab: PanelTab = searchParams?.get('tab') === 'iris' ? 'iris' : 'messages'
+  const rawTab = searchParams?.get('tab')
+  const initialTab: PanelTab =
+    rawTab === 'iris'
+      ? 'iris'
+      : rawTab === 'auto-messages'
+        ? 'auto-messages'
+        : 'messages'
 
   const [panelTab, setPanelTab] = useState<PanelTab>(initialTab)
   const [user, setUser] = useState<User | null>(null)
@@ -169,6 +175,7 @@ function AdminWhatsAppHubContent() {
   useEffect(() => {
     const t = searchParams?.get('tab')
     if (t === 'iris') setPanelTab('iris')
+    else if (t === 'auto-messages') setPanelTab('auto-messages')
     else if (t === 'messages') setPanelTab('messages')
   }, [searchParams])
 
@@ -196,7 +203,13 @@ function AdminWhatsAppHubContent() {
     setPanelTab(next)
     setShowSettingsMenu(false)
     const basePath = pathname === '/admin/messages' ? '/admin/messages' : '/admin'
-    router.replace(next === 'iris' ? `${basePath}?tab=iris` : basePath, { scroll: false })
+    const nextUrl =
+      next === 'iris'
+        ? `${basePath}?tab=iris`
+        : next === 'auto-messages'
+          ? `${basePath}?tab=auto-messages`
+          : basePath
+    router.replace(nextUrl, { scroll: false })
   }
 
   // 1. Sesión de Google (necesaria para las reglas de Firestore del buzón)
@@ -591,6 +604,22 @@ function AdminWhatsAppHubContent() {
             <span className="text-xs font-bold text-slate-800">Iris (Agente IA)</span>
           </button>
 
+          <button
+            type="button"
+            onClick={() => handleSelectTab('auto-messages')}
+            className={`w-full flex items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors cursor-pointer ${
+              panelTab === 'auto-messages' ? 'bg-[#465945]/10' : 'hover:bg-slate-50'
+            }`}
+          >
+            <span className="w-9 h-9 rounded-xl bg-[#465945]/10 text-[#465945] flex items-center justify-center shrink-0">
+              <i className="bi bi-send-check-fill text-base"></i>
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block text-xs font-bold text-slate-800">Mensajes automáticos</span>
+              <span className="block text-[10px] font-medium text-slate-500">Envíos a tiendas</span>
+            </span>
+          </button>
+
           <div className="my-1 border-t border-slate-100"></div>
 
           <button
@@ -708,7 +737,10 @@ function AdminWhatsAppHubContent() {
       ) : (
         <div className="pt-1">
           <div className="mb-3 flex justify-end">{settingsControl}</div>
-          <AdminAiAgentPanel embedded />
+          <AdminAiAgentPanel
+            embedded
+            initialTab={panelTab === 'auto-messages' ? 'auto-messages' : 'clients'}
+          />
         </div>
       )}
 

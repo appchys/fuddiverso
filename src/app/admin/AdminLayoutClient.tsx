@@ -129,7 +129,11 @@ function AdminLayoutContent({
   const [adminWaPhone, setAdminWaPhone] = useState<string | null>(null)
   const isCoverageZonesPage = pathname === '/admin/coverage-zones'
   const isWaHubRoute = pathname === '/admin' || pathname === '/admin/messages' || pathname === '/admin/ai-agent'
-  const isMessagesPage = (pathname === '/admin' || pathname === '/admin/messages') && searchParams?.get('tab') !== 'iris'
+  const activeTabParam = searchParams?.get('tab')
+  const isMessagesPage =
+    (pathname === '/admin' || pathname === '/admin/messages') &&
+    activeTabParam !== 'iris' &&
+    activeTabParam !== 'auto-messages'
   const isFullHeightPage = isCoverageZonesPage || isMessagesPage
 
   useEffect(() => {

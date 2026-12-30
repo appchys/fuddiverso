@@ -33,6 +33,7 @@ Copy-Item (Join-Path $RootDir "src\lib\store-assistant-agent.ts") (Join-Path $Bu
 Copy-Item (Join-Path $RootDir "src\lib\admin-assistant-memory.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\superadmin-tools.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\scheduled-whatsapp-messages.ts") (Join-Path $BundleDir "src\lib")
+Copy-Item (Join-Path $RootDir "src\lib\store-auto-messages.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\ai-receipt-validator.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\ai-audio-transcriber.ts") (Join-Path $BundleDir "src\lib")
 Copy-Item (Join-Path $RootDir "src\lib\firebase-admin.ts") (Join-Path $BundleDir "src\lib")

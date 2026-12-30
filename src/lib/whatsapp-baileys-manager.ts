@@ -37,6 +37,7 @@ import {
   recordAdminAssistantOutgoingMessage,
   type AdminAttachedImage,
 } from '@/lib/store-assistant-agent'
+import { getStoreAutoMessagesConfig } from '@/lib/store-auto-messages'
 import { processChatImageReceiptForBusiness } from '@/lib/ai-receipt-validator'
 import {
   processChatAudioTranscriptionForBusiness,
@@ -6877,6 +6878,11 @@ class WhatsAppBaileysManager {
       return { ok: false, error: 'Firestore Admin no disponible' }
     }
 
+    const autoMessagesCfg = await getStoreAutoMessagesConfig()
+    if (autoMessagesCfg.newOrder.enabled === false) {
+      return { ok: true, skippedReason: 'disabled_globally' }
+    }
+
     try {
       const [bizSnap, orderSnap] = await Promise.all([
         db.collection('businesses').doc(toSafeFirestoreDocId(businessId)).get(),
@@ -6986,7 +6992,15 @@ class WhatsAppBaileysManager {
             })
             .catch(() => {})
         }
-        this.scheduleStoreOrderFollowUp(orderId, sentTo, notifiedAt, businessId)
+        if (autoMessagesCfg.newOrder.followUpEnabled !== false) {
+          this.scheduleStoreOrderFollowUp(
+            orderId,
+            sentTo,
+            notifiedAt,
+            businessId,
+            autoMessagesCfg.newOrder.followUpMinutes
+          )
+        }
         console.log(
           `[Baileys Admin] Notificación de orden #${orderId} enviada a tienda ${businessData.name || businessId} (${sentTo.join(', ')})`
         )
@@ -7013,9 +7027,10 @@ class WhatsAppBaileysManager {
     orderId: string,
     sentTo: string[],
     notifiedAt: number,
-    businessId?: string
+    businessId?: string,
+    followUpMinutes = 7
   ): void {
-    const FOLLOWUP_DELAY_MS = 7 * 60 * 1000
+    const FOLLOWUP_DELAY_MS = Math.max(2, Math.min(30, followUpMinutes || 7)) * 60 * 1000
     const safeBizKey = businessId ? toSafeFirestoreDocId(businessId) : ''
     const followUpKey = safeBizKey ? `${orderId}:${safeBizKey}` : orderId
     if (this.followedUpStoreOrderIds.has(followUpKey)) return
@@ -7052,8 +7067,13 @@ class WhatsAppBaileysManager {
     const adminSession = this.sessions.get(ADMIN_WHATSAPP_SESSION_ID)
     if (!adminSession || adminSession.state.status !== 'connected') return
 
+    const autoMessagesCfg = await getStoreAutoMessagesConfig()
+    if (autoMessagesCfg.newOrder.enabled === false || autoMessagesCfg.newOrder.followUpEnabled === false) {
+      return
+    }
+
     const now = Date.now()
-    const FOLLOWUP_DELAY_MS = 7 * 60 * 1000
+    const FOLLOWUP_DELAY_MS = Math.max(2, Math.min(30, autoMessagesCfg.newOrder.followUpMinutes || 7)) * 60 * 1000
     const MAX_AGE_MS = 60 * 60 * 1000
     const sinceDate = new Date(now - MAX_AGE_MS)
 
@@ -7110,7 +7130,12 @@ class WhatsAppBaileysManager {
     const db = ensureAdminDb()
     if (!db) return
 
-    const FOLLOWUP_DELAY_MS = 7 * 60 * 1000
+    const autoMessagesCfg = await getStoreAutoMessagesConfig()
+    if (autoMessagesCfg.newOrder.enabled === false || autoMessagesCfg.newOrder.followUpEnabled === false) {
+      return
+    }
+
+    const FOLLOWUP_DELAY_MS = Math.max(2, Math.min(30, autoMessagesCfg.newOrder.followUpMinutes || 7)) * 60 * 1000
     const MAX_AGE_MS = 60 * 60 * 1000
 
     try {
@@ -7202,7 +7227,12 @@ class WhatsAppBaileysManager {
       }
 
       const customerName = String(data.customer?.name || 'el cliente').trim()
-      const followUpText = `¿Me podrías confirmar el pedido de *${customerName}*?`
+      const followUpTemplate =
+        autoMessagesCfg.newOrder.followUpTemplate ||
+        '¿Me podrías confirmar el pedido de *{{customerName}}*?'
+      const followUpText = followUpTemplate
+        .replace(/\{\{customerName\}\}/g, customerName)
+        .replace(/\{\{storeName\}\}/g, businessName)
 
       let sentAny = false
       for (const targetPhone of notifiedPhones) {

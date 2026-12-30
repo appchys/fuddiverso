@@ -13,6 +13,7 @@ import type {
 import type { StoreAssistantConfig } from '@/lib/store-assistant-agent'
 import { AiAgentDiaryPanel } from '@/components/AiAgentDiaryPanel'
 import { AiAgentInsightsPanel } from '@/components/AiAgentInsightsPanel'
+import { AdminStoreAutoMessagesPanel } from '@/components/AdminStoreAutoMessagesPanel'
 
 function CircularQuotaRing({ item }: { item: AiProviderUsageItem }) {
   const size = 78
@@ -107,8 +108,20 @@ const STORE_ASSISTANT_CAPABILITIES = [
   { icon: 'bi-shield-check', title: 'Identificación automática', desc: 'Solo responde a teléfonos registrados en la tienda (whatsappNotificationPhones, whatsapp o phone) o super-admins globales.' },
 ]
 
-export function AdminAiAgentPanel({ embedded = false }: { embedded?: boolean }) {
-  const [activeTab, setActiveTab] = useState<'clients' | 'stores' | 'diary' | 'insights'>('clients')
+export type AdminAiAgentTab = 'clients' | 'stores' | 'auto-messages' | 'diary' | 'insights'
+
+export function AdminAiAgentPanel({
+  embedded = false,
+  initialTab = 'clients',
+}: {
+  embedded?: boolean
+  initialTab?: AdminAiAgentTab
+}) {
+  const [activeTab, setActiveTab] = useState<AdminAiAgentTab>(initialTab)
+
+  useEffect(() => {
+    setActiveTab(initialTab)
+  }, [initialTab])
   const [config, setConfig] = useState<AiAgentGlobalConfig>({
     baseRules: '',
     extraGlobalInstructions: '',
@@ -335,11 +348,11 @@ export function AdminAiAgentPanel({ embedded = false }: { embedded?: boolean }) 
       )}
 
       {/* Selector de pestañas */}
-      <div className="bg-slate-100/90 p-1 rounded-2xl border border-slate-200/80 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-1">
+      <div className="bg-slate-100/90 p-1 rounded-2xl border border-slate-200/80 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-1">
         <button
           type="button"
           onClick={() => setActiveTab('clients')}
-          className={`px-4 py-2.5 rounded-xl text-xs sm:text-sm font-black tracking-tight transition-all cursor-pointer inline-flex items-center justify-center gap-2 ${
+          className={`px-3 py-2.5 rounded-xl text-xs sm:text-sm font-black tracking-tight transition-all cursor-pointer inline-flex items-center justify-center gap-2 ${
             activeTab === 'clients'
               ? 'bg-white text-gray-900 shadow-xs'
               : 'text-gray-500 hover:text-gray-800'
@@ -351,14 +364,14 @@ export function AdminAiAgentPanel({ embedded = false }: { embedded?: boolean }) 
         <button
           type="button"
           onClick={() => setActiveTab('stores')}
-          className={`px-4 py-2.5 rounded-xl text-xs sm:text-sm font-black tracking-tight transition-all cursor-pointer inline-flex items-center justify-center gap-2 ${
+          className={`px-3 py-2.5 rounded-xl text-xs sm:text-sm font-black tracking-tight transition-all cursor-pointer inline-flex items-center justify-center gap-2 ${
             activeTab === 'stores'
               ? 'bg-white text-gray-900 shadow-xs'
               : 'text-gray-500 hover:text-gray-800'
           }`}
         >
           <i className="bi bi-shop-window text-emerald-600"></i>
-          <span>Asistente para Tiendas</span>
+          <span>Asistente Tiendas</span>
           <span
             className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
               storeAssistantConfig.enabled
@@ -371,31 +384,45 @@ export function AdminAiAgentPanel({ embedded = false }: { embedded?: boolean }) 
         </button>
         <button
           type="button"
+          onClick={() => setActiveTab('auto-messages')}
+          className={`px-3 py-2.5 rounded-xl text-xs sm:text-sm font-black tracking-tight transition-all cursor-pointer inline-flex items-center justify-center gap-2 ${
+            activeTab === 'auto-messages'
+              ? 'bg-white text-[#1F1A17] shadow-xs'
+              : 'text-gray-500 hover:text-gray-800'
+          }`}
+        >
+          <i className="bi bi-send-check-fill text-[#465945]"></i>
+          <span>Mensajes Automáticos</span>
+        </button>
+        <button
+          type="button"
           onClick={() => setActiveTab('diary')}
-          className={`px-4 py-2.5 rounded-xl text-xs sm:text-sm font-black tracking-tight transition-all cursor-pointer inline-flex items-center justify-center gap-2 ${
+          className={`px-3 py-2.5 rounded-xl text-xs sm:text-sm font-black tracking-tight transition-all cursor-pointer inline-flex items-center justify-center gap-2 ${
             activeTab === 'diary'
               ? 'bg-white text-gray-900 shadow-xs'
               : 'text-gray-500 hover:text-gray-800'
           }`}
         >
           <i className="bi bi-journal-text text-amber-600"></i>
-          <span>Diario / Logs de Iris</span>
+          <span>Diario / Logs</span>
         </button>
         <button
           type="button"
           onClick={() => setActiveTab('insights')}
-          className={`px-4 py-2.5 rounded-xl text-xs sm:text-sm font-black tracking-tight transition-all cursor-pointer inline-flex items-center justify-center gap-2 ${
+          className={`px-3 py-2.5 rounded-xl text-xs sm:text-sm font-black tracking-tight transition-all cursor-pointer inline-flex items-center justify-center gap-2 ${
             activeTab === 'insights'
               ? 'bg-white text-gray-900 shadow-xs'
               : 'text-gray-500 hover:text-gray-800'
           }`}
         >
           <i className="bi bi-mortarboard-fill text-[#C11640]"></i>
-          <span>Aprendizaje y Resumen</span>
+          <span>Aprendizaje</span>
         </button>
       </div>
 
-      {activeTab === 'insights' ? (
+      {activeTab === 'auto-messages' ? (
+        <AdminStoreAutoMessagesPanel />
+      ) : activeTab === 'insights' ? (
         <AiAgentInsightsPanel onRulesChanged={() => void loadAll()} />
       ) : activeTab === 'diary' ? (
         <AiAgentDiaryPanel isAdmin onRuleCreated={() => void loadAll()} />
