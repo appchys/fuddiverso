@@ -372,7 +372,7 @@ export async function getStoreProductMenuSummary(
       p.isAvailable === 'false' ||
       p.isActive === false ||
       p.hidden === true ||
-      p.isStockAvailable === false
+      (Boolean(p.autoHideByStock) && p.isStockAvailable === false)
 
     const rawVariants: any[] = Array.isArray(p.variants) ? p.variants : []
 
@@ -390,7 +390,7 @@ export async function getStoreProductMenuSummary(
         const vHidden =
           v?.isAvailable === false ||
           v?.isAvailable === 'false' ||
-          v?.isStockAvailable === false
+          (Boolean(p.autoHideByStock || v?.autoHideByStock) && v?.isStockAvailable === false)
         if (vHidden) hiddenVars.push(vName)
         else availVars.push(vName)
       }

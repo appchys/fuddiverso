@@ -60,6 +60,14 @@ import {
   formatSingleOrderTimingTag,
 } from '@/lib/order-timing-metrics'
 import { getImmediateEstimatedMinutes } from '@/lib/delivery-time-utils'
+import {
+  computeProductAvailabilityUpdate,
+  computeVariantAvailabilityUpdate,
+  replyClaimsStoreActionExecuted,
+  resolveProductAvailabilityTarget,
+  type ProductAvailabilityActionInput,
+  type ProductAvailabilityCandidate,
+} from '@/lib/store-assistant-availability-utils'
 
 export interface StoreAssistantConfig {
   enabled: boolean
@@ -1563,6 +1571,7 @@ async function buildBusinessMetricsContext(
       const pName = String(p.name || '').trim()
       if (!pName) return null
       const isManuallyUnavailable = p.isAvailable === false || p.isAvailable === 'false'
+      const isAutoHide = Boolean(p.autoHideByStock)
       const productForStock = { id: d.id, ...p } as unknown as Product
       const rawVariants: any[] = Array.isArray(p.variants) ? p.variants : []
       const priceNum = Number(p.price)
@@ -1572,17 +1581,28 @@ async function buildBusinessMetricsContext(
         const variantSummaries = rawVariants.slice(0, 20).map((v) => {
           const vName = String(v?.name || 'Opción').trim()
           const vDisabled = v?.isAvailable === false || v?.isAvailable === 'false'
+          const vAutoHide =
+            v?.autoHideByStock !== undefined ? Boolean(v.autoHideByStock) : isAutoHide
           const unitsInfo = getAvailableStockUnits(productForStock, v as ProductVariant, stockMap)
           const vUnits = unitsInfo.availableUnits
           let stockStr: string
           if (typeof vUnits === 'number') {
             stockStr = `Stock: ${vUnits} ${vUnits === 1 ? 'ud' : 'uds'}`
-          } else if (v?.isStockAvailable === false) {
+          } else if (vAutoHide && v?.isStockAvailable === false) {
             stockStr = 'Sin stock'
           } else {
             stockStr = 'Stock: sin límite'
           }
-          return `${vName} (${vDisabled ? 'oculto, ' : ''}${stockStr})`
+          const vStateTag = vDisabled
+            ? vAutoHide
+              ? 'oculto (control stock activo), '
+              : 'oculto manualmente, '
+            : vAutoHide
+              ? v?.isStockAvailable === false
+                ? 'oculto por stock, '
+                : 'decidido por stock, '
+              : ''
+          return `${vName} (${vStateTag}${stockStr})`
         })
         const baseUnits = getAvailableStockUnits(productForStock, undefined, stockMap).availableUnits
         const baseStockTag =
@@ -1590,9 +1610,13 @@ async function buildBusinessMetricsContext(
             ? ` | Stock base: ${baseUnits} ${baseUnits === 1 ? 'ud' : 'uds'}`
             : ''
         const avail = isManuallyUnavailable
-          ? 'No disponible (oculto/agotado)'
-          : p.isStockAvailable === false
-            ? 'Agotado por stock'
+          ? isAutoHide
+            ? 'Oculto (con control por stock activo)'
+            : 'Oculto manualmente'
+          : isAutoHide
+            ? p.isStockAvailable === false
+              ? 'Oculto por stock (Decidido por stock)'
+              : 'Visible/disponible (Decidido por stock)'
             : 'Visible/disponible'
         return `- [PROD:${d.id}] ${pName}${priceLabel} (${avail})${baseStockTag} | Variantes: ${variantSummaries.join('; ')}`
       }
@@ -1602,14 +1626,18 @@ async function buildBusinessMetricsContext(
       const isOutOfStockByUnits =
         (typeof availableUnits === 'number' && availableUnits <= 0) || p.isStockAvailable === false
       const avail = isManuallyUnavailable
-        ? 'No disponible (oculto/agotado)'
-        : isOutOfStockByUnits
-          ? 'Agotado por stock'
+        ? isAutoHide
+          ? 'Oculto (con control por stock activo)'
+          : 'Oculto manualmente'
+        : isAutoHide
+          ? isOutOfStockByUnits
+            ? 'Oculto por stock (Decidido por stock)'
+            : 'Visible/disponible (Decidido por stock)'
           : 'Visible/disponible'
       const stockTag =
         typeof availableUnits === 'number'
           ? ` | Stock: ${availableUnits} ${availableUnits === 1 ? 'ud' : 'uds'}`
-          : p.isStockAvailable === false
+          : isAutoHide && p.isStockAvailable === false
             ? ' | Stock: 0 uds (agotado)'
             : ' | Stock: sin límite configurado'
       return `- [PROD:${d.id}] ${pName}${priceLabel} (${avail})${stockTag}`
@@ -1714,7 +1742,7 @@ async function buildBusinessMetricsContext(
           p.isAvailable === 'false' ||
           p.isActive === false ||
           p.hidden === true ||
-          p.isStockAvailable === false
+          (Boolean(p.autoHideByStock) && p.isStockAvailable === false)
         const avail = isUnavailable ? 'No disponible (oculto/agotado)' : 'Visible/disponible'
         const rawVariants: any[] = Array.isArray(p.variants) ? p.variants : []
         const priceNum = Number(p.price)
@@ -1725,7 +1753,11 @@ async function buildBusinessMetricsContext(
             const vName = String(v?.name || 'Opción').trim()
             const vPriceNum = Number(v?.price ?? p.price)
             const vPriceLabel = Number.isFinite(vPriceNum) && vPriceNum > 0 ? ` ${formatMoney(vPriceNum)}` : ''
-            const vDisabled = v?.isAvailable === false || v?.isAvailable === 'false' || v?.isStockAvailable === false
+            const vAutoHide = Boolean(p.autoHideByStock || v?.autoHideByStock)
+            const vDisabled =
+              v?.isAvailable === false ||
+              v?.isAvailable === 'false' ||
+              (vAutoHide && v?.isStockAvailable === false)
             return `${vName}${vPriceLabel}${vDisabled ? ' (no disponible)' : ''}`
           })
           sharedProductLines.push(
@@ -2251,41 +2283,6 @@ function extractActionsFromReply(rawText: string): {
   return { cleanReply, actions, hadParseError }
 }
 
-function replyClaimsStoreActionExecuted(replyText: string): boolean {
-  const text = String(replyText || '').trim()
-  if (!text) return false
-  const sentences = text
-    .split(/(?<=[.!?])\s+|\n+/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-
-  const negationRe =
-    /\b(?:no\s+(?:pude|se\s+pudo|logr[eé]|alcanc[eé]|tengo\s+permiso|ejecut[eé]|cerr[eé]|abr[ií]|actualic[eé]|registr[eé]|cre[eé]|cambi[eé]|cancel[eé])|sin\s+(?:cerrar|abrir|modificar|cambiar|registrar|actualizar))\b/i
-  const conditionalRe =
-    /\b(?:si\s+(?:quieres|deseas|prefieres|me\s+confirmas)|cuando\s+(?:quieras|desees)|para\s+(?:poder\s+)?(?:cerrar|abrir|actualizar|registrar|cambiar)|voy\s+a\s+necesitar|antes\s+de\s+(?:cerrar|abrir|crear|registrar|cambiar)|te\s+gustar[ií]a\s+que)\b/i
-
-  const claimRe = new RegExp(
-    [
-      String.raw`\b(?:ya\s+)?proced[ií]\s+a\s+(?:cerrar|abrir|actualizar|registrar|crear|cambiar|cancelar|marcar|ajustar|asignar|ocultar|activar|desactivar|restaurar)\b`,
-      String.raw`\b(?:he|ya)\s+(?:cerrado|abierto|actualizado|registrado|creado|cambiado|cancelado|marcado|ajustado|asignado|guardado|ocultado|activado|desactivado|restaurado|modificado|eliminado)\b`,
-      String.raw`\bya\s+(?:cerr[eé]|abr[ií]|actualic[eé]|registr[eé]|cre[eé]|cambi[eé]|cancel[eé]|marqu[eé]|ajust[eé]|asign[eé]|guard[eé]|ocult[eé]|activ[eé]|desactiv[eé]|restaur[eé]|modifiqu[eé]|elimin[eé])\b`,
-      String.raw`\b(?:ya\s+)?qued[oó]\s+(?:cerrad[oa]|abiert[oa]|actualizad[oa]|registrad[oa]|cread[oa]|cambiad[oa]|cancelad[oa]|marcad[oa]|ajustad[oa]|asignad[oa]|guardad[oa]|ocult[oa]|activad[oa]|desactivad[oa]|restaurad[oa]|modificad[oa]|list[oa]\s+el\s+cambio)\b`,
-      String.raw`\btienda\s+(?:ya\s+)?(?:qued[oó]\s+|est[aá]\s+)?(?:cerrada|abierta)\s+(?:por\s+hoy|manualmente|por\s+el\s+d[ií]a|hasta|debido\s+a|por\s+motivo)\b`,
-      String.raw`\b(?:restaur[eé]|se\s+restaur[oó])\s+(?:la\s+tienda\s+a\s+|el\s+)?horario\s+autom[aá]tico\b`,
-    ].join('|'),
-    'i'
-  )
-
-  return sentences.some(
-    (s) =>
-      !s.startsWith('¿') &&
-      !s.endsWith('?') &&
-      !negationRe.test(s) &&
-      !conditionalRe.test(s) &&
-      claimRe.test(s)
-  )
-}
-
 async function syncProductsStockAvailabilityAdmin(
   db: FirebaseFirestore.Firestore,
   businessId: string
@@ -2482,6 +2479,7 @@ async function executeStoreAssistantActions(
     senderName?: string
     incomingText: string
     recentTexts?: string[]
+    previousAssistantText?: string
   }
 ): Promise<ActionExecutionResult[]> {
   const db = ensureAdminDb()
@@ -2494,8 +2492,19 @@ async function executeStoreAssistantActions(
   }
 
   const results: ActionExecutionResult[] = []
+  const triggerStoreRevalidationRemote = (targetBusinessId: string) => {
+    const baseUrl = (process.env.NEXT_PUBLIC_APP_URL || 'https://fuddi.shop').replace(/\/+$/, '')
+    void fetch(`${baseUrl}/api/revalidate/store`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ businessId: targetBusinessId }),
+      signal: AbortSignal.timeout(3000),
+    }).catch(() => {})
+  }
+  const allBatchActions = actions.slice(0, 10)
 
-  for (const action of actions.slice(0, 10)) {
+  for (let actionIdx = 0; actionIdx < allBatchActions.length; actionIdx++) {
+    const action = allBatchActions[actionIdx]
     try {
       // Acciones globales de entrenamiento (no requieren businessId, requieren ser super-admin autorizado)
       if (action.type === 'teach_global_ai_agent') {
@@ -3909,99 +3918,54 @@ async function executeStoreAssistantActions(
           .collection('products')
           .where('businessId', '==', businessId)
           .get()
-        const requestedText = normalizeSearchText(meta.incomingText)
-        const mentionedNames = productsSnap.docs
-          .map((docSnap) => String(docSnap.data()?.name || '').trim())
-          .filter((name) => {
-            const normalizedName = normalizeSearchText(name)
-            return normalizedName && requestedText.includes(normalizedName)
-          })
-          .sort((a, b) => normalizeSearchText(b).length - normalizeSearchText(a).length)
-        const requestedName = mentionedNames[0] || String(action.productName || '').trim()
-        const normalizedRequestedName = normalizeSearchText(requestedName)
-
-        let prodRef = db.collection('products').doc(productId)
-        let prodSnap = await prodRef.get()
-
-        if (!prodSnap.exists || String(prodSnap.data()?.businessId || '') !== businessId) {
-          // El ID entregado por el modelo puede provenir de un catálogo legado
-          // (campo `id`) o contener una pequeña transcripción errónea. Nunca
-          // elegimos un producto por nombre si hay más de una coincidencia.
-          const expectedName = normalizeSearchText(String(action.productName || ''))
-          const matches = productsSnap.docs.filter((docSnap) => {
-            const data = docSnap.data() || {}
-            return (
-              docSnap.id === productId ||
-              String(data.id || '').trim() === productId ||
-              (expectedName.length > 0 && normalizeSearchText(String(data.name || '')) === expectedName)
-            )
-          })
-
-          if (matches.length !== 1) {
-            results.push({
-              action,
-              ok: false,
-              summary:
-                matches.length > 1
-                  ? 'Hay varios productos con ese nombre; indícame cuál deseas cambiar'
-                  : `Producto ${action.productName ? `"${action.productName}"` : productId} no encontrado`,
-            })
-            continue
+        const docsById = new Map(productsSnap.docs.map((docSnap) => [docSnap.id, docSnap]))
+        const candidates: ProductAvailabilityCandidate[] = productsSnap.docs.map((docSnap) => {
+          const data = docSnap.data() || {}
+          return {
+            id: docSnap.id,
+            legacyId: typeof data.id === 'string' ? data.id : undefined,
+            name: String(data.name || '').trim(),
+            isAvailable: data.isAvailable,
+            autoHideByStock: Boolean(data.autoHideByStock),
+            isStockAvailable: data.isStockAvailable,
+            variants: Array.isArray(data.variants) ? data.variants : undefined,
           }
+        })
 
-          prodRef = matches[0].ref
-          prodSnap = matches[0]
-        }
+        const siblingAvailabilityActions: ProductAvailabilityActionInput[] = allBatchActions
+          .map((a, idx) => ({ a, idx }))
+          .filter(({ a, idx }) => idx !== actionIdx && a.type === 'set_product_availability')
+          .map(({ a }) => a as ProductAvailabilityActionInput)
 
-        let prodData = prodSnap.data() || {}
-        if (String(prodData.businessId || '') !== businessId) {
-          results.push({ action, ok: false, summary: 'El producto no pertenece a tu tienda' })
+        const resolution = resolveProductAvailabilityTarget({
+          products: candidates,
+          action,
+          allBatchActions: siblingAvailabilityActions,
+          incomingText: meta.incomingText,
+          previousAssistantText: meta.previousAssistantText,
+        })
+
+        if (resolution.status === 'not_found' || resolution.status === 'multiple_matches') {
+          results.push({
+            action,
+            ok: false,
+            summary:
+              resolution.status === 'multiple_matches'
+                ? 'Hay varios productos con ese nombre; indícame cuál deseas cambiar'
+                : `Producto ${resolution.requestedLabel} no encontrado`,
+          })
           continue
         }
 
-        const exactRequestedMatches = productsSnap.docs.filter(
-          (docSnap) =>
-            normalizeSearchText(String(docSnap.data()?.name || '')) === normalizedRequestedName
-        )
-        if (
-          exactRequestedMatches.length === 1 &&
-          exactRequestedMatches[0].id !== prodSnap.id
-        ) {
-          prodSnap = exactRequestedMatches[0]
-          prodRef = prodSnap.ref
-          prodData = prodSnap.data() || {}
-        }
-
-        const normalizedProductName = normalizeSearchText(String(prodData.name || ''))
-        const relatedProducts = productsSnap.docs.filter((docSnap) => {
-          const name = normalizeSearchText(String(docSnap.data()?.name || ''))
-          return (
-            name === normalizedRequestedName ||
-            name.startsWith(`${normalizedRequestedName} `)
-          )
-        })
-        const selectedProductMatchesRequest =
-          normalizedProductName === normalizedRequestedName
-        const selectedNameIsLessSpecific =
-          normalizedProductName &&
-          normalizedRequestedName.startsWith(`${normalizedProductName} `)
-        const hasUnmentionedSimilarProducts = relatedProducts.some((docSnap) => {
-          const name = normalizeSearchText(String(docSnap.data()?.name || ''))
-          return name !== normalizedRequestedName && !requestedText.includes(name)
-        })
-
-        if (
-          relatedProducts.length > 1 &&
-          ((!selectedProductMatchesRequest && selectedNameIsLessSpecific) ||
-            hasUnmentionedSimilarProducts)
-        ) {
-          const choices = relatedProducts
-            .slice(0, 6)
-            .map((docSnap) => {
-              const data = docSnap.data() || {}
-              const isAvailable = data.isAvailable !== false && data.isAvailable !== 'false'
-              return `• ${String(data.name || '').trim()} (${isAvailable ? 'visible' : 'ya oculto/no disponible'})`
-            })
+        if (resolution.status === 'clarify') {
+          const choices = resolution.choices.map((item) => {
+            const isEffectivelyAvailable = !(
+              item.isAvailable === false ||
+              item.isAvailable === 'false' ||
+              (Boolean(item.autoHideByStock) && item.isStockAvailable === false)
+            )
+            return `• ${item.name} (${isEffectivelyAvailable ? 'visible' : 'ya oculto/no disponible'})`
+          })
           const clarification =
             `Encontré varios productos con nombres similares:\n${choices.join('\n')}\n` +
             '¿Cuál quieres ocultar o volver a mostrar? No hice ningún cambio todavía.'
@@ -4014,6 +3978,23 @@ async function executeStoreAssistantActions(
           continue
         }
 
+        const prodSnap = docsById.get(resolution.product.id)
+        if (!prodSnap) {
+          results.push({
+            action,
+            ok: false,
+            summary: `Producto "${resolution.product.name}" no encontrado`,
+          })
+          continue
+        }
+        const prodRef = prodSnap.ref
+        const prodData = prodSnap.data() || {}
+        if (String(prodData.businessId || '') !== businessId) {
+          results.push({ action, ok: false, summary: 'El producto no pertenece a tu tienda' })
+          continue
+        }
+        const normalizedProductName = normalizeSearchText(String(prodData.name || ''))
+
         // Si se indicó una variante específica, actualizar solo esa variante del array `variants`
         const rawVariantName = String(action.variantName || '').trim()
         if (rawVariantName && Array.isArray(prodData.variants) && prodData.variants.length > 0) {
@@ -4024,53 +4005,76 @@ async function executeStoreAssistantActions(
           })
           if (variantIdx >= 0) {
             const currentVar = prodData.variants[variantIdx]
-            const isVarCurrentlyAvailable =
-              currentVar?.isAvailable !== false && currentVar?.isAvailable !== 'false'
-            if (isVarCurrentlyAvailable === action.isAvailable) {
-              const currentState = isVarCurrentlyAvailable ? 'visible/disponible' : 'oculto/no disponible'
+            const variantPlan = computeVariantAvailabilityUpdate(
+              Boolean(prodData.autoHideByStock),
+              currentVar,
+              action.isAvailable
+            )
+            if (!variantPlan.shouldUpdate || !variantPlan.nextVariant) {
               results.push({
                 action,
                 ok: true,
-                summary: `La variante "${currentVar.name}" de ${prodData.name || productId} ya estaba ${currentState}`,
+                summary: `La variante "${currentVar.name}" de ${prodData.name || productId} ya estaba ${variantPlan.currentStateLabel}`,
               })
               continue
             }
             const updatedVariants = prodData.variants.map((v: any, i: number) =>
-              i === variantIdx ? { ...v, isAvailable: action.isAvailable } : v
+              i === variantIdx ? variantPlan.nextVariant : v
             )
             await prodRef.update({
               variants: updatedVariants,
               updatedAt: FieldValue.serverTimestamp(),
             })
+            triggerStoreRevalidationRemote(businessId)
+            const modeNote = variantPlan.switchedFromStockToManual
+              ? action.isAvailable
+                ? ' (Mostrar Manual; se desactivó el control automático por stock)'
+                : ' (Ocultar Manual; se desactivó el control automático por stock)'
+              : ''
             results.push({
               action,
               ok: true,
-              summary: `Variante "${currentVar.name}" de ${prodData.name || productId} marcada como ${action.isAvailable ? 'disponible' : 'oculta/agotada'}`,
+              summary: `Variante "${currentVar.name}" de ${prodData.name || productId} marcada como ${action.isAvailable ? 'disponible' : 'oculta/agotada'}${modeNote}`,
             })
             continue
           }
         }
 
-        const isCurrentlyAvailable =
-          prodData.isAvailable !== false && prodData.isAvailable !== 'false'
-        if (isCurrentlyAvailable === action.isAvailable) {
-          const currentState = isCurrentlyAvailable ? 'visible/disponible' : 'oculto/no disponible'
+        const updatePlan = computeProductAvailabilityUpdate(
+          {
+            isAvailable: prodData.isAvailable,
+            autoHideByStock: Boolean(prodData.autoHideByStock),
+            isStockAvailable: prodData.isStockAvailable,
+          },
+          action.isAvailable
+        )
+        if (!updatePlan.shouldUpdate || !updatePlan.updateFields) {
+          const currentState = updatePlan.currentStateLabel
           const similarProduct = productsSnap.docs.find((docSnap) => {
             if (docSnap.id === prodSnap.id) return false
-            const name = normalizeSearchText(String(docSnap.data()?.name || ''))
-            const isAvailable =
-              docSnap.data()?.isAvailable !== false && docSnap.data()?.isAvailable !== 'false'
+            const sData = docSnap.data() || {}
+            const name = normalizeSearchText(String(sData.name || ''))
+            const isAvailable = !(
+              sData.isAvailable === false ||
+              sData.isAvailable === 'false' ||
+              (Boolean(sData.autoHideByStock) && sData.isStockAvailable === false)
+            )
             return (
               name.startsWith(`${normalizedProductName} `) &&
               isAvailable !== action.isAvailable
             )
           })
+          const similarAvailable = similarProduct
+            ? !(
+                similarProduct.data()?.isAvailable === false ||
+                similarProduct.data()?.isAvailable === 'false' ||
+                (Boolean(similarProduct.data()?.autoHideByStock) &&
+                  similarProduct.data()?.isStockAvailable === false)
+              )
+            : false
           const similarNote = similarProduct
             ? ` "${String(similarProduct.data()?.name || '').trim()}" sí está ${
-                similarProduct.data()?.isAvailable === false ||
-                similarProduct.data()?.isAvailable === 'false'
-                  ? 'oculto/no disponible'
-                  : 'visible'
+                similarAvailable ? 'visible' : 'oculto/no disponible'
               }. ¿Te referías a ese?`
             : ''
           const message =
@@ -4086,13 +4090,19 @@ async function executeStoreAssistantActions(
         }
 
         await prodRef.update({
-          isAvailable: action.isAvailable,
+          ...updatePlan.updateFields,
           updatedAt: FieldValue.serverTimestamp(),
         })
+        triggerStoreRevalidationRemote(businessId)
+        const modeNote = updatePlan.switchedFromStockToManual
+          ? action.isAvailable
+            ? ' (Mostrar Manual; se desactivó el control automático por stock)'
+            : ' (Ocultar Manual; se desactivó el control automático por stock)'
+          : ''
         results.push({
           action,
           ok: true,
-          summary: `Producto ${prodData.name || productId} marcado como ${action.isAvailable ? 'disponible' : 'agotado'}`,
+          summary: `Producto ${prodData.name || productId} marcado como ${action.isAvailable ? 'disponible' : 'oculto/no disponible'}${modeNote}`,
         })
         continue
       }
@@ -5341,6 +5351,7 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     '   Envía SOLO los campos que el dueño pidió modificar. Si pide cambiar a retiro en tienda ("deliveryType":"pickup"), el sistema ajusta el envío a $0 y recalcula el total. Si da un teléfono ("customerPhone"), el sistema busca automáticamente al cliente en Fuddi y actualiza su nombre completo y datos. NUNCA canceles y recrees un pedido si solo hay que corregir cliente, tipo de entrega o fecha/hora agendada.',
     '7. Marcar un producto (o una variante específica) como agotado/oculto o disponible (SOLO para ocultar/mostrar productos o variantes sin cambiar cantidades numéricas; usa el ID de [PROD:ID] y copia también su nombre exacto como productName; agrega "variantName" solo si deseas ocultar/mostrar una variante concreta):',
     '   {"type":"set_product_availability","businessId":"ID_TIENDA","productId":"ID_PRODUCTO","productName":"Nombre exacto del producto","variantName":"Opcional: nombre de la variante","isAvailable":false}',
+    '   Si el usuario pide ocultar o mostrar VARIOS productos en el mismo mensaje, emite una acción set_product_availability por CADA producto dentro del mismo arreglo <FUDDI_ACTIONS>. Si un producto o variante está controlado por stock ("Decidido por stock"), al ocultarlo el sistema aplica automáticamente "Ocultar (Manual)" desactivando el control automático por stock.',
     '7b. Contactar al cliente de un pedido por WhatsApp (SOLO cuando la tienda ya te dio alternativas concretas para un producto agotado o te pidió avisarle algo sobre su pedido):',
     '   {"type":"contact_order_customer","businessId":"ID_TIENDA","orderId":"ID_PEDIDO","message":"Mensaje amable al cliente mencionando la tienda, el producto agotado y las alternativas que dio la tienda"}',
     '   Si el usuario pide ocultar/mostrar un producto y hay varios nombres similares o un nombre es el inicio de otro (por ejemplo, "Salsa de queso" y "Salsa de queso Spezia"), pregunta cuál quiere antes de emitir la acción, salvo que haya especificado el nombre completo. Revisa el estado actual: nunca afirmes que lo cambiaste si ya estaba en ese estado.',
@@ -5523,15 +5534,15 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
   if (
     actions.length === 0 &&
     superWrites.length === 0 &&
-    memoryOpsCount === 0 &&
-    (parsed.hadParseError || replyClaimsStoreActionExecuted(cleanReply))
+    (parsed.hadParseError ||
+      replyClaimsStoreActionExecuted(cleanReply, { hasMemoryOps: memoryOpsCount > 0 }))
   ) {
     console.warn(
       `[Store Assistant] Respuesta afirmó ejecutar cambios sin <FUDDI_ACTIONS> válido (hadParseError=${parsed.hadParseError}); reintentando para ${phoneKey}`
     )
     const correctionInstruction = parsed.hadParseError
       ? '[CORRECCIÓN OBLIGATORIA DEL SISTEMA — NO MENCIONES ESTE AVISO AL USUARIO]: Tu bloque <FUDDI_ACTIONS> anterior tenía JSON inválido y no pudo ejecutarse. Reescribe tu respuesta completa e incluye al final un bloque <FUDDI_ACTIONS>[...]</FUDDI_ACTIONS> en JSON estrictamente válido (sin comentarios ni comas sobrantes), usando los IDs reales de la tienda y los parámetros exactos.'
-      : '[CORRECCIÓN OBLIGATORIA DEL SISTEMA — NO MENCIONES ESTE AVISO AL USUARIO]: En tu respuesta indicaste que ya ejecutaste un cambio en el sistema (cerrar/abrir tienda, actualizar pedido, stock, etc.), pero OMITISTE el bloque <FUDDI_ACTIONS>. Reescribe tu respuesta completa incluyendo OBLIGATORIAMENTE al final el bloque <FUDDI_ACTIONS>[...]</FUDDI_ACTIONS> con el JSON exacto y el businessId real para ejecutar la acción. Si en realidad te faltan datos para ejecutarla, pídelos sin afirmar que ya la hiciste.'
+      : '[CORRECCIÓN OBLIGATORIA DEL SISTEMA — NO MENCIONES ESTE AVISO AL USUARIO]: En tu respuesta indicaste que ya ejecutaste un cambio en el sistema (cerrar/abrir tienda, ocultar/mostrar productos, actualizar pedido, stock, etc.), pero OMITISTE el bloque <FUDDI_ACTIONS>. Reescribe tu respuesta completa incluyendo OBLIGATORIAMENTE al final el bloque <FUDDI_ACTIONS>[...]</FUDDI_ACTIONS> con el JSON exacto y el businessId real para ejecutar la acción. Si en realidad te faltan datos para ejecutarla, pídelos sin afirmar que ya la hiciste.'
     const retryCompletion = await runTextCompletionWithProviders({
       provider: config.provider,
       systemPrompt,
@@ -5555,7 +5566,11 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
       const retrySuperWrites = isSuperAdmin
         ? (reparsed.actions.filter((a: any) => SUPERADMIN_WRITE_TYPES.has(a?.type)) as unknown as SuperAdminWriteAction[])
         : []
-      if (retryActions.length > 0 || retrySuperWrites.length > 0 || !replyClaimsStoreActionExecuted(reparsed.cleanReply)) {
+      if (
+        retryActions.length > 0 ||
+        retrySuperWrites.length > 0 ||
+        !replyClaimsStoreActionExecuted(reparsed.cleanReply, { hasMemoryOps: memoryOpsCount > 0 })
+      ) {
         completion = retryCompletion
         parsed = reparsed
         cleanReply = reparsed.cleanReply
@@ -5572,8 +5587,7 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
   if (
     actions.length === 0 &&
     superWrites.length === 0 &&
-    memoryOpsCount === 0 &&
-    replyClaimsStoreActionExecuted(finalReply)
+    replyClaimsStoreActionExecuted(finalReply, { hasMemoryOps: memoryOpsCount > 0 })
   ) {
     console.warn(
       `[Store Assistant] Bloqueada confirmación falsa sin <FUDDI_ACTIONS> para ${phoneKey}: "${finalReply.slice(0, 160)}"`
@@ -5598,12 +5612,16 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
 
   if (actions.length > 0) {
     const allowedBusinessIds = new Set(targetBusinesses.map((b) => b.id))
+    const previousAssistantText = [...memory.messages]
+      .reverse()
+      .find((m) => m.role === 'assistant')?.content
     const execResults = await executeStoreAssistantActions(actions, allowedBusinessIds, now, {
       isGlobalTrainer,
       isSuperAdmin,
       senderPhone: params.senderPhone,
       senderName: params.senderName,
       incomingText,
+      previousAssistantText,
       recentTexts: [
         ...memory.messages
           .filter((m) => m.role === 'user')
@@ -5626,6 +5644,10 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
       const otherSuccesses = succeeded.filter((r) => !r.assistantReply)
       if (otherSuccesses.length > 0) {
         finalReply += `\n\n✅ ${otherSuccesses.map((r) => r.summary).join('. ')}.`
+      }
+      const otherFailures = failed.filter((r) => !r.assistantReply)
+      if (otherFailures.length > 0) {
+        finalReply += `\n\n⚠️ *Nota:* No se pudo completar una acción (${otherFailures.map((r) => r.summary).join('; ')}).`
       }
     } else if (!finalReply) {
       finalReply =
