@@ -1,0 +1,587 @@
+import { unstable_cache } from 'next/cache'
+import { Timestamp, type Firestore } from 'firebase-admin/firestore'
+import { ensureAdminDb } from '@/lib/firebase-admin'
+import { normalizeEcuadorianPhone } from '@/lib/validation'
+import { isExcludedClientName, isValidRealClientPhone } from '@/lib/top-clients'
+import type { Product } from '@/types'
+import {
+  SPANISH_DAYS,
+  SPANISH_MONTHS,
+  StoreWrappedGeneralStats,
+  StoreWrappedPersonalStats,
+  WrappedOrderItemInput,
+  WrappedPieceStat,
+  WrappedTopItem,
+  cleanDisplayItemName,
+  computeClientFanRank,
+  extractPiecesFromItem,
+  formatHourRangeLabel,
+  getEcuadorDateParts,
+  getFoodiePersona,
+  getItemVariantString,
+  getWrappedYear,
+  isComboLikeItem,
+  isFreebieItem,
+} from '@/lib/store-wrapped'
+
+const SNAPSHOT_COLLECTION = 'storeWrappedSnapshots'
+const WRAPPED_SNAPSHOT_VERSION = 1
+const SNAPSHOT_TTL_MS = 30 * 60 * 1000 // 30 min
+const MIN_ORDERS_FOR_WRAPPED = 3
+
+export interface StoreWrappedInternalSnapshot {
+  version: number
+  general: StoreWrappedGeneralStats
+  clientOrderDistribution: number[]
+  catalogImageIndex: Record<string, string>
+}
+
+function parseTimestampMs(raw: unknown): number {
+  if (!raw) return 0
+  if (raw instanceof Date) return Number.isNaN(raw.getTime()) ? 0 : raw.getTime()
+  if (typeof (raw as { toMillis?: () => number }).toMillis === 'function') {
+    const ms = (raw as { toMillis: () => number }).toMillis()
+    return typeof ms === 'number' && !Number.isNaN(ms) ? ms : 0
+  }
+  if (typeof (raw as { toDate?: () => Date }).toDate === 'function') {
+    const d = (raw as { toDate: () => Date }).toDate()
+    return d instanceof Date && !Number.isNaN(d.getTime()) ? d.getTime() : 0
+  }
+  if (typeof (raw as { seconds?: number }).seconds === 'number') {
+    return (raw as { seconds: number }).seconds * 1000
+  }
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? raw : 0
+  }
+  if (typeof raw === 'string') {
+    const ms = Date.parse(raw)
+    return Number.isNaN(ms) ? 0 : ms
+  }
+  return 0
+}
+
+function getYearBoundsUtc(year: number): { startTs: Timestamp; endTs: Timestamp } {
+  // 1 ene 00:00:00 Ecuador (UTC-5) = 05:00:00 UTC
+  const start = new Date(Date.UTC(year, 0, 1, 5, 0, 0, 0))
+  const end = new Date(Date.UTC(year + 1, 0, 1, 5, 0, 0, 0))
+  return {
+    startTs: Timestamp.fromDate(start),
+    endTs: Timestamp.fromDate(end),
+  }
+}
+
+function getBestKey(counts: number[]): number | null {
+  let bestIdx = -1
+  let bestVal = 0
+  for (let i = 0; i < counts.length; i++) {
+    if (counts[i] > bestVal) {
+      bestVal = counts[i]
+      bestIdx = i
+    }
+  }
+  return bestIdx >= 0 ? bestIdx : null
+}
+
+function resolveCatalogProductForItem(
+  item: WrappedOrderItemInput,
+  prodById: Map<string, Product>
+): Product | null {
+  const pid = String(item.productId || item.product?.id || item.id || '').trim()
+  if (pid && prodById.has(pid)) return prodById.get(pid) || null
+  const rawName = String(item.name || item.product?.name || '').trim().toLowerCase()
+  if (!rawName) return null
+  let found: Product | null = null
+  prodById.forEach((p) => {
+    if (found) return
+    if (p.name && p.name.trim().toLowerCase() === rawName) {
+      found = p
+    }
+  })
+  return found
+}
+
+function resolveProductImage(
+  item: WrappedOrderItemInput,
+  prod: Product | null,
+  businessImage: string | null
+): string | null {
+  if (prod?.image && typeof prod.image === 'string') return prod.image
+  if (item.product?.image && typeof item.product.image === 'string') return item.product.image
+  return businessImage
+}
+
+function pickBestPeakHourStart(hourCounts: number[]): number | null {
+  let bestStart = -1
+  let bestSum = 0
+  for (let h = 0; h < 24; h++) {
+    const sum = hourCounts[h] + hourCounts[(h + 1) % 24]
+    if (sum > bestSum) {
+      bestSum = sum
+      bestStart = h
+    }
+  }
+  return bestStart >= 0 && bestSum > 0 ? bestStart : null
+}
+
+export async function computeStoreWrappedGeneral(
+  adminDb: Firestore,
+  businessId: string,
+  year: number
+): Promise<StoreWrappedInternalSnapshot | null> {
+  const { startTs, endTs } = getYearBoundsUtc(year)
+
+  const [bizSnap, prodsSnap, ordersSnap, deliveriesSnap] = await Promise.all([
+    adminDb.collection('businesses').doc(businessId).get(),
+    adminDb.collection('products').where('businessId', '==', businessId).get(),
+    adminDb
+      .collection('orders')
+      .where('businessId', '==', businessId)
+      .where('createdAt', '>=', startTs)
+      .where('createdAt', '<', endTs)
+      .select('status', 'items', 'customer', 'createdAt')
+      .get(),
+    adminDb.collection('deliveries').select('celular').get(),
+  ])
+
+  if (!bizSnap.exists) return null
+  const bizData = bizSnap.data() || {}
+  const businessName = String(bizData.name || 'Tienda').trim()
+  const businessUsername = String(bizData.username || businessId).trim()
+  const businessImage =
+    typeof bizData.image === 'string' && bizData.image.trim() ? bizData.image.trim() : null
+
+  const excludedPhones = new Set<string>()
+  const bizPhone = normalizeEcuadorianPhone(String(bizData.phone || ''))
+  if (bizPhone) excludedPhones.add(bizPhone)
+  deliveriesSnap.forEach((d) => {
+    const ph = normalizeEcuadorianPhone(String(d.data()?.celular || ''))
+    if (ph) excludedPhones.add(ph)
+  })
+
+  const prodById = new Map<string, Product>()
+  const catalogImageIndex: Record<string, string> = {}
+  prodsSnap.forEach((d) => {
+    const p = { id: d.id, ...(d.data() || {}) } as Product
+    prodById.set(d.id, p)
+    if (p.image && typeof p.image === 'string') {
+      catalogImageIndex[d.id] = p.image
+    }
+  })
+
+  const pieceCounts = new Map<string, number>()
+  const productCounts = new Map<
+    string,
+    { name: string; count: number; image: string | null; productId?: string }
+  >()
+  const comboCounts = new Map<
+    string,
+    { name: string; count: number; image: string | null; productId?: string }
+  >()
+  const clientOrdersMap = new Map<string, number>()
+  const monthCounts = new Array<number>(12).fill(0)
+  const dayCounts = new Array<number>(7).fill(0)
+  const hourCounts = new Array<number>(24).fill(0)
+
+  let totalOrders = 0
+  let totalItemsSold = 0
+  let freebiesCount = 0
+
+  ordersSnap.forEach((docSnap) => {
+    const data = docSnap.data() || {}
+    const status = String(data.status || '').toLowerCase()
+    if (status !== 'delivered' && status !== 'entregado') return
+
+    totalOrders += 1
+
+    const cust = (data.customer && typeof data.customer === 'object'
+      ? data.customer
+      : {}) as Record<string, unknown>
+    const custPhone = normalizeEcuadorianPhone(String(cust.phone || ''))
+    const custName = String(cust.name || '').trim()
+    if (
+      custPhone &&
+      isValidRealClientPhone(custPhone) &&
+      !excludedPhones.has(custPhone) &&
+      !isExcludedClientName(custName)
+    ) {
+      clientOrdersMap.set(custPhone, (clientOrdersMap.get(custPhone) || 0) + 1)
+    }
+
+    const createdMs = parseTimestampMs(data.createdAt)
+    if (createdMs > 0) {
+      const parts = getEcuadorDateParts(createdMs)
+      if (parts.monthIndex >= 0 && parts.monthIndex < 12) monthCounts[parts.monthIndex] += 1
+      if (parts.dayOfWeek >= 0 && parts.dayOfWeek < 7) dayCounts[parts.dayOfWeek] += 1
+      if (parts.hour >= 0 && parts.hour < 24) hourCounts[parts.hour] += 1
+    }
+
+    const items = Array.isArray(data.items) ? (data.items as WrappedOrderItemInput[]) : []
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i]
+      if (!item || typeof item !== 'object') continue
+      const qtyRaw = Number(item.quantity)
+      const qty = Number.isFinite(qtyRaw) && qtyRaw > 0 ? Math.min(500, Math.round(qtyRaw)) : 1
+      totalItemsSold += qty
+
+      const freebie = isFreebieItem(item)
+      if (freebie) {
+        freebiesCount += qty
+      }
+
+      const prod = resolveCatalogProductForItem(item, prodById)
+      const extractedPieces = extractPiecesFromItem(item, prod)
+      for (let j = 0; j < extractedPieces.length; j++) {
+        const piece = extractedPieces[j]
+        pieceCounts.set(piece.label, (pieceCounts.get(piece.label) || 0) + piece.count)
+      }
+
+      if (freebie) continue
+
+      const rawName = String(item.name || item.product?.name || '').trim()
+      const displayProdName = cleanDisplayItemName(prod?.name || rawName)
+      const variantStr = getItemVariantString(item)
+      const itemImage = resolveProductImage(item, prod, businessImage)
+
+      if (displayProdName) {
+        const prodKey = displayProdName.toLowerCase()
+        const existingProd = productCounts.get(prodKey)
+        if (existingProd) {
+          existingProd.count += qty
+          if (!existingProd.image && itemImage) existingProd.image = itemImage
+        } else {
+          productCounts.set(prodKey, {
+            name: displayProdName,
+            count: qty,
+            image: itemImage,
+            productId: prod?.id || item.productId || item.id,
+          })
+        }
+      }
+
+      if (isComboLikeItem(item, prod)) {
+        const cleanVariant = cleanDisplayItemName(variantStr)
+        const comboDisplay =
+          cleanVariant.length >= 6 && /\+|\by\b|mix|combo/i.test(cleanVariant)
+            ? cleanVariant
+            : displayProdName
+        if (comboDisplay) {
+          const comboKey = comboDisplay.toLowerCase()
+          const existingCombo = comboCounts.get(comboKey)
+          if (existingCombo) {
+            existingCombo.count += qty
+            if (!existingCombo.image && itemImage) existingCombo.image = itemImage
+          } else {
+            comboCounts.set(comboKey, {
+              name: comboDisplay,
+              count: qty,
+              image: itemImage,
+              productId: prod?.id || item.productId || item.id,
+            })
+          }
+        }
+      }
+    }
+  })
+
+  const sortedPieces: WrappedPieceStat[] = Array.from(pieceCounts.entries())
+    .map(([label, count]) => ({ label, count }))
+    .sort((a, b) => b.count - a.count)
+
+  const signaturePiece = sortedPieces.length > 0 ? sortedPieces[0] : null
+  const otherPieces = sortedPieces.slice(1, 4)
+
+  const sortedProducts: WrappedTopItem[] = Array.from(productCounts.values())
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 3)
+
+  const sortedCombos: WrappedTopItem[] = Array.from(comboCounts.values())
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 1)
+
+  const busiestMonthIdx = getBestKey(monthCounts)
+  const busiestDayIdx = getBestKey(dayCounts)
+  const peakHourStart = pickBestPeakHourStart(hourCounts)
+
+  const clientOrderDistribution = Array.from(clientOrdersMap.values()).sort((a, b) => b - a)
+
+  const general: StoreWrappedGeneralStats = {
+    businessId,
+    businessName,
+    businessUsername,
+    businessImage,
+    year,
+    available: totalOrders >= MIN_ORDERS_FOR_WRAPPED,
+    totalOrders,
+    uniqueClients: clientOrderDistribution.length,
+    totalItemsSold,
+    freebiesCount,
+    signaturePiece,
+    otherPieces,
+    topCombo: sortedCombos[0] || null,
+    topProduct: sortedProducts[0] || null,
+    topProducts: sortedProducts,
+    busiestMonth:
+      busiestMonthIdx !== null
+        ? { label: SPANISH_MONTHS[busiestMonthIdx], orders: monthCounts[busiestMonthIdx] }
+        : null,
+    busiestDay:
+      busiestDayIdx !== null
+        ? { label: SPANISH_DAYS[busiestDayIdx], orders: dayCounts[busiestDayIdx] }
+        : null,
+    peakHourLabel: peakHourStart !== null ? formatHourRangeLabel(peakHourStart) : null,
+    updatedAtMs: Date.now(),
+  }
+
+  const snapshot: StoreWrappedInternalSnapshot = {
+    version: WRAPPED_SNAPSHOT_VERSION,
+    general,
+    clientOrderDistribution,
+    catalogImageIndex,
+  }
+
+  try {
+    await adminDb
+      .collection(SNAPSHOT_COLLECTION)
+      .doc(`${businessId}_${year}`)
+      .set(snapshot)
+  } catch (err) {
+    console.warn('[store-wrapped-server] No se pudo guardar snapshot:', err)
+  }
+
+  return snapshot
+}
+
+function isValidInternalSnapshot(data: unknown, expectedYear: number): data is StoreWrappedInternalSnapshot {
+  if (!data || typeof data !== 'object') return false
+  const s = data as Record<string, unknown>
+  if (s.version !== WRAPPED_SNAPSHOT_VERSION) return false
+  const g = s.general as Record<string, unknown> | undefined
+  if (!g || g.year !== expectedYear || typeof g.updatedAtMs !== 'number') return false
+  if (!Array.isArray(s.clientOrderDistribution)) return false
+  return true
+}
+
+async function readOrComputeSnapshot(
+  businessId: string,
+  year: number
+): Promise<StoreWrappedInternalSnapshot | null> {
+  const adminDb = ensureAdminDb()
+  if (!adminDb || !businessId) return null
+
+  const docId = `${businessId}_${year}`
+  try {
+    const snap = await adminDb.collection(SNAPSHOT_COLLECTION).doc(docId).get()
+    if (snap.exists) {
+      const data = snap.data()
+      if (
+        isValidInternalSnapshot(data, year) &&
+        Date.now() - data.general.updatedAtMs < SNAPSHOT_TTL_MS
+      ) {
+        return data
+      }
+    }
+  } catch (err) {
+    console.warn('[store-wrapped-server] Error leyendo snapshot:', err)
+  }
+
+  return computeStoreWrappedGeneral(adminDb, businessId, year)
+}
+
+export async function getStoreWrappedSnapshotServer(
+  businessId: string,
+  year: number = getWrappedYear()
+): Promise<StoreWrappedInternalSnapshot | null> {
+  const cachedFn = unstable_cache(
+    async () => readOrComputeSnapshot(businessId, year),
+    ['store-wrapped-v1', businessId, String(year)],
+    {
+      revalidate: 300,
+      tags: ['store-wrapped', `store-wrapped:${businessId}`],
+    }
+  )
+  return cachedFn()
+}
+
+export async function getClientStoreWrappedPersonalServer(params: {
+  businessId: string
+  year: number
+  clientId?: string
+  phone?: string
+  additionalPhones?: string[]
+  internalSnapshot: StoreWrappedInternalSnapshot
+}): Promise<StoreWrappedPersonalStats | null> {
+  const adminDb = ensureAdminDb()
+  if (!adminDb) return null
+
+  const phoneSet = new Set<string>()
+  const addPhone = (raw?: string) => {
+    const np = normalizeEcuadorianPhone(String(raw || ''))
+    if (np && isValidRealClientPhone(np)) phoneSet.add(np)
+  }
+
+  addPhone(params.phone)
+  if (Array.isArray(params.additionalPhones)) {
+    for (let i = 0; i < params.additionalPhones.length; i++) {
+      addPhone(params.additionalPhones[i])
+    }
+  }
+
+  let clientFirstName: string | null = null
+  if (params.clientId) {
+    try {
+      const clientSnap = await adminDb.collection('clients').doc(params.clientId).get()
+      if (clientSnap.exists) {
+        const cData = clientSnap.data() || {}
+        const rawFullName = String(cData.nombres || '').trim()
+        if (rawFullName && !isExcludedClientName(rawFullName)) {
+          clientFirstName = rawFullName.split(/\s+/)[0] || null
+        }
+        addPhone(String(cData.celular || ''))
+        if (Array.isArray(cData.additionalPhones)) {
+          for (let i = 0; i < cData.additionalPhones.length; i++) {
+            addPhone(String(cData.additionalPhones[i] || ''))
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[store-wrapped-server] Error leyendo cliente:', err)
+    }
+  }
+
+  const phones = Array.from(phoneSet)
+  if (phones.length === 0) return null
+
+  const { startTs, endTs } = getYearBoundsUtc(params.year)
+  const [prodsSnap, ...orderSnaps] = await Promise.all([
+    adminDb.collection('products').where('businessId', '==', params.businessId).get(),
+    ...phones.map((ph) =>
+      adminDb
+        .collection('orders')
+        .where('customer.phone', '==', ph)
+        .where('createdAt', '>=', startTs)
+        .where('createdAt', '<', endTs)
+        .select('businessId', 'status', 'items', 'createdAt')
+        .get()
+        .catch(() => null)
+    ),
+  ])
+
+  const prodById = new Map<string, Product>()
+  prodsSnap.forEach((d) => {
+    prodById.set(d.id, { id: d.id, ...(d.data() || {}) } as Product)
+  })
+
+  const seenOrderIds = new Set<string>()
+  const signatureLabel = params.internalSnapshot.general.signaturePiece?.label || null
+  const businessImage = params.internalSnapshot.general.businessImage
+
+  const favCounts = new Map<
+    string,
+    { name: string; count: number; image: string | null; productId?: string }
+  >()
+  const monthCounts = new Array<number>(12).fill(0)
+  const dayCounts = new Array<number>(7).fill(0)
+  const hourCounts = new Array<number>(24).fill(0)
+
+  let ordersCount = 0
+  let totalItems = 0
+  let signatureUnits = 0
+  let freebiesEarned = 0
+
+  for (let sIdx = 0; sIdx < orderSnaps.length; sIdx++) {
+    const snap = orderSnaps[sIdx]
+    if (!snap) continue
+    snap.forEach((docSnap) => {
+      if (seenOrderIds.has(docSnap.id)) return
+      const data = docSnap.data() || {}
+      if (data.businessId !== params.businessId) return
+      const status = String(data.status || '').toLowerCase()
+      if (status !== 'delivered' && status !== 'entregado') return
+
+      seenOrderIds.add(docSnap.id)
+      ordersCount += 1
+
+      const createdMs = parseTimestampMs(data.createdAt)
+      if (createdMs > 0) {
+        const parts = getEcuadorDateParts(createdMs)
+        if (parts.monthIndex >= 0 && parts.monthIndex < 12) monthCounts[parts.monthIndex] += 1
+        if (parts.dayOfWeek >= 0 && parts.dayOfWeek < 7) dayCounts[parts.dayOfWeek] += 1
+        if (parts.hour >= 0 && parts.hour < 24) hourCounts[parts.hour] += 1
+      }
+
+      const items = Array.isArray(data.items) ? (data.items as WrappedOrderItemInput[]) : []
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i]
+        if (!item || typeof item !== 'object') continue
+        const qtyRaw = Number(item.quantity)
+        const qty = Number.isFinite(qtyRaw) && qtyRaw > 0 ? Math.min(500, Math.round(qtyRaw)) : 1
+        totalItems += qty
+
+        const freebie = isFreebieItem(item)
+        if (freebie) freebiesEarned += qty
+
+        const prod = resolveCatalogProductForItem(item, prodById)
+        if (signatureLabel) {
+          const pieces = extractPiecesFromItem(item, prod)
+          for (let j = 0; j < pieces.length; j++) {
+            if (pieces[j].label === signatureLabel) {
+              signatureUnits += pieces[j].count
+            }
+          }
+        }
+
+        if (freebie) continue
+        const rawName = String(item.name || item.product?.name || '').trim()
+        const variantStr = getItemVariantString(item)
+        const favName = cleanDisplayItemName(
+          isComboLikeItem(item, prod) && variantStr.length >= 6 && /\+|\by\b|mix|combo/i.test(variantStr)
+            ? variantStr
+            : prod?.name || rawName
+        )
+        if (favName) {
+          const key = favName.toLowerCase()
+          const img = resolveProductImage(item, prod, businessImage)
+          const existing = favCounts.get(key)
+          if (existing) {
+            existing.count += qty
+            if (!existing.image && img) existing.image = img
+          } else {
+            favCounts.set(key, {
+              name: favName,
+              count: qty,
+              image: img,
+              productId: prod?.id || item.productId || item.id,
+            })
+          }
+        }
+      }
+    })
+  }
+
+  const favoriteItem =
+    Array.from(favCounts.values()).sort((a, b) => b.count - a.count)[0] || null
+  const bestMonthIdx = getBestKey(monthCounts)
+  const bestDayIdx = getBestKey(dayCounts)
+  const bestHourIdx = getBestKey(hourCounts)
+  const rankInfo = computeClientFanRank(
+    ordersCount,
+    params.internalSnapshot.clientOrderDistribution
+  )
+
+  return {
+    isLoggedIn: true,
+    clientFirstName,
+    ordersCount,
+    totalItems,
+    signatureUnits,
+    signatureLabel,
+    favoriteItem,
+    favoriteDay: bestDayIdx !== null ? SPANISH_DAYS[bestDayIdx] : null,
+    busiestMonth: bestMonthIdx !== null ? SPANISH_MONTHS[bestMonthIdx] : null,
+    foodiePersona: bestHourIdx !== null ? getFoodiePersona(bestHourIdx) : null,
+    freebiesEarned,
+    fanRank: rankInfo.fanRank,
+    totalStoreClients: rankInfo.totalClients,
+    topPercent: rankInfo.topPercent,
+  }
+}

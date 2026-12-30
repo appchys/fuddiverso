@@ -39,10 +39,12 @@ import { isStoreOpen, getNextOpeningMessage } from '@/lib/store-utils'
 import { useAuth } from '@/contexts/AuthContext'
 import type { Business, Product } from '@/types'
 import type { BusinessRating } from '@/lib/database'
+import type { StoreWrappedGeneralStats } from '@/lib/store-wrapped'
 import StoreHero from './_components/StoreHero'
 import StoreProductCard from './_components/StoreProductCard'
 import StoreOtherBusinessesCarousel from './_components/StoreOtherBusinessesCarousel'
 import StoreNotFoundView from './_components/StoreNotFoundView'
+import StoreWrappedBanner from './_components/StoreWrappedBanner'
 
 const CartSidebar = dynamic(() => import('@/components/CartSidebar'), { ssr: false })
 const UserSidebar = dynamic(() => import('@/components/UserSidebar'), { ssr: false })
@@ -53,6 +55,7 @@ const ReferralModal = dynamic(() => import('@/components/ReferralModal'), { ssr:
 const ProductDetailSidebar = dynamic(() => import('@/components/ProductDetailSidebar'), { ssr: false })
 const StoreProfileTab = dynamic(() => import('./_components/StoreProfileTab'), { ssr: false })
 const StoreBranchModal = dynamic(() => import('./_components/StoreBranchModal'), { ssr: false })
+const StoreWrappedModal = dynamic(() => import('./_components/StoreWrappedModal'), { ssr: false })
 
 export interface StorePageClientProps {
   initialBusiness: Business | null
@@ -109,6 +112,9 @@ export default function StorePageClient({
   const [isFavorite, setIsFavorite] = useState(false)
   const [showBranchModal, setShowBranchModal] = useState(false)
   const [prefetchedRatings, setPrefetchedRatings] = useState<BusinessRating[] | null>(null)
+  const [isWrappedOpen, setIsWrappedOpen] = useState(false)
+  const [wrappedStoreData, setWrappedStoreData] = useState<StoreWrappedGeneralStats | null>(null)
+  const [autoOpenWrapped, setAutoOpenWrapped] = useState(false)
 
   const businessRef = useRef<Business | null>(business)
   businessRef.current = business
@@ -250,7 +256,12 @@ export default function StorePageClient({
     const urlParams = new URLSearchParams(window.location.search)
     const refParam = urlParams.get('ref')
     const openParam = urlParams.get('open')
+    const wrappedParam = urlParams.get('wrapped')
     const slugToOpen = initialOpenSlug || openParam
+
+    if (wrappedParam === '1') {
+      setAutoOpenWrapped(true)
+    }
 
     if (refParam) {
       try {
@@ -816,6 +827,17 @@ export default function StorePageClient({
         </div>
       ) : (
         <div className="max-w-7xl mx-auto px-4 pt-4 sm:pt-6 pb-12 sm:pb-16">
+          <StoreWrappedBanner
+            business={business}
+            userName={user?.nombres || null}
+            autoOpenOnReady={autoOpenWrapped}
+            onOpenWrapped={(prefetched) => {
+              setWrappedStoreData(prefetched)
+              setIsWrappedOpen(true)
+              setAutoOpenWrapped(false)
+            }}
+          />
+
           {categoryEntries.length === 0 ? (
             <div className="text-center py-20 px-6 bg-white rounded-[2.5rem] border border-gray-100 shadow-sm flex flex-col items-center">
               <div className="w-20 h-20 bg-gray-50 rounded-full flex items-center justify-center mb-6">
@@ -1001,11 +1023,30 @@ export default function StorePageClient({
 
       <StoreOtherBusinessesCarousel stores={otherBusinesses} />
 
+      {isWrappedOpen && wrappedStoreData && (
+        <StoreWrappedModal
+          isOpen={isWrappedOpen}
+          onClose={() => setIsWrappedOpen(false)}
+          business={business}
+          storeStats={wrappedStoreData}
+          user={user}
+          onRequestLogin={() => setIsUserSidebarOpen(true)}
+          isLoginSidebarOpen={isUserSidebarOpen}
+        />
+      )}
+
       {isUserSidebarOpen && (
         <UserSidebar
           isOpen={true}
           onClose={() => setIsUserSidebarOpen(false)}
-          onLogin={() => setShowLoginModal(true)}
+          onLogin={() => {
+            try {
+              setClientPhone(localStorage.getItem('loginPhone'))
+            } catch {
+              // ignorar
+            }
+            setIsUserSidebarOpen(false)
+          }}
         />
       )}
 
