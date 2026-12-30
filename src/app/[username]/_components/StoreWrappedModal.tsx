@@ -25,6 +25,8 @@ import type { FirestoreClient } from '@/lib/database'
 import type {
   StoreWrappedGeneralStats,
   StoreWrappedPersonalStats,
+  WrappedEntrySource,
+  WrappedSlideKind,
 } from '@/lib/store-wrapped'
 
 interface StoreWrappedModalProps {
@@ -35,20 +37,10 @@ interface StoreWrappedModalProps {
   user: FirestoreClient | null
   onRequestLogin: () => void
   isLoginSidebarOpen?: boolean
+  entrySource?: WrappedEntrySource
 }
 
 const SLIDE_DURATION_MS = 6500
-
-type SlideKind =
-  | 'cover'
-  | 'community_number'
-  | 'top_item'
-  | 'rhythm'
-  | 'personal_summary'
-  | 'personal_favorite'
-  | 'guest_cta'
-  | 'empty_personal'
-  | 'poster'
 
 function useAnimatedNumber(target: number, active: boolean, durationMs = 950): number {
   const [value, setValue] = useState(0)
@@ -334,6 +326,7 @@ export default function StoreWrappedModal({
   user,
   onRequestLogin,
   isLoginSidebarOpen = false,
+  entrySource = 'banner',
 }: StoreWrappedModalProps) {
   const [activeIndex, setActiveIndex] = useState(0)
   const [isPaused, setIsPaused] = useState(false)
@@ -357,6 +350,33 @@ export default function StoreWrappedModal({
   const didHoldRef = useRef(false)
   const progressRef = useRef(0)
   const lastFetchedUserKeyRef = useRef<string | null>(null)
+
+  // Refs de analítica de visualización del Wrapped
+  const viewIdRef = useRef<string>('')
+  const visitorIdRef = useRef<string>('')
+  const openedAtRef = useRef<number>(0)
+  const maxSlideIndexRef = useRef<number>(0)
+  const maxSlideKeyRef = useRef<WrappedSlideKind>('cover')
+  const visitedSlidesRef = useRef<Set<WrappedSlideKind>>(new Set<WrappedSlideKind>(['cover']))
+  const sharedRef = useRef<boolean>(false)
+  const downloadedRef = useRef<boolean>(false)
+  const loginClickedRef = useRef<boolean>(false)
+  const lastSentFingerprintRef = useRef<string>('')
+  const lastSentAtRef = useRef<number>(0)
+  const trackDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const wasLoggedInRef = useRef<boolean>(Boolean(user?.id || user?.celular))
+  const businessRef = useRef(business)
+  businessRef.current = business
+  const storeStatsRef = useRef(storeStats)
+  storeStatsRef.current = storeStats
+  const entrySourceRef = useRef<WrappedEntrySource>(entrySource)
+  entrySourceRef.current = entrySource
+  const userRef = useRef(user)
+  userRef.current = user
+  const personalRef = useRef(personal)
+  personalRef.current = personal
+  const personalLoadingRef = useRef(personalLoading)
+  personalLoadingRef.current = personalLoading
 
   const firstName = useMemo(() => {
     const raw = personal?.clientFirstName || user?.nombres || ''
@@ -436,8 +456,8 @@ export default function StoreWrappedModal({
     }
   }, [isOpen, business.id, user?.id, user?.celular, additionalPhonesKey, retryNonce])
 
-  const slides: SlideKind[] = useMemo(() => {
-    const list: SlideKind[] = ['cover', 'community_number', 'top_item', 'rhythm']
+  const slides: WrappedSlideKind[] = useMemo(() => {
+    const list: WrappedSlideKind[] = ['cover', 'community_number', 'top_item', 'rhythm']
     if (user && personal && personal.ordersCount > 0) {
       list.push('personal_summary', 'personal_favorite')
     } else if (!user) {
@@ -451,6 +471,218 @@ export default function StoreWrappedModal({
 
   const currentSlide = slides[Math.min(activeIndex, slides.length - 1)] || 'cover'
   const totalSlides = slides.length
+
+  const currentSlideRef = useRef<WrappedSlideKind>(currentSlide)
+  currentSlideRef.current = currentSlide
+  const activeIndexRef = useRef<number>(activeIndex)
+  activeIndexRef.current = activeIndex
+  const totalSlidesRef = useRef<number>(totalSlides)
+  totalSlidesRef.current = totalSlides
+
+  const buildTrackPayload = useCallback(() => {
+    const viewId = viewIdRef.current
+    if (!viewId) return null
+    const u = userRef.current
+    const p = personalRef.current
+    const biz = businessRef.current
+    const stats = storeStatsRef.current
+    const visited = Array.from(visitedSlidesRef.current)
+    const maxIdx = Math.max(0, maxSlideIndexRef.current)
+    const maxKey = maxSlideKeyRef.current
+    const completed = visited.indexOf('poster') !== -1
+    const durationMs = openedAtRef.current > 0 ? Math.max(0, Date.now() - openedAtRef.current) : 0
+    const isLoggedIn = Boolean(u?.id || u?.celular)
+    const hasPersonalData = Boolean(p && p.ordersCount > 0)
+    const personalOrdersCount = p ? p.ordersCount : null
+
+    const payload = {
+      viewId,
+      businessId: biz.id,
+      businessName: biz.name,
+      businessUsername: stats.businessUsername || biz.username || '',
+      year: stats.year,
+      entrySource: entrySourceRef.current,
+      visitorId: visitorIdRef.current || null,
+      isLoggedIn,
+      clientId: u?.id || null,
+      clientName: u?.nombres || p?.clientFirstName || null,
+      phone: u?.celular || null,
+      hasPersonalData,
+      personalOrdersCount,
+      currentSlideKey: currentSlideRef.current,
+      currentSlideIndex: Math.min(activeIndexRef.current, totalSlidesRef.current - 1),
+      maxSlideIndex: maxIdx,
+      maxSlideKey: maxKey,
+      totalSlides: totalSlidesRef.current,
+      visitedSlides: visited,
+      completed,
+      shared: sharedRef.current,
+      downloadedPoster: downloadedRef.current,
+      loginClicked: loginClickedRef.current,
+      durationMs,
+    }
+
+    const fingerprint = [
+      viewId,
+      u?.id || '',
+      u?.celular || '',
+      hasPersonalData ? '1' : '0',
+      personalOrdersCount ?? '',
+      maxIdx,
+      maxKey,
+      visited.join(','),
+      completed ? '1' : '0',
+      sharedRef.current ? '1' : '0',
+      downloadedRef.current ? '1' : '0',
+      loginClickedRef.current ? '1' : '0',
+      totalSlidesRef.current,
+    ].join('|')
+
+    return { payload, fingerprint }
+  }, [])
+
+  const sendTrackNow = useCallback(
+    (useBeacon = false, forceForDuration = false) => {
+      const built = buildTrackPayload()
+      if (!built) return
+      const now = Date.now()
+      const fingerprintChanged = built.fingerprint !== lastSentFingerprintRef.current
+      const durationElapsed = now - lastSentAtRef.current >= 3000
+      if (!fingerprintChanged && !(forceForDuration && durationElapsed)) return
+
+      lastSentFingerprintRef.current = built.fingerprint
+      lastSentAtRef.current = now
+      const bodyStr = JSON.stringify(built.payload)
+
+      try {
+        if (useBeacon && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+          const sent = navigator.sendBeacon(
+            '/api/store/wrapped/track',
+            new Blob([bodyStr], { type: 'application/json' })
+          )
+          if (sent) return
+        }
+        void fetch('/api/store/wrapped/track', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: bodyStr,
+          keepalive: true,
+        }).catch(() => {})
+      } catch {
+        // Tracking silencioso
+      }
+    },
+    [buildTrackPayload]
+  )
+
+  const scheduleTrack = useCallback(
+    (immediate = false) => {
+      if (trackDebounceRef.current) {
+        clearTimeout(trackDebounceRef.current)
+        trackDebounceRef.current = null
+      }
+      if (immediate) {
+        sendTrackNow(false, false)
+        return
+      }
+      trackDebounceRef.current = setTimeout(() => {
+        trackDebounceRef.current = null
+        sendTrackNow(false, false)
+      }, 400)
+    },
+    [sendTrackNow]
+  )
+
+  // Inicializar sesión de tracking cuando se abre el modal y asegurar flush al cerrar o salir
+  useEffect(() => {
+    if (!isOpen) return
+
+    let visitorId = ''
+    try {
+      const existingVid = localStorage.getItem('fuddi_wrapped_visitor_id')
+      if (existingVid) {
+        visitorId = existingVid
+      } else {
+        visitorId = `vis_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
+        localStorage.setItem('fuddi_wrapped_visitor_id', visitorId)
+      }
+    } catch {
+      visitorId = `vis_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
+    }
+
+    viewIdRef.current = `wv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
+    visitorIdRef.current = visitorId
+    openedAtRef.current = Date.now()
+    maxSlideIndexRef.current = 0
+    maxSlideKeyRef.current = 'cover'
+    visitedSlidesRef.current = new Set<WrappedSlideKind>(['cover'])
+    sharedRef.current = false
+    downloadedRef.current = false
+    loginClickedRef.current = false
+    lastSentFingerprintRef.current = ''
+    lastSentAtRef.current = 0
+    wasLoggedInRef.current = Boolean(userRef.current?.id || userRef.current?.celular)
+
+    const onPageHide = () => {
+      sendTrackNow(true, true)
+    }
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        sendTrackNow(true, true)
+      }
+    }
+
+    window.addEventListener('pagehide', onPageHide)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+
+    return () => {
+      if (trackDebounceRef.current) {
+        clearTimeout(trackDebounceRef.current)
+        trackDebounceRef.current = null
+      }
+      window.removeEventListener('pagehide', onPageHide)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      sendTrackNow(true, true)
+    }
+  }, [isOpen, business.id, sendTrackNow])
+
+  // Registrar avance de diapositiva y cambios de sesión / datos personales
+  useEffect(() => {
+    if (!isOpen || !viewIdRef.current) return
+    if (currentSlide === 'empty_personal' && personalLoading) return
+
+    const clampedIndex = Math.max(0, Math.min(activeIndex, totalSlides - 1))
+    visitedSlidesRef.current.add(currentSlide)
+
+    if (clampedIndex > maxSlideIndexRef.current) {
+      maxSlideIndexRef.current = clampedIndex
+      maxSlideKeyRef.current = currentSlide
+    } else if (
+      clampedIndex === maxSlideIndexRef.current &&
+      (maxSlideKeyRef.current === 'empty_personal' || maxSlideKeyRef.current === 'guest_cta') &&
+      currentSlide === 'personal_summary'
+    ) {
+      maxSlideKeyRef.current = currentSlide
+    }
+
+    const nowLoggedIn = Boolean(user?.id || user?.celular)
+    const justLoggedIn = !wasLoggedInRef.current && nowLoggedIn
+    wasLoggedInRef.current = nowLoggedIn
+
+    const shouldFlushNow =
+      justLoggedIn || currentSlide === 'poster' || lastSentFingerprintRef.current === ''
+    scheduleTrack(shouldFlushNow)
+  }, [
+    isOpen,
+    activeIndex,
+    totalSlides,
+    currentSlide,
+    personalLoading,
+    user?.id,
+    user?.celular,
+    personal?.ordersCount,
+    scheduleTrack,
+  ])
 
   const goToSlide = useCallback(
     (index: number) => {
@@ -559,6 +791,9 @@ export default function StoreWrappedModal({
   }, [])
 
   const handleShare = useCallback(async () => {
+    sharedRef.current = true
+    sendTrackNow(false, false)
+
     const shareUrl = `${window.location.origin}/${storeStats.businessUsername}?wrapped=1`
     const summaryText =
       personal && personal.ordersCount > 0
@@ -592,7 +827,7 @@ export default function StoreWrappedModal({
     } catch {
       showToast('No se pudo copiar el enlace')
     }
-  }, [storeStats, business.name, personal, communityHeroNumber, showSignatureBig, showToast])
+  }, [storeStats, business.name, personal, communityHeroNumber, showSignatureBig, showToast, sendTrackNow])
 
   const handleDownloadPoster = useCallback(async () => {
     if (savingPoster) return
@@ -608,6 +843,8 @@ export default function StoreWrappedModal({
         showToast('No se pudo generar la imagen')
         return
       }
+      downloadedRef.current = true
+      sendTrackNow(false, false)
       const url = URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = url
@@ -623,7 +860,7 @@ export default function StoreWrappedModal({
     } finally {
       setSavingPoster(false)
     }
-  }, [savingPoster, business, storeStats, personal, firstName, showToast])
+  }, [savingPoster, business, storeStats, personal, firstName, showToast, sendTrackNow])
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest('button, a')) return
@@ -1350,6 +1587,8 @@ export default function StoreWrappedModal({
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation()
+                      loginClickedRef.current = true
+                      sendTrackNow(false, false)
                       onRequestLogin()
                     }}
                     className="w-full max-w-xs mx-auto py-3.5 px-6 rounded-full bg-[#C11640] hover:bg-[#A31135] text-white font-extrabold text-sm shadow-[0_8px_20px_rgba(193,22,64,0.25)] transition-all active:scale-[0.98]"

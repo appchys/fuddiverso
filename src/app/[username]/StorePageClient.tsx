@@ -115,6 +115,7 @@ export default function StorePageClient({
   const [isWrappedOpen, setIsWrappedOpen] = useState(false)
   const [wrappedStoreData, setWrappedStoreData] = useState<StoreWrappedGeneralStats | null>(null)
   const [autoOpenWrapped, setAutoOpenWrapped] = useState(false)
+  const [wrappedEntrySource, setWrappedEntrySource] = useState<'banner' | 'direct_link'>('banner')
 
   const businessRef = useRef<Business | null>(business)
   businessRef.current = business
@@ -862,7 +863,8 @@ export default function StorePageClient({
             business={business}
             userName={effectiveWrappedUser?.nombres || null}
             autoOpenOnReady={autoOpenWrapped}
-            onOpenWrapped={(prefetched) => {
+            onOpenWrapped={(prefetched, fromAutoOpen) => {
+              setWrappedEntrySource(fromAutoOpen ? 'direct_link' : 'banner')
               setWrappedStoreData(prefetched)
               setIsWrappedOpen(true)
               setAutoOpenWrapped(false)
@@ -1063,6 +1065,7 @@ export default function StorePageClient({
           user={effectiveWrappedUser}
           onRequestLogin={() => setIsUserSidebarOpen(true)}
           isLoginSidebarOpen={isUserSidebarOpen}
+          entrySource={wrappedEntrySource}
         />
       )}
 

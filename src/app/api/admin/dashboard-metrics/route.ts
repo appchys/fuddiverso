@@ -3,6 +3,17 @@ import { Timestamp } from 'firebase-admin/firestore'
 import { ensureAdminAuth, ensureAdminDb } from '@/lib/firebase-admin'
 import { getAllowedAdminEmails } from '@/lib/admin-auth'
 import { VISIT_SOURCE_ORDER, VisitSource, normalizeVisitSource } from '@/lib/visit-source'
+import {
+  WRAPPED_SLIDE_FUNNEL_ORDER,
+  WRAPPED_SLIDE_META,
+  isValidWrappedSlideKind,
+  type AdminWrappedFunnelStep,
+  type AdminWrappedMetrics,
+  type AdminWrappedStoreRow,
+  type AdminWrappedViewRow,
+  type WrappedEntrySource,
+  type WrappedSlideKind,
+} from '@/lib/store-wrapped'
 
 export const dynamic = 'force-dynamic'
 
@@ -119,7 +130,7 @@ export async function GET(req: NextRequest) {
     const includesToday = todayStr >= startStr && todayStr <= endStr
 
     // 3. Consultas ligeras en paralelo
-    const [businessesSnap, preProfilesSnap, ordersSnap, todayOrdersSnap, telegramSnap] = await Promise.all([
+    const [businessesSnap, preProfilesSnap, ordersSnap, todayOrdersSnap, telegramSnap, wrappedViewsSnap] = await Promise.all([
       adminDb
         .collection('businesses')
         .select('name', 'username', 'image', 'isHidden', 'businessType')
@@ -150,6 +161,17 @@ export async function GET(req: NextRequest) {
         .select('nombres', 'celular', 'lastTelegramLinkDate')
         .get()
         .catch(() => null),
+      adminDb
+        .collection('storeWrappedViews')
+        .where('lastSeenAt', '>=', Timestamp.fromDate(startUtc))
+        .where('lastSeenAt', '<=', Timestamp.fromDate(endUtc))
+        .orderBy('lastSeenAt', 'desc')
+        .limit(1000)
+        .get()
+        .catch((err) => {
+          console.warn('[API /api/admin/dashboard-metrics] Error cargando storeWrappedViews:', err)
+          return null
+        }),
     ])
 
     // Mapear negocios y pre-perfiles
@@ -513,6 +535,241 @@ export async function GET(req: NextRequest) {
     const conversionRatePeriod =
       totalVisitsPeriod > 0 ? Number(((totalOrdersPeriod / totalVisitsPeriod) * 100).toFixed(1)) : 0
 
+    // 8. Procesar métricas del Wrapped de tiendas
+    const uniqueViewerSet = new Set<string>()
+    const funnelCounts = new Map<WrappedSlideKind, number>()
+    for (let i = 0; i < WRAPPED_SLIDE_FUNNEL_ORDER.length; i++) {
+      funnelCounts.set(WRAPPED_SLIDE_FUNNEL_ORDER[i], 0)
+    }
+
+    const wrappedByStoreMap = new Map<
+      string,
+      {
+        businessId: string
+        businessName: string
+        businessUsername: string
+        businessImage: string | null
+        views: number
+        viewers: Set<string>
+        loggedInViews: number
+        guestViews: number
+        completedViews: number
+        sharedCount: number
+        downloadedCount: number
+        slidesSum: number
+      }
+    >()
+
+    const recentWrappedViews: AdminWrappedViewRow[] = []
+    let wrappedTotalViews = 0
+    let wrappedLoggedInViews = 0
+    let wrappedGuestViews = 0
+    let wrappedCompletedViews = 0
+    let wrappedSharedCount = 0
+    let wrappedDownloadedCount = 0
+    let wrappedLoginClicks = 0
+    let wrappedSlidesSum = 0
+    let wrappedDurationSecSum = 0
+
+    if (wrappedViewsSnap) {
+      wrappedViewsSnap.forEach((docSnap) => {
+        const data = docSnap.data() || {}
+        const businessId = String(data.businessId || '').trim()
+        if (!businessId) return
+
+        const biz = businessMap.get(businessId)
+        const businessName = biz?.name || String(data.businessName || businessId)
+        const businessUsername = biz?.username || String(data.businessUsername || '')
+        const businessImage = biz?.image || null
+
+        const viewerKey = String(
+          data.viewerKey ||
+            (data.clientId
+              ? `client:${data.clientId}`
+              : data.clientPhone
+              ? `phone:${data.clientPhone}`
+              : `guest:${data.visitorId || docSnap.id}`)
+        )
+        const isLoggedIn = Boolean(data.isLoggedIn || data.clientId || data.clientPhone)
+        const visitedSet = new Set<WrappedSlideKind>()
+        if (Array.isArray(data.visitedSlides)) {
+          for (let i = 0; i < data.visitedSlides.length; i++) {
+            const s = data.visitedSlides[i]
+            if (isValidWrappedSlideKind(s)) visitedSet.add(s)
+          }
+        }
+        const rawMaxKey = isValidWrappedSlideKind(data.maxSlideKey) ? data.maxSlideKey : 'cover'
+        visitedSet.add('cover')
+        visitedSet.add(rawMaxKey)
+
+        const completed = Boolean(data.completed || visitedSet.has('poster'))
+        if (completed) visitedSet.add('poster')
+
+        const maxSlideIndex =
+          typeof data.maxSlideIndex === 'number' && Number.isFinite(data.maxSlideIndex)
+            ? Math.max(0, Math.round(data.maxSlideIndex))
+            : 0
+        const maxSlideNumber =
+          typeof data.maxSlideNumber === 'number' && Number.isFinite(data.maxSlideNumber)
+            ? Math.max(1, Math.round(data.maxSlideNumber))
+            : maxSlideIndex + 1
+        const totalSlides =
+          typeof data.totalSlides === 'number' && Number.isFinite(data.totalSlides)
+            ? Math.max(maxSlideNumber, Math.round(data.totalSlides))
+            : Math.max(maxSlideNumber, 6)
+
+        const shared = Boolean(data.shared)
+        const downloadedPoster = Boolean(data.downloadedPoster)
+        const loginClicked = Boolean(data.loginClicked)
+        const durationMs =
+          typeof data.durationMs === 'number' && Number.isFinite(data.durationMs)
+            ? Math.max(0, data.durationMs)
+            : 0
+        const durationSec = Math.round(durationMs / 1000)
+
+        wrappedTotalViews += 1
+        uniqueViewerSet.add(viewerKey)
+        if (isLoggedIn) wrappedLoggedInViews += 1
+        else wrappedGuestViews += 1
+        if (completed) wrappedCompletedViews += 1
+        if (shared) wrappedSharedCount += 1
+        if (downloadedPoster) wrappedDownloadedCount += 1
+        if (loginClicked) wrappedLoginClicks += 1
+        wrappedSlidesSum += maxSlideNumber
+        wrappedDurationSecSum += durationSec
+
+        visitedSet.forEach((slideKey) => {
+          funnelCounts.set(slideKey, (funnelCounts.get(slideKey) || 0) + 1)
+        })
+
+        let storeAgg = wrappedByStoreMap.get(businessId)
+        if (!storeAgg) {
+          storeAgg = {
+            businessId,
+            businessName,
+            businessUsername,
+            businessImage,
+            views: 0,
+            viewers: new Set<string>(),
+            loggedInViews: 0,
+            guestViews: 0,
+            completedViews: 0,
+            sharedCount: 0,
+            downloadedCount: 0,
+            slidesSum: 0,
+          }
+          wrappedByStoreMap.set(businessId, storeAgg)
+        }
+        storeAgg.views += 1
+        storeAgg.viewers.add(viewerKey)
+        if (isLoggedIn) storeAgg.loggedInViews += 1
+        else storeAgg.guestViews += 1
+        if (completed) storeAgg.completedViews += 1
+        if (shared) storeAgg.sharedCount += 1
+        if (downloadedPoster) storeAgg.downloadedCount += 1
+        storeAgg.slidesSum += maxSlideNumber
+
+        if (recentWrappedViews.length < 200) {
+          const startedDt = parseFirestoreDate(data.startedAt)
+          const lastSeenDt = parseFirestoreDate(data.lastSeenAt) || startedDt || new Date()
+          const entrySource: WrappedEntrySource =
+            data.entrySource === 'direct_link' ? 'direct_link' : 'banner'
+          recentWrappedViews.push({
+            viewId: docSnap.id,
+            businessId,
+            businessName,
+            businessUsername,
+            clientId: typeof data.clientId === 'string' && data.clientId ? data.clientId : null,
+            clientName:
+              typeof data.clientName === 'string' && data.clientName ? data.clientName : null,
+            clientPhone:
+              typeof data.clientPhone === 'string' && data.clientPhone ? data.clientPhone : null,
+            isLoggedIn,
+            visitorId: typeof data.visitorId === 'string' && data.visitorId ? data.visitorId : null,
+            viewerKey,
+            maxSlideIndex,
+            maxSlideNumber,
+            totalSlides,
+            maxSlideKey: rawMaxKey,
+            maxSlideLabel: WRAPPED_SLIDE_META[rawMaxKey].label,
+            visitedSlides: Array.from(visitedSet),
+            completed,
+            hasPersonalData: Boolean(data.hasPersonalData),
+            personalOrdersCount:
+              typeof data.personalOrdersCount === 'number' &&
+              Number.isFinite(data.personalOrdersCount)
+                ? data.personalOrdersCount
+                : null,
+            shared,
+            downloadedPoster,
+            loginClicked,
+            entrySource,
+            durationSec,
+            startedAt: (startedDt || lastSeenDt).toISOString(),
+            lastSeenAt: lastSeenDt.toISOString(),
+          })
+        }
+      })
+    }
+
+    const wrappedFunnel: AdminWrappedFunnelStep[] = WRAPPED_SLIDE_FUNNEL_ORDER.map((slideKey) => {
+      const count = funnelCounts.get(slideKey) || 0
+      const percent =
+        wrappedTotalViews > 0 ? Number(((count / wrappedTotalViews) * 100).toFixed(1)) : 0
+      return {
+        slideKey,
+        label: WRAPPED_SLIDE_META[slideKey].label,
+        shortLabel: WRAPPED_SLIDE_META[slideKey].shortLabel,
+        count,
+        percent,
+      }
+    })
+
+    const wrappedByStore: AdminWrappedStoreRow[] = Array.from(wrappedByStoreMap.values())
+      .map((s) => ({
+        businessId: s.businessId,
+        businessName: s.businessName,
+        businessUsername: s.businessUsername,
+        businessImage: s.businessImage,
+        views: s.views,
+        uniqueViewers: s.viewers.size,
+        loggedInViews: s.loggedInViews,
+        guestViews: s.guestViews,
+        completedViews: s.completedViews,
+        completionRate:
+          s.views > 0 ? Number(((s.completedViews / s.views) * 100).toFixed(1)) : 0,
+        sharedCount: s.sharedCount,
+        downloadedCount: s.downloadedCount,
+        avgSlidesReached: s.views > 0 ? Number((s.slidesSum / s.views).toFixed(1)) : 0,
+      }))
+      .sort((a, b) => b.views - a.views)
+
+    const wrappedMetrics: AdminWrappedMetrics = {
+      summary: {
+        totalViews: wrappedTotalViews,
+        uniqueViewers: uniqueViewerSet.size,
+        loggedInViews: wrappedLoggedInViews,
+        guestViews: wrappedGuestViews,
+        completedViews: wrappedCompletedViews,
+        completionRate:
+          wrappedTotalViews > 0
+            ? Number(((wrappedCompletedViews / wrappedTotalViews) * 100).toFixed(1))
+            : 0,
+        sharedCount: wrappedSharedCount,
+        downloadedCount: wrappedDownloadedCount,
+        loginClicks: wrappedLoginClicks,
+        avgSlidesReached:
+          wrappedTotalViews > 0
+            ? Number((wrappedSlidesSum / wrappedTotalViews).toFixed(1))
+            : 0,
+        avgDurationSec:
+          wrappedTotalViews > 0 ? Math.round(wrappedDurationSecSum / wrappedTotalViews) : 0,
+      },
+      funnel: wrappedFunnel,
+      byStore: wrappedByStore,
+      recentViews: recentWrappedViews,
+    }
+
     return NextResponse.json({
       range: { start: startStr, end: endStr, days: daysList.length },
       kpis: {
@@ -535,6 +792,7 @@ export async function GET(req: NextRequest) {
       storeVisits,
       dailySeries,
       recentTelegramClients,
+      wrappedMetrics,
     })
   } catch (error: any) {
     console.error('[API /api/admin/dashboard-metrics] Error:', error)

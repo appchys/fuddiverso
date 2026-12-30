@@ -69,6 +69,125 @@ export interface StoreWrappedResponse {
   personal?: StoreWrappedPersonalStats | null
 }
 
+export type WrappedSlideKind =
+  | 'cover'
+  | 'community_number'
+  | 'top_item'
+  | 'rhythm'
+  | 'personal_summary'
+  | 'personal_favorite'
+  | 'guest_cta'
+  | 'empty_personal'
+  | 'poster'
+
+export type WrappedEntrySource = 'banner' | 'direct_link'
+
+export const WRAPPED_SLIDE_META: Record<
+  WrappedSlideKind,
+  { label: string; shortLabel: string; stepOrder: number }
+> = {
+  cover: { label: 'Portada', shortLabel: '1. Portada', stepOrder: 1 },
+  community_number: { label: 'Dato comunidad', shortLabel: '2. Comunidad', stepOrder: 2 },
+  top_item: { label: 'Combo / Plato #1', shortLabel: '3. Top #1', stepOrder: 3 },
+  rhythm: { label: 'Ritmo y premios', shortLabel: '4. Ritmo', stepOrder: 4 },
+  personal_summary: { label: 'Tu resumen', shortLabel: '5. Tu resumen', stepOrder: 5 },
+  guest_cta: { label: 'Invitación login', shortLabel: '5. Login', stepOrder: 5 },
+  empty_personal: { label: 'Sin pedidos aún', shortLabel: '5. Sin pedidos', stepOrder: 5 },
+  personal_favorite: { label: 'Tu ADN Foodie', shortLabel: '6. ADN Foodie', stepOrder: 6 },
+  poster: { label: 'Póster final', shortLabel: 'Final (Póster)', stepOrder: 7 },
+}
+
+export const WRAPPED_SLIDE_FUNNEL_ORDER: WrappedSlideKind[] = [
+  'cover',
+  'community_number',
+  'top_item',
+  'rhythm',
+  'personal_summary',
+  'guest_cta',
+  'empty_personal',
+  'personal_favorite',
+  'poster',
+]
+
+export function isValidWrappedSlideKind(v: unknown): v is WrappedSlideKind {
+  return (
+    typeof v === 'string' &&
+    Object.prototype.hasOwnProperty.call(WRAPPED_SLIDE_META, v)
+  )
+}
+
+export interface AdminWrappedFunnelStep {
+  slideKey: WrappedSlideKind
+  label: string
+  shortLabel: string
+  count: number
+  percent: number
+}
+
+export interface AdminWrappedStoreRow {
+  businessId: string
+  businessName: string
+  businessUsername: string
+  businessImage: string | null
+  views: number
+  uniqueViewers: number
+  loggedInViews: number
+  guestViews: number
+  completedViews: number
+  completionRate: number
+  sharedCount: number
+  downloadedCount: number
+  avgSlidesReached: number
+}
+
+export interface AdminWrappedViewRow {
+  viewId: string
+  businessId: string
+  businessName: string
+  businessUsername: string
+  clientId: string | null
+  clientName: string | null
+  clientPhone: string | null
+  isLoggedIn: boolean
+  visitorId: string | null
+  viewerKey: string
+  maxSlideIndex: number
+  maxSlideNumber: number
+  totalSlides: number
+  maxSlideKey: WrappedSlideKind
+  maxSlideLabel: string
+  visitedSlides: WrappedSlideKind[]
+  completed: boolean
+  hasPersonalData: boolean
+  personalOrdersCount: number | null
+  shared: boolean
+  downloadedPoster: boolean
+  loginClicked: boolean
+  entrySource: WrappedEntrySource
+  durationSec: number
+  startedAt: string
+  lastSeenAt: string
+}
+
+export interface AdminWrappedMetrics {
+  summary: {
+    totalViews: number
+    uniqueViewers: number
+    loggedInViews: number
+    guestViews: number
+    completedViews: number
+    completionRate: number
+    sharedCount: number
+    downloadedCount: number
+    loginClicks: number
+    avgSlidesReached: number
+    avgDurationSec: number
+  }
+  funnel: AdminWrappedFunnelStep[]
+  byStore: AdminWrappedStoreRow[]
+  recentViews: AdminWrappedViewRow[]
+}
+
 export interface WrappedOrderItemInput {
   id?: string
   productId?: string

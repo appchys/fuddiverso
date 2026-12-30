@@ -8,7 +8,7 @@ import { getWrappedYear, type StoreWrappedGeneralStats } from '@/lib/store-wrapp
 interface StoreWrappedBannerProps {
   business: Business
   userName?: string | null
-  onOpenWrapped: (prefetchedStore: StoreWrappedGeneralStats) => void
+  onOpenWrapped: (prefetchedStore: StoreWrappedGeneralStats, fromAutoOpen?: boolean) => void
   autoOpenOnReady?: boolean
 }
 
@@ -38,7 +38,7 @@ export default function StoreWrappedBanner({
           setStoreStats(parsed.store)
           if (autoOpenOnReady && parsed.store.available && !autoOpenedRef.current) {
             autoOpenedRef.current = true
-            onOpenRef.current(parsed.store)
+            onOpenRef.current(parsed.store, true)
           }
           return
         }
@@ -70,7 +70,7 @@ export default function StoreWrappedBanner({
           }
           if (autoOpenOnReady && store.available && !autoOpenedRef.current) {
             autoOpenedRef.current = true
-            onOpenRef.current(store)
+            onOpenRef.current(store, true)
           }
         })
         .catch(() => {
@@ -93,7 +93,7 @@ export default function StoreWrappedBanner({
     <div className="mb-6">
       <button
         type="button"
-        onClick={() => onOpenWrapped(storeStats)}
+        onClick={() => onOpenWrapped(storeStats, false)}
         className="w-full text-left relative overflow-hidden rounded-3xl bg-gradient-to-r from-[#C11640] via-[#B4193B] to-[#D57713] p-4 sm:p-5 text-white shadow-[0_10px_28px_rgba(193,22,64,0.22)] hover:shadow-[0_14px_34px_rgba(193,22,64,0.3)] transition-all active:scale-[0.99] group"
       >
         {/* Destello decorativo sutil */}

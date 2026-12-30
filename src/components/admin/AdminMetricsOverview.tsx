@@ -7,6 +7,8 @@ import {
   VISIT_SOURCE_ORDER,
   type VisitSource,
 } from '@/lib/visit-source'
+import type { AdminWrappedMetrics } from '@/lib/store-wrapped'
+import AdminWrappedMetricsSection from '@/components/admin/AdminWrappedMetricsSection'
 import {
   BarChart,
   Bar,
@@ -85,6 +87,7 @@ export interface DashboardMetricsResponse {
   storeVisits: StoreVisitRow[]
   dailySeries: DailySeriesRow[]
   recentTelegramClients: Array<{ name: string; phone: string; date: string }>
+  wrappedMetrics?: AdminWrappedMetrics
 }
 
 function getLocalDateStr(date: Date = new Date()): string {
@@ -798,6 +801,15 @@ export default function AdminMetricsOverview() {
               </div>
             </div>
           </div>
+
+          {/* Métricas de Wrapped de tiendas */}
+          <AdminWrappedMetricsSection
+            metrics={data.wrappedMetrics}
+            selectedStoreId={selectedStoreId}
+            onSelectStoreId={setSelectedStoreId}
+            onRefresh={() => void fetchMetrics(dateRange.start, dateRange.end, true)}
+            refreshing={refreshing}
+          />
 
           {/* Gráficos Compactos (2 columnas, altura optimizada) */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
