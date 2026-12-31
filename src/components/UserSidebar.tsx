@@ -1466,7 +1466,6 @@ export default function UserSidebar({ isOpen, onClose, onLogin }: UserSidebarPro
     const [phoneError, setPhoneError] = useState('')
     const [nameError, setNameError] = useState('')
     const [registerLoading, setRegisterLoading] = useState(false)
-    const [showAuthForm, setShowAuthForm] = useState(false)
     const phoneInputRef = useRef<HTMLInputElement>(null)
     const nameInputRef = useRef<HTMLInputElement>(null)
     const phoneConfirmInputRef = useRef<HTMLInputElement>(null)
@@ -1547,9 +1546,9 @@ export default function UserSidebar({ isOpen, onClose, onLogin }: UserSidebarPro
         }
     }, [isOpen])
 
-    // Enfoque suave al abrir el formulario de acceso (evita trabar la animación en móvil)
+    // Enfoque suave al abrir el sidebar de acceso (evita trabar la animación en móvil)
     useEffect(() => {
-        if (!isOpen || user || !showAuthForm || showConfirmModal) return
+        if (!isOpen || user || showConfirmModal) return
         const timerId = setTimeout(() => {
             if (showNameField) {
                 if (whatsappNotFound) {
@@ -1562,7 +1561,7 @@ export default function UserSidebar({ isOpen, onClose, onLogin }: UserSidebarPro
             }
         }, showNameField ? 160 : 220)
         return () => clearTimeout(timerId)
-    }, [isOpen, user, showAuthForm, showNameField, whatsappNotFound, showConfirmModal])
+    }, [isOpen, user, showNameField, whatsappNotFound, showConfirmModal])
 
     // Modal states
     const [isLocationModalOpen, setIsLocationModalOpen] = useState(false)
@@ -1971,6 +1970,18 @@ export default function UserSidebar({ isOpen, onClose, onLogin }: UserSidebarPro
                 if (!confirmingLogin) {
                     setShowConfirmModal(false)
                     setPendingClient(null)
+                    setPhoneError('')
+                    setNameError('')
+                }
+                return
+            }
+            if (!user && showNameField) {
+                if (!registerLoading) {
+                    setShowNameField(false)
+                    setWhatsappNotFound(false)
+                    setPhoneConfirmation('')
+                    setPhoneError('')
+                    setNameError('')
                 }
                 return
             }
@@ -1993,8 +2004,11 @@ export default function UserSidebar({ isOpen, onClose, onLogin }: UserSidebarPro
         return () => window.removeEventListener('keydown', handleKeyDown)
     }, [
         isOpen,
+        user,
         showConfirmModal,
         confirmingLogin,
+        showNameField,
+        registerLoading,
         orderSidebarOpen,
         isLocationModalOpen,
         referralModalOpen,
@@ -2014,7 +2028,6 @@ export default function UserSidebar({ isOpen, onClose, onLogin }: UserSidebarPro
         setShowConfirmModal(false)
         setConfirmingLogin(false)
         setShowNameField(false)
-        setShowAuthForm(false)
         setWhatsappNotFound(false)
         setPhoneConfirmation('')
         setPhoneError('')
@@ -2390,12 +2403,12 @@ export default function UserSidebar({ isOpen, onClose, onLogin }: UserSidebarPro
             >
                 <div className="h-full flex flex-col overflow-y-auto scrollbar-hide bg-[#F9F5E9]">
                     {/* Header cálido estilo Fuddiverso */}
-                    <div className="sticky top-0 bg-[#F9F5E9]/95 backdrop-blur-md border-b border-[#E8E1D3] z-50">
-                        {/* User Greeting + Ubicación */}
-                        <div className="px-5 pt-5 pb-4 min-w-0 overflow-hidden">
-                            <div className="flex items-center justify-between gap-3 min-w-0">
-                                <div className="flex items-center gap-3 min-w-0 flex-1">
-                                    {user ? (
+                    {user ? (
+                        <div className="sticky top-0 bg-[#F9F5E9]/95 backdrop-blur-md border-b border-[#E8E1D3] z-50">
+                            {/* User Greeting + Ubicación */}
+                            <div className="px-5 pt-5 pb-4 min-w-0 overflow-hidden">
+                                <div className="flex items-center justify-between gap-3 min-w-0">
+                                    <div className="flex items-center gap-3 min-w-0 flex-1">
                                         <div
                                             className="w-11 h-11 rounded-full flex items-center justify-center flex-shrink-0 overflow-hidden ring-2 ring-[#E8E1D3] shadow-xs"
                                             style={
@@ -2412,50 +2425,40 @@ export default function UserSidebar({ isOpen, onClose, onLogin }: UserSidebarPro
                                                 </span>
                                             )}
                                         </div>
-                                    ) : (
-                                        <div className="w-11 h-11 rounded-full bg-white border border-[#E8E1D3] text-[#C11640] flex items-center justify-center flex-shrink-0 shadow-xs">
-                                            <User size={20} strokeWidth={2.2} />
+                                        <div className="min-w-0 flex-1">
+                                            <h2 className="text-lg font-black tracking-tight leading-tight text-[#1F1A17] truncate">
+                                                {user?.nombres ? `¡Hola, ${user.nombres.split(' ')[0]}!` : '¡Hola!'}
+                                            </h2>
+                                            {(savedLocation || userLocations.length > 0) ? (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        setIsAddingNewLocation(false)
+                                                        setIsLocationModalOpen(true)
+                                                    }}
+                                                    className="!min-h-[30px] flex items-center bg-white border border-[#E8E1D3] rounded-full px-3 py-1 mt-1.5 text-left group hover:bg-[#F2ECE0] transition-all max-w-full min-w-0"
+                                                >
+                                                    <MapPin size={12} className="text-[#C11640] flex-shrink-0" />
+                                                    <span className="text-[11px] font-semibold text-[#1F1A17] truncate min-w-0 flex-1 ml-1.5">
+                                                        {savedLocation?.referencia || 'Seleccionar ubicación'}
+                                                    </span>
+                                                    <ChevronRight size={13} className="text-[#6E655D] flex-shrink-0 ml-1.5 group-hover:text-[#1F1A17] transition-colors" />
+                                                </button>
+                                            ) : null}
                                         </div>
-                                    )}
-                                    <div className="min-w-0 flex-1">
-                                        <h2 className="text-lg font-black tracking-tight leading-tight text-[#1F1A17] truncate">
-                                            {user?.nombres ? `¡Hola, ${user.nombres.split(' ')[0]}!` : '¡Hola!'}
-                                        </h2>
-                                        {!user ? (
-                                            <p className="text-xs font-medium text-[#6E655D] leading-snug mt-0.5 truncate">
-                                                Tu cuenta en Fuddi
-                                            </p>
-                                        ) : (savedLocation || userLocations.length > 0) ? (
-                                            <button
-                                                type="button"
-                                                onClick={() => {
-                                                    setIsAddingNewLocation(false)
-                                                    setIsLocationModalOpen(true)
-                                                }}
-                                                className="!min-h-[30px] flex items-center bg-white border border-[#E8E1D3] rounded-full px-3 py-1 mt-1.5 text-left group hover:bg-[#F2ECE0] transition-all max-w-full min-w-0"
-                                            >
-                                                <MapPin size={12} className="text-[#C11640] flex-shrink-0" />
-                                                <span className="text-[11px] font-semibold text-[#1F1A17] truncate min-w-0 flex-1 ml-1.5">
-                                                    {savedLocation?.referencia || 'Seleccionar ubicación'}
-                                                </span>
-                                                <ChevronRight size={13} className="text-[#6E655D] flex-shrink-0 ml-1.5 group-hover:text-[#1F1A17] transition-colors" />
-                                            </button>
-                                        ) : null}
                                     </div>
+                                    <button
+                                        type="button"
+                                        onClick={onClose}
+                                        aria-label="Cerrar menú de usuario"
+                                        className="w-9 h-9 !min-h-[36px] rounded-full bg-white border border-[#E8E1D3] flex items-center justify-center text-[#6E655D] hover:text-[#1F1A17] hover:bg-[#F2ECE0] transition-colors flex-shrink-0 shadow-xs"
+                                    >
+                                        <X size={18} strokeWidth={2.2} />
+                                    </button>
                                 </div>
-                                <button
-                                    type="button"
-                                    onClick={onClose}
-                                    aria-label="Cerrar menú de usuario"
-                                    className="w-9 h-9 !min-h-[36px] rounded-full bg-white border border-[#E8E1D3] flex items-center justify-center text-[#6E655D] hover:text-[#1F1A17] hover:bg-[#F2ECE0] transition-colors flex-shrink-0 shadow-xs"
-                                >
-                                    <X size={18} strokeWidth={2.2} />
-                                </button>
                             </div>
-                        </div>
 
-                        {/* Credits / How to Earn Banner (Solo para logueados) */}
-                        {user && (
+                            {/* Credits / How to Earn Banner (Solo para logueados) */}
                             <div className="px-5 pb-4 space-y-2.5">
                                 <button
                                     type="button"
@@ -2517,74 +2520,245 @@ export default function UserSidebar({ isOpen, onClose, onLogin }: UserSidebarPro
                                     </div>
                                 )}
                             </div>
-                        )}
-                    </div>
+                        </div>
+                    ) : (
+                        <div className="sticky top-0 bg-[#F9F5E9]/95 backdrop-blur-md z-50 px-5 pt-5 pb-2 flex items-center justify-end">
+                            <button
+                                type="button"
+                                onClick={onClose}
+                                aria-label="Cerrar menú de usuario"
+                                className="w-8 h-8 !min-h-[34px] rounded-full bg-white border border-[#E8E1D3] flex items-center justify-center text-[#1F1A17] hover:bg-[#F2ECE0] transition-colors flex-shrink-0"
+                            >
+                                <X size={16} />
+                            </button>
+                        </div>
+                    )}
 
-                    <div className="flex-1 px-5 py-5 space-y-5">
-                        {/* Login Section */}
+                    <div className={user ? 'flex-1 px-5 py-5 space-y-5' : 'flex-1 px-6 pb-8 pt-2 flex flex-col justify-center'}>
+                        {/* Login Section — estilo diapositiva Wrapped */}
                         {!user ? (
-                            <div className="space-y-4">
-                                {!showAuthForm ? (
-                                    <div className="bg-white rounded-3xl p-6 border border-[#E8E1D3] shadow-[0_4px_20px_rgba(38,30,22,0.05)] text-center space-y-4">
-                                        <div className="w-14 h-14 bg-[#F9F5E9] border border-[#E8E1D3] rounded-2xl flex items-center justify-center mx-auto text-[#D57713]">
-                                            <Sparkles size={24} strokeWidth={2.2} />
+                            <div className="w-full max-w-sm mx-auto space-y-6 animate-in fade-in duration-200">
+                                {showConfirmModal && pendingClient ? (
+                                    <div className="space-y-6 text-center animate-in fade-in slide-in-from-bottom-2 duration-200">
+                                        <div className="space-y-3">
+                                            <div
+                                                className={`w-16 h-16 rounded-full mx-auto overflow-hidden flex items-center justify-center text-white text-xl font-black shadow-md ${
+                                                    pendingClient.photoURL ? 'bg-[#F2ECE0]' : ''
+                                                }`}
+                                                style={
+                                                    pendingClient.photoURL
+                                                        ? undefined
+                                                        : { backgroundColor: getGoogleAvatarColor(pendingClient.id || pendingClient.celular || pendingClient.nombres) }
+                                                }
+                                            >
+                                                {pendingClient.photoURL ? (
+                                                    <img
+                                                        src={pendingClient.photoURL}
+                                                        alt={pendingClient.nombres || 'Cliente'}
+                                                        className="w-full h-full object-cover"
+                                                    />
+                                                ) : (
+                                                    getClientInitials(pendingClient.nombres || 'Cliente')
+                                                )}
+                                            </div>
+
+                                            <div className="space-y-1">
+                                                <p className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#465945]">
+                                                    Encontramos tu cuenta
+                                                </p>
+                                                <h3 className="text-2xl font-black tracking-tight text-[#1F1A17]">
+                                                    ¿Eres tú?
+                                                </h3>
+                                            </div>
+
+                                            <div className="py-2 space-y-0.5">
+                                                <p className="text-base font-black text-[#1F1A17] leading-tight">
+                                                    {pendingClient.nombres || 'Cliente'}
+                                                </p>
+                                                <p className="text-xs font-bold text-[#6E655D] tabular-nums tracking-wide">
+                                                    {formatEcuadorianPhone(
+                                                        pendingClient.celular || normalizeEcuadorianPhone(customerData.phone)
+                                                    )}
+                                                </p>
+                                            </div>
                                         </div>
-                                        <div className="space-y-1.5">
-                                            <h3 className="text-lg font-black tracking-tight leading-tight text-[#1F1A17]">
-                                                ¿Eres nuevo por aquí?
-                                            </h3>
-                                            <p className="text-xs font-medium text-[#6E655D] leading-relaxed">
-                                                Inicia sesión para ver tus pedidos, guardar tus direcciones y ganar saldo recomendando.
-                                            </p>
+
+                                        <div className="grid grid-cols-2 gap-2.5">
+                                            <button
+                                                type="button"
+                                                disabled={confirmingLogin}
+                                                onClick={() => {
+                                                    setShowConfirmModal(false)
+                                                    setPendingClient(null)
+                                                    setPhoneError('')
+                                                    setNameError('')
+                                                }}
+                                                className="w-full py-3.5 px-4 rounded-full bg-[#F2ECE0] hover:bg-[#E8E1D3] text-[#1F1A17] font-bold text-sm transition-all active:scale-[0.98] disabled:opacity-50"
+                                            >
+                                                No, corregir
+                                            </button>
+                                            <button
+                                                type="button"
+                                                disabled={confirmingLogin}
+                                                onClick={() => void handleConfirmExistingClient()}
+                                                className="w-full py-3.5 px-4 rounded-full bg-[#C11640] hover:bg-[#A31135] text-white font-extrabold text-sm shadow-[0_8px_20px_rgba(193,22,64,0.22)] transition-all active:scale-[0.98] flex items-center justify-center gap-1.5 disabled:opacity-60"
+                                            >
+                                                {confirmingLogin ? (
+                                                    <>
+                                                        <Loader2 size={15} className="animate-spin" />
+                                                        <span>Entrando...</span>
+                                                    </>
+                                                ) : (
+                                                    <span>Sí, continuar</span>
+                                                )}
+                                            </button>
                                         </div>
-                                        <button
-                                            type="button"
-                                            onClick={() => setShowAuthForm(true)}
-                                            className="w-full py-3.5 px-6 bg-[#C11640] hover:bg-[#A31135] text-white font-extrabold text-sm rounded-full transition-all active:scale-[0.98] shadow-[0_8px_20px_rgba(193,22,64,0.22)]"
-                                        >
-                                            Iniciar sesión
-                                        </button>
                                     </div>
-                                ) : (
+                                ) : !clientFound && showNameField ? (
                                     <form
                                         onSubmit={handleAuthFormSubmit}
                                         noValidate
-                                        className="bg-white p-5 rounded-3xl border border-[#E8E1D3] shadow-[0_4px_20px_rgba(38,30,22,0.05)] space-y-4 animate-in fade-in slide-in-from-bottom-3 duration-200"
+                                        className="space-y-5 animate-in fade-in slide-in-from-bottom-2 duration-200"
                                     >
                                         <div className="flex items-center gap-3">
                                             <button
                                                 type="button"
                                                 onClick={() => {
-                                                    if (showNameField) {
-                                                        setShowNameField(false)
-                                                        setWhatsappNotFound(false)
-                                                        setPhoneConfirmation('')
-                                                        setPhoneError('')
-                                                        setNameError('')
-                                                    } else {
-                                                        setShowAuthForm(false)
-                                                        setPhoneError('')
-                                                        setNameError('')
-                                                    }
+                                                    if (registerLoading) return
+                                                    setShowNameField(false)
+                                                    setWhatsappNotFound(false)
+                                                    setPhoneConfirmation('')
+                                                    setPhoneError('')
+                                                    setNameError('')
                                                 }}
                                                 aria-label="Volver"
-                                                className="w-8 h-8 !min-h-[32px] rounded-full bg-[#F9F5E9] border border-[#E8E1D3] flex items-center justify-center text-[#6E655D] hover:text-[#1F1A17] hover:bg-[#F2ECE0] transition-colors flex-shrink-0"
+                                                className="w-8 h-8 !min-h-[32px] rounded-full bg-white border border-[#E8E1D3] flex items-center justify-center text-[#6E655D] hover:text-[#1F1A17] hover:bg-[#F2ECE0] transition-colors flex-shrink-0"
                                             >
                                                 <ArrowLeft size={16} strokeWidth={2.2} />
                                             </button>
                                             <div className="min-w-0">
-                                                <h4 className="text-base font-black tracking-tight leading-tight text-[#1F1A17]">
-                                                    {showNameField ? 'Completa tu perfil' : 'Ingresa tu número'}
-                                                </h4>
-                                                <p className="text-[11px] font-medium text-[#6E655D] leading-snug mt-0.5">
-                                                    {showNameField
-                                                        ? 'Solo toma unos segundos crear tu cuenta.'
-                                                        : 'Te enviaremos tus pedidos y novedades.'}
+                                                <h3 className="text-xl font-black tracking-tight leading-tight text-[#1F1A17]">
+                                                    Completa tu perfil
+                                                </h3>
+                                                <p className="text-xs font-medium text-[#6E655D] tabular-nums mt-0.5">
+                                                    {formatEcuadorianPhone(normalizeEcuadorianPhone(customerData.phone))}
                                                 </p>
                                             </div>
                                         </div>
 
-                                        <div className="space-y-3.5">
+                                        {whatsappNotFound && (
+                                            <div className="rounded-2xl bg-[#D57713]/10 border border-[#D57713]/25 px-3.5 py-3 text-xs font-medium text-[#1F1A17] leading-relaxed">
+                                                No encontramos WhatsApp activo en{' '}
+                                                <span className="font-extrabold tabular-nums">
+                                                    {formatEcuadorianPhone(normalizeEcuadorianPhone(customerData.phone))}
+                                                </span>
+                                                . Revisa si hay un dígito equivocado o escríbelo de nuevo para confirmar.
+                                            </div>
+                                        )}
+
+                                        <div className="space-y-4">
+                                            {whatsappNotFound && (
+                                                <div>
+                                                    <label
+                                                        htmlFor="user-sidebar-phone-confirm"
+                                                        className="block text-[11px] font-bold uppercase tracking-wider text-[#6E655D] mb-1.5"
+                                                    >
+                                                        Confirmar número
+                                                    </label>
+                                                    <input
+                                                        ref={phoneConfirmInputRef}
+                                                        id="user-sidebar-phone-confirm"
+                                                        type="tel"
+                                                        inputMode="tel"
+                                                        autoComplete="off"
+                                                        maxLength={16}
+                                                        value={phoneConfirmation}
+                                                        onPaste={(e) => e.preventDefault()}
+                                                        onChange={(e) => {
+                                                            setPhoneConfirmation(e.target.value)
+                                                            setPhoneError('')
+                                                        }}
+                                                        placeholder="0912345678"
+                                                        className="w-full px-4 py-3.5 bg-white border border-[#E8E1D3] rounded-2xl text-sm font-bold text-[#1F1A17] placeholder:text-[#6E655D]/60 tabular-nums focus:border-[#C11640] focus:ring-2 focus:ring-[#C11640]/20 transition-all outline-none"
+                                                    />
+                                                </div>
+                                            )}
+
+                                            <div>
+                                                <label
+                                                    htmlFor="user-sidebar-name"
+                                                    className="block text-[11px] font-bold uppercase tracking-wider text-[#6E655D] mb-1.5"
+                                                >
+                                                    Tu nombre
+                                                </label>
+                                                <input
+                                                    ref={nameInputRef}
+                                                    id="user-sidebar-name"
+                                                    type="text"
+                                                    autoComplete="name"
+                                                    value={customerData.name}
+                                                    onChange={(e) => {
+                                                        setCustomerData(prev => ({ ...prev, name: e.target.value }))
+                                                        setNameError('')
+                                                    }}
+                                                    placeholder="Ej. María López"
+                                                    className="w-full px-4 py-3.5 bg-white border border-[#E8E1D3] rounded-2xl text-sm font-bold text-[#1F1A17] placeholder:text-[#6E655D]/60 focus:border-[#C11640] focus:ring-2 focus:ring-[#C11640]/20 transition-all outline-none"
+                                                />
+                                            </div>
+
+                                            {(phoneError || nameError) && (
+                                                <p className="text-[#C11640] text-xs font-semibold flex items-start gap-1.5 leading-snug">
+                                                    <AlertCircle size={14} className="flex-shrink-0 mt-0.5" />
+                                                    <span>{phoneError || nameError}</span>
+                                                </p>
+                                            )}
+                                        </div>
+
+                                        <button
+                                            type="submit"
+                                            disabled={
+                                                registerLoading ||
+                                                !customerData.name.trim() ||
+                                                (whatsappNotFound &&
+                                                    (!phoneConfirmation.trim() ||
+                                                        normalizeEcuadorianPhone(phoneConfirmation) !==
+                                                            normalizeEcuadorianPhone(customerData.phone)))
+                                            }
+                                            className="w-full py-3.5 px-6 rounded-full bg-[#C11640] hover:bg-[#A31135] text-white font-extrabold text-sm shadow-[0_8px_20px_rgba(193,22,64,0.22)] transition-all disabled:opacity-50 disabled:cursor-not-allowed active:scale-[0.98] flex items-center justify-center gap-2"
+                                        >
+                                            {registerLoading ? (
+                                                <>
+                                                    <Loader2 size={16} className="animate-spin" />
+                                                    <span>Creando cuenta...</span>
+                                                </>
+                                            ) : (
+                                                <span>Crear cuenta</span>
+                                            )}
+                                        </button>
+                                    </form>
+                                ) : (
+                                    <>
+                                        <div className="text-center space-y-3">
+                                            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#C11640]/10 text-[#C11640] text-[10px] font-black uppercase tracking-[0.16em]">
+                                                <Sparkles size={12} />
+                                                <span>Tu cuenta Fuddi</span>
+                                            </div>
+
+                                            <div className="w-16 h-16 rounded-full mx-auto overflow-hidden border-2 border-[#E8E1D3] bg-white shadow-sm flex items-center justify-center">
+                                                <User size={26} className="text-[#C11640]" />
+                                            </div>
+
+                                            <div className="space-y-1.5">
+                                                <h2 className="text-2xl font-black tracking-tight leading-tight text-[#1F1A17]">
+                                                    ¡Bienvenido a Fuddi!
+                                                </h2>
+                                                <p className="text-sm font-medium text-[#6E655D] leading-relaxed">
+                                                    Ingresa tu número de WhatsApp para ver tus pedidos, direcciones y ganar saldo recomendando.
+                                                </p>
+                                            </div>
+                                        </div>
+
+                                        <form onSubmit={handleAuthFormSubmit} noValidate className="space-y-4">
                                             <div>
                                                 <label
                                                     htmlFor="user-sidebar-phone"
@@ -2603,7 +2777,7 @@ export default function UserSidebar({ isOpen, onClose, onLogin }: UserSidebarPro
                                                         value={customerData.phone}
                                                         onChange={(e) => handlePhoneChange(e.target.value)}
                                                         placeholder="0912345678"
-                                                        className="w-full px-4 py-3 pr-10 bg-[#F9F5E9]/70 border border-[#E8E1D3] rounded-2xl text-sm font-bold text-[#1F1A17] placeholder:text-[#6E655D]/60 tabular-nums focus:bg-white focus:border-[#C11640] focus:ring-2 focus:ring-[#C11640]/20 transition-all outline-none"
+                                                        className="w-full px-4 py-3.5 pr-10 bg-white border border-[#E8E1D3] rounded-2xl text-sm font-bold text-[#1F1A17] placeholder:text-[#6E655D]/60 tabular-nums focus:border-[#C11640] focus:ring-2 focus:ring-[#C11640]/20 transition-all outline-none"
                                                     />
                                                     {customerData.phone && (
                                                         <button
@@ -2627,178 +2801,60 @@ export default function UserSidebar({ isOpen, onClose, onLogin }: UserSidebarPro
                                                 )}
                                             </div>
 
-                                            {!clientFound && showNameField && (
-                                                <div className="space-y-3.5 animate-in fade-in duration-200">
-                                                    {whatsappNotFound && (
-                                                        <div className="rounded-2xl bg-[#D57713]/10 border border-[#D57713]/25 px-3.5 py-3 text-xs font-medium text-[#1F1A17] leading-relaxed">
-                                                            No encontramos WhatsApp activo en{' '}
-                                                            <span className="font-extrabold tabular-nums">
-                                                                {formatEcuadorianPhone(normalizeEcuadorianPhone(customerData.phone))}
-                                                            </span>
-                                                            . Revisa si hay un dígito equivocado o escríbelo de nuevo para confirmar.
-                                                        </div>
-                                                    )}
+                                            <button
+                                                type="submit"
+                                                disabled={clientSearching || !customerData.phone.trim()}
+                                                className="w-full py-3.5 px-6 rounded-full bg-[#C11640] hover:bg-[#A31135] text-white font-extrabold text-sm shadow-[0_8px_20px_rgba(193,22,64,0.22)] transition-all disabled:opacity-50 disabled:cursor-not-allowed active:scale-[0.98] flex items-center justify-center gap-2"
+                                            >
+                                                {clientSearching ? (
+                                                    <>
+                                                        <Loader2 size={16} className="animate-spin" />
+                                                        <span>Verificando...</span>
+                                                    </>
+                                                ) : (
+                                                    <span>Continuar</span>
+                                                )}
+                                            </button>
+                                        </form>
 
-                                                    {whatsappNotFound && (
-                                                        <div>
-                                                            <label
-                                                                htmlFor="user-sidebar-phone-confirm"
-                                                                className="block text-[11px] font-bold uppercase tracking-wider text-[#6E655D] mb-1.5"
-                                                            >
-                                                                Confirmar número
-                                                            </label>
-                                                            <input
-                                                                ref={phoneConfirmInputRef}
-                                                                id="user-sidebar-phone-confirm"
-                                                                type="tel"
-                                                                inputMode="tel"
-                                                                autoComplete="off"
-                                                                maxLength={16}
-                                                                value={phoneConfirmation}
-                                                                onPaste={(e) => e.preventDefault()}
-                                                                onChange={(e) => {
-                                                                    setPhoneConfirmation(e.target.value)
-                                                                    setPhoneError('')
-                                                                }}
-                                                                placeholder="0912345678"
-                                                                className="w-full px-4 py-3 bg-[#F9F5E9]/70 border border-[#E8E1D3] rounded-2xl text-sm font-bold text-[#1F1A17] placeholder:text-[#6E655D]/60 tabular-nums focus:bg-white focus:border-[#C11640] focus:ring-2 focus:ring-[#C11640]/20 transition-all outline-none"
-                                                            />
-                                                        </div>
-                                                    )}
+                                        <div className="space-y-3 text-center">
+                                            <button
+                                                type="button"
+                                                onClick={() => setShowHowToEarn(!showHowToEarn)}
+                                                className="!min-h-[32px] inline-flex items-center gap-1.5 text-xs font-bold text-[#6E655D] hover:text-[#1F1A17] underline underline-offset-4 transition-colors"
+                                            >
+                                                <span>¿Cómo ganar saldo recomendando?</span>
+                                                <ChevronDown
+                                                    size={13}
+                                                    className={`transition-transform duration-300 ${showHowToEarn ? 'rotate-180 text-[#1F1A17]' : ''}`}
+                                                />
+                                            </button>
 
-                                                    <div>
-                                                        <label
-                                                            htmlFor="user-sidebar-name"
-                                                            className="block text-[11px] font-bold uppercase tracking-wider text-[#6E655D] mb-1.5"
-                                                        >
-                                                            Tu nombre
-                                                        </label>
-                                                        <input
-                                                            ref={nameInputRef}
-                                                            id="user-sidebar-name"
-                                                            type="text"
-                                                            autoComplete="name"
-                                                            value={customerData.name}
-                                                            onChange={(e) => {
-                                                                setCustomerData(prev => ({ ...prev, name: e.target.value }))
-                                                                setNameError('')
-                                                            }}
-                                                            placeholder="Ej. María López"
-                                                            className="w-full px-4 py-3 bg-[#F9F5E9]/70 border border-[#E8E1D3] rounded-2xl text-sm font-bold text-[#1F1A17] placeholder:text-[#6E655D]/60 focus:bg-white focus:border-[#C11640] focus:ring-2 focus:ring-[#C11640]/20 transition-all outline-none"
-                                                        />
-                                                        {nameError && (
-                                                            <p className="text-[#C11640] text-xs font-semibold mt-2 flex items-start gap-1.5 leading-snug">
-                                                                <AlertCircle size={14} className="flex-shrink-0 mt-0.5" />
-                                                                <span>{nameError}</span>
-                                                            </p>
-                                                        )}
+                                            {showHowToEarn && (
+                                                <div className="text-left p-4 bg-white rounded-3xl border border-[#E8E1D3] shadow-[0_4px_20px_rgba(38,30,22,0.05)] animate-in fade-in slide-in-from-top-2 duration-200">
+                                                    <div className="space-y-3">
+                                                        <div className="flex gap-3 items-start">
+                                                            <div className="w-6 h-6 rounded-full bg-[#465945] flex items-center justify-center text-white font-black text-[11px] flex-shrink-0">1</div>
+                                                            <p className="text-xs font-medium text-[#6E655D] leading-relaxed">Busca tu plato favorito en cualquier tienda de Fuddi.</p>
+                                                        </div>
+                                                        <div className="flex gap-3 items-start">
+                                                            <div className="w-6 h-6 rounded-full bg-[#465945] flex items-center justify-center text-white font-black text-[11px] flex-shrink-0">2</div>
+                                                            <p className="text-xs font-medium text-[#6E655D] leading-relaxed">Toca el ícono <span className="text-[#D57713] font-bold inline-flex items-center gap-1"><Flame size={13} /> Recomendar</span> del producto.</p>
+                                                        </div>
+                                                        <div className="flex gap-3 items-start">
+                                                            <div className="w-6 h-6 rounded-full bg-[#465945] flex items-center justify-center text-white font-black text-[11px] flex-shrink-0">3</div>
+                                                            <p className="text-xs font-medium text-[#6E655D] leading-relaxed">Comparte el enlace con tus amigos. Si compran, tú ganas.</p>
+                                                        </div>
+                                                        <div className="pt-3 border-t border-[#E8E1D3] flex items-center justify-between">
+                                                            <span className="text-[11px] font-bold text-[#6E655D] uppercase tracking-wider">Recompensa</span>
+                                                            <span className="text-sm font-black text-[#465945] tabular-nums">$0.25 por venta</span>
+                                                        </div>
                                                     </div>
                                                 </div>
                                             )}
-
-                                            {!clientFound && showNameField ? (
-                                                <button
-                                                    type="submit"
-                                                    disabled={
-                                                        registerLoading ||
-                                                        !customerData.name.trim() ||
-                                                        (whatsappNotFound &&
-                                                            (!phoneConfirmation.trim() ||
-                                                                normalizeEcuadorianPhone(phoneConfirmation) !==
-                                                                    normalizeEcuadorianPhone(customerData.phone)))
-                                                    }
-                                                    className="w-full py-3.5 px-6 bg-[#C11640] hover:bg-[#A31135] text-white rounded-full font-extrabold text-sm transition-all disabled:opacity-50 disabled:cursor-not-allowed active:scale-[0.98] shadow-[0_8px_20px_rgba(193,22,64,0.22)] flex items-center justify-center gap-2"
-                                                >
-                                                    {registerLoading ? (
-                                                        <>
-                                                            <Loader2 size={16} className="animate-spin" />
-                                                            <span>Creando cuenta...</span>
-                                                        </>
-                                                    ) : (
-                                                        <span>Crear cuenta</span>
-                                                    )}
-                                                </button>
-                                            ) : (
-                                                <button
-                                                    type="submit"
-                                                    disabled={clientSearching || !customerData.phone.trim()}
-                                                    className="w-full py-3.5 px-6 bg-[#C11640] hover:bg-[#A31135] text-white rounded-full font-extrabold text-sm transition-all disabled:opacity-50 disabled:cursor-not-allowed active:scale-[0.98] shadow-[0_8px_20px_rgba(193,22,64,0.22)] flex items-center justify-center gap-2"
-                                                >
-                                                    {clientSearching ? (
-                                                        <>
-                                                            <Loader2 size={16} className="animate-spin" />
-                                                            <span>Verificando...</span>
-                                                        </>
-                                                    ) : (
-                                                        <span>Continuar</span>
-                                                    )}
-                                                </button>
-                                            )}
                                         </div>
-                                    </form>
+                                    </>
                                 )}
-
-                                {/* Banner "Gana dinero con Fuddi" estilo Fuddiverso */}
-                                <div className="space-y-3 pt-2">
-                                    <button
-                                        type="button"
-                                        onClick={() => setShowAuthForm(true)}
-                                        className="w-full text-left bg-white hover:bg-[#F9F5E9]/40 border border-[#E8E1D3] rounded-3xl p-4 flex items-center justify-between cursor-pointer transition-all group shadow-[0_4px_20px_rgba(38,30,22,0.05)]"
-                                    >
-                                        <div className="flex items-center gap-3 min-w-0">
-                                            <div className="w-10 h-10 bg-[#D57713]/12 border border-[#D57713]/20 rounded-2xl flex items-center justify-center text-[#D57713] group-hover:scale-105 transition-transform flex-shrink-0">
-                                                <Flame size={19} className="fill-[#D57713]/20" />
-                                            </div>
-                                            <div className="min-w-0">
-                                                <p className="text-[#D57713] text-[10px] font-bold uppercase tracking-wider leading-none mb-1">
-                                                    Gana dinero con Fuddi
-                                                </p>
-                                                <p className="text-[#1F1A17] font-extrabold text-sm leading-tight truncate">
-                                                    Recomienda platos y gana saldo
-                                                </p>
-                                            </div>
-                                        </div>
-                                        <ChevronRight size={16} className="text-[#6E655D] flex-shrink-0 group-hover:text-[#1F1A17] group-hover:translate-x-0.5 transition-all" />
-                                    </button>
-
-                                    {/* How to earn option */}
-                                    <button
-                                        type="button"
-                                        onClick={() => setShowHowToEarn(!showHowToEarn)}
-                                        className="!min-h-[32px] w-full flex items-center justify-between px-1 text-xs font-semibold text-[#6E655D] hover:text-[#1F1A17] transition-colors group"
-                                    >
-                                        <span className="flex items-center gap-2">
-                                            <span className="w-6 h-6 rounded-full bg-[#465945]/10 flex items-center justify-center text-[#465945] group-hover:bg-[#465945] group-hover:text-white transition-all">
-                                                <CircleDollarSign size={13} />
-                                            </span>
-                                            ¿Cómo ganar créditos?
-                                        </span>
-                                        <ChevronDown size={14} className={`transition-transform duration-300 ${showHowToEarn ? 'rotate-180 text-[#1F1A17]' : ''}`} />
-                                    </button>
-
-                                    {showHowToEarn && (
-                                        <div className="p-4 bg-white rounded-3xl border border-[#E8E1D3] shadow-[0_4px_20px_rgba(38,30,22,0.05)] animate-in fade-in slide-in-from-top-2 duration-200">
-                                            <div className="space-y-3">
-                                                <div className="flex gap-3 items-start">
-                                                    <div className="w-6 h-6 rounded-full bg-[#465945] flex items-center justify-center text-white font-black text-[11px] flex-shrink-0">1</div>
-                                                    <p className="text-xs font-medium text-[#6E655D] leading-relaxed">Busca tu plato favorito en cualquier tienda de Fuddi.</p>
-                                                </div>
-                                                <div className="flex gap-3 items-start">
-                                                    <div className="w-6 h-6 rounded-full bg-[#465945] flex items-center justify-center text-white font-black text-[11px] flex-shrink-0">2</div>
-                                                    <p className="text-xs font-medium text-[#6E655D] leading-relaxed">Toca el ícono <span className="text-[#D57713] font-bold inline-flex items-center gap-1"><Flame size={13} /> Recomendar</span> del producto.</p>
-                                                </div>
-                                                <div className="flex gap-3 items-start">
-                                                    <div className="w-6 h-6 rounded-full bg-[#465945] flex items-center justify-center text-white font-black text-[11px] flex-shrink-0">3</div>
-                                                    <p className="text-xs font-medium text-[#6E655D] leading-relaxed">Comparte el enlace con tus amigos. Si compran, tú ganas.</p>
-                                                </div>
-                                                <div className="pt-3 border-t border-[#E8E1D3] flex items-center justify-between">
-                                                    <span className="text-[11px] font-bold text-[#6E655D] uppercase tracking-wider">Recompensa</span>
-                                                    <span className="text-sm font-black text-[#465945] tabular-nums">$0.25 por venta</span>
-                                                </div>
-                                            </div>
-                                        </div>
-                                    )}
-                                </div>
                             </div>
                         ) : (
                             <>
@@ -3122,94 +3178,6 @@ export default function UserSidebar({ isOpen, onClose, onLogin }: UserSidebarPro
                 onClose={() => setOrderSidebarOpen(false)}
                 orderId={selectedOrderId}
             />
-
-            {/* Modal de Confirmación de Identidad */}
-            {showConfirmModal && pendingClient && (
-                <div className="fixed inset-0 z-[150] flex items-center justify-center p-4 overflow-hidden">
-                    <div
-                        className="absolute inset-0 bg-[#1F1A17]/50 backdrop-blur-[3px] transition-opacity duration-300 animate-in fade-in"
-                        onClick={() => {
-                            if (confirmingLogin) return
-                            setShowConfirmModal(false)
-                            setPendingClient(null)
-                            setTimeout(() => phoneInputRef.current?.focus(), 120)
-                        }}
-                    />
-
-                    <div className="relative bg-white rounded-3xl p-6 w-full max-w-sm shadow-2xl border border-[#E8E1D3] animate-in zoom-in-95 slide-in-from-bottom-6 duration-200">
-                        <div className="text-center space-y-4">
-                            <div
-                                className="w-16 h-16 rounded-full flex items-center justify-center mx-auto overflow-hidden ring-2 ring-[#E8E1D3] shadow-xs"
-                                style={
-                                    pendingClient.photoURL
-                                        ? undefined
-                                        : { backgroundColor: getGoogleAvatarColor(pendingClient.id || pendingClient.celular || pendingClient.nombres) }
-                                }
-                            >
-                                {pendingClient.photoURL ? (
-                                    <img
-                                        src={pendingClient.photoURL}
-                                        alt={pendingClient.nombres || 'Cliente'}
-                                        className="w-full h-full object-cover"
-                                    />
-                                ) : (
-                                    <span className="text-white text-xl font-black tracking-tight select-none">
-                                        {getClientInitials(pendingClient.nombres)}
-                                    </span>
-                                )}
-                            </div>
-
-                            <div className="space-y-1">
-                                <h3 className="text-lg font-black tracking-tight text-[#1F1A17]">¿Eres tú?</h3>
-                                <p className="text-xs font-medium text-[#6E655D]">
-                                    Confirma tus datos para ingresar a tu cuenta.
-                                </p>
-                            </div>
-
-                            <div className="bg-[#F9F5E9] rounded-2xl p-4 border border-[#E8E1D3] space-y-1">
-                                <p className="text-base font-black text-[#1F1A17] leading-tight">
-                                    {pendingClient.nombres || 'Cliente'}
-                                </p>
-                                <p className="text-xs font-bold text-[#6E655D] tabular-nums tracking-wide">
-                                    {pendingClient.celular ? formatEcuadorianPhone(pendingClient.celular) : ''}
-                                </p>
-                            </div>
-
-                            <div className="grid grid-cols-2 gap-2.5 pt-1">
-                                <button
-                                    type="button"
-                                    disabled={confirmingLogin}
-                                    onClick={() => {
-                                        setShowConfirmModal(false)
-                                        setPendingClient(null)
-                                        setTimeout(() => phoneInputRef.current?.focus(), 120)
-                                    }}
-                                    className="w-full py-3 bg-[#F2ECE0] hover:bg-[#E8E1D3] text-[#1F1A17] font-bold rounded-full transition-all active:scale-[0.98] text-sm disabled:opacity-50"
-                                >
-                                    No, corregir
-                                </button>
-                                <button
-                                    type="button"
-                                    disabled={confirmingLogin}
-                                    onClick={() => void handleConfirmExistingClient()}
-                                    className="w-full py-3 bg-[#C11640] hover:bg-[#A31135] text-white font-extrabold rounded-full transition-all active:scale-[0.98] text-sm shadow-[0_8px_20px_rgba(193,22,64,0.22)] flex items-center justify-center gap-1.5 disabled:opacity-60"
-                                >
-                                    {confirmingLogin ? (
-                                        <>
-                                            <Loader2 size={15} className="animate-spin" />
-                                            <span>Entrando...</span>
-                                        </>
-                                    ) : (
-                                        <span>Sí, continuar</span>
-                                    )}
-                                </button>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            )}
-
-
 
             <ClientReviewsSidebar
                 isOpen={showReviews}
