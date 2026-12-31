@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   computeProductAvailabilityUpdate,
   computeVariantAvailabilityUpdate,
+  detectDelayedOpeningTimeFromText,
   replyClaimsStoreActionExecuted,
   resolveProductAvailabilityTarget,
   type ProductAvailabilityActionInput,
@@ -258,4 +259,46 @@ test('Ocultar Manual con stock en productos y variantes', () => {
   assert.equal(v2.switchedFromStockToManual, true)
   assert.equal(v2.nextVariant?.isAvailable, false)
   assert.equal(v2.nextVariant?.autoHideByStock, false)
+})
+
+test('Regresión Cinnahouse: detectDelayedOpeningTimeFromText detecta apertura tardía y cierre temporal', () => {
+  // Caso exacto Cinnahouse a las 13:16 (796 min)
+  assert.deepEqual(
+    detectDelayedOpeningTimeFromText(
+      'La tienda abre a las 14:30\nOculta pistacho roll\nY pistacho con chocolate',
+      13 * 60 + 16
+    ),
+    { hh: 14, mm: 30, hhmm: '14:30' }
+  )
+
+  // Formato 12h sin am/pm inferido a PM cuando AM ya pasó
+  assert.deepEqual(
+    detectDelayedOpeningTimeFromText('abrimos a las 2:30', 13 * 60 + 16),
+    { hh: 14, mm: 30, hhmm: '14:30' }
+  )
+
+  // Formato con "pm"
+  assert.deepEqual(
+    detectDelayedOpeningTimeFromText('hoy abrimos a las 3 pm', 11 * 60),
+    { hh: 15, mm: 0, hhmm: '15:00' }
+  )
+
+  // Formato con "h"
+  assert.deepEqual(
+    detectDelayedOpeningTimeFromText('abre a las 15h00', 13 * 60 + 16),
+    { hh: 15, mm: 0, hhmm: '15:00' }
+  )
+
+  // Cierre temporal hasta una hora
+  assert.deepEqual(
+    detectDelayedOpeningTimeFromText('mantén cerrada hasta las 14:30', 13 * 60 + 16),
+    { hh: 14, mm: 30, hhmm: '14:30' }
+  )
+
+  // No falsos positivos
+  assert.equal(detectDelayedOpeningTimeFromText('abre la tienda', 13 * 60 + 16), null)
+  assert.equal(detectDelayedOpeningTimeFromText('abre ahora', 13 * 60 + 16), null)
+  assert.equal(detectDelayedOpeningTimeFromText('ya abrimos', 13 * 60 + 16), null)
+  assert.equal(detectDelayedOpeningTimeFromText('abre a las 13:00', 13 * 60 + 16), null)
+  assert.equal(detectDelayedOpeningTimeFromText('todos los lunes abre a las 14:30', 10 * 60), null)
 })

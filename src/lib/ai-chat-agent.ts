@@ -1,7 +1,7 @@
 import { FieldValue, Timestamp } from 'firebase-admin/firestore'
 import { ensureAdminDb } from '@/lib/firebase-admin'
 import { buildCanonicalOrderTimingDates } from '@/lib/order-timing'
-import { evaluateZoneDeliveryStatus, getEcuadorDate, isStoreOpen, type ZoneDeliveryCoverageStatus } from '@/lib/store-utils'
+import { evaluateZoneDeliveryStatus, getEcuadorDate, getTodayDateString, isStoreOpen, type ZoneDeliveryCoverageStatus } from '@/lib/store-utils'
 import { evaluateChatAiPause, isFuddiOfficialChat } from '@/lib/ai-pause-utils'
 import { checkVariantStockAvailability, evaluateProductStock, getAvailableStockUnits } from '@/lib/stock-utils'
 import { normalizeBankName, resolveMatchingBankAccount } from '@/lib/bank-utils'
@@ -2913,17 +2913,71 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
         typeof bizData.manualCloseReason === 'string'
           ? bizData.manualCloseReason.trim().slice(0, 240)
           : ''
-      lines.push(
-        `Estado actual: CERRADA en este momento (ya no se están recibiendo NUEVOS pedidos por hoy).`
-      )
-      if (manualCloseReason) {
-        lines.push(`Motivo de cierre indicado por la tienda: ${manualCloseReason}`)
+
+      // Detectar si es un cierre temporal con reapertura más tarde hoy (antes del cierre habitual)
+      let delayedReopenTime12h: string | null = null
+      if (bizData.manualStatusExpiry) {
+        const rawExp = bizData.manualStatusExpiry
+        const expiryTime =
+          rawExp instanceof Date
+            ? rawExp
+            : typeof rawExp?.toMillis === 'function'
+            ? new Date(rawExp.toMillis())
+            : typeof rawExp?.seconds === 'number'
+            ? new Date(rawExp.seconds * 1000)
+            : new Date(rawExp)
+        if (
+          !Number.isNaN(expiryTime.getTime()) &&
+          expiryTime > now &&
+          getTodayDateString(expiryTime) === getTodayDateString(now)
+        ) {
+          const nowEc = getEcuadorDate(now)
+          const expEc = getEcuadorDate(expiryTime)
+          const todayCfg = getScheduleEntryForEcuadorDay(bizData.schedule, nowEc.dayOfWeekIndex)
+          if (todayCfg?.isOpen && todayCfg?.open && todayCfg?.close) {
+            const toMin = (value: unknown): number | null => {
+              const m = String(value || '').trim().match(/^(\d{1,2}):(\d{2})$/)
+              return m ? Number(m[1]) * 60 + Number(m[2]) : null
+            }
+            const openMin = toMin(todayCfg.open)
+            const closeMin = toMin(todayCfg.close)
+            const expMin = expEc.hours * 60 + expEc.minutes
+            const reopensBeforeClose =
+              openMin !== null &&
+              closeMin !== null &&
+              (closeMin < openMin ? expMin >= openMin || expMin < closeMin : expMin < closeMin)
+            if (reopensBeforeClose) {
+              const hh = String(expEc.hours).padStart(2, '0')
+              const mm = String(expEc.minutes).padStart(2, '0')
+              delayedReopenTime12h = formatTime12h(`${hh}:${mm}`)
+            }
+          }
+        }
       }
-      lines.push(
-        manualCloseReason
-          ? `Nota interna de cierre: El cierre aplica SOLO para NUEVOS pedidos. Si el cliente YA tiene una orden activa o ya realizó un pedido en este chat que fue recibido, NO menciones que la tienda está cerrada ni digas que no se pudo procesar; simplemente indícale con normalidad que su pedido está en proceso / siendo atendido. Para clientes que quieran hacer un pedido NUEVO o pregunten si están abiertos / por qué cerraron, explica de forma natural y amable que en este momento la tienda está cerrada por este motivo: "${manualCloseReason}" (puedes mencionar de forma informativa cuándo vuelven a abrir, pero NO preguntes ni sugieras si desea agendar para la próxima apertura; solo agenda si el cliente lo pide expresamente por iniciativa propia). NO cites el horario habitual diciendo "hoy cerramos a las ..." y NUNCA uses expresiones internas como "cerrados manualmente" o "cierre manual".`
-          : `Nota interna de cierre: El cierre aplica SOLO para NUEVOS pedidos. Si el cliente YA tiene una orden activa o ya realizó un pedido en este chat que fue recibido, NO menciones que la tienda está cerrada ni digas que no se pudo procesar; simplemente indícale con normalidad que su pedido está en proceso / siendo atendido. Para clientes que quieran hacer un pedido NUEVO, NO les digas "hoy cerramos a las ..." citando el horario habitual (porque ya cerramos por hoy) y NUNCA uses expresiones internas como "cerrados manualmente" o "cierre manual"; di simplemente que ahorita estamos cerrados, "Ya cerramos por hoy" o "Por hoy ya cerramos" — sin repetir "hoy" dos veces en la misma oración como "Hoy ya cerramos por hoy" (puedes mencionar de forma informativa cuándo vuelven a abrir, pero NO preguntes ni sugieras si desea agendar para la próxima apertura; solo agenda si el cliente lo pide expresamente por iniciativa propia).`
-      )
+
+      if (delayedReopenTime12h) {
+        lines.push(`Estado actual: CERRADA temporalmente — hoy abre a las ${delayedReopenTime12h}.`)
+        if (manualCloseReason) {
+          lines.push(`Motivo de cierre temporal indicado por la tienda: ${manualCloseReason}`)
+        }
+        lines.push(
+          `Nota interna de cierre temporal: El cierre aplica SOLO para NUEVOS pedidos inmediatos. Si el cliente YA tiene una orden activa o ya realizó un pedido en este chat que fue recibido, NO menciones que la tienda está cerrada ni digas que no se pudo procesar; simplemente indícale con normalidad que su pedido está en proceso / siendo atendido. Para clientes que quieran hacer un pedido NUEVO o pregunten si están abiertos, NO digas "ya cerramos por hoy" ni "cerrados manualmente": comunica de forma natural y amable que hoy abren a las ${delayedReopenTime12h}${
+            manualCloseReason ? ` (motivo: "${manualCloseReason}")` : ''
+          } y SÍ puedes sugerirle amablemente si desea dejar su pedido agendado para las ${delayedReopenTime12h} o más tarde hoy.`
+        )
+      } else {
+        lines.push(
+          `Estado actual: CERRADA en este momento (ya no se están recibiendo NUEVOS pedidos por hoy).`
+        )
+        if (manualCloseReason) {
+          lines.push(`Motivo de cierre indicado por la tienda: ${manualCloseReason}`)
+        }
+        lines.push(
+          manualCloseReason
+            ? `Nota interna de cierre: El cierre aplica SOLO para NUEVOS pedidos. Si el cliente YA tiene una orden activa o ya realizó un pedido en este chat que fue recibido, NO menciones que la tienda está cerrada ni digas que no se pudo procesar; simplemente indícale con normalidad que su pedido está en proceso / siendo atendido. Para clientes que quieran hacer un pedido NUEVO o pregunten si están abiertos / por qué cerraron, explica de forma natural y amable que en este momento la tienda está cerrada por este motivo: "${manualCloseReason}" (puedes mencionar de forma informativa cuándo vuelven a abrir, pero NO preguntes ni sugieras si desea agendar para la próxima apertura; solo agenda si el cliente lo pide expresamente por iniciativa propia). NO cites el horario habitual diciendo "hoy cerramos a las ..." y NUNCA uses expresiones internas como "cerrados manualmente" o "cierre manual".`
+            : `Nota interna de cierre: El cierre aplica SOLO para NUEVOS pedidos. Si el cliente YA tiene una orden activa o ya realizó un pedido en este chat que fue recibido, NO menciones que la tienda está cerrada ni digas que no se pudo procesar; simplemente indícale con normalidad que su pedido está en proceso / siendo atendido. Para clientes que quieran hacer un pedido NUEVO, NO les digas "hoy cerramos a las ..." citando el horario habitual (porque ya cerramos por hoy) y NUNCA uses expresiones internas como "cerrados manualmente" o "cierre manual"; di simplemente que ahorita estamos cerrados, "Ya cerramos por hoy" o "Por hoy ya cerramos" — sin repetir "hoy" dos veces en la misma oración como "Hoy ya cerramos por hoy" (puedes mencionar de forma informativa cuándo vuelven a abrir, pero NO preguntes ni sugieras si desea agendar para la próxima apertura; solo agenda si el cliente lo pide expresamente por iniciativa propia).`
+        )
+      }
     } else {
       if (storeIsOpenNow) {
         const todayCfg = getScheduleEntryForEcuadorDay(bizData.schedule, getEcuadorDate(now).dayOfWeekIndex)

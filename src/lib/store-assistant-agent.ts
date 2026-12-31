@@ -63,6 +63,7 @@ import { getImmediateEstimatedMinutes } from '@/lib/delivery-time-utils'
 import {
   computeProductAvailabilityUpdate,
   computeVariantAvailabilityUpdate,
+  detectDelayedOpeningTimeFromText,
   replyClaimsStoreActionExecuted,
   resolveProductAvailabilityTarget,
   type ProductAvailabilityActionInput,
@@ -1983,6 +1984,7 @@ type StoreAssistantAction =
       type: 'set_store_status'
       businessId: string
       mode: 'open' | 'closed' | 'auto'
+      untilTime?: string
       reason?: string
     }
   | {
@@ -2688,27 +2690,155 @@ async function executeStoreAssistantActions(
             summary: 'Tienda restaurada a horario automático',
           })
         } else {
-          const expiry = calculateManualStatusExpiryEcuador(bizData.schedule, now)
+          const ecNow = toEcuadorDateParts(now)
+          const nowEcuadorMinutes =
+            Number(ecNow.timeStr.slice(0, 2)) * 60 + Number(ecNow.timeStr.slice(3, 5))
+
+          let effectiveMode: 'open' | 'closed' = mode
+          let effectiveUntilTime =
+            typeof action.untilTime === 'string' && action.untilTime.trim()
+              ? action.untilTime.trim()
+              : undefined
+          let wasInterceptedDelayedOpen = false
+
+          // Barrera determinista: si el modelo intentó abrir ahora mismo cuando el mensaje
+          // indica una hora futura de apertura hoy (ej. "La tienda abre a las 14:30"),
+          // convertirlo a cierre temporal hasta esa hora.
+          if (effectiveMode === 'open' && !effectiveUntilTime && meta.incomingText) {
+            const delayed = detectDelayedOpeningTimeFromText(meta.incomingText, nowEcuadorMinutes)
+            if (delayed) {
+              effectiveMode = 'closed'
+              effectiveUntilTime = delayed.hhmm
+              wasInterceptedDelayedOpen = true
+              console.warn(
+                `[Store Assistant] Interceptado set_store_status(open) en "${bizData.name || businessId}" -> cierre temporal hasta ${delayed.hhmm} por texto: "${meta.incomingText.slice(0, 120)}"`
+              )
+            }
+          }
+
           const cleanReason =
-            mode === 'closed' && typeof action.reason === 'string' && action.reason.trim().length > 0
+            effectiveMode === 'closed' &&
+            typeof action.reason === 'string' &&
+            action.reason.trim().length > 0
               ? action.reason.trim().slice(0, 240)
               : null
-          await bizRef.update({
-            manualStoreStatus: mode,
-            manualStatusExpiry: expiry,
-            manualCloseReason: cleanReason,
-            updatedAt: FieldValue.serverTimestamp(),
-          })
-          cachedBusinessPhoneIndex = null
-          const expParts = toEcuadorDateParts(expiry)
-          results.push({
-            action,
-            ok: true,
-            summary:
-              mode === 'closed'
-                ? `Tienda cerrada manualmente (hasta ${expParts.dateKey} ${expParts.timeStr})${cleanReason ? ` — Motivo: ${cleanReason}` : ''}`
-                : `Tienda abierta manualmente (hasta ${expParts.dateKey} ${expParts.timeStr})`,
-          })
+
+          if (effectiveUntilTime) {
+            const normUntil = normalizeScheduleTimeHHMM(effectiveUntilTime)
+            if (!normUntil) {
+              results.push({
+                action,
+                ok: false,
+                summary: `Hora hasta inválida "${effectiveUntilTime}" (usa formato HH:mm)`,
+              })
+              continue
+            }
+            const [untilH, untilM] = normUntil.split(':').map(Number)
+            const customExpiry = makeEcuadorDate(ecNow.dateKey, untilH, untilM)
+            if (customExpiry.getTime() <= now.getTime()) {
+              results.push({
+                action,
+                ok: false,
+                summary: `La hora ${normUntil} ya pasó en Ecuador`,
+              })
+              continue
+            }
+
+            // Verificar si el horario semanal de hoy cubre la reapertura a esa hora
+            const scheduleObj =
+              bizData.schedule && typeof bizData.schedule === 'object' ? bizData.schedule : {}
+            const spanishDays = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado']
+            const spanishDaysPlain = ['domingo', 'lunes', 'martes', 'miercoles', 'jueves', 'viernes', 'sabado']
+            const targetKeys = new Set([
+              DAY_KEYS_EN[ecNow.dayOfWeek],
+              spanishDays[ecNow.dayOfWeek],
+              spanishDaysPlain[ecNow.dayOfWeek],
+            ])
+            const matchedDayKey = Object.keys(scheduleObj).find((k) => targetKeys.has(k.toLowerCase()))
+            const todaySched = matchedDayKey ? scheduleObj[matchedDayKey] : null
+            let scheduleCoversReopen = false
+            if (todaySched && todaySched.isOpen) {
+              const openPair = normalizeHHMM(todaySched.open)
+              const closePair = normalizeHHMM(todaySched.close)
+              if (openPair && closePair) {
+                const openMin = openPair[0] * 60 + openPair[1]
+                const closeMin = closePair[0] * 60 + closePair[1]
+                const untilMin = untilH * 60 + untilM
+                scheduleCoversReopen =
+                  closeMin < openMin
+                    ? untilMin >= openMin || untilMin < closeMin
+                    : untilMin >= openMin && untilMin < closeMin
+              }
+            }
+
+            const updatePayload: Record<string, any> = {
+              manualStoreStatus: effectiveMode,
+              manualStatusExpiry: customExpiry,
+              manualCloseReason: cleanReason,
+              updatedAt: FieldValue.serverTimestamp(),
+            }
+            if (
+              effectiveMode === 'closed' &&
+              bizData.requireDailyCheckIn === true &&
+              scheduleCoversReopen
+            ) {
+              updatePayload.dailyCheckInState = {
+                date: ecNow.dateKey,
+                status: 'open',
+                updatedAt: FieldValue.serverTimestamp(),
+                updatedBy: 'whatsapp_admin',
+              }
+            }
+
+            await bizRef.update(updatePayload)
+            cachedBusinessPhoneIndex = null
+            const expParts = toEcuadorDateParts(customExpiry)
+            const storeLabel = String(bizData.name || 'la tienda').trim()
+            const scheduleNote =
+              effectiveMode === 'closed'
+                ? scheduleCoversReopen
+                  ? 'a esa hora se abrirá automáticamente según tu horario habitual (sin modificar tu horario semanal)'
+                  : 'ojo: tu horario semanal de hoy no cubre esa hora, así que tendrás que abrirla manualmente o ajustar tu horario para que se abra a esa hora'
+                : 'luego volverá a su horario automático'
+            const summary =
+              effectiveMode === 'closed'
+                ? `Tienda cerrada temporalmente hasta ${expParts.dateKey} ${expParts.timeStr} (${scheduleNote})${cleanReason ? ` — Motivo: ${cleanReason}` : ''}`
+                : `Tienda abierta manualmente hasta ${expParts.dateKey} ${expParts.timeStr} (${scheduleNote})`
+            results.push({
+              action,
+              ok: true,
+              summary,
+              ...(wasInterceptedDelayedOpen
+                ? {
+                    assistantReply: `✅ Listo, mantuve *${storeLabel}* cerrada hasta las *${normUntil}* de hoy. ${
+                      scheduleCoversReopen
+                        ? 'A esa hora se abrirá automáticamente según tu horario habitual (sin modificar tu horario semanal).'
+                        : 'Ojo: tu horario semanal de hoy no cubre esa hora, así que cuando llegues a las *' +
+                          normUntil +
+                          '* avísame para abrirla manualmente o ajustar el horario.'
+                    }`,
+                  }
+                : {}),
+            })
+          } else {
+            const expiry = calculateManualStatusExpiryEcuador(bizData.schedule, now)
+            await bizRef.update({
+              manualStoreStatus: effectiveMode,
+              manualStatusExpiry: expiry,
+              manualCloseReason: cleanReason,
+              updatedAt: FieldValue.serverTimestamp(),
+            })
+            cachedBusinessPhoneIndex = null
+            const expParts = toEcuadorDateParts(expiry)
+            results.push({
+              action,
+              ok: true,
+              summary:
+                effectiveMode === 'closed'
+                  ? `Tienda cerrada manualmente (hasta ${expParts.dateKey} ${expParts.timeStr})${cleanReason ? ` — Motivo: ${cleanReason}` : ''}`
+                  : `Tienda abierta manualmente (hasta ${expParts.dateKey} ${expParts.timeStr})`,
+            })
+          }
         }
         continue
       }
@@ -5317,8 +5447,9 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     '<FUDDI_ACTIONS>[{"type":"...","businessId":"..."}]</FUDDI_ACTIONS>',
     'Acciones disponibles (usa SIEMPRE los IDs reales que aparecen en los datos de abajo):',
     '1. Abrir, cerrar manualmente o volver a horario automático una tienda (cambios TEMPORALES para hoy/ahora):',
-    '   {"type":"set_store_status","businessId":"ID_TIENDA","mode":"closed","reason":"Motivo opcional del cierre"} (o "open", o "auto")',
-    '   Ejemplo: si pide "cierra la tienda por hoy" -> mode:"closed" (sin reason); si pide "cierra la tienda porque se nos acabó el pollo" o "cierra por lluvia fuerte" -> mode:"closed","reason":"Se nos acabó el pollo" / "Lluvia fuerte"; "abre la tienda" -> mode:"open"; "vuelve al horario normal" -> mode:"auto".',
+    '   {"type":"set_store_status","businessId":"ID_TIENDA","mode":"closed","untilTime":"HH:mm opcional","reason":"Motivo opcional del cierre"} (o "open", o "auto")',
+    '   Ejemplo: si pide "cierra la tienda por hoy" -> mode:"closed" (sin reason); si pide "cierra la tienda porque se nos acabó el pollo" o "cierra por lluvia fuerte" -> mode:"closed","reason":"Se nos acabó el pollo" / "Lluvia fuerte"; "abre la tienda ahora" -> mode:"open"; "vuelve al horario normal" -> mode:"auto".',
+    '   REGLA CRÍTICA DE APERTURA TARDÍA / CIERRE TEMPORAL HASTA UNA HORA DE HOY: Si la tienda dice "la tienda abre a las 14:30", "hoy abrimos a las 3 pm", "mantén cerrada hasta las 14:30" y la hora actual (Ecuador) es ANTERIOR a esa hora: NUNCA uses mode:"open" ni update_store_schedule (no modifiques el horario semanal por un cambio de un solo día). Usa SIEMPRE set_store_status con "mode":"closed" y "untilTime":"14:30" (formato 24h HH:mm). Así permanecerá cerrada hasta esa hora y se abrirá automáticamente sin alterar su horario semanal. Usa mode:"open" ÚNICAMENTE cuando pidan abrir AHORA MISMO.',
     '   Si el usuario indica un motivo al cerrar la tienda, inclúyelo SIEMPRE en "reason" (claro y apropiado para que Iris pueda informarlo luego a los clientes). El motivo NO es obligatorio: si el usuario no da motivo, cierra directamente sin preguntar por uno.',
     '1b. Modificar el horario semanal recurrente de una tienda (abrir/cerrar días fijos como "todos los domingos", o cambiar horas de apertura/cierre en formato 24h HH:mm):',
     '   {"type":"update_store_schedule","businessId":"ID_TIENDA","days":[{"day":"sunday","isOpen":false},{"day":"monday","isOpen":true,"open":"13:30","close":"19:00"}]}',

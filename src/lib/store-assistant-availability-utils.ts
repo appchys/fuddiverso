@@ -91,6 +91,119 @@ function normalizeForActionDetection(raw: string): string {
 }
 
 /**
+ * Detecta si el mensaje de una tienda indica una apertura tardía o cierre temporal
+ * hasta una hora específica de HOY (estrictamente futura respecto a `nowEcuadorMinutes`),
+ * como "La tienda abre a las 14:30", "hoy abrimos a las 3 pm" o "mantén cerrada hasta las 14:30".
+ *
+ * Retorna `null` si pide un cambio de horario semanal recurrente, apertura inmediata
+ * o una hora que ya pasó.
+ */
+export function detectDelayedOpeningTimeFromText(
+  incomingText: string,
+  nowEcuadorMinutes: number
+): { hh: number; mm: number; hhmm: string } | null {
+  const raw = String(incomingText || '')
+  if (!raw.trim() || !Number.isFinite(nowEcuadorMinutes)) return null
+
+  const normalized = raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+
+  const flatForGuard = normalized.replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim()
+
+  // Excluir cambios de horario semanal recurrente
+  if (
+    /\b(?:todos\s+los\s+(?:lunes|martes|miercoles|jueves|viernes|sabados?|domingos?)|cada\s+(?:lunes|martes|miercoles|jueves|viernes|sabado|domingo)|horario\s+(?:semanal|recurrente|fijo))\b/.test(
+      flatForGuard
+    )
+  ) {
+    return null
+  }
+
+  // Excluir aperturas inmediatas
+  if (
+    /\b(?:abre|abrimos|abrir|abro)(?:\s+la\s+tienda)?\s+(?:ahora|ya|de\s+una|en\s+este\s+momento|inmediatamente)\b/.test(
+      flatForGuard
+    ) ||
+    /\bya\s+(?:abre|abrimos|abro|esta\s+abierta)\b/.test(flatForGuard)
+  ) {
+    return null
+  }
+
+  const timePattern =
+    '(\\d{1,2})(?:[:hH.](\\d{2}))?(?:\\s*(a\\.?\\s*m\\.?|p\\.?\\s*m\\.?|de\\s+la\\s+tarde|de\\s+la\\s+noche|de\\s+la\\s+manana))?'
+
+  const patterns: RegExp[] = [
+    new RegExp(
+      `\\b(?:volvemos\\s+a\\s+abrir|empezamos\\s+a\\s+atender|abre|abrimos|abro|abrir|abrire|abriremos|reabrimos|reabre|atendemos)\\b[^\\n]{0,25}?\\b(?:a\\s+las?|desde\\s+las?)\\s+${timePattern}(?=\\b|\\s|$|[,;!?])`,
+      'i'
+    ),
+    new RegExp(
+      `\\b(?:mantener\\s+cerrad[ao]|manten\\s+cerrad[ao]|cerrad[ao]|cierra)\\b[^\\n]{0,25}?\\bhasta\\s+las?\\s+${timePattern}(?=\\b|\\s|$|[,;!?])`,
+      'i'
+    ),
+  ]
+
+  const lines = normalized.split(/\r?\n/)
+  for (const line of lines) {
+    const trimmedLine = line.trim()
+    if (!trimmedLine) continue
+    for (const re of patterns) {
+      const m = trimmedLine.match(re)
+      if (!m) continue
+
+      let hh = Number(m[1])
+      const mm = m[2] !== undefined ? Number(m[2]) : 0
+      const rawMeridiem = (m[3] || '').replace(/\s+/g, ' ').trim()
+
+      if (!Number.isInteger(hh) || !Number.isInteger(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+        continue
+      }
+
+      const isPm =
+        rawMeridiem === 'pm' ||
+        rawMeridiem === 'p.m.' ||
+        rawMeridiem === 'p.m' ||
+        rawMeridiem === 'p. m.' ||
+        rawMeridiem === 'de la tarde' ||
+        rawMeridiem === 'de la noche'
+      const isAm =
+        rawMeridiem === 'am' ||
+        rawMeridiem === 'a.m.' ||
+        rawMeridiem === 'a.m' ||
+        rawMeridiem === 'a. m.' ||
+        rawMeridiem === 'de la manana'
+
+      if (isPm && hh >= 1 && hh <= 11) {
+        hh += 12
+      } else if (isAm && hh === 12) {
+        hh = 0
+      } else if (!isPm && !isAm && hh >= 1 && hh <= 11) {
+        const asAm = hh * 60 + mm
+        const asPm = (hh + 12) * 60 + mm
+        if (asAm <= nowEcuadorMinutes && asPm > nowEcuadorMinutes) {
+          hh += 12
+        }
+      }
+
+      if (hh < 0 || hh > 23) continue
+
+      const candidateMinutes = hh * 60 + mm
+      if (candidateMinutes > nowEcuadorMinutes) {
+        return {
+          hh,
+          mm,
+          hhmm: `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`,
+        }
+      }
+    }
+  }
+
+  return null
+}
+
+/**
  * Detecta si la respuesta del asistente afirma haber ejecutado un cambio real
  * en el sistema (cerrar/abrir tienda, ocultar/mostrar productos, actualizar pedidos, etc.).
  *

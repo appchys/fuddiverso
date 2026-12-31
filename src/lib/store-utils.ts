@@ -380,6 +380,31 @@ export function isSpecificTimeOpen(business: Business | null, dateStr: string, t
         }
     }
 
+    // Si la tienda está cerrada manualmente para hoy (y no ha expirado), impedir agendar antes de la reapertura
+    if (dateStr === todayStr && business.manualStoreStatus === 'closed') {
+        if (!business.manualStatusExpiry) {
+            return false
+        }
+        const expiryTime = business.manualStatusExpiry instanceof Date
+            ? business.manualStatusExpiry
+            : (business.manualStatusExpiry as any).seconds
+                ? new Date((business.manualStatusExpiry as any).seconds * 1000)
+                : new Date(business.manualStatusExpiry)
+        if (!Number.isNaN(expiryTime.getTime()) && now < expiryTime) {
+            const expiryDateStr = getTodayDateString(expiryTime)
+            if (expiryDateStr > todayStr) {
+                return false
+            }
+            if (expiryDateStr === todayStr) {
+                const expEc = getEcuadorDate(expiryTime)
+                const expiryHHMM = `${String(expEc.hours).padStart(2, '0')}:${String(expEc.minutes).padStart(2, '0')}`
+                if (normalizeTime(timeStr) < expiryHHMM) {
+                    return false
+                }
+            }
+        }
+    }
+
     const [year, month, day] = dateStr.split('-').map(Number)
     const requestedDate = new Date(year, month - 1, day)
     const schedule = getScheduleEntryForDay(business.schedule, requestedDate.getDay())
@@ -742,6 +767,56 @@ export function getNextOpeningMessage(business: Business | null): string | null 
         'thursday': 'jueves',
         'friday': 'viernes',
         'saturday': 'sábado'
+    }
+
+    // Si hay un cierre manual temporal cuya expiración cae dentro del horario abierto normal,
+    // informar la hora exacta de reapertura (ej. "Abre hoy a las 14:30" o "Abre en 45 minutos").
+    if (business.manualStoreStatus === 'closed' && business.manualStatusExpiry) {
+        const rawExp = business.manualStatusExpiry as any
+        const expiryTime = rawExp instanceof Date
+            ? rawExp
+            : typeof rawExp?.toMillis === 'function'
+                ? new Date(rawExp.toMillis())
+                : typeof rawExp?.seconds === 'number'
+                    ? new Date(rawExp.seconds * 1000)
+                    : new Date(rawExp)
+
+        if (!Number.isNaN(expiryTime.getTime()) && expiryTime > now) {
+            const expEc = getEcuadorDate(expiryTime)
+            const expSched = getScheduleEntryForDay(business.schedule, expEc.dayOfWeekIndex)
+            if (expSched && expSched.isOpen && expSched.open && expSched.close) {
+                const [openH, openM] = normalizeTime(expSched.open).split(':').map(Number)
+                const [closeH, closeM] = normalizeTime(expSched.close).split(':').map(Number)
+                if (![openH, openM, closeH, closeM].some(n => Number.isNaN(n))) {
+                    const expMin = expEc.hours * 60 + expEc.minutes
+                    const openMin = openH * 60 + openM
+                    const closeMin = closeH * 60 + closeM
+                    const withinScheduleAtExpiry = closeMin < openMin
+                        ? expMin >= openMin || expMin < closeMin
+                        : expMin >= openMin && expMin < closeMin
+
+                    if (withinScheduleAtExpiry) {
+                        const hh = String(expEc.hours).padStart(2, '0')
+                        const mm = String(expEc.minutes).padStart(2, '0')
+                        const diffMins = Math.ceil((expiryTime.getTime() - now.getTime()) / 60000)
+                        if (diffMins <= 60) {
+                            return `Abre en ${diffMins} minutos`
+                        }
+                        const todayStr = getTodayDateString(now)
+                        const tomorrowDate = new Date(now.getTime() + 24 * 60 * 60 * 1000)
+                        const tomorrowStr = getTodayDateString(tomorrowDate)
+                        const expDateStr = getTodayDateString(expiryTime)
+                        if (expDateStr === todayStr) {
+                            return `Abre hoy a las ${hh}:${mm}`
+                        } else if (expDateStr === tomorrowStr) {
+                            return `Abre mañana a las ${hh}:${mm}`
+                        } else {
+                            return `Abre el ${dayTranslations[days[expEc.dayOfWeekIndex]]} a las ${hh}:${mm}`
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Buscar en los próximos 7 días
