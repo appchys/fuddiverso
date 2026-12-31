@@ -3,8 +3,10 @@ import { cacheExternalProfilePictureToStorage, ensureAdminDb } from '@/lib/fireb
 import { getEcuadorDate, isStoreOpen } from '@/lib/store-utils'
 import {
   evaluateAndGenerateAutoAiReply,
+  getAiAgentConfig,
   settleAiOrderBeforeSend,
 } from '@/lib/ai-chat-agent'
+import { evaluateChatAiPause, findActiveHumanReplyInHistory } from '@/lib/ai-pause-utils'
 import { sanitizeOutgoingAiReply } from '@/lib/iris-text-utils'
 import { updateAiAgentLogOutcome } from '@/lib/ai-agent-logs'
 import { processChatImageReceiptForBusiness } from '@/lib/ai-receipt-validator'
@@ -261,8 +263,24 @@ export async function sendInstagramDirectMessage(params: {
     const existing = existingSnap?.exists ? existingSnap.data() || {} : {}
     const prevHistory: any[] = Array.isArray(existing.chatHistory) ? existing.chatHistory : []
 
+    const isHumanInstagramReply =
+      !params.sourceOverride || params.sourceOverride === 'instagram'
+    const aiCfgForPause = isHumanInstagramReply
+      ? await getAiAgentConfig(businessId).catch(() => null)
+      : null
+    const manualPauseMinutes = Number(aiCfgForPause?.pauseOnHumanReplyMinutes || 0)
+    const keepIndefiniteAdminPause =
+      existing?.aiPaused === true &&
+      !Number(existing?.aiPausedUntilMillis || 0) &&
+      existing?.aiPausedBy === 'whatsapp_admin_bot'
+
     const outgoingEntry = {
-      id: params.sourceOverride === 'ai_agent' ? `ai_${sentMsgId}` : sentMsgId,
+      id:
+        params.sourceOverride === 'ai_agent'
+          ? `ai_${sentMsgId}`
+          : params.sourceOverride === 'auto_reply'
+          ? `auto_${sentMsgId}`
+          : sentMsgId,
       text: cleanText || (cleanMediaUrl ? '📷 Imagen enviada' : ''),
       timestampMillis: nowMs,
       fromMe: true,
@@ -271,7 +289,7 @@ export async function sendInstagramDirectMessage(params: {
     }
 
     const nextHistory = [
-      ...prevHistory.filter((h) => h?.id !== sentMsgId),
+      ...prevHistory.filter((h) => h?.id !== sentMsgId && h?.id !== outgoingEntry.id),
       outgoingEntry,
     ].slice(-MAX_CHAT_HISTORY)
 
@@ -286,6 +304,15 @@ export async function sendInstagramDirectMessage(params: {
         timestampMillis: nowMs,
         unreadCount: 0,
         canReplyDirectly: true,
+        ...(params.sourceOverride === 'ai_agent' ? { aiLastRepliedAtMillis: nowMs } : {}),
+        ...(isHumanInstagramReply && manualPauseMinutes > 0 && !keepIndefiniteAdminPause
+          ? {
+              aiPaused: true,
+              aiPausedUntilMillis: nowMs + manualPauseMinutes * 60_000,
+              aiPausedAtMillis: nowMs,
+              aiPausedBy: 'human_reply',
+            }
+          : {}),
       },
       { merge: true }
     )
@@ -373,6 +400,7 @@ async function processAutoRepliesForInstagramMessage(
       docId,
       recipientId: senderId,
       text: String(rule.message).trim(),
+      sourceOverride: 'auto_reply',
     })
 
     if (res.ok) {
@@ -387,7 +415,10 @@ async function processAutoRepliesForInstagramMessage(
   return false
 }
 
-export async function processIncomingInstagramWebhook(body: any): Promise<{ processed: number }> {
+export async function processIncomingInstagramWebhook(
+  body: any,
+  options?: { scheduleBackgroundWork?: (task: Promise<unknown>) => void }
+): Promise<{ processed: number }> {
   if (!body || body.object !== 'instagram' || !Array.isArray(body.entry)) {
     return { processed: 0 }
   }
@@ -504,9 +535,23 @@ export async function processIncomingInstagramWebhook(body: any): Promise<{ proc
         displayName || (igUsername ? `@${igUsername}` : `Instagram ${customerIgId.slice(-4)}`)
 
       const prevHistory: any[] = Array.isArray(existing.chatHistory) ? existing.chatHistory : []
-      if (prevHistory.some((h) => h?.id === msgId)) {
-        continue // Evitar duplicados por reintentos del webhook de Meta
+      if (
+        prevHistory.some(
+          (h) => h?.id === msgId || h?.id === `ai_${msgId}` || h?.id === `auto_${msgId}`
+        )
+      ) {
+        continue // Evitar duplicados por reintentos del webhook de Meta o ecos de Iris/auto-reply
       }
+
+      const isRecentHumanEcho = isEcho && Math.abs(nowMillis - msgMillis) < 15 * 60 * 1000
+      const echoAiCfg = isRecentHumanEcho
+        ? await getAiAgentConfig(businessId).catch(() => null)
+        : null
+      const echoPauseMinutes = Number(echoAiCfg?.pauseOnHumanReplyMinutes || 0)
+      const keepIndefiniteAdminPause =
+        existing?.aiPaused === true &&
+        !Number(existing?.aiPausedUntilMillis || 0) &&
+        existing?.aiPausedBy === 'whatsapp_admin_bot'
 
       const isStoryReply = Boolean(msg.reply_to?.story) || firstAttachment?.type === 'story_mention'
       const replyMid = String(msg.reply_to?.mid || '').trim()
@@ -554,6 +599,14 @@ export async function processIncomingInstagramWebhook(body: any): Promise<{ proc
           unreadCount: isEcho ? 0 : prevUnread + 1,
           canReplyDirectly: true,
           status: 'pending',
+          ...(isRecentHumanEcho && echoPauseMinutes > 0 && !keepIndefiniteAdminPause
+            ? {
+                aiPaused: true,
+                aiPausedUntilMillis: nowMillis + echoPauseMinutes * 60_000,
+                aiPausedAtMillis: nowMillis,
+                aiPausedBy: 'human_reply',
+              }
+            : {}),
           ...(needsProfilePicCheck && !fetchedProfilePicUrl
             ? { profilePictureUpdatedAtMillis: Date.now() }
             : {}),
@@ -583,7 +636,7 @@ export async function processIncomingInstagramWebhook(body: any): Promise<{ proc
       processed++
 
       if (!isEcho) {
-        void (async () => {
+        const bgTask = (async () => {
           let receiptValidationNote: string | undefined
           let effectiveIncomingText = text
           let effectiveHistory = nextHistory
@@ -635,19 +688,125 @@ export async function processIncomingInstagramWebhook(body: any): Promise<{ proc
           // Si ya respondió un mensaje automático fijo (ej. Bienvenida), omitir la IA en este mensaje para ahorrar cuota
           if (sentStatic) return
 
-          const verifiedIgClientName = String(existing?.fuddiClientName || '').trim() || undefined
+          const aiConfig = await getAiAgentConfig(businessId).catch(() => null)
+          if (!aiConfig?.enabled || aiConfig.mode !== 'auto_reply' || !aiConfig.channels.instagram) {
+            return
+          }
+
+          const replyDelaySec = Number(aiConfig.replyDelaySeconds || 0)
+          if (replyDelaySec > 0) {
+            await new Promise((resolve) => setTimeout(resolve, replyDelaySec * 1000))
+          }
+
+          // Releer documento fresco tras la espera/procesamiento para respetar pausas, etiquetas o mensajes más recientes
+          const freshSnap = await docRef.get().catch(() => null)
+          const freshData: Record<string, any> = freshSnap?.exists
+            ? freshSnap.data() || {}
+            : existing
+          const freshHistory: any[] = Array.isArray(freshData.chatHistory)
+            ? freshData.chatHistory
+            : effectiveHistory
+          const lastFreshEntry =
+            freshHistory.length > 0 ? freshHistory[freshHistory.length - 1] : null
+
+          // Si llegó otro mensaje posterior (entrante más nuevo o respuesta humana), abortar esta ejecución
+          if (lastFreshEntry && (lastFreshEntry.fromMe === true || lastFreshEntry.id !== msgId)) {
+            console.log(
+              `[Instagram] Agente IA omitido en ${docId}: hay un mensaje posterior (${lastFreshEntry.id || '-'}, fromMe=${Boolean(lastFreshEntry.fromMe)})`
+            )
+            return
+          }
+
+          const postWaitPauseEval = evaluateChatAiPause({
+            labels: freshData.labels,
+            ignoredLabels: aiConfig.ignoredLabels,
+            aiPaused: freshData.aiPaused === true,
+            aiPausedUntilMillis: Number(freshData.aiPausedUntilMillis || 0) || null,
+          })
+          const postWaitHumanPause = findActiveHumanReplyInHistory({
+            chatHistory: freshHistory,
+            pauseOnHumanReplyMinutes: Number(aiConfig.pauseOnHumanReplyMinutes || 0),
+            aiResumedAtMillis: Number(freshData.aiResumedAtMillis || 0) || null,
+          })
+          if (postWaitPauseEval.isPaused || postWaitHumanPause) {
+            console.log(
+              `[Instagram] Agente IA omitido en ${docId}: ${
+                postWaitPauseEval.pausedByLabel
+                  ? `etiqueta ${postWaitPauseEval.matchedPauseLabel}`
+                  : postWaitPauseEval.pausedByFlag
+                  ? 'aiPaused'
+                  : 'paused_by_human'
+              }`
+            )
+            return
+          }
+
+          // Recombinar mensajes consecutivos del cliente si llegaron con texto o transcripción
+          const historyForAi = freshHistory.map((h) => {
+            if (h?.id === msgId) {
+              const matchedEff = effectiveHistory.find((eh) => eh?.id === msgId)
+              if (matchedEff?.audioTranscription) {
+                return { ...h, audioTranscription: matchedEff.audioTranscription }
+              }
+            }
+            return h
+          })
+          const verifiedIgClientName = String(freshData?.fuddiClientName || '').trim() || undefined
           const aiResult = await evaluateAndGenerateAutoAiReply({
             businessId,
             channel: 'instagram',
             conversationId: docId,
-            existingDocData: existing,
-            chatHistory: effectiveHistory,
+            existingDocData: freshData,
+            chatHistory: historyForAi,
             incomingText: effectiveIncomingText,
             customerName: verifiedIgClientName,
             receiptValidationNote,
           }).catch(() => null)
 
           if (!aiResult?.ok || !aiResult.reply) return
+
+          // Barrera pre-envío: volver a verificar pausa, etiquetas e intervención humana
+          const preSendSnap = await docRef.get().catch(() => null)
+          if (preSendSnap?.exists) {
+            const preSendData = (preSendSnap.data() || {}) as Record<string, any>
+            const preSendHistory: any[] = Array.isArray(preSendData.chatHistory)
+              ? preSendData.chatHistory
+              : []
+            const preSendLast =
+              preSendHistory.length > 0 ? preSendHistory[preSendHistory.length - 1] : null
+            const hasNewerOrOutgoing = Boolean(
+              preSendLast && (preSendLast.fromMe === true || preSendLast.id !== msgId)
+            )
+            const preSendPauseEval = evaluateChatAiPause({
+              labels: preSendData.labels,
+              ignoredLabels: aiConfig.ignoredLabels,
+              aiPaused: preSendData.aiPaused === true,
+              aiPausedUntilMillis: Number(preSendData.aiPausedUntilMillis || 0) || null,
+            })
+            const preSendHumanPause = findActiveHumanReplyInHistory({
+              chatHistory: preSendHistory,
+              pauseOnHumanReplyMinutes: Number(aiConfig.pauseOnHumanReplyMinutes || 0),
+              aiResumedAtMillis: Number(preSendData.aiResumedAtMillis || 0) || null,
+            })
+            if (hasNewerOrOutgoing || preSendPauseEval.isPaused || preSendHumanPause) {
+              const reasonDetail = preSendPauseEval.pausedByLabel
+                ? `Chat etiquetado (${preSendPauseEval.matchedPauseLabel}) antes de enviar`
+                : preSendPauseEval.pausedByFlag
+                ? 'Iris fue pausado manualmente o por intervención humana antes de enviar'
+                : preSendHumanPause
+                ? 'Hubo una intervención humana reciente antes de enviar'
+                : 'Llegó un mensaje más reciente o una respuesta antes de enviar'
+              console.log(`[Instagram] Envío IA omitido antes de enviar en ${docId}: ${reasonDetail}`)
+              void updateAiAgentLogOutcome({
+                businessId,
+                logId: aiResult.logId,
+                status: 'discarded',
+                statusDetail: reasonDetail,
+              })
+              return
+            }
+          }
+
           const settled = await settleAiOrderBeforeSend({
             businessId,
             conversationId: docId,
@@ -657,11 +816,11 @@ export async function processIncomingInstagramWebhook(body: any): Promise<{ proc
             customerName: aiResult.createdClient?.nombres || verifiedIgClientName,
             customerPhone:
               aiResult.createdClient?.celular ||
-              String(existing?.phone || existing?.rawPhone || '').trim() ||
+              String(freshData?.phone || freshData?.rawPhone || '').trim() ||
               undefined,
             customerClientId:
               aiResult.createdClient?.id ||
-              String(existing?.fuddiClientId || '').trim() ||
+              String(freshData?.fuddiClientId || '').trim() ||
               undefined,
           })
           const sanitizedOutgoingReply = sanitizeOutgoingAiReply(settled.reply)
@@ -705,8 +864,6 @@ export async function processIncomingInstagramWebhook(body: any): Promise<{ proc
             await docRef
               .set(
                 {
-                  aiPaused: false,
-                  aiPausedUntilMillis: null,
                   aiLastRepliedAtMillis: Date.now(),
                   aiLastProvider: aiResult.provider || null,
                   ...(aiResult.createdClient
@@ -747,6 +904,7 @@ export async function processIncomingInstagramWebhook(body: any): Promise<{ proc
             })
           }
         })()
+        options?.scheduleBackgroundWork?.(bgTask)
       }
     }
   }

@@ -1,10 +1,11 @@
-import { NextRequest, NextResponse } from 'next/server'
+import { after, NextRequest, NextResponse } from 'next/server'
 import {
   processIncomingInstagramWebhook,
   verifyInstagramWebhookSignature,
 } from '@/lib/instagram-messaging'
 
 export const dynamic = 'force-dynamic'
+export const maxDuration = 240
 
 /**
  * GET /api/instagram/webhook
@@ -44,7 +45,9 @@ export async function POST(req: NextRequest) {
 
     const payload = JSON.parse(rawBody || '{}')
     console.log('[Instagram Webhook] POST recibido:', JSON.stringify(payload).slice(0, 600))
-    const result = await processIncomingInstagramWebhook(payload)
+    const result = await processIncomingInstagramWebhook(payload, {
+      scheduleBackgroundWork: (task) => after(() => task),
+    })
     console.log('[Instagram Webhook] Procesados:', result.processed)
     return NextResponse.json({ ok: true, processed: result.processed })
   } catch (err: any) {

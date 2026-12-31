@@ -86,3 +86,53 @@ export function evaluateChatAiPause(params: {
     pausedByFlag,
   }
 }
+
+export interface HumanReplyPauseMatch {
+  id: string | null
+  source: string | null
+  timestampMillis: number
+}
+
+/**
+ * Busca si existe una respuesta humana reciente en `chatHistory` que deba mantener
+ * pausado al agente de IA (Iris) según `pauseOnHumanReplyMinutes` y `aiResumedAtMillis`.
+ */
+export function findActiveHumanReplyInHistory(params: {
+  chatHistory?: unknown[] | null
+  pauseOnHumanReplyMinutes?: number | null
+  aiResumedAtMillis?: number | null
+  nowMillis?: number
+}): HumanReplyPauseMatch | null {
+  const pauseMinutes = Number(params.pauseOnHumanReplyMinutes || 0)
+  if (!Number.isFinite(pauseMinutes) || pauseMinutes <= 0) return null
+
+  const history = Array.isArray(params.chatHistory) ? params.chatHistory : []
+  if (history.length === 0) return null
+
+  const nowMs = typeof params.nowMillis === 'number' ? params.nowMillis : Date.now()
+  const resumedAtMs = Number(params.aiResumedAtMillis || 0)
+  const pauseWindowMs = pauseMinutes * 60_000
+
+  for (let i = history.length - 1; i >= 0; i--) {
+    const entry = history[i] as Record<string, any> | null | undefined
+    if (!entry || entry.fromMe !== true) continue
+
+    const source = typeof entry.source === 'string' ? entry.source : null
+    const id = typeof entry.id === 'string' ? entry.id : null
+    if (
+      source === 'ai_agent' ||
+      source === 'auto_reply' ||
+      (id && (id.startsWith('ai_') || id.startsWith('auto_') || id.startsWith('store_order_')))
+    ) {
+      continue
+    }
+
+    const ts = Number(entry.timestampMillis || 0)
+    if (ts > 0 && ts > resumedAtMs && nowMs - ts < pauseWindowMs) {
+      return { id, source, timestampMillis: ts }
+    }
+    return null
+  }
+
+  return null
+}

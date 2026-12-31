@@ -2,7 +2,7 @@ import { FieldValue, Timestamp } from 'firebase-admin/firestore'
 import { ensureAdminDb } from '@/lib/firebase-admin'
 import { buildCanonicalOrderTimingDates } from '@/lib/order-timing'
 import { evaluateZoneDeliveryStatus, getEcuadorDate, getTodayDateString, isStoreOpen, type ZoneDeliveryCoverageStatus } from '@/lib/store-utils'
-import { evaluateChatAiPause, isFuddiOfficialChat } from '@/lib/ai-pause-utils'
+import { evaluateChatAiPause, findActiveHumanReplyInHistory, isFuddiOfficialChat } from '@/lib/ai-pause-utils'
 import { checkVariantStockAvailability, evaluateProductStock, getAvailableStockUnits } from '@/lib/stock-utils'
 import { normalizeBankName, resolveMatchingBankAccount } from '@/lib/bank-utils'
 import { validateCheckoutOrderReceipt } from '@/lib/ai-receipt-validator'
@@ -8363,22 +8363,15 @@ export async function evaluateAndGenerateAutoAiReply(params: {
 
   // Pausa automática si un humano respondió recientemente en este chat
   if (config.pauseOnHumanReplyMinutes > 0) {
-    const pauseWindowMs = config.pauseOnHumanReplyMinutes * 60 * 1000
-    const resumedAtMs = Number(existingDocData?.aiResumedAtMillis || 0)
-    const lastHumanReply = [...(Array.isArray(chatHistory) ? chatHistory : [])]
-      .reverse()
-      .find(
-        (m) =>
-          m?.fromMe === true &&
-          m?.source !== 'ai_agent' &&
-          m?.source !== 'auto_reply' &&
-          !String(m?.id || '').startsWith('ai_') &&
-          !String(m?.id || '').startsWith('auto_')
-      )
-    const lastHumanTs = Number(lastHumanReply?.timestampMillis || 0)
-    if (lastHumanReply && lastHumanTs > 0 && lastHumanTs > resumedAtMs && nowMs - lastHumanTs < pauseWindowMs) {
+    const activeHumanPause = findActiveHumanReplyInHistory({
+      chatHistory,
+      pauseOnHumanReplyMinutes: config.pauseOnHumanReplyMinutes,
+      aiResumedAtMillis: Number(existingDocData?.aiResumedAtMillis || 0) || null,
+      nowMillis: nowMs,
+    })
+    if (activeHumanPause) {
       console.log(
-        `[AI Agent] Omitido (${channel}) phone=${customerPhone || '-'} motivo=paused_by_human (id=${lastHumanReply.id}, source=${lastHumanReply.source})`
+        `[AI Agent] Omitido (${channel}) phone=${customerPhone || '-'} motivo=paused_by_human (id=${activeHumanPause.id || '-'}, source=${activeHumanPause.source || '-'})`
       )
       return null
     }

@@ -25,7 +25,7 @@ import {
 import { sanitizeOutgoingAiReply } from '@/lib/iris-text-utils'
 import { updateAiAgentLogOutcome } from '@/lib/ai-agent-logs'
 import { evaluateCompletedOrderInsight, getAiInsightsConfig } from '@/lib/ai-agent-insights'
-import { evaluateChatAiPause } from '@/lib/ai-pause-utils'
+import { evaluateChatAiPause, findActiveHumanReplyInHistory } from '@/lib/ai-pause-utils'
 import {
   looksLikeTrainingCommand,
   trainerPhoneMatchKey,
@@ -3274,6 +3274,9 @@ class WhatsAppBaileysManager {
         String(reactionMsg.text || '').trim(),
         Boolean(msg.key?.fromMe)
       )
+      if (Boolean(msg.key?.fromMe) && Math.abs(Date.now() - msgMillisEarly) < 15 * 60 * 1000) {
+        await this.pauseChatForHumanIntervention(session, remoteJid, normPhone)
+      }
       return
     }
 
@@ -3285,6 +3288,15 @@ class WhatsAppBaileysManager {
       )
       const isPureProtocol =
         msgKeys.length === 1 && (msgKeys[0] === 'protocolMessage' || msgKeys[0] === 'encReactionMessage')
+      if (
+        Boolean(msg.key?.fromMe) &&
+        !isPureProtocol &&
+        msgKeys.length > 0 &&
+        !session.sentByBridgeMsgIds.has(msg.key?.id || '') &&
+        Math.abs(Date.now() - msgMillisEarly) < 15 * 60 * 1000
+      ) {
+        await this.pauseChatForHumanIntervention(session, remoteJid, normPhone)
+      }
       if (!isPureProtocol) {
         console.warn(
           `[Baileys] Mensaje sin texto extraíble business=${session.businessId} jid=${remoteJid} phone=${normPhone} fromMe=${Boolean(msg.key?.fromMe)} type=${upsertType} stubType=${msg.messageStubType ?? '-'} keys=${msgKeys.join(',') || 'empty'}`
@@ -3457,6 +3469,10 @@ class WhatsAppBaileysManager {
 
     if (fromMe) {
       this.cancelPendingAiDebounce(session, docId)
+      if (normPhone) {
+        this.cancelPendingAiDebounce(session, `phone:${normPhone}`)
+        this.cancelPendingAiDebounce(session, `phone_${normPhone}`)
+      }
       const isStoreHumanReply =
         Boolean(session.businessId) && session.businessId !== ADMIN_WHATSAPP_SESSION_ID
       const aiCfgForPause = isStoreHumanReply
@@ -3464,6 +3480,8 @@ class WhatsAppBaileysManager {
         : null
       const pauseMinutes = Number(aiCfgForPause?.pauseOnHumanReplyMinutes || 0)
       const pauseNowMs = Date.now()
+      const isRecentHumanMessage = Math.abs(pauseNowMs - msgMillis) < 15 * 60 * 1000
+      const effectiveHumanTs = isRecentHumanMessage ? Math.max(msgMillis, pauseNowMs) : msgMillis
 
       const bufferedOutgoingStatus = session.pendingStatusByWaMsgId.get(msgId)
       const initialOutgoingStatus: MessageDeliveryStatus =
@@ -3474,15 +3492,15 @@ class WhatsAppBaileysManager {
       rememberWaMsgIdDoc(session, msgId, docId)
 
       if (!existing) {
-        // Conversación iniciada por la tienda desde el celular: registrar el mensaje humano
-        // (en estado 'closed' para no ensuciar la bandeja) para que la pausa automática de Iris
-        // (pauseOnHumanReplyMinutes) funcione cuando el contacto responda.
-        if (upsertType !== 'notify' || Date.now() - msgMillis > 15 * 60 * 1000) return
+        // Conversación iniciada por la tienda desde el celular (notify o append reciente):
+        // registrar el mensaje humano (en estado 'closed' para no ensuciar la bandeja) para que
+        // la pausa automática de Iris (pauseOnHumanReplyMinutes) funcione cuando el contacto responda.
+        if (!isRecentHumanMessage) return
         const firstOutgoingEntry = {
           id: msgId,
           waMsgId: msgId,
           text,
-          timestampMillis: msgMillis,
+          timestampMillis: effectiveHumanTs,
           fromMe: true,
           source: 'whatsapp',
           deliveryStatus: initialOutgoingStatus,
@@ -3505,11 +3523,11 @@ class WhatsAppBaileysManager {
               displayName: '',
               effectiveName: `Cliente (${normPhone})`,
               status: 'closed',
-              closedAtMillis: msgMillis,
+              closedAtMillis: effectiveHumanTs,
               chatHistory: [firstOutgoingEntry],
-              sentReplies: [{ id: msgId, text, timestampMillis: msgMillis, source: 'whatsapp' }],
+              sentReplies: [{ id: msgId, text, timestampMillis: effectiveHumanTs, source: 'whatsapp' }],
               lastMessage: text,
-              timestampMillis: msgMillis,
+              timestampMillis: effectiveHumanTs,
               canReplyDirectly: true,
               unreadCount: 0,
               ...(pauseMinutes > 0
@@ -3530,7 +3548,7 @@ class WhatsAppBaileysManager {
         id: msgId,
         waMsgId: msgId,
         text,
-        timestampMillis: msgMillis,
+        timestampMillis: effectiveHumanTs,
         fromMe: true,
         source: 'whatsapp',
         deliveryStatus: initialOutgoingStatus,
@@ -3562,6 +3580,8 @@ class WhatsAppBaileysManager {
               h?.id === msgId ||
               h?.waMsgId === msgId ||
               (h?.fromMe === true &&
+                h?.source !== 'ai_agent' &&
+                h?.source !== 'auto_reply' &&
                 h?.text === text &&
                 Math.abs(Number(h?.timestampMillis || 0) - msgMillis) < 20_000)
           )
@@ -3574,7 +3594,7 @@ class WhatsAppBaileysManager {
           {
             id: msgId,
             text,
-            timestampMillis: msgMillis,
+            timestampMillis: effectiveHumanTs,
             source: 'whatsapp',
           },
         ].slice(-MAX_RECENT_MESSAGES)
@@ -3586,7 +3606,6 @@ class WhatsAppBaileysManager {
           freshData?.aiPaused === true &&
           !Number(freshData?.aiPausedUntilMillis || 0) &&
           freshData?.aiPausedBy === 'whatsapp_admin_bot'
-        const isRecentHumanMessage = upsertType === 'notify' && Date.now() - msgMillis < 15 * 60 * 1000
         tx.set(
           docRef,
           {
@@ -3594,7 +3613,7 @@ class WhatsAppBaileysManager {
             sentReplies: nextReplies,
             chatHistory: nextHistory,
             lastMessage: text,
-            timestampMillis: Math.max(Number(freshData.timestampMillis || 0), msgMillis),
+            timestampMillis: Math.max(Number(freshData.timestampMillis || 0), effectiveHumanTs),
             canReplyDirectly: true,
             ...(isRecentHumanMessage ? { unreadCount: 0 } : {}),
             ...(pauseMinutes > 0 && isRecentHumanMessage && !keepIndefiniteAdminPause
@@ -3882,6 +3901,82 @@ class WhatsAppBaileysManager {
         receiptValidationNote,
       })
     })()
+  }
+
+  private async pauseChatForHumanIntervention(
+    session: ManagedSession,
+    remoteJid: string,
+    normPhone: string,
+    docIdHint?: string
+  ) {
+    if (!session.businessId || session.businessId === ADMIN_WHATSAPP_SESSION_ID) return
+
+    const candidateIds = Array.from(
+      new Set(
+        [
+          String(docIdHint || '').trim(),
+          normPhone ? `phone:${normPhone}` : '',
+          normPhone ? `phone_${normPhone}` : '',
+        ].filter(Boolean)
+      )
+    )
+    for (const id of candidateIds) {
+      this.cancelPendingAiDebounce(session, id)
+    }
+
+    const aiCfg = await getAiAgentConfig(session.businessId).catch(() => null)
+    const pauseMinutes = Number(aiCfg?.pauseOnHumanReplyMinutes || 0)
+    if (!Number.isFinite(pauseMinutes) || pauseMinutes <= 0) return
+
+    const db = ensureAdminDb()
+    if (!db || candidateIds.length === 0) return
+
+    const colRef = db
+      .collection('businesses')
+      .doc(toSafeFirestoreDocId(session.businessId))
+      .collection('whatsappPending')
+
+    let targetRef: FirebaseFirestore.DocumentReference | null = null
+    for (const id of candidateIds) {
+      const ref = colRef.doc(id)
+      const snap = await ref.get().catch(() => null)
+      if (snap?.exists) {
+        targetRef = ref
+        break
+      }
+    }
+
+    if (!targetRef && remoteJid.endsWith('@lid')) {
+      const recentSnap = await colRef.orderBy('timestampMillis', 'desc').limit(30).get().catch(() => null)
+      const matched = recentSnap?.docs.find((d) => (d.data() || {}).whatsappJid === remoteJid)
+      if (matched) targetRef = matched.ref
+    }
+
+    if (!targetRef) return
+
+    const nowMs = Date.now()
+    await db
+      .runTransaction(async (tx) => {
+        const snap = await tx.get(targetRef!)
+        if (!snap.exists) return
+        const freshData = snap.data() || {}
+        const keepIndefiniteAdminPause =
+          freshData?.aiPaused === true &&
+          !Number(freshData?.aiPausedUntilMillis || 0) &&
+          freshData?.aiPausedBy === 'whatsapp_admin_bot'
+        if (keepIndefiniteAdminPause) return
+        tx.set(
+          targetRef!,
+          {
+            aiPaused: true,
+            aiPausedUntilMillis: nowMs + pauseMinutes * 60_000,
+            aiPausedAtMillis: nowMs,
+            aiPausedBy: 'human_reply',
+          },
+          { merge: true }
+        )
+      })
+      .catch(() => {})
   }
 
   private cancelPendingAiDebounce(session: ManagedSession, docId: string) {
@@ -4607,6 +4702,29 @@ class WhatsAppBaileysManager {
         )
         return
       }
+      const postDelayPauseEval = evaluateChatAiPause({
+        labels: effectiveDocData.labels,
+        ignoredLabels: aiConfig?.ignoredLabels,
+        aiPaused: effectiveDocData.aiPaused === true,
+        aiPausedUntilMillis: Number(effectiveDocData.aiPausedUntilMillis || 0) || null,
+      })
+      const postDelayHumanPause = findActiveHumanReplyInHistory({
+        chatHistory: effectiveChatHistory,
+        pauseOnHumanReplyMinutes: Number(aiConfig?.pauseOnHumanReplyMinutes || 0),
+        aiResumedAtMillis: Number(effectiveDocData.aiResumedAtMillis || 0) || null,
+      })
+      if (postDelayPauseEval.isPaused || postDelayHumanPause) {
+        console.log(
+          `[Baileys] Agente IA omitido tras espera (${replyDelaySec}s) en ${docId}: ${
+            postDelayPauseEval.pausedByLabel
+              ? `etiqueta ${postDelayPauseEval.matchedPauseLabel}`
+              : postDelayPauseEval.pausedByFlag
+              ? 'aiPaused'
+              : 'paused_by_human'
+          }`
+        )
+        return
+      }
     }
 
     if (session.aiLatestGeneration.get(docId) !== generation) return
@@ -4731,15 +4849,31 @@ class WhatsAppBaileysManager {
         const hasNewerOutgoingMessage =
           preSendLast?.fromMe === true &&
           (!isPostPauseFollowUp || String(preSendLast?.id || '') !== initialLastHistoryId)
-        if (hasNewerOutgoingMessage) {
-          console.log(
-            `[Baileys] Envío IA omitido antes de enviar en ${docId}: último mensaje ya es nuestro (${preSendLast.id || '-'})`
-          )
+        const preSendPauseEval = evaluateChatAiPause({
+          labels: preSendData.labels,
+          ignoredLabels: aiConfig?.ignoredLabels,
+          aiPaused: preSendData.aiPaused === true,
+          aiPausedUntilMillis: Number(preSendData.aiPausedUntilMillis || 0) || null,
+        })
+        const preSendHumanPause = findActiveHumanReplyInHistory({
+          chatHistory: preSendHistory,
+          pauseOnHumanReplyMinutes: Number(aiConfig?.pauseOnHumanReplyMinutes || 0),
+          aiResumedAtMillis: Number(preSendData.aiResumedAtMillis || 0) || null,
+        })
+        if (hasNewerOutgoingMessage || preSendPauseEval.isPaused || preSendHumanPause) {
+          const reasonDetail = preSendPauseEval.pausedByLabel
+            ? `Chat etiquetado (${preSendPauseEval.matchedPauseLabel}) antes de enviar`
+            : preSendPauseEval.pausedByFlag
+            ? 'Iris fue pausado manualmente o por intervención humana antes de enviar'
+            : preSendHumanPause
+            ? 'Hubo una intervención humana reciente antes de enviar'
+            : 'El último mensaje del chat ya era nuestro antes de enviar'
+          console.log(`[Baileys] Envío IA omitido antes de enviar en ${docId}: ${reasonDetail}`)
           void updateAiAgentLogOutcome({
             businessId: session.businessId,
             logId: aiResult.logId,
             status: 'discarded',
-            statusDetail: 'El último mensaje del chat ya era nuestro antes de enviar',
+            statusDetail: reasonDetail,
           })
           return
         }
@@ -4803,8 +4937,6 @@ class WhatsAppBaileysManager {
         await docRef
           .set(
             {
-              aiPaused: false,
-              aiPausedUntilMillis: null,
               aiLastRepliedAtMillis: Date.now(),
               aiLastProvider: aiResult.provider || null,
               ...createdClientConvFields,
@@ -5105,6 +5237,25 @@ class WhatsAppBaileysManager {
 
     const rawCandidatePhone = phone || existingDocData.phone || existingDocData.rawPhone || ''
     const normCandidatePhone = normalizeEcuadorPhone(rawCandidatePhone)
+    if (
+      !replyId.startsWith('ai_') &&
+      !replyId.startsWith('auto_') &&
+      !replyId.startsWith('store_order_')
+    ) {
+      const cancelIds = Array.from(
+        new Set(
+          [
+            resolvedDocId,
+            String(docId || '').trim(),
+            normCandidatePhone ? `phone:${normCandidatePhone}` : '',
+            normCandidatePhone ? `phone_${normCandidatePhone}` : '',
+          ].filter(Boolean)
+        )
+      )
+      for (const id of cancelIds) {
+        this.cancelPendingAiDebounce(session, id)
+      }
+    }
     let explicitJid = String(existingDocData.whatsappJid || '').trim()
 
     // Salvaguarda: si explicitJid es un @lid pero en whatsappAuth corresponde a OTRO teléfono distinto, descartarlo
@@ -5379,10 +5530,6 @@ class WhatsAppBaileysManager {
             ...(resolvedSource === 'ai_agent'
               ? {
                   aiLastRepliedAtMillis: nowOut,
-                  aiPaused: false,
-                  aiPausedUntilMillis: null,
-                  aiPausedBy: null,
-                  aiResumedAtMillis: nowOut,
                 }
               : {}),
             ...(isManualStoreHumanReply && manualPauseMinutes > 0 && !keepIndefiniteAdminPause

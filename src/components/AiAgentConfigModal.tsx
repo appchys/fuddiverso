@@ -79,6 +79,7 @@ const TONE_OPTIONS: Array<{ value: AiTone; label: string; desc: string }> = [
 
 const PAUSE_OPTIONS = [
   { minutes: 0, label: 'No pausar' },
+  { minutes: 3, label: '3 minutos' },
   { minutes: 15, label: '15 minutos' },
   { minutes: 30, label: '30 minutos' },
   { minutes: 60, label: '1 hora' },
