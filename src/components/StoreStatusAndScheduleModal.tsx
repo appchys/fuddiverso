@@ -1,8 +1,14 @@
 'use client'
 
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import type { Business } from '@/types'
-import { isStoreOpen, getStoreStatusDescription, normalizeTime } from '@/lib/store-utils'
+import type { Business, SpecialDaySchedule } from '@/types'
+import {
+    isStoreOpen,
+    getStoreStatusDescription,
+    normalizeTime,
+    getTodayDateString,
+    pruneExpiredSpecialDays,
+} from '@/lib/store-utils'
 
 interface DayScheduleValue {
     open: string
@@ -54,6 +60,18 @@ function toSafeExpiryDate(expiry: unknown): Date | null {
     return isNaN(parsed.getTime()) ? null : parsed
 }
 
+function formatSpecialDateLabel(dateStr: string, todayKey: string): string {
+    const d = new Date(`${dateStr}T12:00:00-05:00`)
+    if (Number.isNaN(d.getTime())) return dateStr
+    const formatted = d.toLocaleDateString('es-EC', {
+        timeZone: 'America/Guayaquil',
+        weekday: 'short',
+        day: 'numeric',
+        month: 'short',
+    })
+    return dateStr === todayKey ? `${formatted} · Hoy` : formatted
+}
+
 interface StoreStatusAndScheduleModalProps {
     isOpen: boolean
     onClose: () => void
@@ -62,6 +80,7 @@ interface StoreStatusAndScheduleModalProps {
     savingSchedule?: boolean
     onSetStoreStatus: (mode: 'open' | 'closed' | null, reason?: string | null) => Promise<void> | void
     onSaveSchedule: (schedule: ScheduleMap) => Promise<void> | void
+    onSaveSpecialDays?: (specialDays: Record<string, SpecialDaySchedule>) => Promise<void> | void
     updatingDeliveryTime?: boolean
     onUpdateDeliveryTime?: (minutes: number) => Promise<void> | void
 }
@@ -74,6 +93,7 @@ export default function StoreStatusAndScheduleModal({
     savingSchedule = false,
     onSetStoreStatus,
     onSaveSchedule,
+    onSaveSpecialDays,
     updatingDeliveryTime = false,
     onUpdateDeliveryTime,
 }: StoreStatusAndScheduleModalProps) {
@@ -85,6 +105,25 @@ export default function StoreStatusAndScheduleModal({
     const [showManualCloseForm, setShowManualCloseForm] = useState(false)
     const [closeReasonDraft, setCloseReasonDraft] = useState('')
     const [reasonSavedFeedback, setReasonSavedFeedback] = useState(false)
+
+    // Estado para sección de Días Especiales / Feriados por fecha YYYY-MM-DD
+    const todayKey = useMemo(() => getTodayDateString(new Date()), [isOpen])
+    const [showSpecialDayForm, setShowSpecialDayForm] = useState(false)
+    const [specialDateDraft, setSpecialDateDraft] = useState(() => getTodayDateString(new Date()))
+    const [specialIsOpenDraft, setSpecialIsOpenDraft] = useState(false)
+    const [specialOpenTimeDraft, setSpecialOpenTimeDraft] = useState('09:00')
+    const [specialCloseTimeDraft, setSpecialCloseTimeDraft] = useState('18:00')
+    const [specialReasonDraft, setSpecialReasonDraft] = useState('')
+    const [savingSpecialDay, setSavingSpecialDay] = useState(false)
+
+    const activeSpecialDays = useMemo(
+        () => pruneExpiredSpecialDays(business.specialDays, todayKey),
+        [business.specialDays, todayKey]
+    )
+    const sortedSpecialDayEntries = useMemo(
+        () => Object.entries(activeSpecialDays).sort(([a], [b]) => a.localeCompare(b)),
+        [activeSpecialDays]
+    )
 
     const initialSchedule = useMemo(
         () => buildInitialSchedule(business.schedule),
@@ -181,13 +220,22 @@ export default function StoreStatusAndScheduleModal({
             ? 'bi-clock-fill'
             : 'bi-clock'
 
+    const isEndOfDayExpiry =
+        Boolean(expiryDate) &&
+        expiryDate!.getHours() === 23 &&
+        expiryDate!.getMinutes() === 59
+
     const expiryText =
         isManualActive && expiryDate
-            ? `Vuelve al horario automático a las ${expiryDate.toLocaleTimeString('es-EC', {
-                  hour: '2-digit',
-                  minute: '2-digit',
-                  hour12: false,
-              })}`
+            ? isEndOfDayExpiry
+                ? isManualClosed
+                    ? 'Cerrada por el resto de hoy · vuelve al horario automático mañana'
+                    : 'Abierta por el resto de hoy · vuelve al horario automático mañana'
+                : `Vuelve al horario automático a las ${expiryDate.toLocaleTimeString('es-EC', {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      hour12: false,
+                  })}`
             : !isManualActive
                 ? 'Siguiendo el horario configurado abajo'
                 : 'Control manual activo'
@@ -250,6 +298,45 @@ export default function StoreStatusAndScheduleModal({
                 [field]: value,
             },
         }))
+    }
+
+    const handleAddSpecialDay = () => {
+        if (!onSaveSpecialDays || !specialDateDraft || specialDateDraft < todayKey) return
+        const next: Record<string, SpecialDaySchedule> = { ...activeSpecialDays }
+        const cleanReason = specialReasonDraft.trim().slice(0, 240)
+        if (!specialIsOpenDraft) {
+            next[specialDateDraft] = {
+                isOpen: false,
+                ...(cleanReason ? { reason: cleanReason } : {}),
+            }
+        } else {
+            next[specialDateDraft] = {
+                isOpen: true,
+                open: normalizeTime(specialOpenTimeDraft || '09:00'),
+                close: normalizeTime(specialCloseTimeDraft || '18:00'),
+                ...(cleanReason ? { reason: cleanReason } : {}),
+            }
+        }
+        setSavingSpecialDay(true)
+        setShowSpecialDayForm(false)
+        setSpecialReasonDraft('')
+        void Promise.resolve(onSaveSpecialDays(next))
+            .catch(() => {})
+            .finally(() => {
+                if (isMountedRef.current) setSavingSpecialDay(false)
+            })
+    }
+
+    const handleRemoveSpecialDay = (dateKey: string) => {
+        if (!onSaveSpecialDays) return
+        const next: Record<string, SpecialDaySchedule> = { ...activeSpecialDays }
+        delete next[dateKey]
+        setSavingSpecialDay(true)
+        void Promise.resolve(onSaveSpecialDays(next))
+            .catch(() => {})
+            .finally(() => {
+                if (isMountedRef.current) setSavingSpecialDay(false)
+            })
     }
 
     const handleSave = () => {
@@ -650,6 +737,187 @@ export default function StoreStatusAndScheduleModal({
                             </p>
                         )}
                     </div>
+
+                    {/* Sección 4: Días especiales / feriados por fecha específica */}
+                    {onSaveSpecialDays && (
+                        <>
+                            <hr className="border-[#E8E1D3]" />
+                            <div>
+                                <div className="flex items-center justify-between gap-2 mb-2.5">
+                                    <div>
+                                        <span className="text-xs font-extrabold uppercase tracking-wider text-[#6E655D] block">
+                                            Días especiales / feriados
+                                        </span>
+                                        <p className="text-[11px] font-medium text-[#6E655D] mt-0.5">
+                                            Prioridad sobre el horario semanal para una fecha puntual; caduca solo al terminar el día
+                                        </p>
+                                    </div>
+                                    {!showSpecialDayForm && (
+                                        <button
+                                            type="button"
+                                            disabled={savingSpecialDay}
+                                            onClick={() => {
+                                                setSpecialDateDraft(todayKey)
+                                                setSpecialIsOpenDraft(false)
+                                                const firstOpen = Object.values(scheduleDraft).find((d) => d.isOpen)
+                                                setSpecialOpenTimeDraft(firstOpen?.open || '09:00')
+                                                setSpecialCloseTimeDraft(firstOpen?.close || '18:00')
+                                                setSpecialReasonDraft('')
+                                                setShowSpecialDayForm(true)
+                                            }}
+                                            className="shrink-0 px-3 py-1.5 rounded-full text-xs font-bold text-white bg-[#465945] hover:bg-[#3A4A39] transition-colors inline-flex items-center gap-1"
+                                        >
+                                            <i className="bi bi-plus-lg text-[11px]"></i>
+                                            Agregar fecha
+                                        </button>
+                                    )}
+                                </div>
+
+                                {showSpecialDayForm && (
+                                    <div className="py-3 border-y border-[#E8E1D3]/80 space-y-3 mb-3">
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                            <div>
+                                                <label className="block text-[11px] font-bold text-[#6E655D] mb-1">
+                                                    Fecha
+                                                </label>
+                                                <input
+                                                    type="date"
+                                                    min={todayKey}
+                                                    value={specialDateDraft}
+                                                    onChange={(e) => setSpecialDateDraft(e.target.value)}
+                                                    className="w-full px-3 py-2 rounded-xl bg-white border border-[#E8E1D3] text-xs font-bold text-[#1F1A17] focus:outline-none focus:ring-2 focus:ring-[#C11640]/20 focus:border-[#C11640]"
+                                                />
+                                            </div>
+                                            <div>
+                                                <label className="block text-[11px] font-bold text-[#6E655D] mb-1">
+                                                    Estado ese día
+                                                </label>
+                                                <div className="grid grid-cols-2 gap-1.5">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setSpecialIsOpenDraft(false)}
+                                                        className={`py-2 px-2.5 rounded-full text-xs font-bold border transition-colors ${
+                                                            !specialIsOpenDraft
+                                                                ? 'bg-[#C11640] text-white border-[#C11640]'
+                                                                : 'bg-white text-[#6E655D] border-[#E8E1D3] hover:border-[#C11640]/40'
+                                                        }`}
+                                                    >
+                                                        Cerrado
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setSpecialIsOpenDraft(true)}
+                                                        className={`py-2 px-2.5 rounded-full text-xs font-bold border transition-colors ${
+                                                            specialIsOpenDraft
+                                                                ? 'bg-[#465945] text-white border-[#465945]'
+                                                                : 'bg-white text-[#6E655D] border-[#E8E1D3] hover:border-[#465945]/40'
+                                                        }`}
+                                                    >
+                                                        Abierto
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        </div>
+
+                                        {specialIsOpenDraft && (
+                                            <div className="flex items-center gap-2">
+                                                <span className="text-[11px] font-bold text-[#6E655D]">Horario:</span>
+                                                <input
+                                                    type="time"
+                                                    value={specialOpenTimeDraft}
+                                                    onChange={(e) => setSpecialOpenTimeDraft(e.target.value)}
+                                                    className="px-2.5 py-1.5 rounded-xl bg-white border border-[#E8E1D3] text-xs font-bold text-[#1F1A17] focus:outline-none focus:ring-2 focus:ring-[#465945]/20 focus:border-[#465945]"
+                                                />
+                                                <span className="text-xs font-semibold text-[#6E655D]">a</span>
+                                                <input
+                                                    type="time"
+                                                    value={specialCloseTimeDraft}
+                                                    onChange={(e) => setSpecialCloseTimeDraft(e.target.value)}
+                                                    className="px-2.5 py-1.5 rounded-xl bg-white border border-[#E8E1D3] text-xs font-bold text-[#1F1A17] focus:outline-none focus:ring-2 focus:ring-[#465945]/20 focus:border-[#465945]"
+                                                />
+                                            </div>
+                                        )}
+
+                                        <input
+                                            type="text"
+                                            value={specialReasonDraft}
+                                            onChange={(e) => setSpecialReasonDraft(e.target.value)}
+                                            maxLength={140}
+                                            placeholder="Motivo opcional (ej. Feriado de Año Nuevo)"
+                                            className="w-full px-3 py-2 rounded-xl bg-white border border-[#E8E1D3] text-xs font-medium text-[#1F1A17] placeholder:text-[#6E655D]/70 focus:outline-none focus:ring-2 focus:ring-[#C11640]/20 focus:border-[#C11640]"
+                                        />
+
+                                        <div className="flex items-center justify-end gap-2">
+                                            <button
+                                                type="button"
+                                                onClick={() => setShowSpecialDayForm(false)}
+                                                className="px-3.5 py-1.5 rounded-full text-xs font-bold text-[#6E655D] hover:bg-[#F2ECE0] transition-colors"
+                                            >
+                                                Cancelar
+                                            </button>
+                                            <button
+                                                type="button"
+                                                disabled={!specialDateDraft || specialDateDraft < todayKey || savingSpecialDay}
+                                                onClick={handleAddSpecialDay}
+                                                className="px-4 py-1.5 rounded-full text-xs font-bold text-white bg-[#C11640] hover:bg-[#A31135] disabled:opacity-50 transition-colors"
+                                            >
+                                                Guardar fecha
+                                            </button>
+                                        </div>
+                                    </div>
+                                )}
+
+                                {sortedSpecialDayEntries.length === 0 ? (
+                                    <p className="text-xs font-medium text-[#6E655D]/80 py-1">
+                                        No hay fechas especiales registradas.
+                                    </p>
+                                ) : (
+                                    <div className="divide-y divide-[#E8E1D3]/70">
+                                        {sortedSpecialDayEntries.map(([dateKey, cfg]) => (
+                                            <div
+                                                key={dateKey}
+                                                className="py-2 flex items-center justify-between gap-2"
+                                            >
+                                                <div className="min-w-0">
+                                                    <div className="flex items-center gap-2 flex-wrap">
+                                                        <span className="text-xs font-black text-[#1F1A17] capitalize">
+                                                            {formatSpecialDateLabel(dateKey, todayKey)}
+                                                        </span>
+                                                        <span
+                                                            className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold ${
+                                                                cfg.isOpen
+                                                                    ? 'bg-[#465945]/12 text-[#465945]'
+                                                                    : 'bg-[#C11640]/12 text-[#C11640]'
+                                                            }`}
+                                                        >
+                                                            {cfg.isOpen
+                                                                ? `Abierto${cfg.open && cfg.close ? ` ${cfg.open}–${cfg.close}` : ''}`
+                                                                : 'Cerrado todo el día'}
+                                                        </span>
+                                                    </div>
+                                                    {cfg.reason && (
+                                                        <p className="text-[11px] font-medium text-[#6E655D] truncate mt-0.5">
+                                                            {cfg.reason}
+                                                        </p>
+                                                    )}
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    disabled={savingSpecialDay}
+                                                    onClick={() => handleRemoveSpecialDay(dateKey)}
+                                                    className="w-7 h-7 rounded-full flex items-center justify-center text-[#6E655D] hover:bg-[#F2ECE0] hover:text-[#C11640] transition-colors shrink-0"
+                                                    title="Quitar día especial"
+                                                    aria-label={`Quitar fecha especial ${dateKey}`}
+                                                >
+                                                    <i className="bi bi-x-lg text-xs"></i>
+                                                </button>
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+                            </div>
+                        </>
+                    )}
                 </div>
 
                 {/* Footer */}

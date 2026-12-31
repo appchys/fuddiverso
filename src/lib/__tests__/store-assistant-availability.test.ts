@@ -1,9 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  calculateManualStatusExpiryEcuador,
   computeProductAvailabilityUpdate,
   computeVariantAvailabilityUpdate,
   detectDelayedOpeningTimeFromText,
+  detectFullDayCloseFromText,
   replyClaimsStoreActionExecuted,
   resolveProductAvailabilityTarget,
   type ProductAvailabilityActionInput,
@@ -301,4 +303,102 @@ test('Regresión Cinnahouse: detectDelayedOpeningTimeFromText detecta apertura t
   assert.equal(detectDelayedOpeningTimeFromText('ya abrimos', 13 * 60 + 16), null)
   assert.equal(detectDelayedOpeningTimeFromText('abre a las 13:00', 13 * 60 + 16), null)
   assert.equal(detectDelayedOpeningTimeFromText('todos los lunes abre a las 14:30', 10 * 60), null)
+})
+
+test('Regresión CinnaHouse 31-dic: "Cerrar tienda por hoy" ANTES de la hora de apertura NO expira al abrir', () => {
+  const cinnaSchedule = {
+    monday: { isOpen: true, open: '13:30', close: '18:00' },
+    tuesday: { isOpen: true, open: '13:30', close: '18:00' },
+    wednesday: { isOpen: true, open: '13:30', close: '18:00' },
+    thursday: { isOpen: true, open: '13:30', close: '18:00' },
+    friday: { isOpen: false, open: '13:30', close: '18:00' },
+    saturday: { isOpen: false, open: '13:30', close: '18:00' },
+    sunday: { isOpen: false, open: '09:00', close: '18:00' },
+  }
+
+  // Jueves 2026-12-31 a las 13:17:25 EC (18:17:25Z), 13 minutos ANTES de su apertura de 13:30
+  const at1317Ec = new Date('2026-12-31T18:17:25.442Z')
+  const expiryBeforeOpen = calculateManualStatusExpiryEcuador(cinnaSchedule, at1317Ec, 'closed')
+
+  // Debe cubrir TODO el resto del día jueves en Ecuador (2026-12-31T23:59:59.999-05:00 = 2027-01-01T04:59:59.999Z)
+  assert.equal(expiryBeforeOpen.toISOString(), '2027-01-01T04:59:59.999Z')
+  // A las 13:30 EC (18:30Z) y a las 18:00 EC (23:00Z) el cierre sigue 100% vigente
+  assert.ok(new Date('2026-12-31T18:30:00.000Z') < expiryBeforeOpen)
+  assert.ok(new Date('2026-12-31T23:00:30.000Z') < expiryBeforeOpen)
+  // El día siguiente a las 00:00 EC (05:00Z) ya expiró
+  assert.ok(new Date('2027-01-01T05:00:00.000Z') >= expiryBeforeOpen)
+
+  // Durante el horario abierto (15:20 EC) -> también cubre hasta 23:59:59.999-05:00
+  const at1520Ec = new Date('2026-12-31T20:20:00.000Z')
+  assert.equal(
+    calculateManualStatusExpiryEcuador(cinnaSchedule, at1520Ec, 'closed').toISOString(),
+    '2027-01-01T04:59:59.999Z'
+  )
+
+  // Después del cierre habitual (18:30 EC) -> expira al final de HOY (no bloquea días futuros)
+  const at1830Ec = new Date('2026-12-31T23:30:00.000Z')
+  assert.equal(
+    calculateManualStatusExpiryEcuador(cinnaSchedule, at1830Ec, 'closed').toISOString(),
+    '2027-01-01T04:59:59.999Z'
+  )
+})
+
+test('calculateManualStatusExpiryEcuador: turnos nocturnos y aperturas manuales (mode=open)', () => {
+  const nightSchedule = {
+    jueves: { isOpen: true, open: '18:00', close: '02:00' },
+    viernes: { isOpen: true, open: '18:00', close: '02:00' },
+  }
+
+  // Jueves 16:00 EC pide cerrar por hoy (antes del turno nocturno 18:00-02:00) -> expira viernes 02:00:59.999 EC
+  const thu1600 = new Date('2026-12-31T21:00:00.000Z')
+  assert.equal(
+    calculateManualStatusExpiryEcuador(nightSchedule, thu1600, 'closed').toISOString(),
+    '2027-01-01T07:00:59.999Z'
+  )
+
+  // Viernes 01:15 EC (madrugada del turno de jueves) pide cerrar -> expira viernes 02:00:59.999 EC (no bloquea viernes 18:00)
+  const fri0115 = new Date('2027-01-01T06:15:00.000Z')
+  assert.equal(
+    calculateManualStatusExpiryEcuador(nightSchedule, fri0115, 'closed').toISOString(),
+    '2027-01-01T07:00:59.999Z'
+  )
+
+  // Apertura manual temprana (12:00 EC con horario 13:30-18:00) -> expira al cierre 18:00:59.999 EC (no a las 13:30)
+  const daySchedule = {
+    thursday: { isOpen: true, open: '13:30', close: '18:00' },
+    sunday: { isOpen: false, open: '09:00', close: '18:00' },
+  }
+  const thu1200 = new Date('2026-12-31T17:00:00.000Z')
+  assert.equal(
+    calculateManualStatusExpiryEcuador(daySchedule, thu1200, 'open').toISOString(),
+    '2026-12-31T23:00:59.999Z'
+  )
+
+  // Apertura manual en día libre (domingo 14:00 EC) -> expira al final del domingo (no queda abierta toda la madrugada)
+  const sun1400 = new Date('2027-01-03T19:00:00.000Z')
+  assert.equal(
+    calculateManualStatusExpiryEcuador(daySchedule, sun1400, 'open').toISOString(),
+    '2027-01-04T04:59:59.999Z'
+  )
+})
+
+test('detectFullDayCloseFromText y nuevas frases de replyClaimsStoreActionExecuted', () => {
+  const nowMin = 13 * 60 + 17
+  assert.equal(detectFullDayCloseFromText('Cerrar tienda por hoy', nowMin), true)
+  assert.equal(detectFullDayCloseFromText('Cerrar tienda\n\nPor hoy', nowMin), true)
+  assert.equal(detectFullDayCloseFromText('Hoy no abrimos', nowMin), true)
+  assert.equal(detectFullDayCloseFromText('Hoy no vamos a atender', nowMin), true)
+  assert.equal(detectFullDayCloseFromText('Ya no estamos atendiendo, cierra la tienda', nowMin), true)
+
+  // No debe marcar como cierre de día completo aperturas tardías, cierres de caja o preguntas
+  assert.equal(detectFullDayCloseFromText('La tienda abre a las 14:30', nowMin), false)
+  assert.equal(detectFullDayCloseFromText('Mantén cerrada hasta las 14:30', nowMin), false)
+  assert.equal(detectFullDayCloseFromText('Cierra la tienda todos los jueves', nowMin), false)
+  assert.equal(detectFullDayCloseFromText('Dame el cierre de caja de hoy', nowMin), false)
+  assert.equal(detectFullDayCloseFromText('¿Puedes cerrar la tienda?', nowMin), false)
+  assert.equal(detectFullDayCloseFromText('No cierres la tienda', nowMin), false)
+
+  assert.equal(replyClaimsStoreActionExecuted('¡Listo! Tu tienda queda cerrada por hoy.'), true)
+  assert.equal(replyClaimsStoreActionExecuted('Dejé la tienda cerrada por el día de hoy.'), true)
+  assert.equal(replyClaimsStoreActionExecuted('La tienda permanecerá cerrada por hoy.'), true)
 })

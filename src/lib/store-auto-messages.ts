@@ -1,6 +1,7 @@
 import { FieldValue } from 'firebase-admin/firestore'
 import { ensureAdminDb } from '@/lib/firebase-admin'
 import { recordAdminAssistantOutgoingMessage } from '@/lib/store-assistant-agent'
+import { isStoreManuallyClosedForRestOfToday } from '@/lib/store-utils'
 
 const ADMIN_WHATSAPP_SESSION_ID = '__fuddi_admin__'
 
@@ -738,6 +739,20 @@ export async function runOpeningMenuCheckTick(options?: {
       if (!todaySched.isOpen || todaySched.openMinutes === null) {
         skipped++
         details.push({ businessId: bizId, name, status: 'skipped', reason: 'No abre hoy' })
+        continue
+      }
+
+      if (
+        !options?.forceAllToday &&
+        isStoreManuallyClosedForRestOfToday({ id: bizId, ...(bizData as any) }, nowUtc)
+      ) {
+        skipped++
+        details.push({
+          businessId: bizId,
+          name,
+          status: 'skipped',
+          reason: 'Cerrada manualmente por hoy',
+        })
         continue
       }
 

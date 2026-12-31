@@ -1185,7 +1185,7 @@ export default function AdminPedidosPage() {
 
             let expiryTime: Date | null = null
             if (newStatus !== null) {
-                expiryTime = calculateManualStatusExpiry(business)
+                expiryTime = calculateManualStatusExpiry(business, newStatus)
             }
 
             const updateData: any = { 

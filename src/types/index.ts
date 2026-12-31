@@ -15,6 +15,13 @@ export interface BankAccount {
   isDefault?: boolean
 }
 
+export interface SpecialDaySchedule {
+  isOpen: boolean
+  open?: string // HH:mm opcional (solo si isOpen === true)
+  close?: string // HH:mm opcional (solo si isOpen === true)
+  reason?: string // Motivo opcional (ej. "Feriado de Año Nuevo", "Sin atención hoy")
+}
+
 export interface Business {
   id: string
   name: string
@@ -56,6 +63,7 @@ export interface Business {
     }
   }
   manualStoreStatus?: 'open' | 'closed' | null // Control manual: open/closed override, null = usar horario
+  specialDays?: Record<string, SpecialDaySchedule> // Excepciones por fecha YYYY-MM-DD (prioridad sobre schedule semanal)
   manualCloseReason?: string | null // Motivo opcional cuando la tienda se cierra manualmente
   manualStatusExpiry?: Date // Cuándo expira el control manual y vuelve a automático
   requireDailyCheckIn?: boolean // Control si la tienda requiere confirmación diaria (Check-in) para abrir

@@ -11,7 +11,11 @@ import {
   getCoverageGroups,
   invalidateBusinessCache
 } from '@/lib/database'
-import { isStoreOpen } from '@/lib/store-utils'
+import {
+  isStoreOpen,
+  calculateManualStatusExpiry,
+  isManualStoreStatusActive
+} from '@/lib/store-utils'
 import { normalizeEcuadorianPhone } from '@/lib/validation'
 import { Business, Delivery } from '@/types'
 import AdminStoresMap, { extractBusinessCoords, StoreCoordinates } from '@/components/AdminStoresMap'
@@ -246,6 +250,7 @@ export default function AdminBusinessesPage() {
 
     const currentlyOpen = business.isOpen
     const nextManualStatus: 'open' | 'closed' = currentlyOpen ? 'closed' : 'open'
+    const nextManualExpiry = calculateManualStatusExpiry(business, nextManualStatus)
 
     // Actualización optimista inmediata en UI (0ms)
     setUpdatingBusinessId(business.id)
@@ -255,13 +260,16 @@ export default function AdminBusinessesPage() {
       return {
         ...b,
         manualStoreStatus: nextManualStatus,
+        manualStatusExpiry: nextManualExpiry || undefined,
         isOpen: nextManualStatus === 'open'
       }
     }))
 
     try {
       await updateBusiness(business.id, {
-        manualStoreStatus: nextManualStatus
+        manualStoreStatus: nextManualStatus,
+        manualStatusExpiry: nextManualExpiry || undefined,
+        ...(nextManualStatus === 'open' ? { manualCloseReason: null as any } : {})
       })
       showToast(
         nextManualStatus === 'open'
@@ -294,12 +302,19 @@ export default function AdminBusinessesPage() {
     setOpenPopover(null)
     try {
       await updateBusiness(business.id, {
-        manualStoreStatus: null
+        manualStoreStatus: null,
+        manualStatusExpiry: null as any,
+        manualCloseReason: null as any
       })
 
       setBusinesses(prev => prev.map(b => {
         if (b.id !== business.id) return b
-        const updated = { ...b, manualStoreStatus: null }
+        const updated = {
+          ...b,
+          manualStoreStatus: null,
+          manualStatusExpiry: undefined,
+          manualCloseReason: null
+        }
         return {
           ...updated,
           isOpen: isStoreOpen(updated)
@@ -1160,7 +1175,7 @@ export default function AdminBusinessesPage() {
                       <tbody className="divide-y divide-[#E8E1D3]/50">
                         {group.items.map(business => {
                           const isUpdating = updatingBusinessId === business.id
-                          const hasManualOverride = business.manualStoreStatus === 'open' || business.manualStoreStatus === 'closed'
+                          const hasManualOverride = isManualStoreStatusActive(business)
                           const phoneDigits = business.phone ? normalizeEcuadorianPhone(business.phone) : ''
                           const isPopoverOpen = openPopover?.businessId === business.id
                           const acceptsCash = business.paymentMethods?.cash ?? true
@@ -1518,7 +1533,7 @@ export default function AdminBusinessesPage() {
         const targetBusiness = businesses.find(b => b.id === openPopover.businessId)
         if (!targetBusiness) return null
         const isUpdating = updatingBusinessId === targetBusiness.id
-        const hasManualOverride = targetBusiness.manualStoreStatus === 'open' || targetBusiness.manualStoreStatus === 'closed'
+        const hasManualOverride = isManualStoreStatusActive(targetBusiness)
 
         return (
           <>

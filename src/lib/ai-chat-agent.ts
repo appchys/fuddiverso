@@ -1,7 +1,16 @@
 import { FieldValue, Timestamp } from 'firebase-admin/firestore'
 import { ensureAdminDb } from '@/lib/firebase-admin'
 import { buildCanonicalOrderTimingDates } from '@/lib/order-timing'
-import { evaluateZoneDeliveryStatus, getEcuadorDate, getTodayDateString, isStoreOpen, type ZoneDeliveryCoverageStatus } from '@/lib/store-utils'
+import {
+  evaluateZoneDeliveryStatus,
+  getEcuadorDate,
+  getEffectiveScheduleForDate,
+  getSpecialDayForDate,
+  getTodayDateString,
+  isStoreOpen,
+  pruneExpiredSpecialDays,
+  type ZoneDeliveryCoverageStatus,
+} from '@/lib/store-utils'
 import { evaluateChatAiPause, findActiveHumanReplyInHistory, isFuddiOfficialChat } from '@/lib/ai-pause-utils'
 import { checkVariantStockAvailability, evaluateProductStock, getAvailableStockUnits } from '@/lib/stock-utils'
 import { normalizeBankName, resolveMatchingBankAccount } from '@/lib/bank-utils'
@@ -1208,34 +1217,61 @@ export async function createOrderFromAiPreorderDetailed(params: {
     return skip('duplicate', precheckDup.reason)
   }
 
-  const business = await getCachedBusinessDoc(params.businessId)
+  const business = await getCachedBusinessDoc(params.businessId, true)
+  const involvedPartnerIds = Array.from(
+    new Set(
+      state.items
+        .map((it) => String(it.originalBusinessId || '').trim())
+        .filter((id) => id && id !== params.businessId)
+    )
+  )
+  const partnerBusinesses =
+    involvedPartnerIds.length > 0
+      ? await Promise.all(
+          involvedPartnerIds.map(async (pid) => ({
+            id: pid,
+            data: await getCachedBusinessDoc(pid, true),
+          }))
+        )
+      : []
 
-  // Si el pedido fue confirmado sin timingType explícito ni hora agendada, inferir "immediate" solo si la tienda está abierta
+  const allInvolvedOpenNow = () =>
+    isStoreOpen({ id: params.businessId, ...(business as any) }) &&
+    partnerBusinesses.every((pb) => isStoreOpen({ id: pb.id, ...(pb.data as any) }))
+
+  // Si el pedido fue confirmado sin timingType explícito ni hora agendada, inferir "immediate" solo si todas las tiendas involucradas están abiertas
   if (state.timingType === '' && !state.scheduledTime) {
-    if (isStoreOpen({ id: params.businessId, ...(business as any) })) {
+    if (allInvolvedOpenNow()) {
       state.timingType = 'immediate'
     } else {
       console.log(
-        `[AI Agent] No se creó orden (sin timingType definido y la tienda está cerrada) conv=${params.conversationId}`
+        `[AI Agent] No se creó orden (sin timingType definido y tienda principal o aliada cerrada) conv=${params.conversationId}`
       )
       return skip('store_closed', 'sin momento definido y tienda cerrada')
     }
   }
 
-  // Pedido NUEVO "inmediato" con la tienda cerrada: nunca crearlo como si fuera a salir ya.
+  // Pedido NUEVO "inmediato" con la tienda principal o alguna tienda aliada cerrada: nunca crearlo como si fuera a salir ya.
   if (
     !precheckCanUpdateExisting &&
     state.timingType === 'immediate' &&
-    !isStoreOpen({ id: params.businessId, ...(business as any) })
+    !allInvolvedOpenNow()
   ) {
-    return skip('store_closed', 'pedido inmediato con la tienda cerrada')
+    return skip('store_closed', 'pedido inmediato con tienda principal o tienda aliada cerrada')
   }
 
-  // Validar el horario agendado: no puede estar en el pasado ni fuera del horario de atención de ese día.
+  // Validar el horario agendado: no puede estar en el pasado ni fuera del horario de atención de las tiendas involucradas ese día.
   if (state.timingType === 'scheduled' && (!precheckCanUpdateExisting || rawState.scheduledTime)) {
-    const slotIssue = validateScheduledSlot(business, state.scheduledDate, normalizeScheduledTime24h(state.scheduledTime))
+    const normSchedTime = normalizeScheduledTime24h(state.scheduledTime)
+    const slotIssue = validateScheduledSlot(business, state.scheduledDate, normSchedTime)
     if (slotIssue) {
       return skip(slotIssue.reason, slotIssue.detail)
+    }
+    for (const pb of partnerBusinesses) {
+      const partnerIssue = validateScheduledSlot(pb.data, state.scheduledDate, normSchedTime)
+      if (partnerIssue) {
+        return skip(partnerIssue.reason, `${pb.data?.name || 'Tienda aliada'}: ${partnerIssue.detail}`)
+      }
     }
   }
 
@@ -2419,6 +2455,14 @@ let cachedZonesAndDeliveries: {
   fetchedAt: number
 } | null = null
 
+export function invalidateCachedBusinessDoc(businessId?: string): void {
+  if (!businessId) {
+    cachedBusinessDocs.clear()
+    return
+  }
+  cachedBusinessDocs.delete(businessId)
+}
+
 async function getCachedBusinessDoc(businessId: string, bypassCache = false): Promise<Record<string, any>> {
   if (!businessId) return {}
   const nowMs = Date.now()
@@ -2697,13 +2741,15 @@ function validateScheduledSlot(
     return { reason: 'scheduled_in_past', detail: `${dateKey} ${time24h}` }
   }
 
-  const schedule = bizData?.schedule
-  if (!schedule || typeof schedule !== 'object') return null
-  const dayIndex = new Date(`${dateKey}T12:00:00-05:00`).getUTCDay()
-  const dayCfg = getScheduleEntryForEcuadorDay(schedule, dayIndex)
+  const dayCfg = getEffectiveScheduleForDate(bizData as any, dateKey)
   if (!dayCfg) return null
   if (dayCfg.isOpen === false) {
-    return { reason: 'scheduled_outside_hours', detail: `${dateKey} es un día sin atención` }
+    return {
+      reason: 'scheduled_outside_hours',
+      detail: dayCfg.reason
+        ? `${dateKey} sin atención (${dayCfg.reason})`
+        : `${dateKey} es un día sin atención`,
+    }
   }
   const toMin = (value: unknown): number | null => {
     const m = String(value || '').trim().match(/^(\d{1,2}):(\d{2})$/)
@@ -2793,11 +2839,23 @@ function getScheduleClosureReason(
 }
 
 function getNextOpeningSummary(
-  schedule?: Record<string, any>,
+  bizOrSchedule?: Record<string, any>,
   now: Date = new Date(),
-  skipToday = false
+  skipToday = false,
+  specialDays?: Record<string, any>
 ): string | null {
-  if (!schedule || typeof schedule !== 'object') return null
+  const schedule =
+    bizOrSchedule && typeof bizOrSchedule === 'object' && 'schedule' in bizOrSchedule
+      ? bizOrSchedule.schedule
+      : bizOrSchedule
+  const effectiveSpecialDays =
+    specialDays ??
+    (bizOrSchedule && typeof bizOrSchedule === 'object' && 'specialDays' in bizOrSchedule
+      ? bizOrSchedule.specialDays
+      : undefined)
+  if ((!schedule || typeof schedule !== 'object') && (!effectiveSpecialDays || typeof effectiveSpecialDays !== 'object')) {
+    return null
+  }
   const labelsByDayIndex = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado']
 
   const parseHHMM = (val: string): number | null => {
@@ -2806,12 +2864,17 @@ function getNextOpeningSummary(
     return parseInt(m[1], 10) * 60 + parseInt(m[2], 10)
   }
 
-  const { dayOfWeekIndex, hours, minutes } = getEcuadorDate(now)
+  const { hours, minutes } = getEcuadorDate(now)
   const nowMin = (hours === 24 ? 0 : hours) * 60 + minutes
 
-  for (let offset = skipToday ? 1 : 0; offset < 7; offset++) {
-    const idx = (dayOfWeekIndex + offset) % 7
-    const dayCfg = getScheduleEntryForEcuadorDay(schedule, idx)
+  for (let offset = skipToday ? 1 : 0; offset < 14; offset++) {
+    const probeDate = new Date(now.getTime() + offset * 24 * 60 * 60 * 1000)
+    const dateKey = getTodayDateString(probeDate)
+    const idx = getEcuadorDate(probeDate).dayOfWeekIndex
+    const dayCfg = getEffectiveScheduleForDate(
+      { schedule, specialDays: effectiveSpecialDays } as any,
+      dateKey
+    )
     if (!dayCfg || dayCfg.isOpen === false || !dayCfg.open) continue
     const openMin = parseHHMM(dayCfg.open)
     if (openMin === null) continue
@@ -2826,7 +2889,7 @@ function getNextOpeningSummary(
       continue
     }
 
-    const prefix = offset === 1 ? `MAÑANA (${labelsByDayIndex[idx]})` : labelsByDayIndex[idx]
+    const prefix = offset === 1 ? `MAÑANA (${labelsByDayIndex[idx]})` : `${labelsByDayIndex[idx]} (${dateKey})`
     return `${prefix} a las ${openNice}${closeNice ? ` hasta las ${closeNice}` : ''}`
   }
 
@@ -2978,51 +3041,82 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
             : `Nota interna de cierre: El cierre aplica SOLO para NUEVOS pedidos. Si el cliente YA tiene una orden activa o ya realizó un pedido en este chat que fue recibido, NO menciones que la tienda está cerrada ni digas que no se pudo procesar; simplemente indícale con normalidad que su pedido está en proceso / siendo atendido. Para clientes que quieran hacer un pedido NUEVO, NO les digas "hoy cerramos a las ..." citando el horario habitual (porque ya cerramos por hoy) y NUNCA uses expresiones internas como "cerrados manualmente" o "cierre manual"; di simplemente que ahorita estamos cerrados, "Ya cerramos por hoy" o "Por hoy ya cerramos" — sin repetir "hoy" dos veces en la misma oración como "Hoy ya cerramos por hoy" (puedes mencionar de forma informativa cuándo vuelven a abrir, pero NO preguntes ni sugieras si desea agendar para la próxima apertura; solo agenda si el cliente lo pide expresamente por iniciativa propia).`
         )
       }
+      if (!delayedReopenTime12h) {
+        const nextOpen = getNextOpeningSummary(bizData, now, true)
+        if (nextOpen) {
+          lines.push(`Próxima apertura para nuevos pedidos: ${nextOpen}`)
+        }
+      }
     } else {
+      const todayKey = getTodayDateString(now)
+      const todayEffective = getEffectiveScheduleForDate(bizData as any, todayKey)
       if (storeIsOpenNow) {
-        const todayCfg = getScheduleEntryForEcuadorDay(bizData.schedule, getEcuadorDate(now).dayOfWeekIndex)
-        if (todayCfg?.open && todayCfg?.close) {
+        if (todayEffective?.open && todayEffective?.close) {
           lines.push(
-            `Estado actual: ABIERTA ahora mismo (horario de hoy: ${formatTime12h(todayCfg.open)} a ${formatTime12h(todayCfg.close)} — última hora permitida de entrega/agendamiento hoy: ${formatTime12h(todayCfg.close)}; PROHIBIDO aceptar o prometer entregas después de las ${formatTime12h(todayCfg.close)})`
+            `Estado actual: ABIERTA ahora mismo (horario de hoy${todayEffective.isSpecialDay ? ' — horario especial' : ''}: ${formatTime12h(todayEffective.open)} a ${formatTime12h(todayEffective.close)} — última hora permitida de entrega/agendamiento hoy: ${formatTime12h(todayEffective.close)}; PROHIBIDO aceptar o prometer entregas después de las ${formatTime12h(todayEffective.close)})`
           )
         } else {
           lines.push('Estado actual: ABIERTA ahora mismo')
         }
       } else {
-        const closureReason = getScheduleClosureReason(bizData.schedule, now)
-        if (closureReason === 'day_disabled') {
-          lines.push('Estado actual: HOY NO HAY ATENCIÓN (el día está desactivado en el horario de la tienda).')
+        const todaySpecial = getSpecialDayForDate(bizData as any, todayKey)
+        if (todaySpecial && !todaySpecial.isOpen) {
+          const spReason = typeof todaySpecial.reason === 'string' ? todaySpecial.reason.trim() : ''
           lines.push(
-            'Instrucción obligatoria de atención: No digas "ya cerramos", "por hoy cerramos" ni sugieras que hubo servicio más temprano. Comunica únicamente que hoy no hay atención (puedes mencionar de forma informativa cuándo es la próxima apertura), pero NO preguntes ni sugieras al cliente si desea agendar para otro día. Solo agenda si el cliente lo pide expresamente por iniciativa propia.'
+            `Estado actual: HOY NO HAY ATENCIÓN (la tienda registró que hoy ${todayKey} permanecerá cerrada${spReason ? ` — Motivo: ${spReason}` : ''}).`
           )
-        } else if (closureReason === 'after_closing') {
-          lines.push('Estado actual: CERRADA — la jornada de hoy ya terminó.')
           lines.push(
-            'Para nuevos pedidos di naturalmente "Ya cerramos por hoy" o "Por hoy ya cerramos" — nunca repitas "hoy" dos veces en la misma frase como "Hoy ya cerramos por hoy" (puedes mencionar de forma informativa cuándo vuelven a abrir), pero NO preguntes ni sugieras al cliente si desea agendar para la próxima apertura. Solo agenda si el cliente lo solicita expresamente por iniciativa propia.'
-          )
-        } else if (closureReason === 'before_opening') {
-          lines.push('Estado actual: CERRADA — la jornada de hoy aún no comienza.')
-          lines.push(
-            'Para nuevos pedidos di que aún no inicia la atención (no digas que ya cerraron) e indica a qué hora abren hoy; en este caso (y solo porque abren más tarde hoy mismo) SÍ puedes sugerirle amablemente si desea dejar su pedido agendado para la hora de apertura de hoy.'
+            spReason
+              ? `Instrucción obligatoria de atención: El cierre aplica SOLO para NUEVOS pedidos. Si el cliente YA tiene una orden activa en este chat, atiéndelo normalmente. Para clientes nuevos, explica amablemente que hoy la tienda no tiene atención por este motivo: "${spReason}" (puedes informar cuándo vuelven a abrir, pero NO sugieras agendar salvo que el cliente lo pida por iniciativa propia).`
+              : 'Instrucción obligatoria de atención: El cierre aplica SOLO para NUEVOS pedidos. Si el cliente YA tiene una orden activa en este chat, atiéndelo normalmente. Para clientes nuevos, comunica amablemente que hoy no hay atención (puedes informar cuándo vuelven a abrir, pero NO sugieras agendar salvo que el cliente lo pida por iniciativa propia).'
           )
         } else {
-          lines.push('Estado actual: CERRADA en este momento')
-          lines.push(
-            'Si la próxima apertura es otro día, NO preguntes ni sugieras al cliente agendar para la próxima apertura (solo agenda si el cliente lo pide expresamente por iniciativa propia).'
-          )
+          const closureReason = getScheduleClosureReason(bizData.schedule, now)
+          if (closureReason === 'day_disabled') {
+            lines.push('Estado actual: HOY NO HAY ATENCIÓN (el día está desactivado en el horario de la tienda).')
+            lines.push(
+              'Instrucción obligatoria de atención: No digas "ya cerramos", "por hoy cerramos" ni sugieras que hubo servicio más temprano. Comunica únicamente que hoy no hay atención (puedes mencionar de forma informativa cuándo es la próxima apertura), pero NO preguntes ni sugieras al cliente si desea agendar para otro día. Solo agenda si el cliente lo pide expresamente por iniciativa propia.'
+            )
+          } else if (closureReason === 'after_closing') {
+            lines.push('Estado actual: CERRADA — la jornada de hoy ya terminó.')
+            lines.push(
+              'Para nuevos pedidos di naturalmente "Ya cerramos por hoy" o "Por hoy ya cerramos" — nunca repitas "hoy" dos veces en la misma frase como "Hoy ya cerramos por hoy" (puedes mencionar de forma informativa cuándo vuelven a abrir), pero NO preguntes ni sugieras al cliente si desea agendar para la próxima apertura. Solo agenda si el cliente lo solicita expresamente por iniciativa propia.'
+            )
+          } else if (closureReason === 'before_opening') {
+            lines.push('Estado actual: CERRADA — la jornada de hoy aún no comienza.')
+            lines.push(
+              'Para nuevos pedidos di que aún no inicia la atención (no digas que ya cerraron) e indica a qué hora abren hoy; en este caso (y solo porque abren más tarde hoy mismo) SÍ puedes sugerirle amablemente si desea dejar su pedido agendado para la hora de apertura de hoy.'
+            )
+          } else {
+            lines.push('Estado actual: CERRADA en este momento')
+            lines.push(
+              'Si la próxima apertura es otro día, NO preguntes ni sugieras al cliente agendar para la próxima apertura (solo agenda si el cliente lo pide expresamente por iniciativa propia).'
+            )
+          }
         }
-      }
-    }
-    if (!storeIsOpenNow) {
-      const nextOpen = getNextOpeningSummary(bizData.schedule, now, manuallyClosed)
-      if (nextOpen) {
-        lines.push(`Próxima apertura para nuevos pedidos: ${nextOpen}`)
+        const nextOpen = getNextOpeningSummary(bizData, now, Boolean(todaySpecial && !todaySpecial.isOpen))
+        if (nextOpen) {
+          lines.push(`Próxima apertura para nuevos pedidos: ${nextOpen}`)
+        }
       }
     }
   }
   const scheduleStr = formatScheduleSummary(bizData.schedule)
   if (scheduleStr) {
     lines.push(`Horarios habituales (referencia): ${scheduleStr}`)
+  }
+  const upcomingSpecialDays = pruneExpiredSpecialDays(bizData.specialDays, getTodayDateString(now))
+  const upcomingSpecialEntries = Object.entries(upcomingSpecialDays).sort(([a], [b]) => a.localeCompare(b)).slice(0, 10)
+  if (upcomingSpecialEntries.length > 0) {
+    const dayLabels = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado']
+    const spLines = upcomingSpecialEntries.map(([dKey, cfg]) => {
+      const dow = new Date(`${dKey}T12:00:00-05:00`).getUTCDay()
+      const stateTxt = cfg.isOpen
+        ? `ABIERTO${cfg.open && cfg.close ? ` (${formatTime12h(cfg.open)} a ${formatTime12h(cfg.close)})` : ''}`
+        : 'CERRADO todo el día'
+      return `- ${dKey} (${dayLabels[dow]}): ${stateTxt}${cfg.reason ? ` — ${cfg.reason}` : ''}`
+    })
+    lines.push(`Días especiales / feriados registrados (tienen prioridad sobre el horario habitual):\n${spLines.join('\n')}`)
   }
 
   if (bizData.username) {
@@ -3481,7 +3575,7 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
             )
           )
 
-          const ownerBizMetaMap = new Map<string, { name: string; image?: string }>()
+          const ownerBizMetaMap = new Map<string, { name: string; image?: string; isOpenNow: boolean; isVisible: boolean }>()
           const ownerStockMapByBiz = new Map<string, Map<string, IngredientStockSummary>>()
 
           if (ownerBizIds.length > 0) {
@@ -3496,9 +3590,13 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
             )
             for (const { oId, bSnap, ingSnap } of ownerSnaps) {
               const bd = bSnap?.exists ? bSnap.data() || {} : {}
+              const isVisible = Boolean(bSnap?.exists) && bd.isActive !== false && bd.isHidden !== true
+              const isOpenNow = isVisible && isStoreOpen({ id: oId, ...(bd as any) })
               ownerBizMetaMap.set(oId, {
                 name: String(bd.name || oId).trim(),
                 image: typeof bd.image === 'string' ? bd.image : undefined,
+                isOpenNow,
+                isVisible,
               })
               const oStockMap = new Map<string, IngredientStockSummary>()
               if (ingSnap && !ingSnap.empty) {
@@ -3528,6 +3626,7 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
           }
 
           const sharedCatalogLines: string[] = []
+          const closedPartnerNames = new Set<string>()
           for (const { id: prodId, data: p } of sharedRawDocs) {
             if (sharedCatalogLines.length >= 60) break
             if (
@@ -3542,6 +3641,13 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
             if (!name) continue
             const ownerBizId = String(p.businessId || '').trim()
             const ownerMeta = ownerBizMetaMap.get(ownerBizId)
+            if (!ownerMeta || !ownerMeta.isVisible) continue
+            // Si la tienda principal está abierta pero la tienda aliada está CERRADA en este momento,
+            // no incluir sus productos en el catálogo activo para evitar ofrecer/confirmar pedidos inmediatos de una tienda cerrada.
+            if (storeIsOpenNow && !ownerMeta.isOpenNow) {
+              closedPartnerNames.add(ownerMeta.name)
+              continue
+            }
             const ownerName = ownerMeta?.name || 'Tienda aliada'
             const ownerStockMap = ownerStockMapByBiz.get(ownerBizId) || new Map<string, IngredientStockSummary>()
             const productForStock = { id: prodId, ...p } as unknown as Product
@@ -3619,12 +3725,22 @@ async function buildStoreContext(businessId: string, includeCatalog: boolean): P
           }
 
           if (sharedCatalogLines.length > 0) {
-            const partnerNamesList = Array.from(ownerBizMetaMap.values()).map((m) => m.name).join(', ')
+            const partnerNamesList = Array.from(ownerBizMetaMap.values())
+              .filter((m) => m.isVisible && (!storeIsOpenNow || m.isOpenNow))
+              .map((m) => m.name)
+              .join(', ')
             lines.push('')
             lines.push(
               `Productos compartidos de tiendas aliadas (${partnerNamesList} — se pueden combinar con el menú de ${storeName} en UN SOLO PEDIDO y un solo envío):`
             )
             lines.push(...sharedCatalogLines)
+          }
+          if (closedPartnerNames.size > 0) {
+            const closedList = Array.from(closedPartnerNames).join(', ')
+            lines.push('')
+            lines.push(
+              `Tiendas aliadas CERRADAS en este momento (${closedList}): PROHIBIDO ofrecer o incluir sus productos en pedidos inmediatos ahora mismo. Si el cliente pregunta por un producto de ${closedList}, infórmale amablemente que ${closedList} se encuentra cerrada en este momento y sugiérele opciones disponibles de ${storeName}.`
+            )
           }
         } catch (sharedErr) {
           console.warn('[AI Agent] Error cargando productos compartidos de tiendas aliadas:', sharedErr)

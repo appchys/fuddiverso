@@ -1,82 +1,241 @@
-import { Business, CoverageZone, Delivery, DeliveryAvailabilityMode } from '@/types'
+import type { Business, CoverageZone, Delivery, DeliveryAvailabilityMode, SpecialDaySchedule } from '@/types'
+import { calculateManualStatusExpiryEcuador } from '@/lib/store-assistant-availability-utils'
+
+const SPECIAL_DAY_DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/
 
 /**
- * Determina si la tienda está abierta considerando:
- * 1. Control manual (prioridad máxima)
- * 2. Horario configurado (si no hay control manual)
- * 
- * @param business - Objeto de negocio con horario y estado manual
- * @returns true si la tienda está abierta, false si está cerrada
+ * Filtra y devuelve únicamente los registros de días especiales válidos y vigentes
+ * (fecha >= `todayDateKey` en Ecuador), descartando fechas ya pasadas.
  */
-// Función para calcular cuándo debería expirar el control manual
-export function calculateManualStatusExpiry(business: Business): Date | null {
-  if (!business.schedule) {
-    console.warn('⚠️ calculateManualStatusExpiry: No business schedule found')
-    return null
+export function pruneExpiredSpecialDays(
+  specialDays: Record<string, SpecialDaySchedule> | null | undefined,
+  todayDateKey: string = getTodayDateString(new Date())
+): Record<string, SpecialDaySchedule> {
+  if (!specialDays || typeof specialDays !== 'object') return {}
+  const out: Record<string, SpecialDaySchedule> = {}
+  for (const [dateKey, entry] of Object.entries(specialDays)) {
+    if (!SPECIAL_DAY_DATE_KEY_RE.test(dateKey)) continue
+    if (dateKey < todayDateKey) continue
+    if (!entry || typeof entry !== 'object' || typeof entry.isOpen !== 'boolean') continue
+    const clean: SpecialDaySchedule = { isOpen: entry.isOpen }
+    if (entry.isOpen) {
+      if (typeof entry.open === 'string' && entry.open.trim()) clean.open = normalizeTime(entry.open)
+      if (typeof entry.close === 'string' && entry.close.trim()) clean.close = normalizeTime(entry.close)
+    }
+    if (typeof entry.reason === 'string' && entry.reason.trim()) {
+      clean.reason = entry.reason.trim().slice(0, 240)
+    }
+    out[dateKey] = clean
   }
+  return out
+}
 
-  const now = new Date()
-  const dayNames = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday']
-  const currentDay = dayNames[now.getDay()]
-  const currentMinutes = now.getHours() * 60 + now.getMinutes()
+/**
+ * Busca el día especial activo para una fecha específica `YYYY-MM-DD`.
+ */
+export function getSpecialDayForDate(
+  business: Pick<Business, 'specialDays'> | null | undefined,
+  dateStr: string
+): SpecialDaySchedule | null {
+  if (!business?.specialDays || typeof business.specialDays !== 'object') return null
+  if (!SPECIAL_DAY_DATE_KEY_RE.test(dateStr)) return null
+  const entry = business.specialDays[dateStr]
+  if (!entry || typeof entry !== 'object' || typeof entry.isOpen !== 'boolean') return null
+  return entry
+}
 
-  // Buscar el horario de hoy de forma insensible a mayúsculas
-  const scheduleKeys = Object.keys(business.schedule)
-  const todayKey = scheduleKeys.find(k => k.toLowerCase() === currentDay)
-  const todaySchedule = todayKey ? business.schedule[todayKey] : null
-
-
-  if (!todaySchedule || !todaySchedule.isOpen) {
-    // Si hoy está cerrado (o no hay horario), buscar próxima apertura en los próximos 7 días
-    for (let i = 1; i <= 7; i++) {
-      const nextDayIndex = (now.getDay() + i) % 7
-      const nextDayName = dayNames[nextDayIndex]
-      const nextDayKey = scheduleKeys.find(k => k.toLowerCase() === nextDayName)
-      const nextDaySchedule = nextDayKey ? business.schedule[nextDayKey] : null
-
-      if (nextDaySchedule && nextDaySchedule.isOpen) {
-        const expiryDate = new Date(now)
-        expiryDate.setDate(now.getDate() + i)
-        const [openH, openM] = normalizeTime(nextDaySchedule.open).split(':').map(Number)
-        expiryDate.setHours(openH, openM, 0, 0)
-        return expiryDate
+function getFallbackHoursFromWeeklySchedule(
+  schedule: Business['schedule'] | undefined,
+  dayOfWeekIndex: number
+): { open: string; close: string } {
+  const sameDay = schedule ? getScheduleEntryForDay(schedule, dayOfWeekIndex) : null
+  if (sameDay?.open && sameDay?.close) {
+    return { open: normalizeTime(sameDay.open), close: normalizeTime(sameDay.close) }
+  }
+  if (schedule && typeof schedule === 'object') {
+    for (const entry of Object.values(schedule)) {
+      if (entry && entry.isOpen && entry.open && entry.close) {
+        return { open: normalizeTime(entry.open), close: normalizeTime(entry.close) }
       }
     }
-    return null
-  }
-
-  const [openH, openM] = normalizeTime(todaySchedule.open).split(':').map(Number)
-  const [closeH, closeM] = normalizeTime(todaySchedule.close).split(':').map(Number)
-  const openMinutes = openH * 60 + openM
-  const closeMinutes = closeH * 60 + closeM
-
-  let expiryDate = new Date(now)
-
-  if (currentMinutes < openMinutes) {
-    // Antes de hora de apertura: expirar a la hora de apertura
-    expiryDate.setHours(openH, openM, 0, 0)
-  } else if (currentMinutes < closeMinutes) {
-    // Durante horario abierto: expirar a la hora de cierre
-    expiryDate.setHours(closeH, closeM, 0, 0)
-  } else {
-    // Después de hora de cierre: expirar mañana (o el próximo día que se abra) a la hora de apertura
-    for (let i = 1; i <= 7; i++) {
-      const nextDayIndex = (now.getDay() + i) % 7
-      const nextDayName = dayNames[nextDayIndex]
-      const nextDayKey = scheduleKeys.find(k => k.toLowerCase() === nextDayName)
-      const nextDaySchedule = nextDayKey ? business.schedule[nextDayKey] : null
-
-      if (nextDaySchedule && nextDaySchedule.isOpen) {
-        expiryDate.setDate(now.getDate() + i)
-        const [nextOpenH, nextOpenM] = normalizeTime(nextDaySchedule.open).split(':').map(Number)
-        expiryDate.setHours(nextOpenH, nextOpenM, 0, 0)
-        return expiryDate
+    for (const entry of Object.values(schedule)) {
+      if (entry && entry.open && entry.close) {
+        return { open: normalizeTime(entry.open), close: normalizeTime(entry.close) }
       }
     }
-    return null
+  }
+  return { open: '09:00', close: '18:00' }
+}
+
+/**
+ * Resuelve el horario efectivo de una tienda para una fecha concreta `YYYY-MM-DD`:
+ * 1. Si existe un registro específico en `business.specialDays[dateStr]`, tiene prioridad absoluta.
+ * 2. Si no existe, usa el horario semanal habitual (`business.schedule`).
+ */
+export function getEffectiveScheduleForDate(
+  business: Pick<Business, 'schedule' | 'specialDays'> | null | undefined,
+  dateStr: string
+): {
+  isOpen: boolean
+  open: string
+  close: string
+  isSpecialDay: boolean
+  reason?: string
+} | null {
+  if (!business || !SPECIAL_DAY_DATE_KEY_RE.test(dateStr)) return null
+  const dayOfWeekIndex = new Date(`${dateStr}T12:00:00-05:00`).getUTCDay()
+  const special = getSpecialDayForDate(business, dateStr)
+  if (special) {
+    if (!special.isOpen) {
+      return {
+        isOpen: false,
+        open: '',
+        close: '',
+        isSpecialDay: true,
+        ...(special.reason ? { reason: special.reason } : {}),
+      }
+    }
+    const fallback = getFallbackHoursFromWeeklySchedule(business.schedule, dayOfWeekIndex)
+    return {
+      isOpen: true,
+      open: special.open && special.open.trim() ? normalizeTime(special.open) : fallback.open,
+      close: special.close && special.close.trim() ? normalizeTime(special.close) : fallback.close,
+      isSpecialDay: true,
+      ...(special.reason ? { reason: special.reason } : {}),
+    }
   }
 
-  return expiryDate
+  const weekly = getScheduleEntryForDay(business.schedule, dayOfWeekIndex)
+  if (!weekly) return null
+  return {
+    isOpen: Boolean(weekly.isOpen),
+    open: weekly.open ? normalizeTime(weekly.open) : '',
+    close: weekly.close ? normalizeTime(weekly.close) : '',
+    isSpecialDay: false,
+  }
+}
+
+/**
+ * Convierte de forma segura cualquier representación de `manualStatusExpiry`
+ * (Date, Firestore Timestamp, `{ seconds }`, ISO string o milisegundos) a `Date | null`.
+ */
+export function parseManualStatusExpiryDate(rawExpiry: unknown): Date | null {
+  if (!rawExpiry) return null
+  if (rawExpiry instanceof Date) {
+    return Number.isNaN(rawExpiry.getTime()) ? null : rawExpiry
+  }
+  const anyExp = rawExpiry as any
+  if (typeof anyExp?.toDate === 'function') {
+    const d = anyExp.toDate()
+    return d instanceof Date && !Number.isNaN(d.getTime()) ? d : null
+  }
+  if (typeof anyExp?.toMillis === 'function') {
+    const d = new Date(anyExp.toMillis())
+    return Number.isNaN(d.getTime()) ? null : d
+  }
+  const secs = typeof anyExp?.seconds === 'number' ? anyExp.seconds : anyExp?._seconds
+  if (typeof secs === 'number') {
+    const d = new Date(secs * 1000)
+    return Number.isNaN(d.getTime()) ? null : d
+  }
+  if (typeof rawExpiry === 'string' || typeof rawExpiry === 'number') {
+    const d = new Date(rawExpiry)
+    return Number.isNaN(d.getTime()) ? null : d
+  }
+  return null
+}
+
+/**
+ * Indica si un override manual (`'open'` o `'closed'`) sigue vigente en `now`.
+ * Si `expectedStatus` se omite, verifica cualquiera de los dos estados.
+ */
+export function isManualStoreStatusActive(
+  business: Pick<Business, 'manualStoreStatus' | 'manualStatusExpiry'> | null | undefined,
+  expectedStatus?: 'open' | 'closed',
+  now: Date = new Date()
+): boolean {
+  if (!business || !business.manualStoreStatus) return false
+  if (expectedStatus && business.manualStoreStatus !== expectedStatus) return false
+  if (business.manualStoreStatus !== 'open' && business.manualStoreStatus !== 'closed') return false
+  if (!business.manualStatusExpiry) return true
+  const expiryDate = parseManualStatusExpiryDate(business.manualStatusExpiry)
+  if (!expiryDate) return true
+  return now < expiryDate
+}
+
+/**
+ * Si la tienda tiene un cierre manual VIGENTE, retorna la fecha en que expira
+ * (o `Infinity` representada como fecha lejana si no tiene expiración). Si no está
+ * cerrada manualmente o ya expiró, retorna `null`.
+ */
+export function getActiveManualCloseExpiry(
+  business: Pick<Business, 'manualStoreStatus' | 'manualStatusExpiry'> | null | undefined,
+  now: Date = new Date()
+): Date | null {
+  if (!isManualStoreStatusActive(business, 'closed', now)) return null
+  return (
+    parseManualStatusExpiryDate(business?.manualStatusExpiry) ??
+    new Date(now.getTime() + 365 * 24 * 60 * 60 * 1000)
+  )
+}
+
+/**
+ * Determina si la tienda está cerrada manualmente por TODO lo que resta del día de hoy
+ * (es decir, no reabre más tarde hoy dentro de su horario).
+ */
+export function isStoreManuallyClosedForRestOfToday(
+  business: Business | null | undefined,
+  now: Date = new Date()
+): boolean {
+  if (!business) return false
+  const todayStr = getTodayDateString(now)
+
+  // Si hoy está registrada como día especial CERRADO (y no hay apertura manual vigente por horas)
+  const todaySpecial = getSpecialDayForDate(business, todayStr)
+  if (todaySpecial && !todaySpecial.isOpen && !isManualStoreStatusActive(business, 'open', now)) {
+    return true
+  }
+
+  const activeCloseExpiry = getActiveManualCloseExpiry(business, now)
+  if (!activeCloseExpiry) return false
+
+  const expiryDateStr = getTodayDateString(activeCloseExpiry)
+  if (expiryDateStr > todayStr) return true
+
+  const todaySched = getEffectiveScheduleForDate(business, todayStr)
+  if (!todaySched || !todaySched.isOpen || !todaySched.open || !todaySched.close) {
+    return true
+  }
+
+  const [openH, openM] = normalizeTime(todaySched.open).split(':').map(Number)
+  const [closeH, closeM] = normalizeTime(todaySched.close).split(':').map(Number)
+  if ([openH, openM, closeH, closeM].some((n) => Number.isNaN(n))) {
+    return true
+  }
+  const openMin = openH * 60 + openM
+  const closeMin = closeH * 60 + closeM
+  const expEc = getEcuadorDate(activeCloseExpiry)
+  const expMin = expEc.hours * 60 + expEc.minutes
+
+  if (closeMin < openMin) {
+    // Turno nocturno que cruza medianoche: si expira hoy mismo antes de la medianoche y >= openMin, sí reabre hoy
+    return !(expMin >= openMin)
+  }
+  return expMin >= closeMin
+}
+
+/**
+ * Calcula cuándo debería expirar el control manual ('open' | 'closed') en zona horaria
+ * de Ecuador (America/Guayaquil, UTC-5).
+ */
+export function calculateManualStatusExpiry(
+  business: Business,
+  targetMode?: 'open' | 'closed',
+  now: Date = new Date()
+): Date | null {
+  const resolvedMode: 'open' | 'closed' =
+    targetMode ?? (business?.manualStoreStatus === 'open' ? 'open' : 'closed')
+  return calculateManualStatusExpiryEcuador(business?.schedule, now, resolvedMode)
 }
 
 /**
@@ -198,42 +357,16 @@ export function isStoreOpen(business: Business | null): boolean {
     if (!business) return false
 
     const now = new Date()
-    const { dayOfWeekIndex, hours: ecHours, minutes: ecMinutes } = getEcuadorDate(now)
+    const { hours: ecHours, minutes: ecMinutes } = getEcuadorDate(now)
+    const todayStr = getTodayDateString(now)
 
-    // 1. Control manual (prioridad máxima)
-    if (business.manualStoreStatus) {
-        if (business.manualStatusExpiry) {
-            const expiryTime = business.manualStatusExpiry instanceof Date 
-                ? business.manualStatusExpiry 
-                : (business.manualStatusExpiry as any).seconds 
-                    ? new Date((business.manualStatusExpiry as any).seconds * 1000)
-                    : new Date(business.manualStatusExpiry)
-            
-            // Si la expiración manual aún está vigente
-            if (now < expiryTime) {
-                return business.manualStoreStatus === 'open'
-            }
-        } else {
-            // Si no tiene fecha de expiración configurada, respetar el estado manual
-            return business.manualStoreStatus === 'open'
-        }
+    // 1. Control manual puntual por horas (prioridad máxima)
+    if (isManualStoreStatusActive(business, undefined, now)) {
+        return business.manualStoreStatus === 'open'
     }
 
-    // 2. Verificar horario automático (si el control manual expiró o no existe, se usa el horario)
-    if (!business.schedule) return false
-
-    const dayNamesEn = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday']
-    const dayNamesEs = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado']
-    const currentDayEn = dayNamesEn[dayOfWeekIndex]
-    const currentDayEs = dayNamesEs[dayOfWeekIndex]
-
-    const scheduleKeys = Object.keys(business.schedule)
-    const todayKey = scheduleKeys.find(k => {
-        const lower = k.toLowerCase()
-        return lower === currentDayEn || lower === currentDayEs
-    })
-
-    const todaySchedule = todayKey ? business.schedule[todayKey] : null
+    // 2. Registro por día específico (specialDays[YYYY-MM-DD]) o horario semanal habitual
+    const todaySchedule = getEffectiveScheduleForDate(business, todayStr)
 
     if (!todaySchedule || !todaySchedule.isOpen || !todaySchedule.open || !todaySchedule.close) {
         return false
@@ -256,9 +389,8 @@ export function isStoreOpen(business: Business | null): boolean {
 
     if (!isWithinSchedule) return false
 
-    // 3. Verificar si la tienda requiere Check-in Diario para abrir
-    if (business.requireDailyCheckIn) {
-        const todayStr = getTodayDateString(now)
+    // 3. Verificar si la tienda requiere Check-in Diario para abrir (salvo día especial explícitamente abierto)
+    if (business.requireDailyCheckIn && !todaySchedule.isSpecialDay) {
         const checkIn = business.dailyCheckInState
         // Solo abre si el check-in es para hoy y el estado fue confirmado como 'open'
         if (checkIn && checkIn.date === todayStr && checkIn.status === 'open') {
@@ -281,28 +413,20 @@ export function getStoreStatusDescription(business: Business | null): string {
     const now = new Date()
     const isOpen = isStoreOpen(business)
 
-    // Si hay estado manual, verificar si está activo o caducado
-    if (business.manualStoreStatus) {
-        let isExpired = false
-        if (business.manualStatusExpiry) {
-            const expiryTime = business.manualStatusExpiry instanceof Date 
-                ? business.manualStatusExpiry 
-                : (business.manualStatusExpiry as any).seconds 
-                    ? new Date((business.manualStatusExpiry as any).seconds * 1000)
-                    : new Date(business.manualStatusExpiry)
-            
-            if (now >= expiryTime) {
-                isExpired = true
-            }
-        }
+    // Si hay estado manual vigente, reportarlo directamente
+    if (isManualStoreStatusActive(business, undefined, now)) {
+        return business.manualStoreStatus === 'open' ? 'Abierto (Manual)' : 'Cerrado (Manual)'
+    }
 
-        if (!isExpired) {
-            return business.manualStoreStatus === 'open' ? 'Abierto (Manual)' : 'Cerrado (Manual)'
-        }
+    // Si hoy tiene registro de día especial (specialDays[today])
+    const todayStr = getTodayDateString(now)
+    const todaySpecial = getSpecialDayForDate(business, todayStr)
+    if (todaySpecial) {
+        if (!todaySpecial.isOpen) return 'Cerrado (Día especial)'
+        return isOpen ? 'Abierto (Día especial)' : 'Cerrado (Horario especial)'
     }
 
     if (business.requireDailyCheckIn) {
-        const todayStr = getTodayDateString(now)
         const checkIn = business.dailyCheckInState
         if (isOpen) {
             return 'Abierto (Check-in)'
@@ -405,9 +529,7 @@ export function isSpecificTimeOpen(business: Business | null, dateStr: string, t
         }
     }
 
-    const [year, month, day] = dateStr.split('-').map(Number)
-    const requestedDate = new Date(year, month - 1, day)
-    const schedule = getScheduleEntryForDay(business.schedule, requestedDate.getDay())
+    const schedule = getEffectiveScheduleForDate(business, dateStr)
 
     if (!schedule || !schedule.isOpen || !schedule.open || !schedule.close) return false
 
@@ -429,26 +551,17 @@ export function isSpecificTimeOpen(business: Business | null, dateStr: string, t
  */
 export function getStoreScheduleForDate(business: Business | null, dateStr: string) {
     if (!business || !dateStr) return null
-    const [year, month, day] = dateStr.split('-').map(Number)
-    const requestedDate = new Date(year, month - 1, day)
-    const dayIndex = requestedDate.getDay()
+    const dayIndex = new Date(`${dateStr}T12:00:00-05:00`).getUTCDay()
     const dayNamesEs = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado']
 
     return {
-        schedule: getScheduleEntryForDay(business.schedule, dayIndex),
+        schedule: getEffectiveScheduleForDate(business, dateStr),
         dayName: dayNamesEs[dayIndex] || ''
     }
 }
 
 function isManualStatusActiveNow(business: Business, status: 'open' | 'closed', now: Date = new Date()): boolean {
-    if (business.manualStoreStatus !== status) return false
-    if (!business.manualStatusExpiry) return true
-    const expiryTime = business.manualStatusExpiry instanceof Date
-        ? business.manualStatusExpiry
-        : (business.manualStatusExpiry as any).seconds
-            ? new Date((business.manualStatusExpiry as any).seconds * 1000)
-            : new Date(business.manualStatusExpiry)
-    return now < expiryTime
+    return isManualStoreStatusActive(business, status, now)
 }
 
 function minutesToHHMM(totalMinutes: number): string {
@@ -523,12 +636,13 @@ export function getSharedScheduleForDate(
             // Abierta manualmente hoy: no restringe la intersección de hoy
             continue
         }
-        if (isToday && isManualStatusActiveNow(biz, 'closed', now)) {
+        const activeCloseExpiry = isToday ? getActiveManualCloseExpiry(biz, now) : null
+        if (isToday && isStoreManuallyClosedForRestOfToday(biz, now)) {
             closedStoreNames.push(biz.name || 'Tienda')
             continue
         }
 
-        const entry = getScheduleEntryForDay(biz.schedule, dayIndex)
+        const entry = getEffectiveScheduleForDate(biz, dateStr)
         if (!entry || !entry.isOpen || !entry.open || !entry.close) {
             closedStoreNames.push(biz.name || 'Tienda')
             continue
@@ -541,9 +655,14 @@ export function getSharedScheduleForDate(
             continue
         }
 
-        const openMin = openH * 60 + openM
+        let openMin = openH * 60 + openM
         const rawCloseMin = closeH * 60 + closeM
         const effectiveCloseMin = rawCloseMin < openMin ? rawCloseMin + 24 * 60 : rawCloseMin
+
+        if (activeCloseExpiry && getTodayDateString(activeCloseExpiry) === todayStr) {
+            const expEc = getEcuadorDate(activeCloseExpiry)
+            openMin = Math.max(openMin, expEc.hours * 60 + expEc.minutes)
+        }
 
         if (!hasFiniteBounds) {
             maxOpenMinutes = openMin
@@ -689,54 +808,52 @@ export function getNextAvailableSlot(business: Business | null): { date: string,
     if (!business) return null
 
     const now = new Date()
+    const closedRestOfToday = isStoreManuallyClosedForRestOfToday(business, now)
+    const activeCloseExpiry = getActiveManualCloseExpiry(business, now)
 
-    // Si está cerrado manualmente, empezamos a buscar desde mañana
-    let startDayOffset = 0
-    if (business.manualStoreStatus === 'closed') {
-        startDayOffset = 1
-    }
+    // Si está cerrada manualmente por todo el resto de hoy, empezamos desde mañana
+    const startDayOffset = closedRestOfToday ? 1 : 0
 
     // Buscar en los próximos 7 días
     for (let i = startDayOffset; i < 7; i++) {
-        const d = new Date(now)
-        d.setDate(d.getDate() + i)
-        const schedule = getScheduleEntryForDay(business.schedule, d.getDay())
+        const d = new Date(now.getTime() + i * 24 * 60 * 60 * 1000)
+        const { hours: ecHours, minutes: ecMinutes } = getEcuadorDate(d)
+        const dateStr = getTodayDateString(d)
+        const schedule = getEffectiveScheduleForDate(business, dateStr)
 
         if (schedule && schedule.isOpen && schedule.open && schedule.close) {
-            const year = d.getFullYear()
-            const month = String(d.getMonth() + 1).padStart(2, '0')
-            const day = String(d.getDate()).padStart(2, '0')
-            const dateStr = `${year}-${month}-${day}`
 
-            // Si es hoy, verificar horas
+            // Si es hoy, verificar horas en zona horaria de Ecuador
             if (i === 0) {
-                const currentMinutes = now.getHours() * 60 + now.getMinutes()
+                const currentMinutes = ecHours * 60 + ecMinutes
 
                 const [closeH, closeM] = normalizeTime(schedule.close).split(':').map(Number)
                 const closeMinutes = closeH * 60 + closeM
 
                 const [openH, openM] = normalizeTime(schedule.open).split(':').map(Number)
-                const openMinutes = openH * 60 + openM
+                let openMinutes = openH * 60 + openM
+
+                // Si tiene cierre temporal con reapertura hoy (ej. untilTime 14:30), no ofrecer antes de esa hora
+                if (activeCloseExpiry && getTodayDateString(activeCloseExpiry) === dateStr) {
+                    const expEc = getEcuadorDate(activeCloseExpiry)
+                    openMinutes = Math.max(openMinutes, expEc.hours * 60 + expEc.minutes)
+                }
 
                 // Margen de 30 min mínimo para pedidos programados
                 const bufferMinutes = 30
                 const potentialStartMinutes = currentMinutes + bufferMinutes
 
                 // Horario nocturno cruzando medianoche (ej: 18:00 a 02:00)
-                const effectiveCloseMinutes = closeMinutes < openMinutes ? closeMinutes + 24 * 60 : closeMinutes
+                const effectiveCloseMinutes = closeMinutes < openH * 60 + openM ? closeMinutes + 24 * 60 : closeMinutes
 
-                // Si es antes de abrir, el slot es la hora de apertura
-                if (potentialStartMinutes < openMinutes) {
-                    return { date: dateStr, time: normalizeTime(schedule.open) }
+                // Si es antes de abrir, el slot es la hora de apertura efectiva
+                if (potentialStartMinutes < openMinutes && openMinutes < effectiveCloseMinutes) {
+                    return { date: dateStr, time: minutesToHHMM(openMinutes) }
                 }
 
                 // Si estamos dentro del tiempo operativo (y hay tiempo antes del cierre)
                 if (potentialStartMinutes < effectiveCloseMinutes) {
-                    const wrappedMinutes = potentialStartMinutes % (24 * 60)
-                    const h = Math.floor(wrappedMinutes / 60)
-                    const m = wrappedMinutes % 60
-                    const nextTime = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
-                    return { date: dateStr, time: nextTime }
+                    return { date: dateStr, time: minutesToHHMM(potentialStartMinutes) }
                 }
 
                 // Si ya no hay tiempo hoy, el loop continuará a mañana
@@ -819,23 +936,25 @@ export function getNextOpeningMessage(business: Business | null): string | null 
         }
     }
 
+    const activeCloseExpiry = getActiveManualCloseExpiry(business, now)
+
     // Buscar en los próximos 7 días
     for (let i = 0; i < 7; i++) {
-        const date = new Date(now)
-        date.setDate(date.getDate() + i)
-        const dayName = days[date.getDay()]
-        const schedule = business.schedule?.[dayName]
+        const probeDate = new Date(now.getTime() + i * 24 * 60 * 60 * 1000)
+        const { dayOfWeekIndex } = getEcuadorDate(probeDate)
+        const dateStr = getTodayDateString(probeDate)
+        const dayName = days[dayOfWeekIndex]
+        const schedule = getEffectiveScheduleForDate(business, dateStr)
 
-        if (schedule && schedule.isOpen) {
+        if (schedule && schedule.isOpen && schedule.open) {
             const [openH, openM] = normalizeTime(schedule.open).split(':').map(Number)
-            const openTime = new Date(date)
-            openTime.setHours(openH, openM, 0, 0)
+            const hh = String(openH).padStart(2, '0')
+            const mm = String(openM).padStart(2, '0')
+            const openTime = new Date(`${dateStr}T${hh}:${mm}:00-05:00`)
 
-            // Si es hoy Y ya pasó la hora de cierre, ignoramos (salvo que sea manual close, que igual ignoramos hoy)
-            // Si es hoy Y es antes de abrir, openTime > now.
-            // Si es hoy Y estamos en medio (pero cerrado manual), openTime < now.
-
-            if (openTime > now) {
+            // Si la tienda está cerrada manualmente hasta después de esta hora de apertura
+            // (ej. cerró por hoy antes de las 13:30), esta apertura de hoy NO ocurrirá.
+            if (openTime > now && (!activeCloseExpiry || openTime >= activeCloseExpiry)) {
                 const diffMs = openTime.getTime() - now.getTime()
                 const diffMins = Math.floor(diffMs / 60000)
 
@@ -1125,26 +1244,42 @@ export function getNextOpeningDate(business: Business | null): Date | null {
     if (isStoreOpen(business)) return null
 
     const now = new Date()
-    const days = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday']
+    const activeCloseExpiry = getActiveManualCloseExpiry(business, now)
 
-    // Si está cerrado manualmente, empezamos a buscar desde mañana
-    let startDayOffset = 0
-    if (business.manualStoreStatus === 'closed') {
-        startDayOffset = 1
+    // Si tiene un cierre temporal cuya expiración reabre hoy dentro del horario normal, retornar esa fecha exacta
+    if (activeCloseExpiry && activeCloseExpiry > now) {
+        const expEc = getEcuadorDate(activeCloseExpiry)
+        const expSched = getScheduleEntryForDay(business.schedule, expEc.dayOfWeekIndex)
+        if (expSched && expSched.isOpen && expSched.open && expSched.close) {
+            const [openH, openM] = normalizeTime(expSched.open).split(':').map(Number)
+            const [closeH, closeM] = normalizeTime(expSched.close).split(':').map(Number)
+            if (![openH, openM, closeH, closeM].some((n) => Number.isNaN(n))) {
+                const expMin = expEc.hours * 60 + expEc.minutes
+                const openMin = openH * 60 + openM
+                const closeMin = closeH * 60 + closeM
+                const withinScheduleAtExpiry =
+                    closeMin < openMin
+                        ? expMin >= openMin || expMin < closeMin
+                        : expMin >= openMin && expMin < closeMin
+                if (withinScheduleAtExpiry) {
+                    return activeCloseExpiry
+                }
+            }
+        }
     }
 
-    for (let i = startDayOffset; i < 7; i++) {
-        const date = new Date(now)
-        date.setDate(date.getDate() + i)
-        const dayName = days[date.getDay()]
-        const schedule = business.schedule?.[dayName]
+    for (let i = 0; i < 7; i++) {
+        const probeDate = new Date(now.getTime() + i * 24 * 60 * 60 * 1000)
+        const dateStr = getTodayDateString(probeDate)
+        const schedule = getEffectiveScheduleForDate(business, dateStr)
 
-        if (schedule && schedule.isOpen) {
+        if (schedule && schedule.isOpen && schedule.open) {
             const [openH, openM] = normalizeTime(schedule.open).split(':').map(Number)
-            const openTime = new Date(date)
-            openTime.setHours(openH, openM, 0, 0)
+            const hh = String(openH).padStart(2, '0')
+            const mm = String(openM).padStart(2, '0')
+            const openTime = new Date(`${dateStr}T${hh}:${mm}:00-05:00`)
 
-            if (i > 0 || openTime > now) {
+            if (openTime > now && (!activeCloseExpiry || openTime >= activeCloseExpiry)) {
                 return openTime
             }
         }

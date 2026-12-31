@@ -69,7 +69,8 @@ import {
   areAllStoresOpen,
   isSpecificTimeOpenForAll,
   getSharedScheduleForDate,
-  getSharedOpeningLabel
+  getSharedOpeningLabel,
+  isStoreManuallyClosedForRestOfToday
 } from '@/lib/store-utils'
 import { checkCartAvailability, getNextAvailableSlotForCart } from '@/lib/product-availability-utils'
 import { logDebug } from '@/lib/debug-log'
@@ -1606,7 +1607,7 @@ export function CheckoutContent({
   // Calcular fecha mínima para programación
   const getMinScheduledDate = () => {
     const now = new Date()
-    if (business?.manualStoreStatus === 'closed') {
+    if (isStoreManuallyClosedForRestOfToday(business, now)) {
       now.setDate(now.getDate() + 1)
     }
     return formatLocalDate(now)

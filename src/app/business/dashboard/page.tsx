@@ -37,7 +37,7 @@ import {
     sendWhatsAppToDelivery,
     getNextStatus
 } from '@/components/WhatsAppUtils'
-import { isStoreOpen, calculateManualStatusExpiry } from '@/lib/store-utils'
+import { isStoreOpen, calculateManualStatusExpiry, getTodayDateString, pruneExpiredSpecialDays } from '@/lib/store-utils'
 import { hasSharedProductsConfig, getSharedProductsConfigKey, getResolvedSharedProductsForBusiness } from '@/lib/shared-products'
 import { useConnectionStatus } from '@/hooks/useConnectionStatus'
 import { getOfflineQueue } from '@/lib/offline-queue'
@@ -1901,7 +1901,7 @@ export default function TodayOrdersPage() {
 
         let expiryTime: Date | null = null
         if (newStatus !== null) {
-            expiryTime = calculateManualStatusExpiry(business)
+            expiryTime = calculateManualStatusExpiry(business, newStatus)
         }
 
         const cleanedReason =
@@ -1972,6 +1972,63 @@ export default function TodayOrdersPage() {
             })
             .finally(() => {
                 setSavingStoreSchedule(false)
+            })
+    }
+
+    const handleSaveSpecialDays = (updatedSpecialDays: NonNullable<Business['specialDays']>) => {
+        if (!business?.id) return Promise.resolve()
+        const targetBusinessId = business.id
+        const todayStr = getTodayDateString(new Date())
+        const cleaned = pruneExpiredSpecialDays(updatedSpecialDays, todayStr)
+        const previousSpecialDays = business.specialDays
+        const previousManual = {
+            manualStoreStatus: business.manualStoreStatus,
+            manualStatusExpiry: business.manualStatusExpiry,
+            manualCloseReason: business.manualCloseReason,
+        }
+        const todaySpecial = cleaned[todayStr]
+        const clearManualForToday = Boolean(todaySpecial && !todaySpecial.isOpen)
+
+        const applyPatch = (patch: Partial<Business>) => {
+            setBusiness(prev => prev?.id === targetBusinessId ? { ...prev, ...patch } : prev)
+            setEditedBusiness(prev => prev?.id === targetBusinessId ? { ...prev, ...patch } : prev)
+            setBusinesses(prev => prev.map(b => b.id === targetBusinessId ? { ...b, ...patch } : b))
+        }
+
+        const updateData: any = {
+            specialDays: cleaned,
+            ...(clearManualForToday
+                ? {
+                    manualStoreStatus: null,
+                    manualStatusExpiry: null,
+                    manualCloseReason: todaySpecial?.reason || null,
+                }
+                : {}),
+        }
+
+        applyPatch({
+            specialDays: cleaned,
+            ...(clearManualForToday
+                ? {
+                    manualStoreStatus: null,
+                    manualStatusExpiry: undefined,
+                    manualCloseReason: todaySpecial?.reason || null,
+                }
+                : {}),
+        })
+
+        return updateBusiness(targetBusinessId, updateData)
+            .then(() => {
+                showToastMessage('Días especiales actualizados', 'bi-check-circle-fill')
+            })
+            .catch((e) => {
+                console.error('❌ Error updating special days:', e)
+                applyPatch({
+                    specialDays: previousSpecialDays,
+                    ...previousManual,
+                })
+                showToastMessage('No se pudieron guardar los días especiales', 'bi-exclamation-triangle')
+                throw e
             })
     }
 
@@ -4421,6 +4478,7 @@ export default function TodayOrdersPage() {
                             savingSchedule={savingStoreSchedule}
                             onSetStoreStatus={handleSetStoreStatus}
                             onSaveSchedule={handleSaveStoreSchedule}
+                            onSaveSpecialDays={handleSaveSpecialDays}
                             updatingDeliveryTime={updatingDeliveryTime}
                             onUpdateDeliveryTime={handleUpdateDeliveryTime}
                         />

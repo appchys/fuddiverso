@@ -1,7 +1,7 @@
 import { FieldValue, Timestamp } from 'firebase-admin/firestore'
 import { ensureAdminDb } from '@/lib/firebase-admin'
 import { buildCanonicalOrderTimingDates } from '@/lib/order-timing'
-import { isStoreOpen } from '@/lib/store-utils'
+import { isStoreOpen, pruneExpiredSpecialDays } from '@/lib/store-utils'
 import { calculateCommissionPricing, getBusinessCommissionSettings } from '@/lib/price-utils'
 import { evaluateProductStock, getAvailableStockUnits } from '@/lib/stock-utils'
 import type { IngredientStockSummary } from '@/lib/database'
@@ -10,6 +10,7 @@ import {
   buildGeminiThinkingConfig,
   formatLearnedRuleExpiry,
   getAiAgentConfig,
+  invalidateCachedBusinessDoc,
   runTextCompletionWithProviders,
   saveAiAgentConfig,
   type AiProviderId,
@@ -61,9 +62,11 @@ import {
 } from '@/lib/order-timing-metrics'
 import { getImmediateEstimatedMinutes } from '@/lib/delivery-time-utils'
 import {
+  calculateManualStatusExpiryEcuador,
   computeProductAvailabilityUpdate,
   computeVariantAvailabilityUpdate,
   detectDelayedOpeningTimeFromText,
+  detectFullDayCloseFromText,
   replyClaimsStoreActionExecuted,
   resolveProductAvailabilityTarget,
   type ProductAvailabilityActionInput,
@@ -249,6 +252,7 @@ interface PublicStoreDirectoryEntry {
   categories?: string[]
   isActive: boolean
   schedule?: any
+  specialDays?: any
   manualStoreStatus?: any
   manualStatusExpiry?: any
   sharedPartnerBusinessIds?: string[]
@@ -420,6 +424,7 @@ async function getBusinessIndex(): Promise<CachedBusinessPhoneIndex> {
           : undefined,
         isActive,
         schedule: data.schedule,
+        specialDays: data.specialDays,
         manualStoreStatus: data.manualStoreStatus,
         manualStatusExpiry: data.manualStatusExpiry,
         sharedPartnerBusinessIds: Array.isArray(data.sharedPartnerBusinessIds)
@@ -1136,58 +1141,6 @@ function makeEcuadorDate(dateKey: string, h: number, m: number): Date {
   return new Date(`${dateKey}T${hh}:${mm}:00-05:00`)
 }
 
-/**
- * Calcula cuándo expira un estado manual ('open' | 'closed') en zona horaria Ecuador (UTC-5),
- * evitando errores cuando el worker corre en servidores UTC.
- */
-function calculateManualStatusExpiryEcuador(schedule: any, now: Date): Date {
-  const ecNow = toEcuadorDateParts(now)
-  const endOfToday = new Date(`${ecNow.dateKey}T23:59:59-05:00`)
-  if (!schedule || typeof schedule !== 'object') {
-    return endOfToday
-  }
-
-  const scheduleKeys = Object.keys(schedule)
-  const getDaySched = (dayIdx: number) => {
-    const enKey = DAY_KEYS_EN[dayIdx]
-    const matched = scheduleKeys.find((k) => k.toLowerCase() === enKey)
-    return matched ? schedule[matched] : null
-  }
-
-  const todaySched = getDaySched(ecNow.dayOfWeek)
-  const nowMinutes = Number(ecNow.timeStr.slice(0, 2)) * 60 + Number(ecNow.timeStr.slice(3, 5))
-
-  if (todaySched && todaySched.isOpen) {
-    const openPair = normalizeHHMM(todaySched.open)
-    const closePair = normalizeHHMM(todaySched.close)
-    if (openPair && closePair) {
-      const openMin = openPair[0] * 60 + openPair[1]
-      const closeMin = closePair[0] * 60 + closePair[1]
-      if (nowMinutes < openMin) {
-        return makeEcuadorDate(ecNow.dateKey, openPair[0], openPair[1])
-      }
-      if (nowMinutes < closeMin) {
-        return makeEcuadorDate(ecNow.dateKey, closePair[0], closePair[1])
-      }
-    }
-  }
-
-  // Buscar próxima apertura en los próximos 7 días
-  for (let i = 1; i <= 7; i++) {
-    const nextDateKey = shiftDateKey(now, i)
-    const nextDayIdx = (ecNow.dayOfWeek + i) % 7
-    const nextSched = getDaySched(nextDayIdx)
-    if (nextSched && nextSched.isOpen) {
-      const openPair = normalizeHHMM(nextSched.open)
-      if (openPair) {
-        return makeEcuadorDate(nextDateKey, openPair[0], openPair[1])
-      }
-    }
-  }
-
-  return endOfToday
-}
-
 async function buildBusinessMetricsContext(
   biz: MatchedBusiness,
   now: Date
@@ -1817,6 +1770,21 @@ async function buildBusinessMetricsContext(
             .join(' | ')}`,
         ]
       : []),
+    ...(() => {
+      const activeSpecials = pruneExpiredSpecialDays(bizData?.specialDays, todayKey)
+      const entries = Object.entries(activeSpecials).sort(([a], [b]) => a.localeCompare(b))
+      if (entries.length === 0) return []
+      return [
+        `- Días especiales / excepciones por fecha: ${entries
+          .map(([dKey, cfg]) => {
+            const label = cfg.isOpen
+              ? `Abierto${cfg.open && cfg.close ? ` (${cfg.open}-${cfg.close})` : ''}`
+              : 'Cerrado todo el día'
+            return `${dKey}: ${label}${cfg.reason ? ` [${cfg.reason}]` : ''}`
+          })
+          .join(' | ')}`,
+      ]
+    })(),
     ...(deliveryTimeMin > 0 ? [`- Tiempo de entrega configurado: ${deliveryTimeMin} min`] : []),
     '',
     `[HOY ${todayKey}]`,
@@ -1986,6 +1954,18 @@ type StoreAssistantAction =
       mode: 'open' | 'closed' | 'auto'
       untilTime?: string
       reason?: string
+    }
+  | {
+      type: 'set_store_special_days'
+      businessId: string
+      days: Array<{
+        date: string // YYYY-MM-DD
+        isOpen?: boolean
+        open?: string
+        close?: string
+        reason?: string
+        remove?: boolean
+      }>
     }
   | {
       type: 'update_store_schedule'
@@ -2503,6 +2483,23 @@ async function executeStoreAssistantActions(
       signal: AbortSignal.timeout(3000),
     }).catch(() => {})
   }
+  const notifyStoreAvailabilityChanged = (
+    targetBusinessId: string,
+    bizData?: Record<string, any> | null
+  ) => {
+    cachedBusinessPhoneIndex = null
+    invalidateCachedBusinessDoc(targetBusinessId)
+    triggerStoreRevalidationRemote(targetBusinessId)
+    if (Array.isArray(bizData?.sharedPartnerBusinessIds)) {
+      for (const rawPartnerId of bizData!.sharedPartnerBusinessIds) {
+        const partnerId = String(rawPartnerId || '').trim()
+        if (partnerId && partnerId !== targetBusinessId) {
+          invalidateCachedBusinessDoc(partnerId)
+          triggerStoreRevalidationRemote(partnerId)
+        }
+      }
+    }
+  }
   const allBatchActions = actions.slice(0, 10)
 
   for (let actionIdx = 0; actionIdx < allBatchActions.length; actionIdx++) {
@@ -2570,6 +2567,128 @@ async function executeStoreAssistantActions(
           action,
           ok: false,
           summary: 'Tienda no autorizada para este número',
+        })
+        continue
+      }
+      if (action.type === 'set_store_special_days') {
+        const rawDays = Array.isArray(action.days) ? action.days : []
+        if (rawDays.length === 0) {
+          results.push({ action, ok: false, summary: 'No se especificaron fechas para registrar días especiales' })
+          continue
+        }
+        const bizRef = db.collection('businesses').doc(businessId)
+        const bizSnap = await bizRef.get()
+        if (!bizSnap.exists) {
+          results.push({ action, ok: false, summary: 'Tienda no encontrada' })
+          continue
+        }
+        const bizData = bizSnap.data() || {}
+        const ecNow = toEcuadorDateParts(now)
+        const nextSpecialDays = pruneExpiredSpecialDays(bizData.specialDays, ecNow.dateKey)
+        const updatedLabels: string[] = []
+        const invalidErrors: string[] = []
+        let touchedToday = false
+        let todayForcedClosed = false
+        let todayReason: string | null = null
+
+        for (const item of rawDays) {
+          const dateStr = String(item?.date || '').trim()
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+            invalidErrors.push(`fecha inválida "${dateStr}" (usa YYYY-MM-DD)`)
+            continue
+          }
+          if (dateStr < ecNow.dateKey) {
+            invalidErrors.push(`la fecha ${dateStr} ya pasó`)
+            continue
+          }
+          if (item.remove === true) {
+            delete nextSpecialDays[dateStr]
+            updatedLabels.push(`${dateStr}: vuelto al horario habitual`)
+            if (dateStr === ecNow.dateKey) touchedToday = true
+            continue
+          }
+          const isOpen = Boolean(item.isOpen)
+          const cleanReason =
+            typeof item.reason === 'string' && item.reason.trim()
+              ? item.reason.trim().slice(0, 240)
+              : undefined
+
+          if (!isOpen) {
+            nextSpecialDays[dateStr] = {
+              isOpen: false,
+              ...(cleanReason ? { reason: cleanReason } : {}),
+            }
+            updatedLabels.push(`${dateStr}: Cerrado todo el día${cleanReason ? ` (${cleanReason})` : ''}`)
+            if (dateStr === ecNow.dateKey) {
+              touchedToday = true
+              todayForcedClosed = true
+              todayReason = cleanReason || null
+            }
+          } else {
+            let normOpen: string | undefined
+            let normClose: string | undefined
+            if (item.open !== undefined && String(item.open).trim()) {
+              const parsed = normalizeScheduleTimeHHMM(String(item.open))
+              if (!parsed) {
+                invalidErrors.push(`hora de apertura inválida "${item.open}" para ${dateStr}`)
+                continue
+              }
+              normOpen = parsed
+            }
+            if (item.close !== undefined && String(item.close).trim()) {
+              const parsed = normalizeScheduleTimeHHMM(String(item.close))
+              if (!parsed) {
+                invalidErrors.push(`hora de cierre inválida "${item.close}" para ${dateStr}`)
+                continue
+              }
+              normClose = parsed
+            }
+            nextSpecialDays[dateStr] = {
+              isOpen: true,
+              ...(normOpen ? { open: normOpen } : {}),
+              ...(normClose ? { close: normClose } : {}),
+              ...(cleanReason ? { reason: cleanReason } : {}),
+            }
+            const hoursTag = normOpen && normClose ? ` (${normOpen}–${normClose})` : ' (horario habitual)'
+            updatedLabels.push(`${dateStr}: Abierto${hoursTag}${cleanReason ? ` — ${cleanReason}` : ''}`)
+            if (dateStr === ecNow.dateKey) touchedToday = true
+          }
+        }
+
+        if (updatedLabels.length === 0) {
+          results.push({
+            action,
+            ok: false,
+            summary: invalidErrors.join('; ') || 'No se pudo aplicar ningún registro de día especial',
+          })
+          continue
+        }
+
+        const updatePayload: Record<string, any> = {
+          specialDays: nextSpecialDays,
+          updatedAt: FieldValue.serverTimestamp(),
+        }
+        if (touchedToday) {
+          // Limpiar cualquier control manual puntual de hoy que contradiga el registro del día
+          updatePayload.manualStoreStatus = null
+          updatePayload.manualStatusExpiry = null
+          updatePayload.manualCloseReason = todayForcedClosed ? todayReason : null
+          if (bizData.requireDailyCheckIn === true && todayForcedClosed) {
+            updatePayload.dailyCheckInState = {
+              date: ecNow.dateKey,
+              status: 'closed',
+              updatedAt: FieldValue.serverTimestamp(),
+              updatedBy: 'whatsapp_admin',
+            }
+          }
+        }
+
+        await bizRef.update(updatePayload)
+        notifyStoreAvailabilityChanged(businessId, bizData)
+        results.push({
+          action,
+          ok: true,
+          summary: `Días especiales actualizados en ${bizData.name || businessId}: ${updatedLabels.join(', ')}`,
         })
         continue
       }
@@ -2655,7 +2774,7 @@ async function executeStoreAssistantActions(
           schedule: currentSchedule,
           updatedAt: FieldValue.serverTimestamp(),
         })
-        cachedBusinessPhoneIndex = null
+        notifyStoreAvailabilityChanged(businessId, bizData)
         results.push({
           action,
           ok: true,
@@ -2677,13 +2796,17 @@ async function executeStoreAssistantActions(
         }
         const bizData = bizSnap.data() || {}
         if (mode === 'auto') {
+          const ecNowAuto = toEcuadorDateParts(now)
+          const cleanedSpecialDays = pruneExpiredSpecialDays(bizData.specialDays, ecNowAuto.dateKey)
+          delete cleanedSpecialDays[ecNowAuto.dateKey]
           await bizRef.update({
             manualStoreStatus: null,
             manualStatusExpiry: null,
             manualCloseReason: null,
+            specialDays: cleanedSpecialDays,
             updatedAt: FieldValue.serverTimestamp(),
           })
-          cachedBusinessPhoneIndex = null
+          notifyStoreAvailabilityChanged(businessId, bizData)
           results.push({
             action,
             ok: true,
@@ -2701,11 +2824,13 @@ async function executeStoreAssistantActions(
               : undefined
           let wasInterceptedDelayedOpen = false
 
-          // Barrera determinista: si el modelo intentó abrir ahora mismo cuando el mensaje
-          // indica una hora futura de apertura hoy (ej. "La tienda abre a las 14:30"),
-          // convertirlo a cierre temporal hasta esa hora.
-          if (effectiveMode === 'open' && !effectiveUntilTime && meta.incomingText) {
-            const delayed = detectDelayedOpeningTimeFromText(meta.incomingText, nowEcuadorMinutes)
+          // Barrera determinista 1: si el modelo intentó abrir ahora mismo cuando el mensaje
+          // indica una hora futura de apertura hoy (ej. "La tienda abre a las 14:30") o pide
+          // cerrar por hoy, corregir determinísticamente.
+          if (effectiveMode === 'open' && meta.incomingText) {
+            const delayed = !effectiveUntilTime
+              ? detectDelayedOpeningTimeFromText(meta.incomingText, nowEcuadorMinutes)
+              : null
             if (delayed) {
               effectiveMode = 'closed'
               effectiveUntilTime = delayed.hhmm
@@ -2713,6 +2838,27 @@ async function executeStoreAssistantActions(
               console.warn(
                 `[Store Assistant] Interceptado set_store_status(open) en "${bizData.name || businessId}" -> cierre temporal hasta ${delayed.hhmm} por texto: "${meta.incomingText.slice(0, 120)}"`
               )
+            } else if (detectFullDayCloseFromText(meta.incomingText, nowEcuadorMinutes)) {
+              effectiveMode = 'closed'
+              effectiveUntilTime = undefined
+              console.warn(
+                `[Store Assistant] Interceptado set_store_status(open) en "${bizData.name || businessId}" -> cierre por hoy completo por texto: "${meta.incomingText.slice(0, 120)}"`
+              )
+            }
+          }
+
+          // Barrera determinista 2: si el modelo puso untilTime al cerrar, pero el usuario
+          // pidió explícitamente cerrar por todo el día o ni siquiera mencionó una hora en su mensaje,
+          // descartar el untilTime inventado para garantizar que cierre todo el día.
+          if (effectiveMode === 'closed' && effectiveUntilTime && meta.incomingText) {
+            if (
+              detectFullDayCloseFromText(meta.incomingText, nowEcuadorMinutes) ||
+              !/\d/.test(meta.incomingText)
+            ) {
+              console.warn(
+                `[Store Assistant] Descartado untilTime="${effectiveUntilTime}" no solicitado en "${bizData.name || businessId}" para cierre de día completo: "${meta.incomingText.slice(0, 120)}"`
+              )
+              effectiveUntilTime = undefined
             }
           }
 
@@ -2791,7 +2937,7 @@ async function executeStoreAssistantActions(
             }
 
             await bizRef.update(updatePayload)
-            cachedBusinessPhoneIndex = null
+            notifyStoreAvailabilityChanged(businessId, bizData)
             const expParts = toEcuadorDateParts(customExpiry)
             const storeLabel = String(bizData.name || 'la tienda').trim()
             const scheduleNote =
@@ -2820,23 +2966,64 @@ async function executeStoreAssistantActions(
                   }
                 : {}),
             })
-          } else {
-            const expiry = calculateManualStatusExpiryEcuador(bizData.schedule, now)
-            await bizRef.update({
-              manualStoreStatus: effectiveMode,
-              manualStatusExpiry: expiry,
+          } else if (effectiveMode === 'closed') {
+            // Cierre por todo el día de hoy: registrar como día especial de hoy (specialDays[YYYY-MM-DD])
+            // para que dure exactamente todo el día calendario de hoy y caduque automáticamente mañana.
+            const nextSpecialDays = pruneExpiredSpecialDays(bizData.specialDays, ecNow.dateKey)
+            nextSpecialDays[ecNow.dateKey] = {
+              isOpen: false,
+              ...(cleanReason ? { reason: cleanReason } : {}),
+            }
+            const updatePayload: Record<string, any> = {
+              specialDays: nextSpecialDays,
+              manualStoreStatus: null,
+              manualStatusExpiry: null,
               manualCloseReason: cleanReason,
               updatedAt: FieldValue.serverTimestamp(),
+            }
+            if (bizData.requireDailyCheckIn === true) {
+              updatePayload.dailyCheckInState = {
+                date: ecNow.dateKey,
+                status: 'closed',
+                updatedAt: FieldValue.serverTimestamp(),
+                updatedBy: 'whatsapp_admin',
+              }
+            }
+            await bizRef.update(updatePayload)
+            notifyStoreAvailabilityChanged(businessId, bizData)
+            results.push({
+              action,
+              ok: true,
+              summary: `Tienda registrada como cerrada todo el día de hoy (${ecNow.dateKey})${cleanReason ? ` — Motivo: ${cleanReason}` : ''}`,
             })
-            cachedBusinessPhoneIndex = null
+          } else {
+            const expiry = calculateManualStatusExpiryEcuador(bizData.schedule, now, effectiveMode)
+            const nextSpecialDays = pruneExpiredSpecialDays(bizData.specialDays, ecNow.dateKey)
+            if (nextSpecialDays[ecNow.dateKey]?.isOpen === false) {
+              delete nextSpecialDays[ecNow.dateKey]
+            }
+            const updatePayload: Record<string, any> = {
+              specialDays: nextSpecialDays,
+              manualStoreStatus: effectiveMode,
+              manualStatusExpiry: expiry,
+              manualCloseReason: null,
+              updatedAt: FieldValue.serverTimestamp(),
+            }
+            if (bizData.requireDailyCheckIn === true) {
+              updatePayload.dailyCheckInState = {
+                date: ecNow.dateKey,
+                status: 'open',
+                updatedAt: FieldValue.serverTimestamp(),
+                updatedBy: 'whatsapp_admin',
+              }
+            }
+            await bizRef.update(updatePayload)
+            notifyStoreAvailabilityChanged(businessId, bizData)
             const expParts = toEcuadorDateParts(expiry)
             results.push({
               action,
               ok: true,
-              summary:
-                effectiveMode === 'closed'
-                  ? `Tienda cerrada manualmente (hasta ${expParts.dateKey} ${expParts.timeStr})${cleanReason ? ` — Motivo: ${cleanReason}` : ''}`
-                  : `Tienda abierta manualmente (hasta ${expParts.dateKey} ${expParts.timeStr})`,
+              summary: `Tienda abierta manualmente (hasta ${expParts.dateKey} ${expParts.timeStr})`,
             })
           }
         }
@@ -2853,6 +3040,8 @@ async function executeStoreAssistantActions(
           deliveryTime: mins,
           updatedAt: FieldValue.serverTimestamp(),
         })
+        invalidateCachedBusinessDoc(businessId)
+        triggerStoreRevalidationRemote(businessId)
         results.push({
           action,
           ok: true,
@@ -5453,7 +5642,11 @@ export async function handleAdminWhatsAppStoreInquiry(params: {
     '   Si el usuario indica un motivo al cerrar la tienda, inclúyelo SIEMPRE en "reason" (claro y apropiado para que Iris pueda informarlo luego a los clientes). El motivo NO es obligatorio: si el usuario no da motivo, cierra directamente sin preguntar por uno.',
     '1b. Modificar el horario semanal recurrente de una tienda (abrir/cerrar días fijos como "todos los domingos", o cambiar horas de apertura/cierre en formato 24h HH:mm):',
     '   {"type":"update_store_schedule","businessId":"ID_TIENDA","days":[{"day":"sunday","isOpen":false},{"day":"monday","isOpen":true,"open":"13:30","close":"19:00"}]}',
-    '   Días válidos: "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday". Si solo cambia si abre o cierra un día (ej. "cierra todos los domingos"), envía solo {"day":"sunday","isOpen":false} y el sistema conserva las horas previas. Usa SIEMPRE esta acción (y NO set_store_status) cuando pidan cierres o cambios recurrentes por día de la semana.',
+    '   Días válidos: "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday". Si solo cambia si abre o cierra un día (ej. "cierra todos los domingos"), envía solo {"day":"sunday","isOpen":false} y el sistema conserva las horas previas. Usa SIEMPRE esta acción (y NO set_store_status ni set_store_special_days) cuando pidan cierres o cambios recurrentes por día de la semana.',
+    '1c. Registrar o quitar días especiales / feriados por FECHA EXACTA YYYY-MM-DD (tiene prioridad por encima del horario semanal habitual y caduca automáticamente al terminar esa fecha):',
+    '   {"type":"set_store_special_days","businessId":"ID_TIENDA","days":[{"date":"YYYY-MM-DD","isOpen":false,"reason":"Feriado opcional"},{"date":"YYYY-MM-DD","isOpen":true,"open":"10:00","close":"16:00","reason":"Horario especial opcional"}]}',
+    '   Para eliminar una excepción ya registrada y volver al horario normal de esa fecha: {"date":"YYYY-MM-DD","remove":true}.',
+    '   USA SIEMPRE set_store_special_days cuando la tienda diga: "hoy no abrimos", "cerrar tienda por hoy", "mañana 1 de enero no abrimos", "el viernes y sábado cerramos por feriado", "este domingo sí vamos a abrir de 10:00 a 16:00", etc. Usa las fechas exactas YYYY-MM-DD del calendario de arriba. Si abre un día especial y no especifica horas, omite "open" y "close" para que use su horario habitual.',
     '2. Cambiar tiempo estimado de entrega (en minutos, 5-180):',
     '   {"type":"set_store_delivery_time","businessId":"ID_TIENDA","minutes":45}',
     '2b. Registrar / crear un pedido nuevo directamente en Fuddi (con opción de asignar repartidor en el mismo paso):',
