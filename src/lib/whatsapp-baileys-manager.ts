@@ -25,7 +25,11 @@ import {
 import { sanitizeOutgoingAiReply } from '@/lib/iris-text-utils'
 import { updateAiAgentLogOutcome } from '@/lib/ai-agent-logs'
 import { evaluateCompletedOrderInsight, getAiInsightsConfig } from '@/lib/ai-agent-insights'
-import { evaluateChatAiPause, findActiveHumanReplyInHistory } from '@/lib/ai-pause-utils'
+import {
+  evaluateChatAiPause,
+  findActiveHumanReplyInHistory,
+  isHumanOutgoingMessage,
+} from '@/lib/ai-pause-utils'
 import {
   looksLikeTrainingCommand,
   trainerPhoneMatchKey,
@@ -3473,10 +3477,22 @@ class WhatsAppBaileysManager {
         this.cancelPendingAiDebounce(session, `phone:${normPhone}`)
         this.cancelPendingAiDebounce(session, `phone_${normPhone}`)
       }
-      const isStoreHumanReply =
-        Boolean(session.businessId) && session.businessId !== ADMIN_WHATSAPP_SESSION_ID
-      const aiCfgForPause = isStoreHumanReply
-        ? await getAiAgentConfig(session.businessId).catch(() => null)
+      if (session.businessId === ADMIN_WHATSAPP_SESSION_ID) {
+        const adminCancelKey = normalizeEcuadorPhone(normPhone) || remoteJid
+        const pendingAdminBatch = this.adminDebounceBuffers.get(adminCancelKey)
+        if (pendingAdminBatch) {
+          clearTimeout(pendingAdminBatch.timer)
+          this.adminDebounceBuffers.delete(adminCancelKey)
+        }
+        this.adminInFlightBatches.delete(adminCancelKey)
+        this.adminLatestGeneration.set(
+          adminCancelKey,
+          (this.adminLatestGeneration.get(adminCancelKey) || 0) + 1
+        )
+      }
+      const hasBusinessForPause = Boolean(session.businessId)
+      const aiCfgForPause = hasBusinessForPause
+        ? await getAiAgentConfig(toSafeFirestoreDocId(session.businessId)).catch(() => null)
         : null
       const pauseMinutes = Number(aiCfgForPause?.pauseOnHumanReplyMinutes || 0)
       const pauseNowMs = Date.now()
@@ -5481,11 +5497,23 @@ class WhatsAppBaileysManager {
         const normPhoneForDoc = normalizeEcuadorPhone(rawCandidatePhone)
         const isManualStoreHumanReply =
           resolvedSource === 'baileys' &&
-          !replyId.startsWith('store_order_') &&
           Boolean(session.businessId) &&
-          session.businessId !== ADMIN_WHATSAPP_SESSION_ID
+          isHumanOutgoingMessage({ fromMe: true, source: resolvedSource, id: replyId })
+        if (isManualStoreHumanReply && session.businessId === ADMIN_WHATSAPP_SESSION_ID) {
+          const adminCancelKey = normalizeEcuadorPhone(normPhoneForDoc || rawCandidatePhone) || jid
+          const pendingAdminBatch = this.adminDebounceBuffers.get(adminCancelKey)
+          if (pendingAdminBatch) {
+            clearTimeout(pendingAdminBatch.timer)
+            this.adminDebounceBuffers.delete(adminCancelKey)
+          }
+          this.adminInFlightBatches.delete(adminCancelKey)
+          this.adminLatestGeneration.set(
+            adminCancelKey,
+            (this.adminLatestGeneration.get(adminCancelKey) || 0) + 1
+          )
+        }
         const aiCfgForManualPause = isManualStoreHumanReply
-          ? await getAiAgentConfig(session.businessId).catch(() => null)
+          ? await getAiAgentConfig(toSafeFirestoreDocId(session.businessId)).catch(() => null)
           : null
         const manualPauseMinutes = Number(aiCfgForManualPause?.pauseOnHumanReplyMinutes || 0)
 
@@ -7023,13 +7051,15 @@ class WhatsAppBaileysManager {
           clearInFlightIfCurrent()
           return
         }
+        const adminSafeId = toSafeFirestoreDocId(session.businessId)
         const colRef = db
           .collection('businesses')
-          .doc(toSafeFirestoreDocId(session.businessId))
+          .doc(adminSafeId)
           .collection('whatsappPending')
-        const [colonSnap, underscoreSnap] = await Promise.all([
+        const [colonSnap, underscoreSnap, adminAiCfg] = await Promise.all([
           colRef.doc(`phone:${pausedKey}`).get(),
           colRef.doc(`phone_${pausedKey}`).get(),
+          getAiAgentConfig(adminSafeId).catch(() => null),
         ])
         const colonData = colonSnap.data()
         const underscoreData = underscoreSnap.data()
@@ -7042,20 +7072,51 @@ class WhatsAppBaileysManager {
             colonData?.displayName,
             underscoreData?.displayName
           ) || senderName
+        const adminPauseMinutes = Number(adminAiCfg?.pauseOnHumanReplyMinutes || 0)
+        const adminIgnoredLabels = Array.isArray(adminAiCfg?.ignoredLabels)
+          ? adminAiCfg.ignoredLabels
+          : []
         const colonPaused = evaluateChatAiPause({
           labels: colonData?.labels,
+          ignoredLabels: adminIgnoredLabels,
           aiPaused: colonData?.aiPaused === true,
           aiPausedUntilMillis:
             typeof colonData?.aiPausedUntilMillis === 'number' ? colonData.aiPausedUntilMillis : null,
         })
         const underscorePaused = evaluateChatAiPause({
           labels: underscoreData?.labels,
+          ignoredLabels: adminIgnoredLabels,
           aiPaused: underscoreData?.aiPaused === true,
           aiPausedUntilMillis:
             typeof underscoreData?.aiPausedUntilMillis === 'number' ? underscoreData.aiPausedUntilMillis : null,
         })
-        if (colonPaused.isPaused || underscorePaused.isPaused) {
-          console.log(`[Baileys Admin Assistant] Agente pausado para ${pausedKey}, no se responde`)
+        const colonHumanPause = findActiveHumanReplyInHistory({
+          chatHistory: Array.isArray(colonData?.chatHistory) ? colonData.chatHistory : [],
+          pauseOnHumanReplyMinutes: adminPauseMinutes,
+          aiResumedAtMillis:
+            typeof colonData?.aiResumedAtMillis === 'number' ? colonData.aiResumedAtMillis : null,
+        })
+        const underscoreHumanPause = findActiveHumanReplyInHistory({
+          chatHistory: Array.isArray(underscoreData?.chatHistory) ? underscoreData.chatHistory : [],
+          pauseOnHumanReplyMinutes: adminPauseMinutes,
+          aiResumedAtMillis:
+            typeof underscoreData?.aiResumedAtMillis === 'number' ? underscoreData.aiResumedAtMillis : null,
+        })
+        if (
+          colonPaused.isPaused ||
+          underscorePaused.isPaused ||
+          colonHumanPause ||
+          underscoreHumanPause
+        ) {
+          const pauseReason =
+            colonPaused.pausedByLabel || underscorePaused.pausedByLabel
+              ? `label (${colonPaused.matchedPauseLabel || underscorePaused.matchedPauseLabel})`
+              : colonPaused.pausedByFlag || underscorePaused.pausedByFlag
+                ? 'aiPaused'
+                : `human_reply (${adminPauseMinutes}m)`
+          console.log(
+            `[Baileys Admin Assistant] Agente pausado para ${pausedKey} (motivo=${pauseReason}), no se responde`
+          )
           clearInFlightIfCurrent()
           return
         }

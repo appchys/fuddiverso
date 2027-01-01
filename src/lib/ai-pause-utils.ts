@@ -89,10 +89,22 @@ export function evaluateChatAiPause(params: {
 
 export type OutgoingMessageAuthor = 'human' | 'ai_agent' | 'auto_system'
 
+const AUTO_SYSTEM_ID_PREFIXES = [
+  'auto_',
+  'store_order_',
+  'admin_opening_check_',
+  'sched_',
+  'welcome_',
+  'daily_',
+  'checkin_',
+  'insight_',
+  'superadmin_',
+]
+
 /**
  * Clasifica el autor real de un mensaje saliente (`fromMe: true`) de la tienda:
- * - `ai_agent`: enviado por Iris (agente IA)
- * - `auto_system`: respuesta automática o notificación de pedido del sistema
+ * - `ai_agent`: enviado por Iris / Agente Admin (IA)
+ * - `auto_system`: respuesta automática, reporte o notificación del sistema
  * - `human`: escrito manualmente por una persona del equipo (WhatsApp móvil/web/Android)
  */
 export function classifyOutgoingMessageAuthor(
@@ -103,7 +115,10 @@ export function classifyOutgoingMessageAuthor(
   if (source === 'ai_agent' || id.startsWith('ai_')) {
     return 'ai_agent'
   }
-  if (source === 'auto_reply' || id.startsWith('auto_') || id.startsWith('store_order_')) {
+  if (
+    source === 'auto_reply' ||
+    AUTO_SYSTEM_ID_PREFIXES.some((prefix) => id.startsWith(prefix))
+  ) {
     return 'auto_system'
   }
   return 'human'

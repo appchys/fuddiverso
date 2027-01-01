@@ -132,14 +132,19 @@ test('evaluateChatAiPause: pausa temporal de 3 min, pausa indefinida y etiquetas
 
 test('classifyOutgoingMessageAuthor e isHumanOutgoingMessage distinguen humano vs IA vs sistema', () => {
   assert.equal(classifyOutgoingMessageAuthor({ fromMe: true, id: 'ai_1', source: 'ai_agent' }), 'ai_agent')
+  assert.equal(classifyOutgoingMessageAuthor({ fromMe: true, id: 'ai_admin_123', source: 'ai_agent' }), 'ai_agent')
   assert.equal(classifyOutgoingMessageAuthor({ fromMe: true, id: 'ai_2' }), 'ai_agent')
   assert.equal(classifyOutgoingMessageAuthor({ fromMe: true, id: 'auto_1', source: 'auto_reply' }), 'auto_system')
   assert.equal(classifyOutgoingMessageAuthor({ fromMe: true, id: 'store_order_99', source: 'baileys' }), 'auto_system')
+  assert.equal(classifyOutgoingMessageAuthor({ fromMe: true, id: 'admin_opening_check_1', source: 'baileys' }), 'auto_system')
+  assert.equal(classifyOutgoingMessageAuthor({ fromMe: true, id: 'sched_abc', source: 'baileys' }), 'auto_system')
   assert.equal(classifyOutgoingMessageAuthor({ fromMe: true, id: '3EB0ABC', source: 'whatsapp' }), 'human')
   assert.equal(classifyOutgoingMessageAuthor({ fromMe: true, id: 'web_123', source: 'web' }), 'human')
 
   assert.equal(isHumanOutgoingMessage({ fromMe: false, id: 'in_1', source: 'whatsapp' }), false)
   assert.equal(isHumanOutgoingMessage({ fromMe: true, id: 'ai_1', source: 'ai_agent' }), false)
+  assert.equal(isHumanOutgoingMessage({ fromMe: true, id: 'ai_admin_123', source: 'ai_agent' }), false)
   assert.equal(isHumanOutgoingMessage({ fromMe: true, id: 'store_order_99', source: 'baileys' }), false)
+  assert.equal(isHumanOutgoingMessage({ fromMe: true, id: 'admin_opening_check_1', source: 'baileys' }), false)
   assert.equal(isHumanOutgoingMessage({ fromMe: true, id: '3EB0ABC', source: 'whatsapp' }), true)
 })
