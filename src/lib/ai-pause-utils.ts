@@ -87,6 +87,39 @@ export function evaluateChatAiPause(params: {
   }
 }
 
+export type OutgoingMessageAuthor = 'human' | 'ai_agent' | 'auto_system'
+
+/**
+ * Clasifica el autor real de un mensaje saliente (`fromMe: true`) de la tienda:
+ * - `ai_agent`: enviado por Iris (agente IA)
+ * - `auto_system`: respuesta automática o notificación de pedido del sistema
+ * - `human`: escrito manualmente por una persona del equipo (WhatsApp móvil/web/Android)
+ */
+export function classifyOutgoingMessageAuthor(
+  entry?: { fromMe?: boolean; source?: unknown; id?: unknown } | null
+): OutgoingMessageAuthor {
+  const source = typeof entry?.source === 'string' ? entry.source.trim() : ''
+  const id = typeof entry?.id === 'string' ? entry.id.trim() : ''
+  if (source === 'ai_agent' || id.startsWith('ai_')) {
+    return 'ai_agent'
+  }
+  if (source === 'auto_reply' || id.startsWith('auto_') || id.startsWith('store_order_')) {
+    return 'auto_system'
+  }
+  return 'human'
+}
+
+/**
+ * Devuelve true únicamente si la entrada es un mensaje saliente (`fromMe === true`)
+ * escrito por una persona del equipo (no por Iris ni por mensajes automáticos del sistema).
+ */
+export function isHumanOutgoingMessage(
+  entry?: { fromMe?: boolean; source?: unknown; id?: unknown } | null
+): boolean {
+  if (!entry || entry.fromMe !== true) return false
+  return classifyOutgoingMessageAuthor(entry) === 'human'
+}
+
 export interface HumanReplyPauseMatch {
   id: string | null
   source: string | null
@@ -117,16 +150,12 @@ export function findActiveHumanReplyInHistory(params: {
     const entry = history[i] as Record<string, any> | null | undefined
     if (!entry || entry.fromMe !== true) continue
 
-    const source = typeof entry.source === 'string' ? entry.source : null
-    const id = typeof entry.id === 'string' ? entry.id : null
-    if (
-      source === 'ai_agent' ||
-      source === 'auto_reply' ||
-      (id && (id.startsWith('ai_') || id.startsWith('auto_') || id.startsWith('store_order_')))
-    ) {
+    if (!isHumanOutgoingMessage(entry)) {
       continue
     }
 
+    const source = typeof entry.source === 'string' ? entry.source : null
+    const id = typeof entry.id === 'string' ? entry.id : null
     const ts = Number(entry.timestampMillis || 0)
     if (ts > 0 && ts > resumedAtMs && nowMs - ts < pauseWindowMs) {
       return { id, source, timestampMillis: ts }

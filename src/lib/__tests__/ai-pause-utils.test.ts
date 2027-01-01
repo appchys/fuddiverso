@@ -1,8 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  classifyOutgoingMessageAuthor,
   evaluateChatAiPause,
   findActiveHumanReplyInHistory,
+  isHumanOutgoingMessage,
   // @ts-expect-error Node --experimental-strip-types requiere extensión explícita .ts
 } from '../ai-pause-utils.ts'
 
@@ -126,4 +128,18 @@ test('evaluateChatAiPause: pausa temporal de 3 min, pausa indefinida y etiquetas
   assert.equal(byProveedor.isPaused, true)
   assert.equal(byProveedor.pausedByLabel, true)
   assert.equal(byProveedor.matchedPauseLabel, 'Proveedor')
+})
+
+test('classifyOutgoingMessageAuthor e isHumanOutgoingMessage distinguen humano vs IA vs sistema', () => {
+  assert.equal(classifyOutgoingMessageAuthor({ fromMe: true, id: 'ai_1', source: 'ai_agent' }), 'ai_agent')
+  assert.equal(classifyOutgoingMessageAuthor({ fromMe: true, id: 'ai_2' }), 'ai_agent')
+  assert.equal(classifyOutgoingMessageAuthor({ fromMe: true, id: 'auto_1', source: 'auto_reply' }), 'auto_system')
+  assert.equal(classifyOutgoingMessageAuthor({ fromMe: true, id: 'store_order_99', source: 'baileys' }), 'auto_system')
+  assert.equal(classifyOutgoingMessageAuthor({ fromMe: true, id: '3EB0ABC', source: 'whatsapp' }), 'human')
+  assert.equal(classifyOutgoingMessageAuthor({ fromMe: true, id: 'web_123', source: 'web' }), 'human')
+
+  assert.equal(isHumanOutgoingMessage({ fromMe: false, id: 'in_1', source: 'whatsapp' }), false)
+  assert.equal(isHumanOutgoingMessage({ fromMe: true, id: 'ai_1', source: 'ai_agent' }), false)
+  assert.equal(isHumanOutgoingMessage({ fromMe: true, id: 'store_order_99', source: 'baileys' }), false)
+  assert.equal(isHumanOutgoingMessage({ fromMe: true, id: '3EB0ABC', source: 'whatsapp' }), true)
 })

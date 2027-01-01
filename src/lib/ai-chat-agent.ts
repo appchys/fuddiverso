@@ -11,7 +11,13 @@ import {
   pruneExpiredSpecialDays,
   type ZoneDeliveryCoverageStatus,
 } from '@/lib/store-utils'
-import { evaluateChatAiPause, findActiveHumanReplyInHistory, isFuddiOfficialChat } from '@/lib/ai-pause-utils'
+import {
+  classifyOutgoingMessageAuthor,
+  evaluateChatAiPause,
+  findActiveHumanReplyInHistory,
+  isFuddiOfficialChat,
+  isHumanOutgoingMessage,
+} from '@/lib/ai-pause-utils'
 import { checkVariantStockAvailability, evaluateProductStock, getAvailableStockUnits } from '@/lib/stock-utils'
 import { normalizeBankName, resolveMatchingBankAccount } from '@/lib/bank-utils'
 import { validateCheckoutOrderReceipt } from '@/lib/ai-receipt-validator'
@@ -5956,17 +5962,21 @@ function extractMentionedDeliveryFeeFromReply(replyText: string): number | null 
   return null
 }
 
-function formatConversationMessages(
+export function formatConversationMessages(
   chatHistory: ChatHistoryEntry[],
   testMessage?: string,
   precomputedSession?: {
     recentEntries: ChatHistoryEntry[]
     byEntryIndex: Map<number, ResolvedChatLocationInfo>
     testMessageLocation: ResolvedChatLocationInfo | null
+    isPostPauseFollowUp?: boolean
   }
 ): FormattedChatMessage[] {
   const messages: FormattedChatMessage[] = []
   const recent = precomputedSession ? precomputedSession.recentEntries : getCurrentSessionEntries(chatHistory)
+  const hasNonAiOutgoingInSession = recent.some(
+    (entry) => entry?.fromMe === true && classifyOutgoingMessageAuthor(entry) !== 'ai_agent'
+  )
 
   // Identificar solo las últimas MAX_IMAGES_PER_REQUEST imágenes que requieran análisis visual directo.
   // Si una imagen ya fue clasificada y auditada como comprobante ('receipt') o foto de referencia
@@ -6081,7 +6091,18 @@ function formatConversationMessages(
       entryTs > 0 && (lastAnnotatedTs === 0 || Math.abs(entryTs - lastAnnotatedTs) >= 20 * 60 * 1000)
     if (needsTimeMarker) lastAnnotatedTs = entryTs
     const timePrefix = needsTimeMarker ? `${formatEcuadorShortStamp(entryTs)} ` : ''
-    const content = baseContent ? `${timePrefix}${baseContent}` : ''
+    let authorPrefix = ''
+    if (entry.fromMe) {
+      const author = classifyOutgoingMessageAuthor(entry)
+      if (author === 'human') {
+        authorPrefix = '[HUMANO DEL EQUIPO]: '
+      } else if (author === 'auto_system') {
+        authorPrefix = '[SISTEMA]: '
+      } else if (hasNonAiOutgoingInSession) {
+        authorPrefix = '[IRIS]: '
+      }
+    }
+    const content = baseContent ? `${timePrefix}${authorPrefix}${baseContent}` : ''
 
     const role: 'user' | 'assistant' = entry.fromMe ? 'assistant' : 'user'
     // Combinar mensajes consecutivos del mismo rol para compatibilidad estricta con Gemini/Mistral
@@ -6123,15 +6144,19 @@ function formatConversationMessages(
 
   // Si la conversación TERMINA con mensajes de la tienda (p. ej. un humano respondió después de la IA),
   // NO descartarlos: son el contexto más reciente. Se agrega un turno 'user' interno (Gemini rechaza
-  // requests terminando en 'model') indicando que continúe desde ahí sin repetir lo ya dicho.
+  // requests terminando en 'model') indicando que evalúe y respete lo que decidió el equipo humano.
   if (messages.length > 0 && messages[messages.length - 1].role === 'assistant') {
     messages.push({
       role: 'user',
-      content:
-        '[Nota interna del sistema, no es un mensaje del cliente: los últimos mensajes de la tienda pudieron ser escritos por una persona del equipo. ' +
-        'Tómalos como parte de la conversación y como información válida (precios, acuerdos, datos confirmados). ' +
-        'Continúa la conversación de forma coherente desde ese punto, sin repetir ni contradecir lo que ya se respondió. ' +
-        'Si no hay nada nuevo que aportar, responde con un breve seguimiento útil para avanzar el pedido.]',
+      content: precomputedSession?.isPostPauseFollowUp
+        ? '[Nota interna del sistema, no es un mensaje del cliente: la pausa tras la atención de [HUMANO DEL EQUIPO] acaba de vencer. ' +
+          'Revisa con cuidado qué decidió [HUMANO DEL EQUIPO]. Si indicó que la tienda cerró, ya no atiende hoy, rechazó/canceló/pospuso el pedido o cerró el tema, ' +
+          'RESPETA su decisión, NO contradigas al humano, NO le escribas al cliente (responde silent / [NO_REPLY]) y descarta cualquier borrador de preorden pendiente. ' +
+          'Solo responde al cliente si realmente quedó un pedido vigente acordado al que le falta un dato obligatorio y el humano NO lo negó ni cerró.]'
+        : '[Nota interna del sistema, no es un mensaje del cliente: los últimos mensajes de la tienda incluyen atención de [HUMANO DEL EQUIPO]. ' +
+          'Respeta con prioridad absoluta cualquier decisión, negativa, cierre de tienda, cambio de precio, horario o acuerdo indicado por [HUMANO DEL EQUIPO]. ' +
+          'Nunca contradigas al humano ni reactives un pedido que el humano canceló, rechazó o indicó que no se puede atender. ' +
+          'Continúa de forma coherente solo desde lo que el equipo humano dejó abierto, sin repetir lo ya dicho.]',
     })
   }
 
@@ -6675,14 +6700,7 @@ export async function generateAiChatReply(params: {
   )
 
   const sessionRecentEntries = getCurrentSessionEntries(params.chatHistory)
-  const hasRecentHumanRepliesInSession = sessionRecentEntries.some(
-    (m) =>
-      m?.fromMe === true &&
-      m?.source !== 'ai_agent' &&
-      m?.source !== 'auto_reply' &&
-      !String(m?.id || '').startsWith('ai_') &&
-      !String(m?.id || '').startsWith('auto_')
-  )
+  const hasRecentHumanRepliesInSession = sessionRecentEntries.some((m) => isHumanOutgoingMessage(m))
 
   if (params.isPostPauseFollowUp && !hasPendingPreorder && !hasRecentHumanRepliesInSession) {
     if (hasActiveOrderInCustomerContext) {
@@ -6742,11 +6760,12 @@ export async function generateAiChatReply(params: {
     hasRecentHumanRepliesInSession || effectiveSource === 'manual_suggest'
       ? [
           '',
-          '=== CONTINUIDAD CON ATENCIÓN MANUAL DEL EQUIPO (PRIORIDAD MÁXIMA) ===',
-          '- Una persona del equipo de la tienda estuvo atendiendo manualmente esta conversación y ahora te está pasando el relevo para continuar.',
-          '- Lee TODOS los mensajes recientes de la tienda y del cliente en orden cronológico antes de redactar.',
-          '- Respeta estrictamente cualquier precio, envío, horario, confirmación de pago, disponibilidad, nota o acuerdo que el equipo humano ya haya indicado al cliente.',
-          '- Continúa el hilo exactamente desde el último mensaje: NUNCA reinicies la conversación, NUNCA vuelvas a saludar ni pidas datos que el cliente ya entregó o que el equipo ya confirmó.',
+          '=== CONTINUIDAD Y AUTORIDAD DE MENSAJES DE [HUMANO DEL EQUIPO] (PRIORIDAD MÁXIMA) ===',
+          '- En el historial, los mensajes marcados con "[HUMANO DEL EQUIPO]:" fueron escritos directamente por una persona real de la tienda; los marcados con "[IRIS]:" fueron tus respuestas anteriores y "[SISTEMA]:" son avisos automáticos.',
+          '- REGLA DE AUTORIDAD ABSOLUTA: Todo lo que haya dicho "[HUMANO DEL EQUIPO]" prevalece sobre tus mensajes anteriores, sobre cualquier borrador de preorden guardado en el sistema e incluso sobre el horario regular o catálogo (por ejemplo, si el humano avisó que hoy cerraron antes, que no hay atención, que un producto se agotó, que no se puede aceptar un pedido o que cambió un precio/envío/hora).',
+          '- PROHIBIDO CONTRADECIR AL HUMANO: Si "[HUMANO DEL EQUIPO]" le dijo que NO al cliente, le informó que la tienda ya cerró, canceló/rechazó/pospuso el pedido o hizo un ajuste específico, DEBES obedecer y respetar esa decisión al 100%. Jamás continúes, reactives ni confirmes una orden que el humano negó, cerró o pospuso.',
+          '- Continúa el hilo exactamente desde el último mensaje en orden cronológico: NUNCA reinicies la conversación, NUNCA vuelvas a saludar ni pidas datos que el cliente ya entregó o que el equipo ya confirmó.',
+          '- NUNCA incluyas etiquetas internas como "[HUMANO DEL EQUIPO]:", "[IRIS]:" o "[SISTEMA]:" en tu mensaje visible para el cliente.',
         ].join('\n')
       : ''
 
@@ -6799,8 +6818,8 @@ export async function generateAiChatReply(params: {
     })
     const postPauseBlock = params.isPostPauseFollowUp
       ? structuredJsonMode
-        ? `\n\n# MODO RETOMA Y AUDITORÍA TRAS PAUSA HUMANA (CRÍTICO)\nEstuviste pausado mientras un humano atendía esta conversación y la pausa temporal acaba de vencer (el chat NO fue cerrado por el humano).${preorderAuditNote}\nRevisa TODO el historial reciente y compáralo con la sección "Órdenes activas del cliente":\n1) CONVERSACIÓN RESUELTA SIN PEDIDO: Si fue solo una consulta ya respondida, falta de stock, cancelación o charla sin pedido pendiente por crear/corregir, responde con "action":"silent" y "message":"".\n2) SI YA EXISTE UNA ORDEN EN "Órdenes activas del cliente":\n   - Verifica si todos los datos guardados coinciden con lo acordado en el chat.\n   - Si la orden está completa y correcta (y no hay pregunta pendiente), responde con "action":"silent" y "message":"".\n   - Si la orden es "(modificable)" y algún dato guardado NO coincide o falta respecto a lo confirmado en el chat, corrígelo devolviendo "action":"silent", "message":"" y el objeto "preorder" con "updateOrderId" y "customerConfirmed":true.\n   - Si falta un dato que el cliente aún no dio, pasa al punto 4.\n3) SI NO EXISTE ORDEN EN "Órdenes activas del cliente" PERO HAY UN PEDIDO ACORDADO/EN PREORDEN (aunque el humano haya escrito "ya quedó agendado" o "ya la anotamos"):\n   - Si TODOS los datos obligatorios (productos, entrega/ubicación, momento/hora y método de pago) YA fueron acordados y confirmados en el chat, devuelve "preorder" completo con "customerConfirmed":true y "action":"silent", "message":"" (o "action":"reply" solo si nadie le había confirmado todavía al cliente).\n   - Si FALTA algún dato obligatorio para poder guardar la orden, pasa al punto 4.\n4) SOLICITAR EL DATO FALTANTE (CON EXCEPCIÓN DE ESPERA):\n   - EXCEPCIÓN OBLIGATORIA: Si el cliente indicó explícitamente en el chat que ese dato en concreto lo enviaría más tarde/luego, NO se lo vuelvas a pedir: responde con "action":"silent" y "message":"".\n   - Si el cliente NO dijo que lo enviaría después, escríbele con "action":"reply" de forma natural, cálida y breve solicitándole únicamente ese dato faltante.`
-        : `\n\n# MODO RETOMA Y AUDITORÍA TRAS PAUSA HUMANA (CRÍTICO)\nEstuviste pausado mientras un humano atendía esta conversación y la pausa temporal acaba de vencer (el chat NO fue cerrado por el humano).${preorderAuditNote}\nRevisa TODO el historial reciente y compáralo con la sección "Órdenes activas del cliente":\n1) CONVERSACIÓN RESUELTA SIN PEDIDO: Si fue solo una consulta ya respondida, falta de stock, cancelación o charla sin pedido pendiente por crear/corregir, responde EXACTAMENTE:\n[NO_REPLY]\n2) SI YA EXISTE UNA ORDEN EN "Órdenes activas del cliente":\n   - Verifica si todos los datos guardados (productos, cantidades, fecha/hora, entrega/ubicación y método de pago) coinciden correctamente con lo acordado en el chat.\n   - Si la orden está completa y correcta (y el cliente no dejó ninguna pregunta sin responder), responde EXACTAMENTE:\n[NO_REPLY]\n   - Si la orden es "(modificable)" y algún dato guardado NO coincide o falta respecto a lo que el cliente ya confirmó en el chat, corrígelo emitiendo <PREORDER_JSON> con "updateOrderId" y "customerConfirmed":true junto con:\n[NO_REPLY]\n   - Si falta un dato que el cliente aún no dio, pasa al punto 4.\n3) SI NO EXISTE ORDEN EN "Órdenes activas del cliente" PERO HAY UN PEDIDO ACORDADO/EN PREORDEN (aunque el humano haya escrito "ya quedó agendado" o "ya la anotamos"):\n   - Si TODOS los datos obligatorios (productos, entrega/ubicación, momento/hora y método de pago) YA fueron acordados y confirmados en el chat, emite el <PREORDER_JSON> completo con "customerConfirmed":true para que el sistema guarde la orden automáticamente y responde:\n[NO_REPLY]\n     (solo envía texto en lugar de [NO_REPLY] si nadie le había confirmado todavía al cliente).\n   - Si FALTA algún dato obligatorio para poder guardar la orden (por ejemplo: método de pago, dirección/referencia o fecha/hora), pasa al punto 4.\n4) SOLICITAR EL DATO FALTANTE (CON EXCEPCIÓN DE ESPERA):\n   - EXCEPCIÓN OBLIGATORIA: Si el cliente indicó explícitamente en el chat que ese dato en concreto lo enviaría más tarde/luego (ej. "luego te paso la ubicación", "más tarde te transfiero", "después te confirmo la hora"), NO se lo vuelvas a pedir ni lo presiones: responde EXACTAMENTE:\n[NO_REPLY]\n   - Si el cliente NO dijo que lo enviaría después, escríbele de forma natural, cálida y breve (sin saludar de nuevo ni delatar fallos internos) solicitándole únicamente ese dato faltante (incluyendo el total con envío si ya conoces la dirección) para poder finalizar y registrar su orden.`
+        ? `\n\n# MODO RETOMA Y AUDITORÍA TRAS PAUSA HUMANA (CRÍTICO)\nEstuviste pausado mientras [HUMANO DEL EQUIPO] atendía esta conversación y la pausa temporal acaba de vencer (el chat NO fue cerrado manualmente).${preorderAuditNote}\nRevisa TODO el historial reciente prestando MÁXIMA atención a los mensajes marcados con "[HUMANO DEL EQUIPO]:" y compáralo con la sección "Órdenes activas del cliente":\n1) DECISIÓN HUMANA DE CIERRE, NEGATIVA O CANCELACIÓN (PRIORIDAD ABSOLUTA — EVALÚA ESTO PRIMERO): Si "[HUMANO DEL EQUIPO]" le indicó al cliente que la tienda ya cerró o no atiende hoy/en este momento, que no hay stock, que no se puede tomar/entregar el pedido, que el pedido se cancela/pospone, o ya dio una respuesta final sin dejar ningún pedido activo pendiente por completar, PROHIBIDO continuar o reactivar el borrador de preorden anterior (aunque exista un borrador en el sistema o el horario regular figure abierto). Responde OBLIGATORIAMENTE con "action":"silent", "message":"" y "preorder":{"hasOrderIntent":true,"cancelled":true,"items":[]} para descartar el borrador obsoleto.\n2) CONVERSACIÓN RESUELTA SIN PEDIDO: Si fue solo una consulta ya respondida o charla sin pedido pendiente por crear/corregir, responde con "action":"silent" y "message":"".\n3) SI YA EXISTE UNA ORDEN EN "Órdenes activas del cliente":\n   - Verifica si todos los datos guardados coinciden con lo acordado en el chat (respetando cualquier ajuste hecho por "[HUMANO DEL EQUIPO]").\n   - Si la orden está completa y correcta (y no hay pregunta pendiente), responde con "action":"silent" y "message":"".\n   - Si la orden es "(modificable)" y algún dato guardado NO coincide o falta respecto a lo confirmado en el chat, corrígelo devolviendo "action":"silent", "message":"" y el objeto "preorder" con "updateOrderId" y "customerConfirmed":true.\n   - Si falta un dato que el cliente aún no dio (y el humano NO cerró/negó el pedido), pasa al punto 5.\n4) SI NO EXISTE ORDEN EN "Órdenes activas del cliente" PERO HAY UN PEDIDO VIGENTE ACORDADO/EN PREORDEN (y "[HUMANO DEL EQUIPO]" NO lo negó, canceló ni indicó cierre de tienda):\n   - Si TODOS los datos obligatorios (productos, entrega/ubicación, momento/hora y método de pago) YA fueron acordados y confirmados en el chat, devuelve "preorder" completo con "customerConfirmed":true y "action":"silent", "message":"" (o "action":"reply" solo si nadie le había confirmado todavía al cliente).\n   - Si FALTA algún dato obligatorio para poder guardar la orden, pasa al punto 5.\n5) SOLICITAR EL DATO FALTANTE (CON EXCEPCIÓN DE ESPERA):\n   - EXCEPCIÓN OBLIGATORIA: Si el cliente indicó explícitamente en el chat que ese dato en concreto lo enviaría más tarde/luego, NO se lo vuelvas a pedir: responde con "action":"silent" y "message":"".\n   - Si el cliente NO dijo que lo enviaría después (y el humano NO negó ni cerró el pedido), escríbele con "action":"reply" de forma natural, cálida y breve solicitándole únicamente ese dato faltante.`
+        : `\n\n# MODO RETOMA Y AUDITORÍA TRAS PAUSA HUMANA (CRÍTICO)\nEstuviste pausado mientras [HUMANO DEL EQUIPO] atendía esta conversación y la pausa temporal acaba de vencer (el chat NO fue cerrado manualmente).${preorderAuditNote}\nRevisa TODO el historial reciente prestando MÁXIMA atención a los mensajes marcados con "[HUMANO DEL EQUIPO]:" y compáralo con la sección "Órdenes activas del cliente":\n1) DECISIÓN HUMANA DE CIERRE, NEGATIVA O CANCELACIÓN (PRIORIDAD ABSOLUTA — EVALÚA ESTO PRIMERO): Si "[HUMANO DEL EQUIPO]" le indicó al cliente que la tienda ya cerró o no atiende hoy/en este momento, que no hay stock, que no se puede tomar/entregar el pedido, que el pedido se cancela/pospone, o ya dio una respuesta final sin dejar ningún pedido activo pendiente por completar, PROHIBIDO continuar o reactivar el borrador de preorden anterior (aunque exista un borrador en el sistema o el horario regular figure abierto). Emite <PREORDER_JSON>{"hasOrderIntent":true,"cancelled":true,"items":[]}</PREORDER_JSON> para descartar el borrador obsoleto y responde EXACTAMENTE:\n[NO_REPLY]\n2) CONVERSACIÓN RESUELTA SIN PEDIDO: Si fue solo una consulta ya respondida o charla sin pedido pendiente por crear/corregir, responde EXACTAMENTE:\n[NO_REPLY]\n3) SI YA EXISTE UNA ORDEN EN "Órdenes activas del cliente":\n   - Verifica si todos los datos guardados (productos, cantidades, fecha/hora, entrega/ubicación y método de pago) coinciden correctamente con lo acordado en el chat (respetando cualquier ajuste hecho por "[HUMANO DEL EQUIPO]").\n   - Si la orden está completa y correcta (y el cliente no dejó ninguna pregunta sin responder), responde EXACTAMENTE:\n[NO_REPLY]\n   - Si la orden es "(modificable)" y algún dato guardado NO coincide o falta respecto a lo que el cliente ya confirmó en el chat, corrígelo emitiendo <PREORDER_JSON> con "updateOrderId" y "customerConfirmed":true junto con:\n[NO_REPLY]\n   - Si falta un dato que el cliente aún no dio (y el humano NO cerró/negó el pedido), pasa al punto 5.\n4) SI NO EXISTE ORDEN EN "Órdenes activas del cliente" PERO HAY UN PEDIDO VIGENTE ACORDADO/EN PREORDEN (y "[HUMANO DEL EQUIPO]" NO lo negó, canceló ni indicó cierre de tienda):\n   - Si TODOS los datos obligatorios (productos, entrega/ubicación, momento/hora y método de pago) YA fueron acordados y confirmados en el chat, emite el <PREORDER_JSON> completo con "customerConfirmed":true para que el sistema guarde la orden automáticamente y responde:\n[NO_REPLY]\n     (solo envía texto en lugar de [NO_REPLY] si nadie le había confirmado todavía al cliente).\n   - Si FALTA algún dato obligatorio para poder guardar la orden (por ejemplo: método de pago, dirección/referencia o fecha/hora), pasa al punto 5.\n5) SOLICITAR EL DATO FALTANTE (CON EXCEPCIÓN DE ESPERA):\n   - EXCEPCIÓN OBLIGATORIA: Si el cliente indicó explícitamente en el chat que ese dato en concreto lo enviaría más tarde/luego (ej. "luego te paso la ubicación", "más tarde te transfiero", "después te confirmo la hora"), NO se lo vuelvas a pedir ni lo presiones: responde EXACTAMENTE:\n[NO_REPLY]\n   - Si el cliente NO dijo que lo enviaría después (y el humano NO negó ni cerró el pedido), escríbele de forma natural, cálida y breve (sin saludar de nuevo ni delatar fallos internos) solicitándole únicamente ese dato faltante (incluyendo el total con envío si ya conoces la dirección) para poder finalizar y registrar su orden.`
       : ''
     const structuredSuffix = structuredJsonMode
       ? buildIrisStructuredOutputInstructions({ extractPreorder: shouldExtractPreorder })
@@ -6829,6 +6848,7 @@ export async function generateAiChatReply(params: {
     recentEntries: sessionRecentEntries,
     byEntryIndex: resolvedSessionLocations.byEntryIndex,
     testMessageLocation: resolvedSessionLocations.testMessageLocation,
+    isPostPauseFollowUp: params.isPostPauseFollowUp,
   })
   const errors: string[] = []
 
@@ -7767,6 +7787,7 @@ export async function generateAiChatReply(params: {
       }
       let cleanedReply = parsedOut.cleanReply
         .replace(/<\/?(?:REASONING|PREORDER_JSON|CLIENT_NOTE|LOCATION_LABEL|SEND_PICKUP_PHOTO)\s*\/?>/gi, '')
+        .replace(/^\s*\[(?:HUMANO DEL EQUIPO|IRIS(?:\s*\(IA\))?|SISTEMA)\]\s*:?\s*/i, '')
         .replace(/^["']|["']$/g, '')
         // Convertir negritas Markdown (**texto**) a formato nativo de WhatsApp (*texto*)
         .replace(/\*\*([^*\n]+?)\*\*/g, '*$1*')
