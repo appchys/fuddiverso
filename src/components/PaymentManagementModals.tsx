@@ -449,8 +449,14 @@ export default function PaymentManagementModals({
 
             {/* Receipt Preview Modal */}
             {showReceiptPreviewModal && order.payment?.receiptImageUrl && (
-                <div className="fixed inset-0 bg-black bg-opacity-90 flex items-center justify-center z-[70] p-4">
-                    <div className="relative max-w-4xl w-full h-full flex flex-col items-center justify-center">
+                <div
+                    className="fixed inset-0 bg-black bg-opacity-90 flex items-center justify-center z-[10000] p-4"
+                    onClick={() => setShowReceiptPreviewModal(false)}
+                >
+                    <div
+                        className="relative max-w-4xl w-full h-full flex flex-col items-center justify-center"
+                        onClick={(e) => e.stopPropagation()}
+                    >
                         {/* Close Button */}
                         <button
                             onClick={() => setShowReceiptPreviewModal(false)}
