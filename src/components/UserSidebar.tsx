@@ -2075,7 +2075,7 @@ export default function UserSidebar({ isOpen, onClose, onLogin }: UserSidebarPro
         setPhoneError('')
         setNameError('')
         try {
-            const client = await searchClientByPhone(normalizedPhone)
+            const client = await searchClientByPhone(normalizedPhone, true)
             if (client) {
                 setPendingClient(client)
                 setShowConfirmModal(true)
@@ -2124,11 +2124,13 @@ export default function UserSidebar({ isOpen, onClose, onLogin }: UserSidebarPro
             }
         } catch (error) {
             console.error('Error searching client:', error)
-            setPhoneError('No pudimos verificar tus datos por la conexión. Ingresa tu nombre para continuar.')
+            setPhoneError('No pudimos verificar tu número por un problema de conexión. Intenta nuevamente.')
             setClientFound(null)
+            setPendingClient(null)
+            setShowConfirmModal(false)
             setWhatsappNotFound(false)
             setPhoneConfirmation('')
-            setShowNameField(true)
+            setShowNameField(false)
         } finally {
             setClientSearching(false)
         }

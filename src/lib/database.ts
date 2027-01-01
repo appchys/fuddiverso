@@ -3531,36 +3531,83 @@ function normalizePhoneForSearch(p: string): string[] {
   return Array.from(variants).filter(Boolean)
 }
 
-// Búsqueda ultra optimizada de cliente por teléfono: 1 sola consulta 'in' + caché en memoria
-export async function searchClientByPhone(phone: string, bypassCache = false): Promise<FirestoreClient | null> {
+async function searchClientByPhoneViaApi(phone: string): Promise<FirestoreClient | null> {
+  if (typeof window === 'undefined') {
+    throw new Error('Respaldo HTTP no disponible en servidor')
+  }
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 8000)
   try {
-    const cleanPhone = phone.replace(/[\s\-\(\)]/g, '')
-    if (!cleanPhone) return null
-
-    // Verificar caché en memoria para respuesta instantánea (0 ms)
-    if (!bypassCache) {
-      const cached = phoneClientCache.get(cleanPhone)
-      if (cached && (Date.now() - cached.timestamp < 300000)) { // 5 minutos
-        return cached.client
-      }
+    const res = await fetch('/api/client-auth/lookup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone }),
+      cache: 'no-store',
+      signal: controller.signal,
+    })
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} en lookup de cliente`)
     }
+    const data = await res.json().catch(() => null)
+    if (!data || data.ok !== true) {
+      throw new Error(data?.error || 'Respuesta inválida en lookup de cliente')
+    }
+    if (data.found && data.client && data.client.id) {
+      const client = mapFirestoreClientDoc(String(data.client.id), data.client, phone)
+      if (!client.fecha_de_registro) {
+        client.fecha_de_registro = new Date().toISOString()
+      }
+      return client
+    }
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
+}
 
-    const phoneVariants = normalizePhoneForSearch(cleanPhone)
-    if (phoneVariants.length === 0) return null
+// Búsqueda ultra optimizada de cliente por teléfono: 1 sola consulta 'in' + caché en memoria + respaldo HTTP server-side
+export async function searchClientByPhone(phone: string, bypassCache = false): Promise<FirestoreClient | null> {
+  const cleanPhone = phone.replace(/[\s\-\(\)]/g, '')
+  if (!cleanPhone) return null
 
+  // Verificar caché en memoria (5 min positivos, 30s negativos)
+  if (!bypassCache) {
+    const cached = phoneClientCache.get(cleanPhone)
+    const ttlMs = cached?.client ? 300_000 : 30_000
+    if (cached && Date.now() - cached.timestamp < ttlMs) {
+      return cached.client
+    }
+  }
+
+  const phoneVariants = normalizePhoneForSearch(cleanPhone)
+  if (phoneVariants.length === 0) return null
+
+  const variantsBatch = phoneVariants.slice(0, 10)
+  const cacheFoundClient = (client: FirestoreClient) => {
+    const now = Date.now()
+    for (const variant of variantsBatch) {
+      phoneClientCache.set(variant, { client, timestamp: now })
+    }
+    if (client.celular) {
+      phoneClientCache.set(client.celular.replace(/[\s\-\(\)]/g, ''), { client, timestamp: now })
+    }
+    return client
+  }
+
+  try {
     // Usar operador 'in' de Firestore para resolver TODAS las variantes en 1 sola consulta
-    const variantsBatch = phoneVariants.slice(0, 10)
     const q = query(
       collection(db, 'clients'),
       where('celular', 'in', variantsBatch),
       limit(1)
     );
 
-    // Timeout de 8s para evitar que conexiones lentas en móviles congelen indefinidamente
+    // Timeout de 3.5s en navegador para caer rápido al respaldo HTTP si IndexedDB/WebChannel se cuelga
+    const sdkTimeoutMs = typeof window !== 'undefined' ? 3500 : 8000
     const fetchDocsWithTimeout = async (targetQuery: ReturnType<typeof query>) => {
       let timer: any;
       const timeoutPromise = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error('Timeout de conexión al buscar cliente')), 8000);
+        timer = setTimeout(() => reject(new Error('Timeout de conexión al buscar cliente')), sdkTimeoutMs);
       });
       try {
         return await Promise.race([getDocs(targetQuery), timeoutPromise]);
@@ -3588,21 +3635,27 @@ export async function searchClientByPhone(phone: string, bypassCache = false): P
       if (!client.fecha_de_registro) {
         client.fecha_de_registro = new Date().toISOString();
       }
-      
-      const now = Date.now()
-      for (const variant of variantsBatch) {
-        phoneClientCache.set(variant, { client, timestamp: now })
-      }
-      if (client.celular) {
-        phoneClientCache.set(client.celular.replace(/[\s\-\(\)]/g, ''), { client, timestamp: now })
-      }
-      return client;
+      return cacheFoundClient(client);
     }
 
-    // Cachear respuesta negativa por 1 minuto para evitar reconsultar números que no existen
+    // Cachear respuesta negativa por 30s para evitar reconsultar números que no existen
     phoneClientCache.set(cleanPhone, { client: null, timestamp: Date.now() })
     return null;
   } catch (error) {
+    console.warn('Error buscando cliente con SDK de Firestore, intentando respaldo HTTP:', error);
+    if (typeof window !== 'undefined') {
+      try {
+        const fallbackClient = await searchClientByPhoneViaApi(cleanPhone);
+        if (fallbackClient) {
+          return cacheFoundClient(fallbackClient);
+        }
+        phoneClientCache.set(cleanPhone, { client: null, timestamp: Date.now() });
+        return null;
+      } catch (apiError) {
+        console.error('Error searching client by phone (SDK y respaldo HTTP):', apiError);
+        throw apiError;
+      }
+    }
     console.error('Error searching client by phone:', error);
     throw error;
   }

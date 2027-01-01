@@ -140,7 +140,7 @@ export default function WrappedInlineAuthStep({
 
     try {
       const { searchClientByPhone } = await import('@/lib/database')
-      const existingClient = await searchClientByPhone(normalizedPhone)
+      const existingClient = await searchClientByPhone(normalizedPhone, true)
 
       if (existingClient) {
         setPhone(normalizedPhone)
@@ -184,12 +184,11 @@ export default function WrappedInlineAuthStep({
       setStep('register')
     } catch (err) {
       console.error('Error verificando cliente en Wrapped:', err)
-      setPhone(normalizedPhone)
       setPendingClient(null)
       setWhatsappNotFound(false)
       setPhoneConfirmation('')
-      setPhoneError('No pudimos verificar tus datos por la conexión. Ingresa tu nombre para continuar.')
-      setStep('register')
+      setPhoneError('No pudimos verificar tu número por un problema de conexión. Intenta nuevamente.')
+      setStep('phone')
     } finally {
       setSearching(false)
     }
