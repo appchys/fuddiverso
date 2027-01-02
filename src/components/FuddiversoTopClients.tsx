@@ -7,10 +7,11 @@ import {
   TopClientEntry,
   TopClientPeriod,
   TopClientsPayload,
+  formatShortClientName,
   getEcuadorCurrentMonthInfo,
 } from '@/lib/top-clients'
 
-const SESSION_CACHE_KEY = 'fuddiverso_top_clients_cache_v1'
+const SESSION_CACHE_KEY = 'fuddiverso_top_clients_cache_v2'
 const SESSION_CACHE_TTL_MS = 5 * 60 * 1000
 const STALE_REFRESH_THRESHOLD_MS = 10 * 60 * 1000
 
@@ -113,6 +114,7 @@ function PodiumSlot({
   }
 
   const showPhoto = Boolean(entry.photoURL && !failedPhotos.has(entry.photoURL))
+  const firstName = formatShortClientName(entry.displayName)
 
   return (
     <div className="flex flex-col items-center justify-end min-w-0">
@@ -138,7 +140,7 @@ function PodiumSlot({
             {showPhoto && entry.photoURL ? (
               <img
                 src={entry.photoURL}
-                alt={entry.displayName}
+                alt={firstName}
                 className="w-full h-full object-cover"
                 loading="lazy"
                 decoding="async"
@@ -168,9 +170,9 @@ function PodiumSlot({
           className={`text-[#1F1A17] truncate tracking-tight leading-snug ${
             isFirst ? 'text-xs sm:text-[13px] font-black' : 'text-[11px] sm:text-xs font-extrabold'
           }`}
-          title={entry.displayName}
+          title={firstName}
         >
-          {entry.displayName}
+          {firstName}
         </p>
         <p
           className={`mt-0.5 tabular-nums leading-tight ${

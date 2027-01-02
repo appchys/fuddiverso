@@ -24,7 +24,7 @@ const LEDGER_COLLECTION = 'leaderboardOrderLedger'
 const STATE_COLLECTION = 'leaderboardState'
 const STATE_DOC_ID = 'top_clients_sync'
 
-const LEADERBOARD_VERSION = 2
+const LEADERBOARD_VERSION = 3
 const TOP_CLIENTS_STALE_MS = 10 * 60 * 1000 // 10 min
 const EXCLUSIONS_TTL_MS = 6 * 60 * 60 * 1000 // 6 horas
 const WATERMARK_OVERLAP_MS = 5 * 60 * 1000 // 5 min
@@ -1144,7 +1144,7 @@ const getCachedTopClientsSnapshot = unstable_cache(
       return null
     }
   },
-  ['fuddiverso-top-clients-v2'],
+  ['fuddiverso-top-clients-v3'],
   {
     revalidate: 120,
     tags: ['fuddiverso-top-clients'],

@@ -62,12 +62,7 @@ export function formatShortClientName(rawName: string): string {
 
   if (tokens.length === 0) return 'Cliente'
 
-  const first = capitalizeSpanishWord(tokens[0])
-  if (tokens.length === 1) return first
-
-  const lastNameToken = tokens.length >= 4 ? tokens[2] : tokens[1]
-  const initial = lastNameToken.charAt(0).toLocaleUpperCase('es-EC')
-  return initial ? `${first} ${initial}.` : first
+  return capitalizeSpanishWord(tokens[0])
 }
 
 export function isValidRealClientPhone(normalizedPhone: string): boolean {
